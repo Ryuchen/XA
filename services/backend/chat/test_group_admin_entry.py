@@ -6,6 +6,7 @@ from django.db import connections
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from rest_framework.test import APIClient
 
 from club_accounts.license_quota import rejoin_if_retired
@@ -301,6 +302,61 @@ class StoreGroupAuthorityTests(GroupAuthorityCase):
 
 class StoreGroupTenantAuthorityTests(GroupAuthorityCase):
     databases = GroupAuthorityCase.databases | {'store_b'}
+
+    def test_boss_can_reopen_original_message_after_activity_withdrawal(self):
+        second = Store.objects.create(slug='xinan', name='合成兴安', database_alias='store_b',
+                                      status=Store.Status.ACTIVE, initialized_at=timezone.now())
+        superuser, employee, operator, boss, reader = self.staff_fixture(self.store, 'sl.esports.club')
+        with store_context(second):
+            neighbor = make_member()
+            self.assertEqual(neighbor.pk, boss.pk)
+            neighbor_reader = account_client(neighbor, 'xa.esports.club')
+        with store_context(self.store):
+            outsider = ClubAccount.objects.create_account(username='group-message-outsider', account_type='BOSS')
+            outsider_reader = account_client(outsider, 'sl.esports.club')
+            activity = make_activity('message-detail-activity', '原群活动通知')
+
+        self.access(self.store, 'open-store')
+        self.grant(superuser, employee, 'grant-employee')
+        group = self.group(operator)
+        self.add_member(operator, group, boss, 'join-boss')
+        campaign_id = self.campaign(operator, group, activity, 'send-activity')
+        self.grant(superuser, employee, 'revoke-employee', enabled=False)
+        with store_context(self.store):
+            self.assertEqual(drain_group_campaign.run(campaign_id), 1)
+            message = Message.objects.get(recipient_account=boss)
+            self.assertFalse(message.is_read)
+
+        content_url = f'/api/club/content/{activity.pk}/'
+        self.assertEqual(reader.get(content_url).status_code, 200)
+        self.assertEqual(operator.patch(f'/api/admin/club-content/{activity.pk}/',
+                                        {'is_active': False, 'title': '撤回时的新标题'}, format='json').status_code, 200)
+        self.assertEqual(reader.get(content_url).status_code, 404)
+
+        message_url = f'/api/messages/{message.pk}/'
+        for other in (outsider_reader, neighbor_reader):
+            with self.subTest(host=other.defaults['HTTP_HOST']):
+                denied = other.get(message_url)
+                self.assertEqual(denied.json(), {'code': 404, 'msg': '消息不存在'})
+        self.assertEqual(reader.get(message_url, HTTP_HOST='xa.esports.club').status_code, 401)
+        self.assertEqual(neighbor_reader.get(message_url, HTTP_HOST='sl.esports.club').status_code, 401)
+
+        with store_context(self.store):
+            message.refresh_from_db()
+            self.assertFalse(message.is_read)
+        listing = reader.get('/api/messages/').json()
+        item, = listing['data']['messages']
+        self.assertEqual((item['id'], item['title'], parse_datetime(item['created_at']), item['is_read']),
+                         (message.pk, activity.title, message.created_at, False))
+        for _ in range(2):
+            response = reader.get(message_url)
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertEqual(response.json()['code'], 0)
+            detail = response.json()['data']
+            self.assertEqual((detail['id'], detail['title'], detail['created_at'], detail['is_read']),
+                             (message.pk, activity.title, item['created_at'], True))
+        with store_context(self.store):
+            self.assertEqual(list(Message.objects.values_list('pk', 'is_read')), [(message.pk, True)])
 
     def test_same_store_local_ids_keep_platform_grants_and_receipts_separate(self):
         second = Store.objects.create(slug='xinan', name='合成兴安', database_alias='store_b',
