@@ -10,7 +10,7 @@ from datetime import timedelta
 from io import BytesIO
 
 from django.core import signing
-from django.db import DatabaseError, IntegrityError, transaction as django_transaction
+from django.db import DatabaseError, IntegrityError, InterfaceError, transaction as django_transaction
 from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.html import escape
@@ -22,6 +22,7 @@ from club_accounts.license_quota import LicenseClosureRestricted, LicenseClosure
 from club_accounts.models import ClubAccount, LegacyAccountMap, WechatIdentity
 from club_accounts.tokens import issue_account_tokens
 from common.catalog_images import bounded_public_image_url
+from stores import platform_wechat
 from stores.closure import closure_refusal_response
 from stores.conf import settings
 from stores.context import current_store, store_context
@@ -92,25 +93,27 @@ def callback_url(request, audience):
     return configured_origin + path if configured_origin else request.build_absolute_uri(path)
 
 
-def make_state(ticket, audience, purpose, origin):
+def make_state(ticket, audience, purpose, origin, *, state_data=None):
     store = current_store()
-    return signing.dumps({'ticket': str(ticket), 'audience': audience, 'purpose': purpose,
-        'store_slug': store.slug if store else '', 'return_origin': origin},
-        salt=STATE_SALT, compress=True)
+    state = {'ticket': str(ticket), 'audience': audience, 'purpose': purpose,
+             'store_slug': store.slug if store else '', 'return_origin': origin}
+    if state_data is not None:
+        state['platform_binding'] = state_data
+    return signing.dumps(state, salt=STATE_SALT, compress=True)
 
 
-def authorization_url(request, session, audience, purpose, origin):
-    state = make_state(session.ticket, audience, purpose, origin)
+def authorization_url(request, session, audience, purpose, origin, *, state_data=None):
+    state = make_state(session.ticket, audience, purpose, origin, state_data=state_data)
     query = urllib.parse.urlencode({'appid': settings.WECHAT_H5_APPID,
         'redirect_uri': callback_url(request, audience), 'response_type': 'code',
         'scope': 'snsapi_userinfo' if purpose == 'sync_avatar' else 'snsapi_base', 'state': state})
     return 'https://open.weixin.qq.com/connect/oauth2/authorize?' + query + '#wechat_redirect'
 
 
-def start_payload(session, secret, request, audience, purpose, origin):
+def start_payload(session, secret, request, audience, purpose, origin, *, state_data=None):
     store = current_store()
     return {'ticket': str(session.ticket), 'poll_token': secret,
-        'authorization_url': authorization_url(request, session, audience, purpose, origin),
+        'authorization_url': authorization_url(request, session, audience, purpose, origin, state_data=state_data),
         'store': {'slug': store.slug, 'name': store.name} if store else None,
         'expires_in': 300, 'channel': 'wechat-h5'}
 
@@ -159,6 +162,8 @@ class ConsoleH5StartView(APIView):
         from console.dual_auth import console_account
 
         purpose = request.data.get('purpose', 'login')
+        if purpose == platform_wechat.BIND_PURPOSE:
+            return platform_wechat.start_binding(request)
         store = None
         account_id = None
         store_slug = ''
@@ -503,11 +508,14 @@ class ConsoleH5CallbackView(APIView):
         origin = ''
         try:
             state = state_from(request)
+            if state.get('purpose') == platform_wechat.BIND_PURPOSE:
+                return platform_wechat.confirm_binding(request, state)
             origin = state['return_origin']
             if state.get('audience') != 'admin' or state.get('purpose') not in ('login', 'bind_wechat'):
                 raise ValueError('微信授权用途无效')
             session = AdminLoginHandoff.objects.select_for_update().get(ticket=state['ticket'])
-            if session.expires_at <= timezone.now() or session.confirmed_account_id:
+            if (session.purpose != state['purpose'] or session.expires_at <= timezone.now()
+                    or session.confirmed_account_id):
                 raise ValueError('微信授权请求已失效，请重新发起')
             proof = exchange_code(request.GET.get('code'))
             if state['purpose'] == 'bind_wechat':
@@ -560,7 +568,10 @@ class ConsoleH5StatusView(APIView):
         from console.dual_auth import console_account
 
         try:
-            session = AdminLoginHandoff.objects.get(ticket=request.query_params.get('ticket'))
+            ticket = uuid.UUID(request.query_params.get('ticket', ''))
+            session = AdminLoginHandoff.objects.get(ticket=ticket)
+            if session.purpose == platform_wechat.BIND_PURPOSE:
+                return platform_wechat.binding_status(request, session)
             valid_poll(session, request)
             if session.expires_at <= timezone.now():
                 return Response({'code': 0, 'data': {'status': 'EXPIRED'}})
@@ -578,3 +589,5 @@ class ConsoleH5StatusView(APIView):
                     'refresh': refresh, 'profile': _profile_payload(account), **_store_payload(store)}})
         except (ValueError, TypeError, AdminLoginHandoff.DoesNotExist, WechatIdentity.DoesNotExist) as error:
             return fail(str(error) or '登录请求无效，请重新授权')
+        except (DatabaseError, InterfaceError):
+            return fail('微信登录服务暂不可用，请稍后重试', 503)

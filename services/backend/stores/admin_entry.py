@@ -177,6 +177,11 @@ def neutral_admin_request(request, get_response):
     if path.startswith((WECHAT_PREFIX, H5_LOGIN_PREFIX)):
         if request.headers.get('X-Store-Slug') is not None or 'store' in request.GET:
             return JsonResponse({'code': 400, 'msg': '微信登录由绑定账号识别门店，请移除门店路由参数'}, status=400)
+        if path == H5_LOGIN_PREFIX + 'status':
+            # A H5 UUID selects an account only after the view verifies its polling secret.
+            request.store = None
+            with store_context(None):
+                return get_response(request)
         try:
             from .media import decode_login_scene
             from .models import AdminLoginHandoff, Store
