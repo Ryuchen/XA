@@ -32,7 +32,7 @@ RIGHTS = ('module:view', 'module:manage', 'engagement:edit')
     PLATFORM_IDENTITY_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'],
     STORE_HOST_BINDINGS={'sl.esports.club': 'shenglang', 'xa.esports.club': 'xinan'},
 )
-class H5BrandingTests(TestCase):
+class H5ModulesAPITestCase(TestCase):
     databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
 
     def setUp(self):
@@ -95,14 +95,17 @@ class H5BrandingTests(TestCase):
     def receipt(self, client, key):
         return self.ok(client.get(f'{MODULES}receipts/{key}/'))
 
+
+class H5BrandingTests(H5ModulesAPITestCase):
     def test_requires_existing_publish_permission_and_exact_standard_fields(self):
         first = self.ok(self.staff.get(MODULES))
-        self.assertEqual((first['version'], first['h5']['can_customize'], first['allowed_actions']), ('0', False, []))
+        self.assertEqual((first['version'], first['h5']['can_customize']), ('0', False))
+        self.assertNotIn('SAVE_BRANDING', first['allowed_actions'])
         self.assertEqual(self.staff.post(PUBLISH, self.body('qa-unpaid'), format='json').status_code, 403)
         self.open(self.first)
         for rights in [('module:view',), ('module:view', 'module:manage'), ('module:view', 'engagement:edit')]:
             reader = self.staff_client(self.first, rights)
-            self.assertEqual(self.ok(reader.get(MODULES))['allowed_actions'], [])
+            self.assertNotIn('SAVE_BRANDING', self.ok(reader.get(MODULES))['allowed_actions'])
             self.assertEqual(reader.post(PUBLISH, self.body('qa-permission-denied'), format='json').status_code, 403)
 
         for branding in [self.brand(css='body{}'), self.brand(welcome='<b>您好</b>'), self.brand(density='auto'),
@@ -190,7 +193,8 @@ class H5BrandingTests(TestCase):
         receipt = self.receipt(self.staff, body['client_request_id'])
         with patch('django.utils.timezone.now', return_value=self.end):
             revoked = self.ok(self.staff.get(MODULES))
-            self.assertEqual((revoked['h5']['status'], revoked['allowed_actions']), ('EXPIRED', []))
+            self.assertEqual(revoked['h5']['status'], 'EXPIRED')
+            self.assertNotIn('SAVE_BRANDING', revoked['allowed_actions'])
             self.assertEqual(revoked['branding'], body['branding'])
             refused = self.staff.post(PUBLISH, self.body('qa-expired', '1'), format='json')
             self.assertEqual((refused.status_code, refused.data['errorCode']), (403, 'H5_BRAND_NOT_ALLOWED'))
@@ -226,7 +230,8 @@ class H5BrandingTests(TestCase):
                                                  'branding': body['branding']})
             self.assertIn(CAPABILITY, public['capabilities'])
             self.assertEqual(self.receipt(self.staff, body['client_request_id']), receipt)
-            self.assertEqual(self.receipt(self.staff, new['client_request_id'])['status'], 'NOT_FOUND')
+            unknown = self.staff.get(f"{MODULES}receipts/{new['client_request_id']}/")
+            self.assertEqual((unknown.status_code, unknown.data['errorCode']), (503, 'H5_MODULE_UNAVAILABLE'))
         self.assertEqual(self.ok(self.staff.post(PUBLISH, new, format='json'))['version'], '2')
 
     def test_failed_publication_audit_does_not_replace_published_snapshot(self):

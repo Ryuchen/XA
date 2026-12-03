@@ -1116,6 +1116,29 @@ class StoreH5ContractRequest(H5ContractFact):
         constraints = [models.UniqueConstraint(fields=['store', 'client_request_id'], name='h5_contract_request_uniq')]
 
 
+class StoreH5PurchaseApplication(H5ContractFact):
+    """Store staff's purchase intent and its original submission result."""
+
+    class Outcome(models.TextChoices):
+        APPLIED = 'APPLIED', '已登记'
+        REJECTED = 'REJECTED', '未登记'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    store = models.ForeignKey(Store, on_delete=models.PROTECT, related_name='+')
+    client_request_id = models.CharField(max_length=64)
+    actor_account_no = models.CharField(max_length=32)
+    expected_version = models.CharField(max_length=10)
+    note = models.TextField(max_length=2000)
+    outcome = models.CharField(max_length=8, choices=Outcome.choices)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['store', 'client_request_id'], name='h5_purchase_request_uniq'),
+            models.CheckConstraint(condition=models.Q(outcome__in=['APPLIED', 'REJECTED']), name='h5_purchase_outcome_valid'),
+        ]
+
+
 class StoreH5CustomizationProject(H5ContractFact):
     """Independently quoted terms for a store's boss H5 customization."""
 

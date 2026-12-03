@@ -1,6 +1,7 @@
 """Standard boss H5 branding, published and read in the current store's database."""
 
 import re
+from contextlib import nullcontext
 
 from django.db import IntegrityError
 from django.utils import timezone
@@ -10,9 +11,10 @@ from common.compliance import (STORE_INTRODUCTION, STORE_NAME, check_content, no
                                record_content_receipt)
 from console.models import AdminAuditLog
 from console.permissions import get_account_permissions, is_console_account
-from stores import h5_contracts
+from stores import h5_contracts, h5_module_requests
 from stores.context import current_store
 from stores.db import transaction
+from stores.models import StoreH5PurchaseApplication
 
 from .h5_publishing import snapshot_digest
 from .models import H5BrandChange
@@ -153,14 +155,18 @@ def publish(request, store, *, platform_actor=None):
     actor_type = PLATFORM_ACCOUNT if platform_actor is not None else STORE_STAFF
     actor_id = str((platform_actor or request.account).pk)
     facts = {'client_request_id': key, 'fingerprint': signature, 'actor_type': actor_type, 'actor_id': actor_id}
+    store_lock = (h5_module_requests.lock_store(store, unavailable_error=h5_contracts.H5EntitlementUnavailable)
+                  if actor_type == STORE_STAFF else nullcontext(store))
 
     try:
-        with transaction.atomic():
+        with store_lock as store, transaction.atomic():
             actor_account = None
             if actor_type == STORE_STAFF:
                 actor_account = ClubAccount.objects.select_for_update().filter(pk=request.account.pk).first()
                 if not can_publish_as_staff(actor_account):
                     raise h5_contracts.H5ContractError('缺少本店品牌管理或发布权限', 403, 'H5_BRAND_FORBIDDEN')
+                if StoreH5PurchaseApplication.objects.select_for_update().filter(store=store, client_request_id=key).exists():
+                    raise h5_module_requests.request_id_conflict()
             prior = H5BrandChange.objects.select_for_update().filter(client_request_id=key).first()
             if prior is not None:
                 return _prior(prior, signature, actor_type, actor_id)

@@ -1,4 +1,4 @@
-"""Store and platform operations for standard H5 branding."""
+"""Boss H5 module reads, store purchase applications and standard branding."""
 
 from django.db import DatabaseError, InterfaceError, transaction
 from django.urls import path
@@ -6,8 +6,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from common.compliance import ComplianceUnavailable, ComplianceViolation
-from console.permissions import HasConsolePerm
-from stores import h5_contracts
+from console.permissions import HasConsolePerm, get_account_permissions
+from stores import h5_contracts, h5_purchase_applications
 from stores.context import current_store, store_context
 from stores.platform_accounts import _locked_actor
 from stores.platform_h5_contracts import PlatformH5ContractBase
@@ -22,9 +22,12 @@ def _result(store, *, can_publish, change=None):
 
 
 class H5BrandResponseMixin:
+    database_error = ('暂时无法核对本店品牌结果，请查原请求', 'H5_BRAND_UNAVAILABLE')
+
     def handle_exception(self, exc):
         if isinstance(exc, (DatabaseError, InterfaceError)):
-            exc = h5_contracts.H5ContractError('暂时无法核对本店品牌结果，请查原请求', 503, 'H5_BRAND_UNAVAILABLE')
+            message, code = self.database_error
+            exc = h5_contracts.H5ContractError(message, 503, code)
         response = super().handle_exception(exc)
         if isinstance(exc, (h5_contracts.H5ContractError, h5_contracts.H5EntitlementUnavailable,
                             ComplianceUnavailable, ComplianceViolation)):
@@ -37,12 +40,32 @@ class H5BrandResponseMixin:
         return response
 
 
-class StoreH5ModulesView(H5BrandResponseMixin, APIView):
+class StoreH5ModuleBase(H5BrandResponseMixin, APIView):
     permission_classes = [HasConsolePerm]
     default_perm = 'module:view'
+    database_error = ('暂时无法核对本店模块结果，请查原请求', 'H5_MODULE_UNAVAILABLE')
 
+    def module_result(self, store, account):
+        contract = h5_branding.module_contract(store, can_publish=h5_branding.can_publish_as_staff(account))
+        contract['requests'] = h5_purchase_applications.list_applications(store)
+        if 'module:manage' in get_account_permissions(account):
+            contract['allowed_actions'].append('REQUEST_PURCHASE')
+        return Response({'code': 0, 'data': contract})
+
+
+class StoreH5ModulesView(StoreH5ModuleBase):
     def get(self, request):
-        return _result(current_store(), can_publish=h5_branding.can_publish_as_staff(request.account))
+        return self.module_result(current_store(), request.account)
+
+
+class StoreH5PurchaseRequestView(StoreH5ModuleBase):
+    default_perm = 'module:manage'
+
+    def post(self, request):
+        store = current_store()
+        business_cycle = request.auth.get('business_cycle') if request.auth is not None else None
+        h5_purchase_applications.submit(store, request.account, request.data, business_cycle=business_cycle)
+        return self.module_result(store, request.account)
 
 
 class StoreH5BrandView(H5BrandResponseMixin, APIView):
@@ -55,12 +78,9 @@ class StoreH5BrandView(H5BrandResponseMixin, APIView):
         return _result(store, can_publish=True, change=change)
 
 
-class StoreH5BrandReceiptView(H5BrandResponseMixin, APIView):
-    permission_classes = [HasConsolePerm]
-    default_perm = 'module:view'
-
+class StoreH5ModuleReceiptView(StoreH5ModuleBase):
     def get(self, request, client_request_id):
-        receipt = h5_branding.read_receipt(current_store(), client_request_id, actor_type=h5_branding.STORE_STAFF)
+        receipt = h5_purchase_applications.read_receipt(current_store(), client_request_id)
         return Response({'code': 0, 'data': receipt})
 
 
@@ -87,6 +107,7 @@ class PlatformH5BrandView(H5BrandResponseMixin, PlatformH5ContractBase):
 
 store_urlpatterns = [
     path('', StoreH5ModulesView.as_view()),
+    path('requests/', StoreH5PurchaseRequestView.as_view()),
     path('branding/', StoreH5BrandView.as_view()),
-    path('receipts/<str:client_request_id>/', StoreH5BrandReceiptView.as_view()),
+    path('receipts/<str:client_request_id>/', StoreH5ModuleReceiptView.as_view()),
 ]
