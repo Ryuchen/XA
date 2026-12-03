@@ -126,6 +126,9 @@ class PayrollReentryLiveTest(TransactionTestCase):
             return PayrollRun.objects.get(pk=self.data(self.confirm(month, preview))['run_id'])
         self.assertFalse(preview['can_confirm'])
         # SQLite exercises the live preview with historical payroll already present.
+        with override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True):
+            preview = self.preview(month)
+        self.assertTrue(preview['can_confirm'], preview['warnings'])
         return PayrollRun.objects.create(month=month, confirmed_by=self.operator,
                                          fingerprint=preview['fingerprint'], snapshot=preview)
 
@@ -546,6 +549,94 @@ class PayrollReentryLiveTest(TransactionTestCase):
     @staticmethod
     def performance(line):
         return line['performance_basis_fen'], line['performance_fen'], line['total_fen']
+
+    def test_corrupt_confirmed_payroll_requires_review_and_recovers_original_receipt(self):
+        from console.payroll_models import PayrollRefundWriteOff, PayrollPerformanceSeparationWaiver
+
+        if connection.vendor == 'sqlite':
+            self.enterContext(override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True))
+            self.enterContext(patch('console.payroll_event_barrier._acquire'))
+        self.plan.base_fen = 1400
+        self.plan.save(update_fields=['base_fen'])
+        self.assign(self.prior)
+        previous = self.data(self.confirm(self.prior, self.preview(self.prior)))
+        self.assign(self.current)
+        confirmed = self.data(self.confirm(self.current, self.preview(self.current)))
+        run = PayrollRun.objects.get(pk=confirmed['run_id'])
+        self.assertEqual(self.employee_line(confirmed)['total_fen'], 1400)
+        self.employee.is_active = False
+        self.employee.save(update_fields=['is_active'])
+
+        payload = {'run_id': run.pk, 'account_id': self.employee.pk, 'settled_fen': 1400,
+                   'reference': '隔离验证原凭证', 'all_wages_settled': True}
+        preview_url = '/api/admin/payroll/preview/'
+        history_url = '/api/admin/payroll/runs/'
+        month = {'month': confirmed['month']}
+        bad_amount = {**run.snapshot, 'lines': [{**run.snapshot['lines'][0], 'total_fen': 7777}]}
+        corruptions = (
+            ('amount', bad_amount, run.fingerprint, 7777),
+            ('month', {**run.snapshot, 'month': previous['month']}, None, 1400),
+            ('duplicate account', {**run.snapshot, 'lines': run.snapshot['lines'] * 2}, None, 1400),
+        )
+        if self.other_store:
+            with store_context(self.other_store):
+                other_actor, _ = self.staff(['salary:view'])
+                other_snapshot = {'month': confirmed['month'], 'can_confirm': True,
+                                  'lines': [{'account': other_actor.pk, 'total_fen': 2500}]}
+                other_digest = fingerprint(other_snapshot)
+                other_snapshot['fingerprint'] = other_digest
+                PayrollRun.objects.create(pk=run.pk, month=self.current, confirmed_by=other_actor,
+                                          fingerprint=other_digest, snapshot=other_snapshot)
+                other_reader = APIClient(HTTP_HOST='admin.esports.club',
+                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(other_actor)[0])
+
+        for reason, damaged, digest, supplied_amount in corruptions:
+            with self.subTest(reason=reason):
+                if digest is None:
+                    digest = fingerprint({key: value for key, value in damaged.items() if key != 'fingerprint'})
+                damaged['fingerprint'] = digest
+                PayrollRun.objects.filter(pk=run.pk).update(snapshot=damaged, fingerprint=digest)
+
+                for response in (self.payroll.get(preview_url, month),
+                                 self.confirm(self.current, {'fingerprint': digest})):
+                    self.assertEqual(response.status_code, 409, response.data)
+                    self.assertIn('快照待核对', response.data['msg'])
+                    self.assertNotIn('data', response.data)
+                bad_row, good_row = self.data(self.payroll.get(history_url))['list']
+                self.assertEqual((bad_row['id'], bad_row['snapshot']), (run.pk, None))
+                self.assertIn('快照待核对', bad_row['warnings'][0])
+                self.assertEqual((good_row['id'], good_row['snapshot']),
+                                 (previous['run_id'], PayrollRun.objects.get(pk=previous['run_id']).snapshot))
+                response = self.payroll.post(self.closeout_url, {**payload, 'settled_fen': supplied_amount},
+                                             format='json')
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn('快照待核对', response.data['msg'])
+                self.assertEqual(PayrollRun.objects.count(), 2)
+                self.assertEqual(PayrollRun.objects.get(pk=run.pk).snapshot, damaged)
+                for model in (PayrollSeparationSettlement, PayrollRefundWriteOff,
+                              PayrollPerformanceSeparationWaiver, PayrollRefundPerformanceApplication):
+                    self.assertFalse(model.objects.exists())
+                if self.other_store:
+                    with store_context(self.other_store):
+                        row, = self.data(other_reader.get(history_url, month))['list']
+                        self.assertEqual((row['id'], row['snapshot']), (run.pk, other_snapshot))
+
+        PayrollRun.objects.filter(pk=run.pk).update(snapshot=run.snapshot, fingerprint=run.fingerprint)
+        prior_run = PayrollRun.objects.get(pk=previous['run_id'])
+        PayrollRun.objects.filter(pk=prior_run.pk).update(snapshot={})
+        response = self.payroll.post(self.closeout_url, payload, format='json')
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('快照待核对', response.data['msg'])
+        self.assertFalse(PayrollSeparationSettlement.objects.exists())
+        PayrollRun.objects.filter(pk=prior_run.pk).update(snapshot=prior_run.snapshot)
+        self.assertEqual(self.preview(self.current), confirmed)
+        self.assertEqual(self.data(self.confirm(self.current, confirmed)), confirmed)
+        row, = self.data(self.payroll.get(history_url, month))['list']
+        self.assertEqual((row['id'], row['snapshot']), (run.pk, run.snapshot))
+        receipt = self.data(self.payroll.post(self.closeout_url, payload, format='json'))
+        self.assertEqual((receipt['final_run_id'], receipt['settled_fen']), (run.pk, 1400))
+        self.assertEqual(self.data(self.payroll.post(self.closeout_url, payload, format='json')), receipt)
+        self.assertEqual(PayrollSeparationSettlement.objects.count(), 1)
 
     def test_separation_list_keeps_valid_rows_and_original_receipts(self):
         if self.other_store is None:

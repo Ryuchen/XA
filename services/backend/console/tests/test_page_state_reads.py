@@ -15,7 +15,7 @@ from club_accounts.services import get_or_create_account_for_legacy_user, link_l
 from club_accounts.tokens import issue_account_tokens
 from console.dictionary_models import BusinessDictionaryItem
 from console.models import AdminMembership
-from console.payroll_calculation import plan_snapshot
+from console.payroll_calculation import fingerprint, plan_snapshot
 from console.payroll_models import (
     PayrollConfig,
     PayrollRun,
@@ -120,10 +120,15 @@ class AuditedPageReadTest(APITestCase):
             created_by=cls.staff_account,
         )
         PayrollConfig.objects.create(pk=1, night_start=None, night_end=None, revision=1)
+        month = timezone.localdate().replace(day=1)
+        snapshot = {'month': month.strftime('%Y-%m'), 'can_confirm': True,
+                    'lines': [{'account': cls.staff_account.pk, 'total_fen': 0}],
+                    'totals': {'total_fen': 0}}
+        snapshot['fingerprint'] = fingerprint(snapshot)
         PayrollRun.objects.create(
-            month=timezone.localdate().replace(day=1),
-            fingerprint='a' * 64,
-            snapshot={'lines': [], 'totals': {'total_fen': 0}},
+            month=month,
+            fingerprint=snapshot['fingerprint'],
+            snapshot=snapshot,
             confirmed_by=cls.staff_account,
         )
 

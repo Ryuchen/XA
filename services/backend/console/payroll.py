@@ -9,7 +9,7 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers, status
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
-from rest_framework.exceptions import APIException, PermissionDenied
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
@@ -23,16 +23,12 @@ from .dictionary_models import BusinessDictionaryItem
 from .mixins import EnvelopeViewSetMixin
 from .permissions import IsConsoleUser, get_account_permissions
 from .pagination import ConsolePagination
-from .payroll_calculation import (aftersale_cycles, calculate_payroll, eligible_recharges, fingerprint, month_bounds, name_of, operating_roi,
+from .payroll_calculation import (PAYROLL_SNAPSHOT_REVIEW, PayrollConflict, aftersale_cycles, calculate_payroll,
+                                  confirmed_payroll_data, eligible_recharges, fingerprint, month_bounds, name_of, operating_roi,
                                   parse_month, plan_snapshot, raw_to_fen, recharge_source_amount_fen,
                                   refund_accounting_enabled, round_ratio, verified_payroll_run_lines)
 from .payroll_models import (OperatingCost, PayrollConfig, PayrollLock, PayrollRun,
                             SalaryActivity, SalaryAssignment, SalaryPlan)
-
-
-class PayrollConflict(APIException):
-    status_code = 409
-    default_code = 'PAYROLL_CONFLICT'
 
 
 def require(request, permission):
@@ -684,7 +680,7 @@ def confirm_payroll_locked(month, supplied, *, local_actor=None, platform_id=Non
         if platform_id is not None and (existing.confirmed_by_platform_id != platform_id
                 or existing.platform_request_id != request_id or existing.platform_request_hash != request_hash):
             raise PayrollConflict('该月工资已由其他请求确认，请查看历史结果')
-        return existing, calculate_payroll(month), False
+        return existing, confirmed_payroll_data(existing), False
     start, end = month_bounds(month)
     # The financial services lock orders too. Hold the actual source rows
     # while checking the preview fingerprint and taking the snapshot.
@@ -740,10 +736,16 @@ class PayrollRunsView(APIView):
         qs = PayrollRun.objects.select_related('confirmed_by').all()
         if request.query_params.get('month'):
             qs = qs.filter(month=parse_month(request.query_params['month']))
-        rows = [{'id': row.pk, 'month': row.month.strftime('%Y-%m'), 'fingerprint': row.fingerprint,
-                 'confirmed_at': row.confirmed_at.isoformat(),
-                 'confirmed_by_name': name_of(row.confirmed_by) if row.confirmed_by_id else f'平台账号 {row.confirmed_by_platform_id}',
-                 'snapshot': row.snapshot} for row in qs[:120]]
+        rows = []
+        for row in qs[:120]:
+            snapshot = row.snapshot if verified_payroll_run_lines(row) else None
+            item = {'id': row.pk, 'month': row.month.strftime('%Y-%m'), 'fingerprint': row.fingerprint,
+                    'confirmed_at': row.confirmed_at.isoformat(),
+                    'confirmed_by_name': name_of(row.confirmed_by) if row.confirmed_by_id else f'平台账号 {row.confirmed_by_platform_id}',
+                    'snapshot': snapshot}
+            if snapshot is None:
+                item['warnings'] = [PAYROLL_SNAPSHOT_REVIEW]
+            rows.append(item)
         return Response({'code': 0, 'data': {'list': rows, 'total': qs.count()}})
 
 

@@ -86,6 +86,9 @@ class LateDispatchPrecisionTest(TransactionTestCase):
             return PayrollRun.objects.get(pk=self.confirm(month_text, preview['fingerprint'])['run_id'])
         # SQLite can read confirmed periods but cannot run the MySQL confirmation barrier.
         self.assertFalse(preview['can_confirm'])
+        with override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True):
+            preview = self.preview(month_text)
+        self.assertTrue(preview['can_confirm'], preview['warnings'])
         return PayrollRun.objects.create(month=month, confirmed_by=self.employee,
                                         fingerprint=preview['fingerprint'], snapshot=preview)
 

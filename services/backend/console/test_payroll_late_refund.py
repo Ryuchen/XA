@@ -141,7 +141,9 @@ class LateDispatchRefundTest(TransactionTestCase):
                                              created_by=account, created_by_system=False)
             SalaryAssignment.objects.create(month=month, account=account, plan=plan,
                                             plan_snapshot=plan_snapshot(plan), created_by=account)
-            snapshot = self.data(client.get('/api/admin/payroll/preview/', {'month': month.strftime('%Y-%m')}))
+            with override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True):
+                snapshot = self.data(client.get('/api/admin/payroll/preview/', {'month': month.strftime('%Y-%m')}))
+            self.assertTrue(snapshot['can_confirm'], snapshot['warnings'])
             self.assertEqual(snapshot['totals']['total_fen'], 1700)
             run = PayrollRun.objects.create(pk=run_id, month=month, confirmed_by=account,
                                            fingerprint=snapshot['fingerprint'], snapshot=snapshot)

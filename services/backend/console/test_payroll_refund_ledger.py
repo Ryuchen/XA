@@ -12,7 +12,7 @@ from rest_framework.exceptions import ValidationError
 from club_accounts.services import get_or_create_account_for_legacy_user
 from console import test_payroll_late_activity as fixture_module
 from console.models import AdminMembership
-from console.payroll_calculation import refund_accounting_enabled
+from console.payroll_calculation import fingerprint, refund_accounting_enabled
 from console.payroll_models import (PayrollRefundApplication, PayrollRefundDeduction, PayrollRefundWriteOff,
                                     PayrollRefundPerformanceAdjustment, PayrollRefundPerformanceApplication, PayrollRun)
 from console.payroll_refund_ledger import (attach_refund_deductions, capture_confirmed_refunds,
@@ -66,9 +66,12 @@ class PayrollRefundLedgerTest(TestCase):
     def _internal_confirm(self, month, gross):
         with transaction.atomic():
             plan = preview_refund_deductions(self.f.worker.pk, month, gross)
-            run = PayrollRun.objects.create(month=month, confirmed_by=self.f.worker, fingerprint='a' * 64,
-                snapshot={'lines': [{'account': self.f.worker.pk, 'total_fen': plan['net_fen'],
-                                     'refund_deduction_plan': plan}]})
+            snapshot = {'month': month.strftime('%Y-%m'), 'can_confirm': True,
+                        'lines': [{'account': self.f.worker.pk, 'total_fen': plan['net_fen'],
+                                   'refund_deduction_plan': plan}]}
+            snapshot['fingerprint'] = fingerprint(snapshot)
+            run = PayrollRun.objects.create(month=month, confirmed_by=self.f.worker,
+                                            fingerprint=snapshot['fingerprint'], snapshot=snapshot)
             self.assertEqual(attach_refund_deductions(run, self.f.worker.pk), plan)
             self.assertEqual(attach_refund_deductions(run, self.f.worker.pk), plan)
         return plan
@@ -149,8 +152,11 @@ class PayrollRefundLedgerTest(TestCase):
             record_offline_separation_settlement(**kwargs)
         from console.payroll_models import SalaryAssignment, PayrollSeparationSettlement
         SalaryAssignment.objects.filter(account=self.f.worker, month=next_month).delete()
-        PayrollRun.objects.create(month=next_month, confirmed_by=operator, fingerprint='b' * 64,
-            snapshot={'lines': [{'account': self.f.worker.pk, 'total_fen': 100}]})
+        snapshot = {'month': next_month.strftime('%Y-%m'), 'can_confirm': True,
+                    'lines': [{'account': self.f.worker.pk, 'total_fen': 100}]}
+        snapshot['fingerprint'] = fingerprint(snapshot)
+        PayrollRun.objects.create(month=next_month, confirmed_by=operator,
+                                  fingerprint=snapshot['fingerprint'], snapshot=snapshot)
         with self.assertRaisesRegex(ValidationError, '之后仍有已确认工资'):
             record_offline_separation_settlement(**kwargs)
         self.assertFalse(PayrollSeparationSettlement.objects.filter(account=self.f.worker).exists())

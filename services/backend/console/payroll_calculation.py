@@ -13,6 +13,7 @@ from django.db.models.fields.json import KT
 from django.db.models.functions import Cast, Coalesce
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.exceptions import APIException
 
 from orders.models import AfterSale, Order, OrderPlatformSubsidyShare, OrderStatusLog
 from orders.refunds import PAID_STATES, with_net_amount
@@ -30,6 +31,12 @@ PLAN_FIELDS = ('name', 'base_fen', 'performance_fen', 'target_fen', 'target_scop
 TOTAL_FIELDS = ('base_fen', 'performance_fen', 'dispatch_commission_fen', 'recharge_commission_fen',
                 'aftersale_commission_fen', 'exam_gross_fen', 'exam_deduction_fen', 'exam_commission_fen',
                 'late_adjustments_fen', 'total_fen')
+PAYROLL_SNAPSHOT_REVIEW = '已确认工资快照待核对'
+
+
+class PayrollConflict(APIException):
+    status_code = 409
+    default_code = 'PAYROLL_CONFLICT'
 
 
 def refund_accounting_enabled():
@@ -72,6 +79,13 @@ def verified_payroll_run_lines(run):
             return {}
         lines[account_id] = line
     return lines
+
+
+def confirmed_payroll_data(run):
+    if not verified_payroll_run_lines(run):
+        raise PayrollConflict(PAYROLL_SNAPSHOT_REVIEW)
+    return {**run.snapshot, 'status': 'CONFIRMED', 'can_confirm': False,
+            'run_id': run.pk, 'confirmed_at': run.confirmed_at.isoformat()}
 
 
 def parse_month(value):
@@ -241,8 +255,7 @@ def calculate_payroll(month):
     month_text = month.strftime('%Y-%m')
     confirmed = PayrollRun.objects.filter(month=month).first()
     if confirmed:
-        return {**confirmed.snapshot, 'status': 'CONFIRMED', 'can_confirm': False,
-                'run_id': confirmed.pk, 'confirmed_at': confirmed.confirmed_at.isoformat()}
+        return confirmed_payroll_data(confirmed)
     start, end = month_bounds(month)
     config = PayrollConfig.objects.filter(pk=1).first()
     activities = list(SalaryActivity.objects.filter(is_void=False).filter(

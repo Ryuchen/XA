@@ -13,7 +13,9 @@ from club_accounts.models import ClubAccount
 from .permissions import get_account_permissions
 from orders.models import Order, OrderRefund, OrderAddonRefund
 from orders.refunds import PAID_STATES
-from .payroll_calculation import is_night, month_bounds, raw_to_fen, round_ratio
+from .payroll_calculation import (
+    PAYROLL_SNAPSHOT_REVIEW, is_night, month_bounds, raw_to_fen, round_ratio, verified_payroll_run_lines,
+)
 from .payroll_models import (PayrollLock, PayrollRefundApplication, PayrollRefundDeduction,
                              PayrollRefundPerformanceAdjustment, PayrollRefundPerformanceApplication,
                              PayrollRefundPerformanceRevision,
@@ -428,6 +430,13 @@ def register_reemployment_plan(*, reemployment_id, plan_id, revision, actor):
         plan_revision=plan.revision, plan_snapshot=plan_snapshot(plan), night_config_snapshot=night, registered_by=actor)
 
 
+def _separation_run_lines(run):
+    lines = verified_payroll_run_lines(run)
+    if not lines:
+        raise ValidationError(PAYROLL_SNAPSHOT_REVIEW)
+    return lines
+
+
 @transaction.atomic
 def record_offline_separation_settlement(*, run_id, account_id, actor, settled_fen, reference, note,
                                          all_wages_settled):
@@ -451,7 +460,11 @@ def record_offline_separation_settlement(*, run_id, account_id, actor, settled_f
     if account.is_active and account.can_login and membership and membership.is_active:
         raise ValidationError('员工仍在职，不能办理离职结清')
     run = PayrollRun.objects.get(pk=run_id)
-    line = _line(run, account_id)
+    line = _separation_run_lines(run).get(account.pk)
+    if line is None:
+        raise ValidationError('已确认工资未包含该员工')
+    if type(line.get('total_fen')) is not int:
+        raise ValidationError(PAYROLL_SNAPSHOT_REVIEW)
     if (all_wages_settled is not True or type(settled_fen) is not int or settled_fen < 0
             or line.get('total_fen') != settled_fen or not isinstance(note, str)
             or not isinstance(reference, str)):
@@ -472,15 +485,18 @@ def record_offline_separation_settlement(*, run_id, account_id, actor, settled_f
         raise ValidationError('员工仍有未确认工资月份')
     if SalaryAssignment.objects.filter(account=account, month__gt=run.month).exists():
         raise ValidationError('员工在最终工资期之后仍有薪资安排，请先核对并处理')
-    for later in PayrollRun.objects.filter(month__gt=run.month).only('snapshot'):
-        if any(item.get('account') == account_id for item in later.snapshot.get('lines', [])):
+    for later in PayrollRun.objects.filter(month__gt=run.month).only('month', 'fingerprint', 'snapshot'):
+        if account.pk in _separation_run_lines(later):
             raise ValidationError('员工在最终工资期之后仍有已确认工资，请使用最后一期结清')
+    sources = {
+        previous.month: (previous, _separation_run_lines(previous).get(account.pk))
+        for previous in PayrollRun.objects.filter(month__lt=run.month).order_by('month')
+    }
+    sources[run.month] = (run, line)
     if not has_refund_accounting:
         # Without the refund ledger, only fixed / recharge / exam / aftersale
         # wages with no order-linked exposure can be closed safely.
-        for previous in PayrollRun.objects.filter(month__lte=run.month).only('snapshot'):
-            source = next((item for item in previous.snapshot.get('lines', [])
-                           if item.get('account') == account_id), None)
+        for _, source in sources.values():
             if source is None:
                 continue
             plan = source.get('plan_snapshot')
@@ -501,16 +517,13 @@ def record_offline_separation_settlement(*, run_id, account_id, actor, settled_f
     from .payroll_late_dispatch import activity_payroll_month
     for activity in SalaryActivity.objects.filter(account=account, is_void=False):
         period = activity_payroll_month(activity)
-        recognized = PayrollRun.objects.filter(month=period).first()
-        if (period > run.month or not recognized or activity.pk not in recognized.snapshot.get('activity_ids', [])
-                or not any(item.get('account') == account_id for item in recognized.snapshot.get('lines', []))):
+        recognized, source = sources.get(period, (None, None))
+        if source is None or activity.pk not in recognized.snapshot.get('activity_ids', []):
             raise ValidationError('员工仍有未结算业绩')
     from .payroll_refund_performance import capture_closed_period_refund_performance, closed_period_refund_performance
     for prior_separation in PayrollSeparationSettlement.objects.filter(account=account).select_related('final_run'):
         capture_separation_performance_waivers(prior_separation)
-    for previous in (PayrollRun.objects.filter(month__lte=run.month).order_by('month')
-                     if has_refund_accounting else []):
-        source = next((item for item in previous.snapshot.get('lines', []) if item.get('account') == account_id), None)
+    for previous, source in sources.values() if has_refund_accounting else ():
         if source and 'plan_snapshot' in source:
             deductions = capture_confirmed_refunds(previous.pk, account_id)
             for deduction in deductions:
