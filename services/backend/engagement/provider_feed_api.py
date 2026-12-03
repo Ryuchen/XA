@@ -12,6 +12,8 @@ from wallet.services import DERIVED_KEY_PREFIX
 
 from .db_conflict import api_lock_conflict
 from .provider_feed import _validated_text, get_draft, get_draft_review, request_draft_review, submit_draft, withdraw_draft
+from .models import ProviderFeedEvaluation
+from .provider_feed_evaluations import submit_evaluation
 from .provider_feed_favorites import set_favorite, visible_favorites
 from .provider_feed_moderation import (
     GRANT_ACTIONS, Kind, ModerationUnavailable, moderate, publication_data, published_feed, read_grant, review_outcome,
@@ -226,6 +228,38 @@ class ProviderFeedFavoriteView(APIView):
             raise ValidationError('请求编号不可使用服务端保留前缀')
         data = set_favorite(request.account, publication_id, favorited=body['favorited'], client_request_id=request_id)
         return Response({'code': 0, 'data': data})
+
+
+@method_decorator(never_cache, name='dispatch')
+class ProviderFeedEvaluationView(APIView):
+    permission_classes = [IsBoss]
+    parser_classes = [JSONParser]
+
+    def post(self, request, publication_id):
+        body = request.data
+        if not isinstance(body, dict) or set(body) != {'order_id', 'content', 'client_request_id'}:
+            raise ValidationError('请提交服务订单、评价内容和请求编号')
+        order_id = body['order_id']
+        if type(order_id) is not int or not 1 <= order_id < 2**63:
+            raise ValidationError({'order_id': '服务订单编号无效'})
+        content = _validated_text(body['content'], field='content', max_length=ProviderFeedEvaluation.MAX_CONTENT_LENGTH)
+        request_id = _validated_text(
+            body['client_request_id'], field='client_request_id',
+            max_length=ProviderFeedEvaluation.MAX_REQUEST_ID_LENGTH,
+        )
+        evaluation = submit_evaluation(
+            request.account, publication_id, order_id=order_id, content=content, client_request_id=request_id,
+        )
+        return Response({'code': 0, 'data': {
+            'id': evaluation.pk,
+            'publication_id': evaluation.publication_id,
+            'published_version': evaluation.publication.approval.review.draft_version,
+            'order_id': evaluation.service_order_id,
+            'content': evaluation.content,
+            'status': 'PENDING_REVIEW',
+            'rule_version': evaluation.rule_version,
+            'submitted_at': evaluation.submitted_at.isoformat(),
+        }})
 
 
 admin_provider_feed_patterns = [

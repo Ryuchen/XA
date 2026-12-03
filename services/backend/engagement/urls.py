@@ -5,7 +5,7 @@ from .kook_views import KookBindingView
 from .h5_public import PublicH5PageView
 from .provider_feed_api import (
     ProviderFeedDraftCreateView, ProviderFeedDraftDetailView,
-    ProviderFeedFavoritesView, ProviderFeedFavoriteView,
+    ProviderFeedEvaluationView, ProviderFeedFavoritesView, ProviderFeedFavoriteView,
     ProviderFeedPublicationView, ProviderFeedReviewRequestCreateView, ProviderFeedReviewRequestDetailView,
 )
 from .invite_codes import BossInviteCodeView
@@ -24,6 +24,7 @@ urlpatterns = [
          ProviderFeedReviewRequestDetailView.as_view()),
     path('provider-feed/publications/', ProviderFeedPublicationView.as_view()),
     path('provider-feed/publications/<int:publication_id>/', ProviderFeedPublicationView.as_view()),
+    path('provider-feed/publications/<int:publication_id>/evaluations/', ProviderFeedEvaluationView.as_view()),
     path('provider-feed/favorites/', ProviderFeedFavoritesView.as_view()),
     path('provider-feed/favorites/<int:publication_id>/', ProviderFeedFavoriteView.as_view()),
     path('content/', ContentView.as_view()),

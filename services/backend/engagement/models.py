@@ -1015,6 +1015,30 @@ class ProviderFeedFavorite(models.Model):
         indexes = [models.Index(fields=['account', 'business_cycle', '-id'], name='feed_favorite_owner_recent')]
 
 
+class ProviderFeedEvaluation(models.Model):
+    """A buyer's private receipt bound to one published version and service order."""
+
+    MAX_CONTENT_LENGTH = 500
+    MAX_REQUEST_ID_LENGTH = 64
+
+    buyer = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    business_cycle = models.PositiveIntegerField()
+    publication = models.ForeignKey(ProviderFeedPublication, on_delete=models.PROTECT, related_name='+')
+    service_order_id = models.PositiveBigIntegerField(editable=False)
+    client_request_id = models.CharField(max_length=MAX_REQUEST_ID_LENGTH)
+    content = models.TextField(max_length=MAX_CONTENT_LENGTH)
+    content_sha256 = models.CharField(max_length=64, blank=True)
+    rule_version = models.PositiveIntegerField(null=True, blank=True)
+    rule_set_sha256 = models.CharField(max_length=64, blank=True)
+    submitted_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['buyer', 'client_request_id'], name='provider_feed_evaluation_request'),
+            models.CheckConstraint(condition=models.Q(business_cycle__gt=0), name='provider_feed_evaluation_cycle'),
+        ]
+
+
 class H5Page(models.Model):
     """One stable public link per page kind in this store database."""
 

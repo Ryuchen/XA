@@ -32,6 +32,8 @@ GAMEPLAY_DETAILS = 'GAMEPLAY_DETAILS'
 PROVIDER_DISPLAY_NAME = 'PROVIDER_DISPLAY_NAME'
 PROVIDER_REGISTRATION_DISPLAY_NAME = 'PROVIDER_REGISTRATION_DISPLAY_NAME'
 PROVIDER_FEED_TEXT = 'PROVIDER_FEED_TEXT'
+PROVIDER_FEED_EVALUATION_TEXT = 'PROVIDER_FEED_EVALUATION_TEXT'
+_PROVIDER_FEED_FIELDS = frozenset({PROVIDER_FEED_TEXT, PROVIDER_FEED_EVALUATION_TEXT})
 
 REQUIRED_CONTENT_FIELDS = frozenset({
     STORE_NAME, STORE_INTRODUCTION,
@@ -39,7 +41,7 @@ REQUIRED_CONTENT_FIELDS = frozenset({
     GAMEPLAY_RULES, GAMEPLAY_DETAILS,
     PROVIDER_DISPLAY_NAME, PROVIDER_REGISTRATION_DISPLAY_NAME,
 })
-CONTENT_FIELDS = REQUIRED_CONTENT_FIELDS | {PROVIDER_FEED_TEXT}
+CONTENT_FIELDS = REQUIRED_CONTENT_FIELDS | _PROVIDER_FEED_FIELDS
 CATEGORIES = frozenset({'EXTREME_WORD', 'INTERPRETATION_CLAUSE', 'NICKNAME_RESERVED'})
 SERVICE_TEXT_FIELDS = frozenset({SERVICE_RULES, SERVICE_DETAILS, GAMEPLAY_RULES, GAMEPLAY_DETAILS})
 RULE_KEYS = frozenset({'code', 'category', 'applies_to', 'terms', 'message', 'enabled'})
@@ -55,6 +57,10 @@ class ComplianceUnavailable(APIException):
     status_code = 503
     default_detail = '内容合规规则暂不可用，请稍后重试'
     default_code = 'COMPLIANCE_RULES_UNAVAILABLE'
+
+
+class ComplianceFieldNotCovered(ComplianceUnavailable):
+    """The published rule set has no enabled rule for the requested field."""
 
 
 class ComplianceViolation(APIException):
@@ -131,7 +137,7 @@ def normalize_rules(rules, *, require_publishable=False):
             _invalid(f'规则 {code} 包含不支持的适用字段')
         if len(set(applies_to)) != len(applies_to):
             _invalid(f'规则 {code} 的适用字段重复')
-        if PROVIDER_FEED_TEXT in applies_to and (code != 'EXTREME_WORD_COMMON' or category != 'EXTREME_WORD'):
+        if _PROVIDER_FEED_FIELDS.intersection(applies_to) and (code != 'EXTREME_WORD_COMMON' or category != 'EXTREME_WORD'):
             _invalid('陪玩动态正文只适用通用禁用词规则')
         terms = raw['terms']
         if not isinstance(terms, list) or not 1 <= len(terms) <= MAX_TERMS:
@@ -231,11 +237,11 @@ def _evaluate(field, value, rules, *, version, digest, allow_reserved):
         raise ValueError(f'不支持的合规字段：{field}')
     if type(allow_reserved) is not bool:
         raise TypeError('allow_reserved 必须是布尔值')
-    if field == PROVIDER_FEED_TEXT and not any(
-        rule['enabled'] and PROVIDER_FEED_TEXT in rule['applies_to'] for rule in rules
+    if field in _PROVIDER_FEED_FIELDS and not any(
+        rule['enabled'] and field in rule['applies_to'] for rule in rules
     ):
-        raise ComplianceUnavailable('当前合规规则尚未启用动态正文校验')
-    content = normalize_text(value, plain_text=field == PROVIDER_FEED_TEXT)
+        raise ComplianceFieldNotCovered('当前合规规则尚未启用动态正文校验')
+    content = normalize_text(value, plain_text=field in _PROVIDER_FEED_FIELDS)
     content_sha256 = hashlib.sha256(value.encode('utf-8')).hexdigest()
     matched = []
     exempted = []
@@ -281,7 +287,7 @@ def check_content(field, value, allow_reserved=False, *, enabled=None, lock_rule
     if not enabled:
         return None
     snapshot = current_rules(for_update=True) if lock_rules else current_rules()
-    if field == PROVIDER_FEED_TEXT and snapshot.source != 'DATABASE':
+    if field in _PROVIDER_FEED_FIELDS and snapshot.source != 'DATABASE':
         raise ComplianceUnavailable('动态正文需要平台已发布的合规规则')
     return _evaluate(field, value, snapshot.rules, version=snapshot.version,
                      digest=snapshot.rules_sha256, allow_reserved=allow_reserved)
