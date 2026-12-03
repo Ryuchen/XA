@@ -16,23 +16,55 @@ from wallet.receipts import fingerprint_for
 from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
 
 from .main_order_waiver import (
-    AUDIT_RESOURCE, PARTIAL_STEP, SCOPE, WaiverConflict, _approval, _partial_pending_at_payment,
-    current_waiver_staff, read_waiver_credit, verify_partial_waivers, waiver_evidence,
+    AUDIT_RESOURCE, PARTIAL_STEP, SCOPE, WaiverConflict, _approval, _dual_basis, _dual_case_scope,
+    _partial_pending_at_payment, current_waiver_staff, read_waiver_credit, verify_partial_waivers, waiver_evidence,
 )
 from .models import Order
+from .refund_math import paid_coin_refund_burden
 
 
 MAX_ID = 2**63 - 1
 RECEIPT_FIELDS = ('approval_id', 'case_id', 'payment_id', 'refund_amount', 'coin_units_per_coin')
+FUNDING_TOTALS = ('pending_deduction', 'wallet_deduction', 'deposit_deduction', 'shortfall')
+
+
+def _verify_dual_pending(order, case, terms, result, payment):
+    units = result['coin_units_per_coin']
+    shares = list(order.providers.order_by('provider_account_id')[:3])
+    basis = _dual_basis(order, shares, payment, units)
+    _dual_case_scope(case, basis)
+    seats = result.get('providers')
+    if terms.get('dual_seats') != basis or not isinstance(seats, list) or len(seats) != 2 or 'shop_credit_ids' in result:
+        raise WaiverConflict()
+
+    weights = {row['assignment_id']: row['original_share_order_units'] for row in basis}
+    allocation = paid_coin_refund_burden(coin_units=order.amount, original_price_weights=weights)
+    if result['rounding_to_store'] != convert_coin_units(allocation.rounding_to_store_units, LEGACY_COIN_UNITS, units):
+        raise WaiverConflict()
+    seat_amounts = (*FUNDING_TOTALS, 'burden', 'coin_units_per_coin')
+    for seat, facts in zip(seats, basis):
+        burden = convert_coin_units(allocation.amounts[facts['assignment_id']], LEGACY_COIN_UNITS, units)
+        if (not isinstance(seat, dict)
+                or any(key not in seat or type(seat[key]) is not type(value) or seat[key] != value
+                       for key, value in facts.items())
+                or any(type(seat.get(key)) is not int or seat[key] < 0 for key in seat_amounts)
+                or seat['coin_units_per_coin'] != units or seat['burden'] != burden
+                or seat['pending_deduction'] != min(facts['pending_income'], burden)
+                or sum(seat[key] for key in FUNDING_TOTALS) != burden
+                or 'wallet_debit_id' in seat or 'deposit_deficit_id' in seat):
+            raise WaiverConflict()
+    if any(result[key] != sum(seat[key] for seat in seats) for key in FUNDING_TOTALS):
+        raise WaiverConflict()
 
 
 def _verify_pending(order, case, terms, result, *, partial):
     units = result['coin_units_per_coin']
-    deductions = ('pending_deduction', 'wallet_deduction', 'deposit_deduction', 'rounding_to_store', 'shortfall')
+    dual = order.required_provider_count == 2
+    deductions = (*FUNDING_TOTALS, 'rounding_to_store')
     if any(type(result.get(key)) is not int or result[key] < 0 for key in deductions):
         raise WaiverConflict()
-    pending, wallet, deposit, rounding, shortfall = (result[key] for key in deductions)
-    if ('refund_id' in result or not shortfall or not 0 <= rounding < units
+    pending, wallet, deposit, shortfall, rounding = (result[key] for key in deductions)
+    if ('refund_id' in result or not shortfall or (dual and partial) or (not dual and rounding >= units)
             or pending + wallet + deposit + shortfall != result['refund_amount'] + rounding
             or order.status != Order.Status.COMPLETED or order.settled_at
             or case.status != 'OPEN' or case.resolved_at):
@@ -44,14 +76,10 @@ def _verify_pending(order, case, terms, result, *, partial):
     elif order.payment_status != Order.PaymentStatus.PAID or order.refunded_at or order.refund_records.exists():
         raise WaiverConflict()
 
-    share = order.providers.get(pk=terms.get('assignment_id'), provider_account_id=result.get('provider_account_id'),
-                                provider_business_cycle=result.get('provider_cycle'))
     payment = history.payment if history else order.transactions.select_related('wallet').get(tx_type=Transaction.TxType.PAY)
     approved_at = parse_datetime(terms['approved_at']) if isinstance(terms.get('approved_at'), str) else None
     deadline = aftersale_deadline(order)
-    if ((share.provider_account_id, share.provider_id) != (order.provider_account_id, order.provider_id)
-            or share.provider_income != terms.get('pending_income') or share.settled_at or share.released_at
-            or payment.pk != result['payment_id']
+    if (payment.pk != result['payment_id']
             or (payment.wallet.account_id, payment.wallet.user_id) != (order.customer_account_id, order.customer_id)
             or not approved_at or not approved_at.tzinfo or not deadline
             or not max(case.created_at, order.completed_at, payment.created_at) <= approved_at < deadline):
@@ -63,6 +91,16 @@ def _verify_pending(order, case, terms, result, *, partial):
         snapshot = verify_default_principal_posting(order, payment.wallet)
         if any(row.kind != 'PREPAID' or row.refunded_amount for row in verified_sources(order, snapshot, lock=False)):
             raise WaiverConflict()
+
+    if dual:
+        _verify_dual_pending(order, case, terms, result, payment)
+        return
+
+    share = order.providers.get(pk=terms.get('assignment_id'), provider_account_id=result.get('provider_account_id'),
+                                provider_business_cycle=result.get('provider_cycle'))
+    if ((share.provider_account_id, share.provider_id) != (order.provider_account_id, order.provider_id)
+            or share.provider_income != terms.get('pending_income') or share.settled_at or share.released_at):
+        raise WaiverConflict()
 
     if partial:
         if (units != payment.coin_units_per_coin or rounding
