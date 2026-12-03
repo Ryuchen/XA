@@ -1069,10 +1069,12 @@ class StoreH5Contract(H5ContractFact):
 
 
 class StoreH5PaymentReceipt(H5ContractFact):
-    """An independently checked payment to the platform for one H5 contract."""
+    """One original payment to the platform, assigned to exactly one H5 contract."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    contract = models.ForeignKey(StoreH5Contract, on_delete=models.PROTECT, related_name='payments')
+    contract = models.ForeignKey(StoreH5Contract, null=True, on_delete=models.PROTECT, related_name='payments')
+    project = models.ForeignKey('StoreH5CustomizationProject', null=True, on_delete=models.PROTECT,
+                                related_name='payments')
     client_request_id = models.CharField(max_length=64)
     amount_fen = models.PositiveBigIntegerField()
     received_at = models.DateTimeField()
@@ -1082,7 +1084,12 @@ class StoreH5PaymentReceipt(H5ContractFact):
     verified_at = models.DateTimeField()
 
     class Meta:
-        constraints = [models.CheckConstraint(condition=models.Q(amount_fen__gt=0), name='h5_payment_amount_positive')]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(amount_fen__gt=0), name='h5_payment_amount_positive'),
+            models.CheckConstraint(condition=(models.Q(contract__isnull=False, project__isnull=True)
+                                               | models.Q(contract__isnull=True, project__isnull=False)),
+                                   name='h5_payment_one_contract'),
+        ]
 
 
 class StoreH5Authorization(H5ContractFact):
@@ -1107,3 +1114,59 @@ class StoreH5ContractRequest(H5ContractFact):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['store', 'client_request_id'], name='h5_contract_request_uniq')]
+
+
+class StoreH5CustomizationProject(H5ContractFact):
+    """Independently quoted terms for a store's boss H5 customization."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    store = models.ForeignKey(Store, on_delete=models.PROTECT, related_name='h5_customization_projects')
+    contract_number = models.CharField(max_length=80)
+    contract_version = models.PositiveIntegerField()
+    scope = models.CharField(max_length=1000)
+    amount_due_fen = models.PositiveBigIntegerField()
+    delivery_due_on = models.DateField()
+    quoted_by = models.ForeignKey(PlatformAccount, on_delete=models.PROTECT, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['store', 'contract_number', 'contract_version'],
+                                    name='h5_custom_project_contract_uniq'),
+            models.CheckConstraint(condition=models.Q(amount_due_fen__gt=0, contract_version__gt=0),
+                                   name='h5_custom_project_terms_positive'),
+        ]
+
+
+class StoreH5CustomizationEvent(H5ContractFact):
+    """Approval, delivery, acceptance and publication are individually attested."""
+
+    class Kind(models.TextChoices):
+        APPROVED = 'APPROVED', '合同已审批'
+        DELIVERED = 'DELIVERED', '项目已交付'
+        ACCEPTED = 'ACCEPTED', '项目版本已验收'
+        PUBLISHED = 'PUBLISHED', '项目版本已登记发布'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(StoreH5CustomizationProject, on_delete=models.PROTECT, related_name='events')
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    version = models.PositiveIntegerField()
+    basis = models.ForeignKey('self', null=True, on_delete=models.PROTECT, related_name='+')
+    reference = models.CharField(max_length=200, blank=True)
+    sha256 = models.CharField(max_length=64, blank=True)
+    occurred_at = models.DateTimeField()
+    actor = models.ForeignKey(PlatformAccount, on_delete=models.PROTECT, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['project', 'kind', 'version'], name='h5_custom_event_version_uniq'),
+            models.CheckConstraint(condition=(
+                models.Q(kind='APPROVED', version=0, basis__isnull=True)
+                | models.Q(kind__in=['DELIVERED', 'ACCEPTED', 'PUBLISHED'], version__gt=0, basis__isnull=False)
+            ), name='h5_custom_event_version_basis'),
+            models.CheckConstraint(condition=(
+                models.Q(kind='PUBLISHED', reference='', sha256='')
+                | (~models.Q(kind='PUBLISHED') & ~models.Q(reference='') & ~models.Q(sha256=''))
+            ), name='h5_custom_event_evidence'),
+        ]

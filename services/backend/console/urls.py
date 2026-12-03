@@ -41,6 +41,8 @@ from stores.license_activation_views import StoreLicenseActivationView
 from stores.platform_license_billing_views import PlatformLicenseContractView, PlatformLicenseReceiptView, PlatformLicenseReceiptVoidView
 from stores.platform_h5_contracts import (PlatformH5ContractView, PlatformH5EntitlementView, PlatformH5PaymentView,
                                          PlatformH5QuoteView, PlatformH5RequestReceiptView)
+from stores.platform_h5_customization import (PlatformH5CustomizationActionView, PlatformH5CustomizationProjectView,
+                                              PlatformH5CustomizationQuoteView)
 from engagement.h5_brand_views import PlatformH5BrandView, PlatformH5ModulesView
 from stores.platform_license_points import (PlatformLicenseAddonResolutionView, PlatformLicensePointsResolutionView,
                                             PlatformLicensePointsReviewView)
@@ -356,6 +358,11 @@ urlpatterns = [
     path('platform/saas/modules/<slug:store_slug>/h5-contracts', PlatformH5QuoteView.as_view()),
     path('platform/saas/modules/<slug:store_slug>/h5-contracts/<uuid:contract_id>', PlatformH5ContractView.as_view()),
     path('platform/saas/modules/<slug:store_slug>/h5-contracts/<uuid:contract_id>/receipts', PlatformH5PaymentView.as_view()),
+    path('platform/saas/modules/<slug:store_slug>/h5-customization-projects', PlatformH5CustomizationQuoteView.as_view()),
+    path('platform/saas/modules/<slug:store_slug>/h5-customization-projects/<uuid:project_id>',
+         PlatformH5CustomizationProjectView.as_view()),
+    path('platform/saas/modules/<slug:store_slug>/h5-customization-projects/<uuid:project_id>/<str:action>',
+         PlatformH5CustomizationActionView.as_view()),
     path('platform/saas/modules/<slug:store_slug>/receipts/<str:client_request_id>', PlatformH5RequestReceiptView.as_view()),
     path('platform/saas/modules/<slug:store_slug>/h5-entitlement', PlatformH5EntitlementView.as_view()),
     path('license/activate', StoreLicenseActivationView.as_view()),
