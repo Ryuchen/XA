@@ -128,7 +128,9 @@ class DualHourlyRefundTest(APITransactionTestCase):
                        SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True)
     def check_transferred_seat_return(self, *, late_signing=False):
         from dataclasses import replace
+        from django.test.utils import CaptureQueriesContext
 
+        from console.payroll_models import PayrollEventBarrier
         from engagement.confirmation import aftersale_deadline, process_order
         from engagement.models import ClubOperationConfig
         from orders.dual_hourly_transfer_refund import PROOF
@@ -137,9 +139,13 @@ class DualHourlyRefundTest(APITransactionTestCase):
         from orders.platform_service_fee_refunds import fee_after_refunds
         from orders.services import settle_order
         from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
-        from wallet.models import IdempotencyKey, SystemConfig
+        from wallet.models import IdempotencyKey, SystemConfig, WalletBookWriteGate
+        from wallet.money import COIN_HUNDREDTHS, coin_amount_limit
+        from wallet.settlement_clocks import ClockUnavailable
 
         self.store = current_store()
+        mysql = transaction.get_connection().vendor == 'mysql'
+        wallet_gate_supported = mysql and settings.ISOLATED_CONTROL_PLANE
         license_ = PlatformServiceFeeTests.authorize_store(self)
         ClubOperationConfig.objects.get_or_create(pk=1)
         incoming = make_provider(deposit_paid=40000)
@@ -178,6 +184,14 @@ class DualHourlyRefundTest(APITransactionTestCase):
             rejected = self.confirm_by_http(order, self.boss, 'original-boss', seconds=4200)
             self.assertEqual(rejected.status_code, 409, rejected.data)
             self.assertIn('超出目标席可核对时间', rejected.data['msg'])
+            self.assertNotIn('errorCode', rejected.data)
+            pending = self.confirm_by_http(order, incoming, 'original-c', seconds=1800)
+            self.assertEqual(pending.status_code, 409, pending.data)
+            self.assertNotIn('errorCode', pending.data)
+            self.assertFalse(IdempotencyKey.objects.filter(account=account, request_id='original-c').exists())
+            pending_read = self.ok(self.client.get(self.early_url(order)))
+            self.assertEqual(pending_read['state'], 'AWAITING_CONFIRMATIONS')
+            self.assertIsNone(pending_read['segment_confirmations'][1]['confirmation'])
             self.assertFalse(TransferredHourlyAgreement.objects.filter(order=order).exists())
             self.assertFalse(IdempotencyKey.objects.filter(account=self.boss_account, request_id='original-boss').exists())
             self.assertFalse(order.provider_completion_facts.filter(provider_account=account).exists())
@@ -230,21 +244,41 @@ class DualHourlyRefundTest(APITransactionTestCase):
                 plan(seat=2)
 
             self.login(incoming)
-            self.assertEqual(self.ok(self.client.get(self.early_url(order)))['state'], 'AWAITING_CONFIRMATIONS')
+            unconfirmed = self.ok(self.client.get(self.early_url(order)))
+            self.assertEqual(unconfirmed['state'], 'AWAITING_CONFIRMATIONS')
+            self.assertIsNone(unconfirmed['coin_units_per_coin'])
+            self.assertEqual((unconfirmed['ready_refund_amount'], unconfirmed['can_apply_refund']), (None, False))
             self.assertEqual(self.confirm_by_http(order, self.other, 'other-seat', seconds=1800).status_code, 404)
             self.assertEqual(self.confirm_by_http(order, incoming, 'wrong-seat', seconds=1800, seat=2).status_code, 404)
-            self.assertEqual(self.confirm_by_http(order, self.provider, 'outside-a', seconds=2401).status_code, 409)
-            self.assertEqual(self.confirm_by_http(order, incoming, 'outside-c', seconds=1801).status_code, 409)
+            with patch('orders.dual_hourly_transfer_confirmation.sample', side_effect=ClockUnavailable):
+                unknown = self.confirm_by_http(order, self.provider, 'original-a', seconds=2401)
+            self.assertEqual(unknown.status_code, 409, unknown.data)
+            self.assertNotIn('errorCode', unknown.data)
+            outside = self.confirm_by_http(order, self.provider, 'original-a', seconds=2401)
+            self.assertEqual(outside.status_code, 409, outside.data)
+            self.assertEqual((outside.data['code'], outside.data['errorCode'], outside.data['data']),
+                (409, 'EARLY_COMPLETION_DURATION_OUT_OF_RANGE', {'client_request_id': 'original-a'}))
+            self.assertFalse(IdempotencyKey.objects.filter(account=self.affected_account, request_id='original-a').exists())
+            self.assertEqual(self.ok(self.client.get(self.early_url(order)))['state'], 'AWAITING_CONFIRMATIONS')
+            outside_c = self.confirm_by_http(order, incoming, 'outside-c', seconds=1801)
+            self.assertEqual(outside_c.status_code, 409, outside_c.data)
+            self.assertEqual(outside_c.data.get('errorCode'),
+                             'EARLY_COMPLETION_DURATION_OUT_OF_RANGE' if late_signing else None)
             if late_signing:
                 rejected = self.confirm_by_http(order, self.boss, 'outside-boss', seconds=4201)
                 self.assertEqual(rejected.status_code, 409, rejected.data)
                 self.assertIn('超出目标席可核对时间', rejected.data['msg'])
+                self.assertEqual(rejected.data.get('errorCode'), 'EARLY_COMPLETION_DURATION_OUT_OF_RANGE')
                 self.login(incoming)
                 repeated_end = self.client.post(url + 'complete/', {'completion_image': flow.screenshot(),
                     'client_request_id': 'replace-incoming-completion'}, format='multipart')
                 self.assertEqual(repeated_end.data['code'], 400, repeated_end.data)
             a = self.confirm_by_http(order, self.provider, 'original-a', seconds=2400)
             self.assertEqual(a.status_code, 201, a.data)
+            occupied = self.confirm_by_http(order, self.provider, 'original-a', seconds=2401)
+            self.assertEqual(occupied.status_code, 409, occupied.data)
+            self.assertNotIn('errorCode', occupied.data)
+            self.assertEqual(self.confirm_by_http(order, self.provider, 'original-a', seconds=2400).data, a.data)
             if late_signing:
                 missing = self.refund_by_http(order, incoming, 'original-seat-refund')
                 self.assertEqual(missing.status_code, 409, missing.data)
@@ -267,7 +301,7 @@ class DualHourlyRefundTest(APITransactionTestCase):
             self.assertEqual(c.status_code, 201, c.data)
             final = self.ok(self.client.get(self.early_url(order)))
             self.assertEqual(self.ok(self.client.get(self.early_url(order))), final)
-            self.assertEqual(final, c.data['data'])
+            self.assertEqual(final, {**c.data['data'], 'ready_refund_amount': None, 'can_apply_refund': False})
             self.assertEqual((final['state'], final['actual_seconds'], final['billable_seconds'],
                               final['threshold_seconds'], final['threshold_version']),
                              ('CONFIRMED', 4200, 5400, 2700, 0))
@@ -283,6 +317,9 @@ class DualHourlyRefundTest(APITransactionTestCase):
                 retry = self.confirm_by_http(order, user, key, seconds=seconds)
                 self.assertEqual((retry.status_code, retry.data), (201, response.data))
                 read = self.ok(self.client.get(self.early_url(order)))
+                if user == self.provider:
+                    self.assertNotIn('ready_refund_amount', read)
+                    self.assertNotIn('can_apply_refund', read)
                 my_signature = read['boss_confirmation'] if user == self.boss else next(
                     entry['confirmation'] for entry in read['segment_confirmations']
                     if 'client_request_id' in entry['confirmation'])
@@ -342,6 +379,91 @@ class DualHourlyRefundTest(APITransactionTestCase):
         with flow.settlement_time(at + timedelta(seconds=2)):
             self.assertEqual(self.refund_by_http(order, incoming, 'original-seat-refund').status_code, 409)
             reviews.append(review_segment(new_id, incoming))
+            receipts = IdempotencyKey.objects.count()
+            conditions = (
+                (incoming, 5000, True),
+                (self.boss, 5000, False),
+            )
+            for user, amount, can_apply in conditions:
+                self.login(user)
+                with CaptureQueriesContext(transaction.get_connection()) as reads:
+                    result = self.ok(self.client.get(self.early_url(order)))
+                self.assertEqual((result['state'], result['ready_refund_amount'], result['can_apply_refund'],
+                                  result['coin_units_per_coin']), ('CONFIRMED', amount, can_apply, 10))
+                for query in reads.captured_queries:
+                    sql = query['sql'].upper().lstrip()
+                    self.assertFalse(sql.startswith(('INSERT ', 'UPDATE ', 'DELETE ', 'REPLACE ')), sql)
+                    if 'FOR UPDATE' in sql or 'LOCK IN SHARE MODE' in sql:
+                        self.assertIn('ORDERS_ORDER', sql)
+                        self.assertNotIn('ORDERS_ORDERFINANCIALLOCK', sql)
+                        self.assertNotIn('WALLET_WALLET', sql)
+            self.assertEqual(IdempotencyKey.objects.count(), receipts)
+            self.assertFalse(order.refund_records.exists())
+            self.assertEqual(list(order.transactions.values_list('tx_type', 'amount')), [('PAY', -40000)])
+            for user in (self.provider, self.other):
+                self.login(user)
+                response = self.client.get(self.early_url(order))
+                if user == self.provider:
+                    result = self.ok(response)
+                    self.assertNotIn('ready_refund_amount', result)
+                    self.assertNotIn('can_apply_refund', result)
+                else:
+                    self.assertEqual(response.status_code, 404, response.data)
+            self.login(incoming)
+            gate = WalletBookWriteGate.objects
+            gate.update_or_create(pk=1, defaults={'paused': False, 'pause_request_id': ''})
+            barrier = PayrollEventBarrier.objects
+            barrier.get_or_create(pk=1)
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True), transaction.atomic():
+                self.assertTrue(gate.filter(pk=1, paused=False, pause_request_id='').exists())
+                seen = self.ok(self.client.get(self.early_url(order)))
+                if wallet_gate_supported:
+                    self.assertEqual((seen['ready_refund_amount'], seen['can_apply_refund']), (5000, True))
+                else:
+                    self.assertEqual((seen['ready_refund_amount'], seen['can_apply_refund']), (None, False))
+                    unavailable = self.refund_by_http(order, incoming, 'original-seat-refund')
+                    self.assertEqual((unavailable.status_code, unavailable.data.get('errorCode')),
+                                     (503, 'WALLET_BOOK_GATE_UNAVAILABLE'))
+                gate.filter(pk=1).update(paused=True, pause_request_id='sa08-test-wallet-book-pause')
+                self.assertTrue(gate.filter(pk=1, paused=True, pause_request_id='sa08-test-wallet-book-pause').exists())
+                seen = self.ok(self.client.get(self.early_url(order)))
+                self.assertEqual((seen['ready_refund_amount'], seen['can_apply_refund']), (None, False))
+                if wallet_gate_supported:
+                    paused = self.refund_by_http(order, incoming, 'original-seat-refund')
+                    self.assertEqual((paused.status_code, paused.data.get('errorCode')),
+                                     (503, 'WALLET_BOOK_WRITE_PAUSED'))
+                transaction.set_rollback(True)
+            self.assertTrue(gate.filter(pk=1, paused=False).exists())
+            with override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True), transaction.atomic():
+                self.assertTrue(barrier.filter(pk=1).exists())
+                seen = self.ok(self.client.get(self.early_url(order)))
+                self.assertEqual((seen['ready_refund_amount'], seen['can_apply_refund']),
+                                 (5000, True) if mysql else (None, False))
+                barrier.filter(pk=1).delete()
+                self.assertFalse(barrier.filter(pk=1).exists())
+                seen = self.ok(self.client.get(self.early_url(order)))
+                self.assertEqual((seen['ready_refund_amount'], seen['can_apply_refund']), (None, False))
+                transaction.set_rollback(True)
+            self.assertTrue(barrier.filter(pk=1).exists())
+            self.assertFalse(IdempotencyKey.objects.filter(request_id='original-seat-refund').exists())
+            with patch('orders.dual_hourly_transfer_confirmation.sample', side_effect=ClockUnavailable):
+                unknown = self.ok(self.client.get(self.early_url(order)))
+                self.assertEqual((unknown['state'], unknown['ready_refund_amount'], unknown['can_apply_refund']),
+                                 ('CONFIRMED', None, False))
+            with transaction.atomic():
+                Wallet.objects.filter(pk=payment.wallet_id).update(coin_units_per_coin=COIN_HUNDREDTHS)
+                wrong_unit = self.ok(self.client.get(self.early_url(order)))
+                self.assertEqual((wrong_unit['ready_refund_amount'], wrong_unit['can_apply_refund']), (None, False))
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                Wallet.objects.filter(pk=payment.wallet_id).update(balance=coin_amount_limit(10))
+                no_capacity = self.ok(self.client.get(self.early_url(order)))
+                self.assertEqual((no_capacity['ready_refund_amount'], no_capacity['can_apply_refund']), (None, False))
+                self.assertEqual(self.refund_by_http(order, incoming, 'original-seat-refund').status_code, 409)
+                transaction.set_rollback(True)
+            print(f'store={self.store.slug} order={order.order_no} state=CONFIRMED C=5000:true boss=5000:false '
+                  f'A=omitted B=404 mysql={mysql} wallet_gate_supported={wallet_gate_supported} '
+                  'blocked_gate=null:false before_post_refunds=0 unit=10', flush=True)
         with transaction.atomic():
             self.submit_completion(order, self.other, other_completion_at)
             with flow.settlement_time(other_completion_at + timedelta(seconds=1)):
@@ -374,13 +496,17 @@ class DualHourlyRefundTest(APITransactionTestCase):
             self.assertFalse(order.refund_records.exists())
             transaction.set_rollback(True)
         other_assignment = order.providers.get(provider_account=self.other_account)
-        with flow.settlement_time(at + timedelta(seconds=5)):
+        with flow.settlement_time(at + timedelta(seconds=5)), override_settings(
+            WALLET_BOOK_WRITE_GATE_ENABLED=wallet_gate_supported, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=mysql,
+        ):
             self.assertEqual(self.refund_by_http(order, self.provider, 'outgoing-refund').status_code, 403)
             self.assertEqual(self.refund_by_http(order, self.other, 'other-refund').status_code, 403)
             self.assertEqual(self.refund_by_http(order, incoming, 'wrong-seat-refund', seat=2).status_code, 403)
             first = self.ok(self.refund_by_http(order, incoming, 'original-seat-refund'))
             confirmed_refund = self.ok(self.client.get(self.early_url(order)))
             self.assertEqual((confirmed_refund['state'], confirmed_refund['refund_id']), ('APPLIED', first['refund_id']))
+            self.assertEqual((confirmed_refund['ready_refund_amount'], confirmed_refund['can_apply_refund'],
+                              confirmed_refund['refund_amount']), (None, False, 5000))
             with override_settings(EARLY_COMPLETION_HOURS_ENABLED=False, ORDER_PLATFORM_SERVICE_FEE_ENABLED=False):
                 self.assertEqual(self.ok(self.refund_by_http(order, incoming, 'original-seat-refund')), first)
                 self.assertEqual(self.refund_by_http(order, incoming, 'another-refund').status_code, 409)

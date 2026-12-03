@@ -3,6 +3,7 @@ from dataclasses import asdict
 from hashlib import sha256
 
 from django.conf import settings
+from django.db import DatabaseError
 from django.db.models import Q
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import PermissionDenied
@@ -11,7 +12,7 @@ from club_accounts.models import ClubAccount, LegacyAccountMap
 from engagement.default_funding_refunds import refund_default_sources
 from wallet.models import IdempotencyKey, Transaction
 from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit
-from wallet.services import claim_idempotency_key, get_wallet
+from wallet.services import WalletAddressingError, claim_idempotency_key, get_wallet
 from wallet.settlement_clocks import clock_scope, require_clock, sample
 
 from .dual_hourly_transfer_confirmation import CONFIRM_SCOPE, verified_signatures
@@ -128,23 +129,104 @@ def verify_transferred_refund(order, refund):
     return plan
 
 
+def _target_assignment(order, agreement, seat_number, actor):
+    incoming = agreement.transfer.next_segment
+    assignment = order.providers.filter(provider_account=actor,
+        provider_business_cycle=incoming.provider_business_cycle, released_at__isnull=True).first()
+    if (actor.account_type != 'PROVIDER' or agreement.seat_number != seat_number
+            or incoming.provider_account_id != actor.pk or not assignment):
+        raise PermissionDenied('仅本店目标席接替陪玩可办理提前完成退款')
+    _participant_cycle(order, incoming, actor)
+    return assignment
+
+
+def _prepare_refund(order, agreement, assignment, *, lock):
+    from .early_completion_hours import _dual_hourly_fee_amounts
+
+    if not settings.EARLY_COMPLETION_HOURS_ENABLED or not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
+        raise SettlementError('双陪小时单按席提前完成或平台服务费尚未开放')
+    if lock:
+        from .financial_lock import lock_order_money
+
+        lock_order_money()
+    wallet = get_wallet(account_id=order.customer_account_id, user_id=order.customer_id,
+                        for_update=lock, create=False, bind_missing=False)
+    outgoing = agreement.transfer.previous_segment
+    incoming = agreement.transfer.next_segment
+    expected = {(order.customer_account_id, order.business_cycle, 'BOSS'),
+                (outgoing.provider_account_id, outgoing.provider_business_cycle, 'PROVIDER'),
+                (incoming.provider_account_id, incoming.provider_business_cycle, 'PROVIDER')}
+    accounts = ClubAccount.objects.filter(pk__in=[pk for pk, _, _ in expected],
+        is_active=True, can_login=True, license_membership_active=True).order_by('pk')
+    if lock:
+        accounts = accounts.select_for_update()
+    if (set(accounts.values_list('pk', 'business_cycle', 'account_type')) != expected
+            or not wallet or not wallet.is_active or wallet.coin_units_per_coin != LEGACY_COIN_UNITS
+            or not LegacyAccountMap.objects.filter(account_id=incoming.provider_account_id,
+                                                   legacy_user_id=assignment.provider_id).exists()):
+        raise SettlementError('原钱包或退款签认账号待核对')
+    payment, source = _original_source(order, lock=lock)
+    clock = sample(fresh=lock)
+    _require_within_aftersale(order, clock.at)
+    with clock_scope(clock):
+        plan, proof = _priced_evidence(order, agreement, payment, source, clock)
+
+    _dual_hourly_fee_amounts(order, plan.refund_amount, LEGACY_COIN_UNITS)
+    if (wallet.pk != payment.wallet_id or wallet.balance != payment.wallet.balance
+            or wallet.balance + plan.refund_amount > coin_amount_limit(LEGACY_COIN_UNITS)):
+        raise SettlementError('原付款钱包或退款余额范围待核对')
+    return plan, proof, clock
+
+
+def _write_gates_known_open(order):
+    from console.payroll_models import PayrollEventBarrier
+    from stores.context import current_store
+    from stores.db import transaction
+    from wallet.models import WalletBookWriteGate
+
+    book = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+    payroll = settings.PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED
+    if not (book or payroll):
+        return True
+    store = current_store()
+    connection = transaction.get_connection()
+    if (not store or order._state.db != store.database_alias
+            or connection.alias != store.database_alias or connection.vendor != 'mysql'
+            or (settings.ISOLATED_CONTROL_PLANE and connection.alias == 'default')):
+        return False
+    if book and (not settings.ISOLATED_CONTROL_PLANE
+                 or not WalletBookWriteGate.objects.filter(pk=1, paused=False).exists()):
+        return False
+    return not payroll or PayrollEventBarrier.objects.filter(pk=1).exists()
+
+
+def ready_amount(order, agreement):
+    """Project the current seat's refund with plain reads. POST repeats it under money locks."""
+    from stores.db import transaction
+
+    try:
+        with transaction.atomic():
+            if not _write_gates_known_open(order):
+                return None
+            incoming = agreement.transfer.next_segment
+            assignment = _target_assignment(order, agreement, agreement.seat_number, incoming.provider_account)
+            plan, _, _ = _prepare_refund(order, agreement, assignment, lock=False)
+            return plan.refund_amount
+    except (DatabaseError, PermissionDenied, SettlementError, WalletAddressingError):
+        return None
+
+
 def apply_locked(order, agreement, seat_number, actor, key, *, pause):
     from common.logging_utils import new_trace_id
     from site_messages.order_refund_notice import record
     from stores.context import current_currency_name
     from stores.db import transaction
     from wallet.notifier import notify_wallet_update
-    from .financial_lock import lock_order_money
     from .notifier import notify_order_update
     from .services import _credit_wallet
 
-    incoming = agreement.transfer.next_segment
-    assignment = order.providers.filter(provider_account=actor,
-        provider_business_cycle=incoming.provider_business_cycle, released_at__isnull=True).first()
-    if agreement.seat_number != seat_number or incoming.provider_account_id != actor.pk or not assignment:
-        raise PermissionDenied('仅本店目标席接替陪玩可办理提前完成退款')
-    _participant_cycle(order, incoming, actor)
-    fingerprint = _fingerprint(order, agreement, incoming)
+    assignment = _target_assignment(order, agreement, seat_number, actor)
+    fingerprint = _fingerprint(order, agreement, agreement.transfer.next_segment)
     receipt = IdempotencyKey.objects.filter(account=actor, request_id=key).first()
     if receipt:
         if receipt.scope != REFUND_SCOPE or receipt.request_fingerprint != fingerprint:
@@ -158,32 +240,7 @@ def apply_locked(order, agreement, seat_number, actor, key, *, pause):
         raise EarlyCompletionConflict('已办理单席提前完成，请按原请求编号查看')
     if pause is not None:
         raise pause
-    if not settings.EARLY_COMPLETION_HOURS_ENABLED or not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
-        raise SettlementError('双陪小时单按席提前完成或平台服务费尚未开放')
-
-    lock_order_money()
-    wallet = get_wallet(account_id=order.customer_account_id, user_id=order.customer_id,
-                        for_update=True, create=False, bind_missing=False)
-    outgoing = agreement.transfer.previous_segment
-    expected = {(order.customer_account_id, order.business_cycle, 'BOSS'),
-                (outgoing.provider_account_id, outgoing.provider_business_cycle, 'PROVIDER'),
-                (incoming.provider_account_id, incoming.provider_business_cycle, 'PROVIDER')}
-    accounts = set(ClubAccount.objects.select_for_update().filter(pk__in=[pk for pk, _, _ in expected],
-        is_active=True, can_login=True, license_membership_active=True).order_by('pk')
-        .values_list('pk', 'business_cycle', 'account_type'))
-    if (accounts != expected or not wallet or not wallet.is_active
-            or not LegacyAccountMap.objects.filter(account=actor, legacy_user_id=assignment.provider_id).exists()):
-        raise SettlementError('原钱包或退款签认账号待核对')
-    payment, source = _original_source(order, lock=True)
-    clock = sample(fresh=True)
-    _require_within_aftersale(order, clock.at)
-    with clock_scope(clock):
-        plan, proof = _priced_evidence(order, agreement, payment, source, clock)
-    from .early_completion_hours import _dual_hourly_fee_amounts
-
-    _dual_hourly_fee_amounts(order, plan.refund_amount, LEGACY_COIN_UNITS)
-    if wallet.pk != payment.wallet_id or wallet.balance + plan.refund_amount > coin_amount_limit(LEGACY_COIN_UNITS):
-        raise SettlementError('原付款钱包或退款余额范围待核对')
+    plan, proof, clock = _prepare_refund(order, agreement, assignment, lock=True)
     if not claim_idempotency_key(account=actor, request_id=key, scope=REFUND_SCOPE):
         raise EarlyCompletionConflict('请求编号已用于其他操作或席位')
     reason = '双陪小时预约同席转单提前完成退差额'

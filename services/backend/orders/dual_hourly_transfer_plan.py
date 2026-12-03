@@ -108,6 +108,10 @@ def _require_within_aftersale(order, at):
             raise SettlementError('该席已过订单售后期限')
 
 
+class FixedSegmentDurationExceeded(SettlementError):
+    """The evidence fixes the segment's upper bound."""
+
+
 def _checked_segment_start(order, segment, signed, now, *, incoming_end=None):
     if ((signed.actor_id, signed.business_cycle) != (segment.provider_account_id, segment.provider_business_cycle)
             or not segment.entry_image or segment.started_at is None or segment.started_at < segment.accepted_at
@@ -115,8 +119,12 @@ def _checked_segment_start(order, segment, signed, now, *, incoming_end=None):
             or type(signed.actual_seconds) is not int or signed.actual_seconds <= 0):
         raise SettlementError('履约段本人、证据或实际时长待核对')
     started = max(segment.started_at, order.in_service_at)
-    bound = min(signed.confirmed_at, segment.released_at or incoming_end or now)
+    ended = segment.released_at or incoming_end
+    bound = min(signed.confirmed_at, ended or now)
     if signed.confirmed_at > now or signed.actual_seconds > (bound - started) // timedelta(seconds=1):
+        if (ended and started <= ended <= signed.confirmed_at <= now
+                and signed.actual_seconds > (ended - started) // timedelta(seconds=1)):
+            raise FixedSegmentDurationExceeded('本人确认时长超出履约段可核对时间')
         raise SettlementError('本人确认时长超出履约段可核对时间')
     return started
 

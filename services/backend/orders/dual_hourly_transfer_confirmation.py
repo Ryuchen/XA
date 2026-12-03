@@ -7,11 +7,11 @@ from rest_framework.exceptions import NotFound
 
 from wallet.models import IdempotencyKey
 from wallet.services import claim_idempotency_key, get_wallet
-from wallet.settlement_clocks import sample
+from wallet.settlement_clocks import ClockUnavailable, clock_scope, sample
 
 from . import early_completion_hours as hours
 from .dual_hourly_transfer_plan import (
-    Confirmation, _checked_seconds, _checked_segment_start, _incoming_completion, _original_source,
+    Confirmation, FixedSegmentDurationExceeded, _checked_seconds, _checked_segment_start, _incoming_completion, _original_source,
     _require_within_aftersale, _seat_segments,
 )
 from .early_completion_models import TransferredHourlyAgreement, TransferredHourlyConfirmation
@@ -22,6 +22,16 @@ from .settlement import SettlementError
 
 
 CONFIRM_SCOPE = 'order.dual-hours.transfer'
+
+
+class NewConfirmationDurationOutOfRange(SettlementError):
+    """A rejected new request with no claimed number and a fixed duration limit."""
+
+
+def _reject_fixed_duration(actor, key, message):
+    if IdempotencyKey.objects.filter(account=actor, request_id=key).exists():
+        raise EarlyCompletionConflict('请求编号已用于其他操作')
+    raise NewConfirmationDurationOutOfRange(message)
 
 
 def _segment_for(order, segments, actor):
@@ -113,17 +123,31 @@ def confirmation(order, seat_number, actor, *, key=None, actual=None):
     rows = list(agreement.confirmations.select_related('receipt').order_by('pk')) if agreement else []
     if key is None:
         from .dual_hourly_completion_views import _refund_data
-        from .dual_hourly_transfer_refund import transferred_refund, verify_transferred_refund
+        from .dual_hourly_transfer_refund import ready_amount, transferred_refund, verify_transferred_refund
 
-        at = sample().at
+        try:
+            clock = sample()
+        except ClockUnavailable:
+            if not agreement:
+                raise
+            clock = None
+        at = clock.at if clock else rows[-1].confirmed_at if rows else None
         if not agreement:
             _original_source(order)
             _require_within_aftersale(order, at)
             _incoming_completion(order, outgoing, incoming, at, required=completed)
         state = _state(order, seat_number, segments, purchased, agreement, rows, at, actor.pk)
-        if agreement and (refund := transferred_refund(order)):
+        refund = transferred_refund(order) if agreement else None
+        if refund:
             verify_transferred_refund(order, refund)
             state.update(_refund_data(order.pk, seat_number, refund))
+        if segment is None or segment.pk == incoming.pk:
+            amount = None
+            if clock and state['state'] == 'CONFIRMED':
+                with clock_scope(clock):
+                    amount = ready_amount(order, agreement)
+            state['ready_refund_amount'] = amount
+            state['can_apply_refund'] = amount is not None and segment is not None
         return _body(state)
 
     fingerprint = _fingerprint(order.pk, seat_number, segment_id, cycle, actual)
@@ -161,20 +185,29 @@ def confirmation(order, seat_number, actor, *, key=None, actual=None):
     fact = _incoming_completion(order, outgoing, incoming, at, required=completed)
     incoming_end = fact.completed_at if fact else None
     if segment:
-        _checked_segment_start(order, segment, Confirmation(actor.pk, cycle, actual, at), at,
-                               incoming_end=incoming_end)
+        try:
+            _checked_segment_start(order, segment, Confirmation(actor.pk, cycle, actual, at), at,
+                                   incoming_end=incoming_end)
+        except FixedSegmentDurationExceeded as exc:
+            _reject_fixed_duration(actor, key, str(exc))
     else:
         if incoming_end and (not outgoing.started_at or not outgoing.completion_image):
             raise SettlementError('原陪玩的履约段凭证待核对')
         available = 0
+        fixed_segments = 0
         for part, end in ((outgoing, outgoing.released_at), (incoming, incoming_end or at)):
             if (not part.entry_image or part.started_at is None or part.started_at < part.accepted_at
                     or (part.released_at and not part.completion_image)):
                 continue
             start = max(part.started_at, order.in_service_at)
             available += max(0, (min(end, at) - start) // timedelta(seconds=1))
+            if incoming_end and start <= end <= at:
+                fixed_segments += 1
         if actual > available:
-            raise SettlementError('老板确认时长超出目标席可核对时间')
+            message = '老板确认时长超出目标席可核对时间'
+            if fixed_segments == len(segments):
+                _reject_fixed_duration(actor, key, message)
+            raise SettlementError(message)
     rules = hours.current_rules() if agreement is None else {
         'threshold_seconds': agreement.threshold_seconds, 'version': agreement.threshold_version,
     }

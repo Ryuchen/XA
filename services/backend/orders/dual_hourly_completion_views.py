@@ -5,6 +5,7 @@ from django.conf import settings
 from django.db.models import Exists, OuterRef, Q, Subquery
 from django.shortcuts import get_object_or_404
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from club_accounts.permissions import IsClubAccountAuthenticated
@@ -220,6 +221,12 @@ class DualHourlyConfirmationView(APIView):
             return _body(result, status=201)
         except WalletAddressingError as exc:
             raise EarlyCompletionConflict('原付款钱包待核对') from exc
+        except transferred.NewConfirmationDurationOutOfRange as exc:
+            transaction.set_rollback(True)
+            return Response({
+                'code': 409, 'msg': str(exc), 'errorCode': 'EARLY_COMPLETION_DURATION_OUT_OF_RANGE',
+                'data': {'client_request_id': key},
+            }, status=409, headers={'Cache-Control': 'no-store'})
         except SettlementError as exc:
             raise EarlyCompletionConflict(str(exc)) from exc
 

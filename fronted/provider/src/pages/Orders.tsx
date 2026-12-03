@@ -728,7 +728,9 @@ function ProviderOrderDetail({
                 <h3 className="text-sm font-semibold">我的履约记录</h3>
                 <p className="text-xs text-muted-foreground">截图按每次履约保存，报单仍需提交审核。</p>
                 {order.my_participation_segments.map((segment, index) => (
-                  <article key={segment.id} className="space-y-2 rounded-[8px] border p-3 text-xs">
+                  <article key={segment.id} id={`hourly-report-${order.id}-${segment.id}`}
+                    tabIndex={segment.segment_report_available ? -1 : undefined}
+                    className="space-y-2 rounded-[8px] border p-3 text-xs focus-visible:outline-2 focus-visible:outline-ring">
                     <p className="font-medium">第 {index + 1} 次履约</p>
                     <p className="text-muted-foreground">接入 {date(segment.accepted_at)}{segment.started_at ? ` · 入队 ${date(segment.started_at)}` : " · 尚未入队"}{segment.released_at ? ` · 转出 ${date(segment.released_at)}` : ""}</p>
                     <div className="grid grid-cols-2 gap-3">
