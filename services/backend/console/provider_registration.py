@@ -21,6 +21,7 @@ from stores.closure import closure_refusal_response
 from stores.context import current_store
 from users.models import CustomUser, EscortLevel, EscortProfile, ProviderRegistration, RecruitmentAdmission
 from users.provider_registration import decrypt_identity, recruitment_summary
+from users.recruitment_readmission import lock_staff_reentry, staff_reentry_progress
 from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from wallet.cash_deposits import valid_cash_topup
 from wallet.models import CashDepositTopup, Transaction, get_platform_wallet
@@ -107,6 +108,13 @@ class RecruitmentAdmitInput(RegistrationApproveInput):
     client_request_id = serializers.CharField(max_length=64)
 
 
+class RecruitmentReadmitInput(serializers.Serializer):
+    reentry_application_id = serializers.IntegerField(min_value=1, max_value=9223372036854775807)
+    revision = serializers.IntegerField(min_value=1, max_value=2147483647)
+    assessment_result_id = serializers.IntegerField(min_value=1, max_value=9223372036854775807)
+    client_request_id = serializers.CharField(max_length=64)
+
+
 def _approval_response(request, row, admission=None):
     if settings.WALLET_BOOK_WRITE_GATE_ENABLED and row.deposit_mode == 'CASH':
         # INITIAL receipts belong to the cycle created by this approval, even after a later re-entry.
@@ -135,7 +143,7 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     required_perms = {
         'list': 'registration:view', 'retrieve': 'registration:view',
         'approve': ['registration:view', 'registration:audit'], 'reject': ['registration:view', 'registration:audit'],
-        'admit': ADMISSION_PERMISSIONS,
+        'admit': ADMISSION_PERMISSIONS, 'reentry': ('registration:view', 'recruitment:view'),
     }
     filterset_fields = ['status']
     search_fields = ['username', 'phone', 'real_name', 'display_name']
@@ -305,7 +313,40 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     @action(detail=True, methods=['post'])
     @api_lock_conflict
     def admit(self, request, pk=None):
+        if isinstance(request.data, dict) and 'reentry_application_id' in request.data:
+            return self._readmit(request)
         return self._review(request, RecruitmentAdmitInput, approve=True, admit=True)
+
+    def _readmit(self, request):
+        serializer = RecruitmentReadmitInput(data=request.data)
+        if set(request.data) != set(serializer.fields):
+            raise serializers.ValidationError('请填写本期重入申请、资料版、考核记录和录取请求编号')
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        original_id = self.get_object().pk
+        try:
+            with transaction.atomic():
+                application, account, actor = lock_staff_reentry(request, original_id, data['reentry_application_id'],
+                                                                ADMISSION_PERMISSIONS)
+                profile = EscortProfile.objects.select_for_update().filter(account=account).first()
+                attempt = prepare_admission(request, application, data, actor=actor)
+                if isinstance(attempt, RecruitmentAdmission):
+                    return admission_response(attempt)
+                denied = closure_refusal_response(current_store())
+                if denied is not None:
+                    return denied
+                if profile is None:
+                    return Response({'code': 409, 'msg': '原陪玩资料待核对'}, status=409)
+                if profile.status != EscortProfile.Status.OFFLINE:
+                    profile.status = EscortProfile.Status.OFFLINE
+                    profile.save(update_fields=['status'])
+                return record_admission(request, application, account, attempt)
+        except IntegrityError:
+            return Response({'code': 409, 'msg': '本期录取已变化，请查询当前进度'}, status=409)
+
+    @action(detail=True, methods=['get'])
+    def reentry(self, request, pk=None):
+        return staff_reentry_progress(request, self.get_object().pk)
 
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):

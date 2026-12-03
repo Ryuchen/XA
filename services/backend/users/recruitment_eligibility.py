@@ -1,7 +1,9 @@
 """Recruitment eligibility for new business in a provider's current cycle."""
+from django.db.models import F
+
 from stores.context import current_database
 
-from .models import ProviderRegistration
+from .models import ProviderRegistration, RecruitmentAdmission, RecruitmentResult
 
 
 MISSING_CURRENT_ADMISSION = '本店招聘录取凭证待核对，请完成当前周期录取'
@@ -27,17 +29,41 @@ def _acceptance_error(account, application):
     return ''
 
 
+def _readmission_cycles(account_ids):
+    return RecruitmentAdmission.objects.filter(account_id__in=account_ids, reentry_application__isnull=False,
+        account_id=F('reentry_application__account_id'), business_cycle=F('reentry_application__business_cycle'),
+        business_cycle__exact=F('account__business_cycle'),
+        reentry_application__original_application__account_id=F('account_id'),
+        reentry_application__original_application__status=ProviderRegistration.Status.APPROVED,
+        reentry_application__original_application__revision=F('reentry_application__original_revision'),
+        assessment_result__reentry_application_id=F('reentry_application_id'),
+        assessment_result__position_rule_id=F('reentry_application__recruitment_rule_id'),
+        assessment_result__application_revision=F('reentry_application__revision'),
+        assessment_result__stage=RecruitmentResult.Stage.ASSESSMENT, assessment_result__passed=True,
+    ).values_list('account_id', 'business_cycle')
+
+
 def recruitment_acceptance_error(account):
     if account is None:
         return ''
     if account._state.db != current_database():
         return MISSING_CURRENT_ADMISSION
-    return _acceptance_error(account, _applications().filter(account_id=account.pk).first())
+    error = _acceptance_error(account, _applications().filter(account_id=account.pk).first())
+    if error and _readmission_cycles([account.pk]).filter(business_cycle=account.business_cycle).exists():
+        return ''
+    return error
 
 
 def roster_recruitment_errors(accounts):
     database = current_database()
     local_ids = [account.pk for account in accounts if account._state.db == database]
     by_account = {row['account_id']: row for row in _applications().filter(account_id__in=local_ids).order_by()}
-    return {account.pk: _acceptance_error(account, by_account.get(account.pk))
+    errors = {account.pk: _acceptance_error(account, by_account.get(account.pk))
             if account._state.db == database else MISSING_CURRENT_ADMISSION for account in accounts}
+    pending = {account.pk: account.business_cycle for account in accounts
+               if account._state.db == database and errors[account.pk]}
+    if pending:
+        for account_id, cycle in _readmission_cycles(pending):
+            if pending[account_id] == cycle:
+                errors[account_id] = ''
+    return errors

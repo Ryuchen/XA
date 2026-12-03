@@ -1,6 +1,6 @@
 import { storeBrandLogo, useCurrentStore } from "@xa/shared"
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
-import { Link, useNavigate, useSearchParams } from "react-router"
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router"
 import {
   ArrowLeft,
   ArrowRight,
@@ -45,6 +45,7 @@ import {
   message,
   useViewGuard,
 } from "@/lib/provider"
+import { RecruitmentReentry, recruitmentProgressRoute } from "./RecruitmentReentry"
 
 type LoginData = {
   requiresOTP?: boolean
@@ -420,6 +421,24 @@ type RegistrationForm = {
   deposit_mode: "CASH" | "EARNINGS"
 }
 export function RegisterPage() {
+  const session = useSession("provider")
+  const location = useLocation()
+  const [params] = useSearchParams()
+  if (session.token || params.get("view") === "reentry") {
+    return (
+      <div className="min-h-dvh bg-background">
+        <AuthHeader />
+        <SkipLink />
+        <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-4xl px-4 py-6 sm:px-6 sm:py-8">
+          <RecruitmentReentry key={`${session.revision}:${location.key}`} signedIn={!!session.token && session.user?.role === "provider"} />
+        </main>
+      </div>
+    )
+  }
+  return <InitialRegistrationPage />
+}
+
+function InitialRegistrationPage() {
   const rules = useLoad(() =>
       anonymous<Rules>("/provider-registration/rules/")
     ),
@@ -553,6 +572,11 @@ export function RegisterPage() {
                 ? "使用申请时设置的账号与密码，查询本店审核结果。"
                 : "提交真实资料与审核材料，审核进度可随时查询。"}
             </p>
+            {mode === "status" && (
+              <Button className="mt-2 h-11 px-0" variant="link" asChild>
+                <Link to={recruitmentProgressRoute}>已重新入店？查看本期招聘进度</Link>
+              </Button>
+            )}
           </div>
           <Button variant="outline" size="sm" className="shrink-0 rounded-[8px]" asChild>
             <Link to="/login"><ArrowLeft className="size-4" />返回登录</Link>

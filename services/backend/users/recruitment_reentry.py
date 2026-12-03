@@ -39,7 +39,7 @@ def review_prior_recruitment(account, *, operator, identity_hash, position_code,
         return 'retirement_missing'
     previous = RecruitmentAdmission.objects.select_related(
         'application__recruitment_rule__position', 'assessment_result__training_result',
-    ).filter(account=account, business_cycle=retirement.business_cycle).first()
+    ).filter(account=account, business_cycle=retirement.business_cycle, application__isnull=False).first()
     if not previous:
         return 'evidence_missing'
     application = previous.application

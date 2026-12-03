@@ -71,6 +71,7 @@ import {
   uncertain,
   useViewGuard,
 } from "@/lib/provider"
+import { recruitmentProgressRoute } from "./RecruitmentReentry"
 
 type Profile = {
   display_name: string
@@ -469,6 +470,7 @@ export function MinePage() {
               />
             </MenuGroup>
             <MenuGroup title="账户服务">
+              <MenuRow icon={FileCheck2} label="招聘进度" to={recruitmentProgressRoute} />
               <MenuRow
                 icon={WalletCards}
                 label="我的钱包"
