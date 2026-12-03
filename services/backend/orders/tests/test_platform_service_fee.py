@@ -1,5 +1,5 @@
 from contextlib import nullcontext
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from unittest import skipUnless
 from unittest.mock import patch
 
@@ -481,12 +481,14 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             self.assertIsNone(self.ok(self.client.get(period_path, month))['net_coin_hundredths'])
             transaction.set_rollback(True)
 
-    def exercise_late_legacy_refund(self, *, separate_refund_month=False, renewed_license=False):
+    def exercise_late_legacy_refund(
+        self, *, separate_refund_month=False, renewed_license=False, partial_only=False, initial_duration=None,
+    ):
         from engagement.confirmation import aftersale_deadline
         from stores.db import transaction
 
         grants = self.authorize_store(renewal_offset=-timedelta(days=1) if renewed_license else None,
-                                      initial_duration=timedelta(days=4) if renewed_license else None)
+                                      initial_duration=timedelta(days=4) if renewed_license else initial_duration)
         self.service.price = 10100
         self.service.save(update_fields=['price'])
         buyer = self.accounts[self.boss.pk]
@@ -519,10 +521,13 @@ class PlatformServiceFeeTests(APITransactionTestCase):
 
         self.login(self.staff)
         refund_time_default = OrderRefund._meta.get_field('created_at')
-        for offset, amount, net, retained, reversed_fee, request_id in (
+        refunds = (
             (0, 40000, 61000, 610, 400, 'platform-fee-partial'),
             (1, 50900, 0, 0, 610, 'platform-fee-final'),
-        ):
+        )
+        if partial_only:
+            refunds = refunds[:1]
+        for offset, amount, net, retained, reversed_fee, request_id in refunds:
             refund_at = first_of_refund_month + timedelta(seconds=offset)
             if offset and separate_refund_month:
                 refund_at = (first_of_refund_month + timedelta(days=32)).replace(day=1)
@@ -571,7 +576,7 @@ class PlatformServiceFeeTests(APITransactionTestCase):
                 transaction.set_rollback(True)
         fee.refresh_from_db()
         self.assertEqual((fee.original_coin_hundredths, fee.fee_coin_hundredths, fee.reversals.count()),
-                         (101000, 1010, 2))
+                         (101000, 1010, len(refunds)))
         if renewed_license:
             original, renewal = grants
             self.assertLessEqual(renewal.starts_at, fee.settled_at)
@@ -582,6 +587,59 @@ class PlatformServiceFeeTests(APITransactionTestCase):
 
     def test_late_legacy_refund_with_original_case_reverses_only_the_retained_fee(self):
         self.exercise_late_legacy_refund()
+
+    def test_platform_finance_reads_partial_fee_reversal_after_original_staff_loses_access(self):
+        fee, charge_month, refund_month = self.exercise_late_legacy_refund(
+            partial_only=True, initial_duration=timedelta(days=60),
+        )
+        refund = fee.order.refund_records.get(client_request_id='platform-fee-partial')
+        reversal = fee.reversals.get(order_refund=refund)
+        self.assertEqual(refund.operator_account_id, self.accounts[self.staff.pk].pk)
+        credit = refund.customer_transaction
+        self.assertEqual((credit.amount, credit.coin_units_per_coin), (4000, 10))
+        self.assertEqual(reversal.refund_transaction_id, credit.pk)
+
+        with patch('django.utils.timezone.now', return_value=timezone.make_aware(
+                datetime.combine(refund_month, time(hour=12)))):
+            new_order_id, _ = self.prepare()
+            self.settle(new_order_id)
+        new_fee = Order.objects.get(pk=new_order_id).platform_service_fees.get()
+        self.assertNotEqual(new_fee.payment_id, fee.payment_id)
+        self.assertEqual(timezone.localdate(new_fee.settled_at).replace(day=1), refund_month)
+        self.assertEqual(new_fee.fee_coin_hundredths, 1010)
+
+        self.login(self.staff)
+        order_path = f'/api/admin/orders/{fee.order_id}/'
+        detail = order_path + 'platform-service-fee/'
+        store_period = '/api/admin/orders/platform-service-fees/'
+        refund_query = {'month': refund_month.strftime('%Y-%m')}
+        self.assertEqual(self.ok(self.client.get(detail))['fee_coin_hundredths'], 610)
+        self.assertEqual(self.ok(self.client.get(store_period, refund_query))['reversed_coin_hundredths'], 400)
+        role = self.staff.admin_membership.roles.get()
+        role.permissions = [perm for perm in role.permissions if perm not in {'order:refund', 'order:platform_fee_view'}]
+        role.save(update_fields=['permissions'])
+        self.assertEqual(self.ok(self.client.get(order_path))['id'], fee.order_id)
+        for response in (self.client.get(detail), self.client.get(store_period, refund_query)):
+            self.assertEqual(response.status_code, 403, response.data)
+            self.assertNotIn('data', response.data)
+
+        actor = PlatformAccount.objects.create(username='partial-fee-independent-finance',
+                                               phone='13800001206', is_phone_verified=True)
+        PlatformRoleGrant.objects.create(account=actor, role=PlatformRoleGrant.Role.FINANCE, scope_slug=self.store.slug)
+        token, _ = issue_tokens(actor, 'SMS', actor.phone)
+        finance = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + token)
+        platform_period = '/api/admin/platform/service-fees'
+        original = self.ok(finance.get(platform_period, {'month': charge_month.strftime('%Y-%m')}))
+        current = self.ok(finance.get(platform_period, refund_query))
+        for report, accrued, reversed_fee in ((original, 1010, 0), (current, 1010, 400)):
+            self.assertEqual((report['status'], report['accrued_coin_hundredths'],
+                              report['reversed_coin_hundredths'], report['net_coin_hundredths']),
+                             ('VERIFIED', accrued, reversed_fee, accrued - reversed_fee))
+            self.assertEqual([(row['slug'], row['status']) for row in report['stores']], [(self.store.slug, 'VERIFIED')])
+        self.assertEqual(list(fee.order.refund_records.values_list('pk', 'client_request_id', 'customer_transaction_id')),
+                         [(refund.pk, 'platform-fee-partial', refund.customer_transaction_id)])
+        self.assertEqual(list(fee.reversals.values_list('pk', 'refund_transaction_id', 'reversed_fee_coin_hundredths')),
+                         [(reversal.pk, refund.customer_transaction_id, 400)])
 
     def test_late_refund_reuses_the_payment_grant_after_continuous_renewal(self):
         from orders.platform_service_fee_refunds import _adjustment_facts
