@@ -73,10 +73,10 @@ def initial_terms(run, line, order, performed, *, reemployment_plan_id=None, nig
     basis = raw_to_fen(order.amount - _verified_refund_total(original_refunds, cutoff=run.confirmed_at))
     if basis < 0:
         raise ValidationError('原派单退款超过付款金额')
-    payment_time = payment_for_dispatch(order).created_at
+    payment = payment_for_dispatch(order)
     after_closeout = PayrollSeparationSettlement.objects.filter(
         account_id=line['account'], final_run_id=run.pk,
-        confirmed_at__lte=payment_time).exists()
+        confirmed_at__lte=payment.created_at).exists()
     prior = []
     for item in SalaryActivity.objects.filter(account_id=line['account'], kind='DISPATCH', is_void=False,
                                                recognition_month__isnull=False).order_by('pk'):
@@ -87,6 +87,7 @@ def initial_terms(run, line, order, performed, *, reemployment_plan_id=None, nig
         item['source_basis_fen'] for item in prior if item['bucket'] == bucket)
     performance_before = line['performance_basis_fen'] + sum(item['source_basis_fen'] for item in prior)
     return {'source_amount_fen': raw_to_fen(order.amount), 'source_basis_fen': basis,
+            'payment_tx_id': payment.pk, 'paid_at': payment.created_at.isoformat(),
             'performance_source_basis_fen': 0 if after_closeout and not reemployment_plan_id else basis,
             'original_basis_fen': group_before, 'performance_before_basis_fen': performance_before,
             'rate_bps': rate, 'bucket': bucket, 'original_period_end': period_end.isoformat(),
