@@ -494,6 +494,65 @@ class OrderSerializer(EntityNumberModelSerializer):
             cache[key] = verified_person_credit(obj, account_id)
         return cache[key]
 
+    def _verified_pending_transfer_income(self, obj, account):
+        if (getattr(self.context.get('request'), 'method', None) not in ('GET', 'HEAD')
+                or not account or account.account_type != ClubAccount.AccountType.PROVIDER
+                or obj.status != Order.Status.COMPLETED or obj.settled_at or obj.commission_allocation_pending
+                or obj.required_provider_count != 1 or obj.provider_account_id != account.pk
+                or obj._state.db != account._state.db):
+            return None
+        cache = self.context.setdefault('_verified_pending_transfer_income', {})
+        key = (obj.pk, account.pk)
+        if key not in cache:
+            cache[key] = self._pending_transfer_income(obj, account)
+        return cache[key]
+
+    def _pending_transfer_income(self, obj, account):
+        from wallet.settlement_clocks import clock_scope, require_clock
+        from .models import OrderOriginalShareTransfer
+        from .segment_settlement import verified_person_credit
+        from .segment_settlement_plan import build_segment_settlement_plan
+        from .segment_wallet_cutover import supports_cutover
+        from .settlement import SettlementError
+        from .settlement_breakdown import build_settlement_breakdown
+
+        manifest = getattr(obj, 'segment_settlement_manifest', None)
+        if (not manifest or manifest.finalized_at or manifest.legacy_wallet_cutover is not None
+                or not self._income_identity_matches(obj.provider_id, obj.provider_account_id)
+                or self._has_points_evidence(obj) or not supports_cutover(obj)):
+            return None
+        transfers = list(OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=obj)
+                         .select_related('previous_segment', 'next_segment')[:2])
+        if len(transfers) != 1:
+            return None
+        transfer = transfers[0]
+        tail = transfer.next_segment
+        original_account_id = transfer.previous_segment.provider_account_id
+        if (transfer.native_wallet_proof is not None or tail.provider_account_id != account.pk
+                or tail.provider_business_cycle != account.business_cycle or tail.released_at
+                or original_account_id == account.pk):
+            return None
+        try:
+            with clock_scope(require_clock()) as clock:
+                _, posted = verified_person_credit(
+                    obj, original_account_id, original_segment_id=transfer.previous_segment_id)
+                if posted is None or posted <= 0:
+                    return None
+                plan = build_segment_settlement_plan(obj, now=clock, allow_recorded=True)
+                person = next((person for person in plan.persons if person.account_id == account.pk), None)
+                # The verified freeze deadline must be the only remaining blocker.
+                if (not person or person.segment_ids != (tail.pk,) or not person.freeze_until
+                        or clock.at >= person.freeze_until or len(person.blockers) != 1):
+                    return None
+                breakdown = build_settlement_breakdown(obj, account)
+        except SettlementError:
+            return None
+        pending = breakdown['totals']['pending_income_raw']
+        if (breakdown['status'] == 'PENDING' and breakdown['coin_units_per_coin'] == LEGACY_COIN_UNITS
+                and pending == person.income):
+            return pending
+        return None
+
     def get_settlement_status(self, obj):
         from wallet.dual_hourly_display import for_order as dual_hourly_display
         from wallet.settlement_display import order_settlement_status
@@ -505,7 +564,9 @@ class OrderSerializer(EntityNumberModelSerializer):
             return self._dual_hourly_income(obj).status if account_id else dual.status
         segmented, amount = self._verified_person_credit(obj, account_id)
         if segmented:
-            return 'SETTLED' if amount is not None else 'REVIEW'
+            if amount is not None:
+                return 'SETTLED'
+            return 'WAITING' if self._verified_pending_transfer_income(obj, account) is not None else 'REVIEW'
         if transfer_income_pending(obj, account_id):
             from .models import OrderSegmentSettlementManifest
             if account_id or not OrderSegmentSettlementManifest.objects.filter(
@@ -1255,7 +1316,7 @@ class OrderSerializer(EntityNumberModelSerializer):
                     return dual.expected_income
             segmented, amount = self._verified_person_credit(obj, account_id)
             if segmented:
-                return amount
+                return amount if amount is not None else self._verified_pending_transfer_income(obj, request.account)
             from .segment_financial_capture import transfer_income_pending
             if transfer_income_pending(obj, account_id):
                 return None

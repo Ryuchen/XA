@@ -243,10 +243,22 @@ class SettlementBreakdownTest(APITransactionTestCase):
         self.assertEqual(data['totals']['net_income_raw'], 3200)
         self.assertEqual(data['unknown_items'], [])
 
+        with flow.settlement_time(self.settlement_time + timedelta(seconds=1)):
+            self.submit_and_approve(order, current, replacement)
+            self.login(replacement)
+            detail = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+            self.assertEqual((detail['settlement_status'], detail['expected_income']), ('REVIEW', None))
+
     def test_unpaid_person_with_current_manifest_is_pending_not_unknown_or_zero_net(self):
+        self.principal_only_test = True
         order, replacement, old, current = self.finished_order()
         self.submit_and_approve(order, old, self.provider)
         self.assertCountEqual(self.settle_finished(order), [self.provider.pk])
+        first_posting = OrderSegmentPersonSettlement.objects.get(manifest__order=order)
+        first_credit = first_posting.income_transaction
+        transactions = order.transactions.order_by('pk')
+        before_transactions = list(transactions.values())
+        before_wallets = list(Wallet.objects.order_by('pk').values())
 
         data = self.read(order, replacement)
         line = data['main_segments'][0]
@@ -257,12 +269,35 @@ class SettlementBreakdownTest(APITransactionTestCase):
         self.assertEqual(line['settlement_status'], 'PENDING')
         self.assertEqual(data['totals']['net_income_raw'], 4800)
         self.assertEqual(data['unknown_items'], [])
+        detail = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+        self.assertEqual((detail['settlement_status'], detail['expected_income']), ('REVIEW', None))
 
-        def pending():
+        def assert_summaries(status, amount, settled):
+            with CaptureQueriesContext(connection) as queries:
+                detail = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+                page = self.ok(self.client.get('/api/orders/orders/', {'status': 'completed', 'page': 1}))
+            read_only_prefixes = ('SELECT', 'BEGIN', 'COMMIT', 'SAVEPOINT', 'RELEASE', 'ROLLBACK')
+            self.assertTrue(queries.captured_queries)
+            self.assertTrue(all(query['sql'].lstrip().upper().startswith(read_only_prefixes)
+                                for query in queries.captured_queries), queries.captured_queries)
+            item = next(row for row in page['list'] if row['id'] == order.pk)
+            for endpoint, summary in (('detail', detail), ('page', item)):
+                with self.subTest(endpoint=endpoint, expected=(status, amount, settled)):
+                    self.assertEqual((summary['settlement_status'], summary['expected_income'],
+                                      summary['my_assignment_settled']), (status, amount, settled))
+
+        def assert_first_posting():
+            first = self.read(order, self.provider)
+            assert_summaries('SETTLED', 3200, True)
+            self.assertEqual(first['person_settlement']['income_transaction']['id'], first_credit.pk)
+
+        def pending(status, amount):
             result = self.read(order, replacement)
             self.assertEqual([row['segment_id'] for row in result['main_segments']], [current.pk])
-            return (result['status'], result['main_segments'][0]['pending_income_raw'],
-                    result['totals']['pending_income_raw'])
+            self.assertEqual((result['status'], result['main_segments'][0]['pending_income_raw'],
+                              result['totals']['pending_income_raw']), (status, amount, amount))
+            assert_summaries('WAITING' if status == 'PENDING' else 'REVIEW', amount, False)
+            assert_first_posting()
 
         with flow.settlement_time(self.settlement_time + timedelta(seconds=1)):
             self.login(replacement)
@@ -277,23 +312,41 @@ class SettlementBreakdownTest(APITransactionTestCase):
                 report__segment=current).order_by('version')
             self.assertEqual((previous.status, approved.status), ('REJECTED', 'APPROVED'))
             self.assertTrue(previous.result_images.exists())
-            self.assertEqual(pending(), ('PENDING', 4800, 4800))
+            pending('PENDING', 4800)
 
             clock = SettlementClockEvidence.objects.get(
                 order=order, subject_type='SUBMISSION', subject_id=approved.pk, operation='SUBMIT')
             clock_row = SettlementClockEvidence.objects.filter(pk=clock.pk)
             clock_row.update(clock_evidence={**clock.clock_evidence, 'database_identity': 'wrong-store'})
-            self.assertEqual(pending(), ('REVIEW', None, None))
+            pending('REVIEW', None)
             clock_row.update(clock_evidence=clock.clock_evidence)
-            self.assertEqual(pending(), ('PENDING', 4800, 4800))
+            pending('PENDING', 4800)
 
             original_images = list(approved.result_images.all())
             self.assertTrue(original_images)
             approved.result_images.all().delete()
             self.assertTrue(previous.result_images.exists())
-            self.assertEqual(pending(), ('REVIEW', None, None))
+            pending('REVIEW', None)
             OrderSegmentSubmissionImage.objects.bulk_create(original_images)
-            self.assertEqual(pending(), ('PENDING', 4800, 4800))
+            pending('PENDING', 4800)
+
+            for subject_type, subject_id, operation in (
+                ('PERSON', first_posting.pk, 'PERSON'),
+                ('MANIFEST', first_posting.manifest_id, 'PLAN'),
+            ):
+                with self.subTest(receipt=operation):
+                    proof = SettlementClockEvidence.objects.get(
+                        order=order, subject_type=subject_type, subject_id=subject_id, operation=operation)
+                    proof_row = SettlementClockEvidence.objects.filter(pk=proof.pk)
+                    proof_row.update(clock_evidence={**proof.clock_evidence, 'database_identity': 'wrong-store'})
+                    self.login(replacement)
+                    assert_summaries('REVIEW', None, False)
+                    assert_first_posting()
+                    proof_row.update(clock_evidence=proof.clock_evidence)
+                    pending('PENDING', 4800)
+
+        self.assertEqual(list(transactions.values()), before_transactions)
+        self.assertEqual(list(Wallet.objects.order_by('pk').values()), before_wallets)
 
     def test_two_providers_see_only_their_own_segment_and_income(self):
         order, replacement, old, current = self.finished_order()

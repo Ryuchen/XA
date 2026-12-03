@@ -668,11 +668,20 @@ def _verify_person_posting(order, row):
             raise SettlementError('陪玩存在无法归属的逐段收益流水')
 
 
-def verified_person_credit(order, account_id, *, native=False):
+def _verify_manifest_plan_clock(order, manifest, clock):
+    plan_clock = receipt(order, 'MANIFEST', manifest.pk, 'PLAN')
+    if plan_clock is None:
+        raise SettlementError('历史逐段结算清单缺少数据库时钟证据，需人工核对')
+    validate_receipt(plan_clock.clock_evidence, plan_clock.observed_at, clock)
+
+
+def verified_person_credit(order, account_id, *, native=False, original_segment_id=None):
     """Return (segmented order, amount) without exposing an old assignment amount."""
     if account_id:
         subsidy_manifest = OrderSegmentSettlementManifest.objects.filter(order=order, order__platform_subsidy__isnull=False).first()
         if subsidy_manifest:
+            if original_segment_id is not None:
+                return True, None
             from .subsidy_segment_settlement import person_credit
             return True, person_credit(order, account_id)
     if not account_id:
@@ -691,6 +700,12 @@ def verified_person_credit(order, account_id, *, native=False):
         return True, None
     from types import SimpleNamespace
     try:
+        if original_segment_id is not None:
+            if row.segment_ids != [original_segment_id]:
+                return True, None
+            clock = require_clock()
+            _verify_manifest_plan_clock(order, manifest, clock)
+            verify_clock(order, 'PERSON', row.pk, 'PERSON', row.settled_at, clock)
         if row.report_versions != _report_versions(SimpleNamespace(segment_ids=row.segment_ids)):
             return True, None
         verify_person_posting(order, row)
@@ -706,10 +721,7 @@ def _validate_records(order, manifest, plan, *, finalized=False, snapshot_ids=No
     """Reject legacy, duplicate, altered or untraceable credits before more pay."""
     from wallet.models import Transaction
     clock = require_clock(now)
-    plan_clock = receipt(order, 'MANIFEST', manifest.pk, 'PLAN')
-    if plan_clock is None:
-        raise SettlementError('历史逐段结算清单缺少数据库时钟证据，需人工核对')
-    validate_receipt(plan_clock.clock_evidence, plan_clock.observed_at, clock)
+    _verify_manifest_plan_clock(order, manifest, clock)
     rows = OrderSegmentPersonSettlement.objects.filter(manifest=manifest)
     if snapshot_ids is not None:
         # A subset is only evidence for historical credits. It must never be
