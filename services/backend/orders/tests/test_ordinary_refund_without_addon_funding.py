@@ -401,6 +401,145 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
         ORDINARY_REFUNDED_ADDON_SETTLEMENT_INTERNAL_TESTING=False,
         ORDINARY_REFUNDED_ADDON_PERSON_POSTING_INTERNAL_TESTING=False,
         ORDINARY_REFUNDED_ADDON_FINALIZE_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_ADDON_RELEASE_INTERNAL_TESTING=False, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_fee_month_rechecks_retry_after_failed_last_seat_with_same_order_id_in_neighbor(self):
+        from rest_framework.test import APIClient
+        from engagement.confirmation import process_order
+        from orders import platform_service_fee, platform_service_fee_period
+        from orders.tests import test_platform_service_fee as fee_fixture
+        from stores.context import store_context
+        from stores.test_platform_pass_repayment import PlatformPassRepaymentTests
+        from wallet.models import Wallet
+
+        finance = PlatformPassRepaymentTests(methodName='test_scoped_registration_and_cross_store_duplicate')
+        finance.setUp()
+        self.addCleanup(finance.doCleanups)
+        local, neighbor = finance.first, finance.second
+
+        def prepare_solo(store, host, price, *, reserve_first_id=False):
+            fixture = fee_fixture.PlatformServiceFeeTests(
+                methodName='test_real_settlement_records_fee_precision_without_reducing_wallet_credits')
+            self.addCleanup(fixture.doCleanups)
+            fixture.client = APIClient(HTTP_HOST=host)
+            with store_context(store), override_settings(BOSS_FUNDING_SELECTION_ENABLED=False,
+                                                        ORDINARY_SERVICE_FUNDING_ENABLED=False):
+                fee_fixture.fixture.ProviderAfterSaleStatusTest.setUp(fixture)
+                fixture.store = store
+                fixture.authorize_store(initial_duration=timedelta(days=65))
+                fixture.service.price = price
+                fixture.service.save(update_fields=['price'])
+                role = fixture.staff.admin_membership.roles.get()
+                role.permissions = [*role.permissions, 'order:platform_fee_view']
+                role.save(update_fields=['permissions'])
+                if reserve_first_id:
+                    fixture.prepare(fulfill=False)
+                order_id, _ = fixture.prepare()
+                fixture.login(fixture.staff)
+            return fixture, order_id
+
+        earlier, early_id = prepare_solo(local, 'sl.esports.club', 2560)
+        other, other_id = prepare_solo(neighbor, 'xa.esports.club', 5120, reserve_first_id=True)
+        period_path = '/api/admin/orders/platform-service-fees/'
+
+        def finish_last_seat(order_id, last_due):
+            self.assertEqual(order_id, other_id)
+            month = {'month': timezone.localtime(last_due).strftime('%Y-%m')}
+            with store_context(local), override_settings(BOSS_FUNDING_SELECTION_ENABLED=False,
+                                                        ORDINARY_SERVICE_FUNDING_ENABLED=False):
+                earlier.settle(early_id, mature_at=last_due - timedelta(microseconds=1))
+                original_early_fee = Order.objects.get(pk=early_id).platform_service_fees.get()
+            with store_context(neighbor), override_settings(BOSS_FUNDING_SELECTION_ENABLED=False,
+                                                           ORDINARY_SERVICE_FUNDING_ENABLED=False):
+                other.settle(other_id, mature_at=last_due - timedelta(microseconds=1))
+            self.login(self.admin)
+            detail_path = f'/api/admin/orders/{order_id}/platform-service-fee/'
+            other_detail = self.ok(other.client.get(detail_path))
+            other_period = self.ok(other.client.get(period_path, month))
+            self.assertEqual((other_detail['fee_coin_hundredths'], other_period['net_coin_hundredths']), (512, 512))
+            self.assertEqual(self.client.get(detail_path, HTTP_HOST='xa.esports.club').status_code, 401)
+
+            order = Order.objects.get(pk=order_id)
+            payment = order.transactions.get(tx_type='PAY')
+            refund = order.refund_records.get()
+            credit_id = refund.negotiation_execution.customer_transaction_id
+
+            def financial_state():
+                return (list(Wallet.objects.order_by('pk').values_list('pk', 'balance')),
+                        list(order.transactions.order_by('pk').values_list('pk', 'tx_type', 'amount')),
+                        list(order.points_settlement.persons.order_by('pk').values_list('pk', 'income_transaction_id')),
+                        list(order.points_settlement.funding_uses.order_by('allocation_id').values_list('allocation_id', 'amount')))
+
+            financial_before = financial_state()
+            original_record = platform_service_fee.record_at_settlement
+
+            def record_then_fail(*args, **kwargs):
+                original_record(*args, **kwargs)
+                accrued = order.platform_service_fees.get()
+                self.assertEqual((accrued.payment_id, accrued.fee_coin_hundredths), (payment.pk, 1900))
+                raise RuntimeError('fixture fails after last-seat accrual')
+
+            with flow.settlement_time(last_due), patch.object(platform_service_fee, 'record_at_settlement',
+                                                              side_effect=record_then_fail):
+                with self.assertRaisesRegex(RuntimeError, 'fixture fails after last-seat accrual'):
+                    process_order(order_id)
+            order.refresh_from_db()
+            self.assertIsNone(order.settled_at)
+            self.assertFalse(order.platform_service_fees.exists())
+            self.assertEqual(financial_state(), financial_before)
+            after_failure = self.ok(self.client.get(period_path, month))
+            self.assertEqual((after_failure['status'], after_failure['net_coin_hundredths'],
+                              after_failure['pending_accrual_order_ids']), ('VERIFIED', 256, []))
+
+            original_candidates = platform_service_fee_period._period_candidates
+            scans = []
+
+            def candidates_then_retry(*args):
+                batch = original_candidates(*args)
+                scans.append(batch[0])
+                if len(scans) == 1:
+                    with flow.settlement_time(last_due):
+                        process_order(order_id)
+                return batch
+
+            with patch.object(platform_service_fee_period, '_period_candidates', side_effect=candidates_then_retry):
+                during_retry = self.ok(self.client.get(period_path, month))
+            self.assertEqual(scans, [{early_id}, {early_id, order_id}])
+            self.assertEqual((during_retry['status'], during_retry['snapshot_changed'],
+                              during_retry['net_coin_hundredths'], during_retry['verified_accrued_coin_hundredths'],
+                              during_retry['pending_accrual_order_ids']),
+                             ('REVIEW', True, None, None, sorted([early_id, order_id])))
+            after_retry = self.ok(self.client.get(period_path, month))
+            self.assertEqual((after_retry['status'], after_retry['snapshot_changed'], after_retry['net_coin_hundredths']),
+                             ('VERIFIED', False, 2156))
+            self.assertEqual(self.ok(self.client.get(detail_path))['fee_coin_hundredths'], 1900)
+            finalized_state = financial_state()
+            self.assertEqual(finalized_state[3], financial_before[3])
+            with flow.settlement_time(last_due):
+                self.assertFalse(process_order(order_id))
+            self.assertEqual(financial_state(), finalized_state)
+            original_early_fee.refresh_from_db()
+            self.assertEqual(original_early_fee.fee_coin_hundredths, 256)
+            self.assertEqual(list(order.platform_service_fees.values_list('payment_id', 'fee_coin_hundredths')),
+                             [(payment.pk, 1900)])
+            self.assertEqual(list(order.refund_records.values_list(
+                'pk', 'client_request_id', 'negotiation_execution__customer_transaction_id')),
+                [(refund.pk, refund.client_request_id, credit_id)])
+            self.assertEqual(self.ok(other.client.get(detail_path)), other_detail)
+            self.assertEqual(self.ok(other.client.get(period_path, month)), other_period)
+
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'order:platform_fee_view']
+        role.save(update_fields=['permissions'])
+        self.exercise_refund_funding(double=True, verify_platform_fee=True, funding_finance=finance,
+                                     finish_fee_settlement=finish_last_seat)
+
+    @override_settings(ORDINARY_SERVICE_FUNDING_ENABLED=True, SERVICE_POINTS_CHECKOUT_TESTING=False,
+        SERVICE_ORDINARY_FUNDING_TESTING=False, SERVICE_POINTS_FUNDING_TESTING=False,
+        ORDINARY_REFUNDED_ADDON_FUNDING_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_NO_ADDON_FUNDING_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_ADDON_SETTLEMENT_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_ADDON_PERSON_POSTING_INTERNAL_TESTING=False,
+        ORDINARY_REFUNDED_ADDON_FINALIZE_INTERNAL_TESTING=False,
         ORDINARY_REFUNDED_ADDON_RELEASE_INTERNAL_TESTING=False)
     def test_production_partial_refund_stays_in_xinan(self):
         self.exercise_xinan(zero=False)
@@ -605,7 +744,7 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                                 principal_only=False, verify_completion_cutover=None, verify_handover_cutover=None,
                                 verify_handover_creation=None, funding_finance=None, settlement_wallet_units=10,
                                 cutover_after_first=None, cutover_before_first=None, cutover_before_last_vote=None,
-                                return_same_addon=False, verify_platform_fee=False):
+                                return_same_addon=False, verify_platform_fee=False, finish_fee_settlement=None):
         from engagement.confirmation import process_order
         from orders.points_funding_evidence import verify_order_funding
         from stores.context import current_store, resolve_store, store_context
@@ -1581,8 +1720,11 @@ class OrdinaryRefundWithoutAddonFundingTest(APITestCase):
                 if verify_platform_fee:
                     self.assertFalse(Order.objects.get(pk=order_id).platform_service_fees.exists())
                     last_due = max(last_due, second_report.submitted_at + timedelta(hours=72, seconds=1))
-                with settlement_time(last_due):
-                    process_order(order_id)
+                if finish_fee_settlement:
+                    finish_fee_settlement(order_id, last_due)
+                else:
+                    with settlement_time(last_due):
+                        process_order(order_id)
                 addon_income = (480 if handover else 0 if completion else max(800 - addon_refund, 0)) if addon else 0
                 main_deduction = max(addon_refund - 800, 0)
                 self.assertEqual(get_wallet(user=second, account=second_account).balance, income + addon_income - main_deduction)
