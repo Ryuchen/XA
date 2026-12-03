@@ -145,6 +145,9 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
             bearer = 'Bearer ' + issue_account_tokens(self.provider)[0]
         provider_http = self.boss_http(bearer=bearer)
         staff = self.staff_http(['report:view', 'report:audit', 'order:view', 'order:settle'])
+        self.approve_fulfilled_order(order, provider_http, staff)
+
+    def approve_fulfilled_order(self, order, provider_http, staff):
         for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
             response = provider_http.post(f'/api/orders/orders/{order.pk}/{action}/',
                                           {field: screenshot(), 'client_request_id': f'card-order-{action}'},
@@ -265,6 +268,181 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
             self.assertEqual(list(order.transactions.order_by('pk').values()), original_credits)
             self.assertFalse(PointLedger.objects.filter(account=self.account).exists())
             self.assert_wallet_unchanged()
+
+
+    @override_settings(PRESTART_HANDOFF_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+                       REQUIRE_ORDER_EVIDENCE_IMAGES=True)
+    def test_original_price_card_pays_only_confirmed_replacement_in_each_store(self):
+        original_store = self.store
+        for store in (original_store, self.make_store('xinan', 'store_b')):
+            with self.subTest(store=store.slug), patch.object(self, 'store', store):
+                if store != original_store:
+                    self.prepare_card_order_owner()
+                returning = store != original_store
+                with self.settings(PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=returning,
+                                   PRESTART_HANDOFF_NOTICE_RECOVERY_ENABLED=returning):
+                    self.assert_original_card_handoff_settlement(original_store, returning=returning)
+
+    def assert_original_card_handoff_settlement(self, original_store, *, returning):
+        from engagement.confirmation import aftersale_deadline, process_order
+
+        change_feature(self.token, tier='BASIC', feature='VIP_GROWTH', mode='FULL')
+        with store_context(self.store):
+            ClubOperationConfig.objects.filter(pk=1).update(vip_enabled=True)
+        order = self.card_paid_order()
+        with store_context(self.store):
+            debit = order.store_card_payment
+            initial_result = debit.request.response
+            self.assertTrue(initial_result['data']['card_benefits']['vip_enabled'])
+            initial_confirmation = order.funding_confirmation
+            first_assignment = order.providers.get()
+            replacement = make_provider(deposit_mode='CASH', deposit_paid=40000)
+            alternate = get_or_create_account_for_legacy_user(replacement)
+            replacement.escort_profile.account = alternate
+            replacement.escort_profile.save(update_fields=['account'])
+            candidates = [self.provider, alternate, self.provider] if returning else [self.provider, alternate]
+            target = candidates[-1]
+            previous_http = self.boss_http(bearer='Bearer ' + issue_account_tokens(candidates[-2])[0])
+            replacement_bearer = 'Bearer ' + issue_account_tokens(target)[0]
+            replacement_http = self.boss_http(bearer=replacement_bearer)
+            self.service.commission_rate = 30
+            self.service.save(update_fields=['commission_rate'])
+
+        staff = self.staff_http(['report:view', 'report:audit', 'order:view', 'order:dispatch', 'order:settle'])
+        edges = [(old.pk, new.pk) for old, new in zip(candidates, candidates[1:])]
+        for index, (old_id, new_id) in enumerate(edges):
+            if index:
+                with store_context(self.store):
+                    self.service.commission_rate = 40
+                    self.service.save(update_fields=['commission_rate'])
+            transfer = staff.post(f'/api/admin/orders/{order.pk}/transfer/', {
+                'reason': '原价卡单开工前改派', 'transfers': [{'old_provider_id': old_id, 'new_provider_id': new_id}],
+            }, format='json')
+            self.assertEqual(transfer.data['code'], 0, transfer.data)
+        blocked = previous_http.post(f'/api/orders/orders/{order.pk}/start/',
+            {'entry_image': screenshot(), 'client_request_id': 'former-provider-start'}, format='multipart')
+        self.assertNotEqual(blocked.data['code'], 0, blocked.data)
+        if self.store != original_store:
+            wrong_store = self.boss_http(store=original_store, bearer=replacement_bearer)
+            denied = wrong_store.post(f'/api/orders/orders/{order.pk}/start/',
+                {'entry_image': screenshot(), 'client_request_id': 'neighbor-provider-start'}, format='multipart')
+            self.assertIn(denied.status_code, (401, 403), denied.data)
+        replay = self.pay()
+        self.assertEqual(replay.data.get('fundResult'), initial_result, replay.data)
+        with store_context(self.store):
+            self.service.commission_rate = 55
+            self.service.save(update_fields=['commission_rate'])
+            ClubOperationConfig.objects.filter(pk=1).update(vip_enabled=False)
+        self.approve_fulfilled_order(order, replacement_http, staff)
+        with store_context(self.store):
+            order.refresh_from_db()
+            handoffs = order.prestart_handoffs.order_by('pk')
+            inactive = order.providers.get(provider_account=candidates[-2])
+            active = order.providers.get(provider_account=target)
+            payout = 600 if returning else 700
+            self.assertEqual(list(handoffs.values_list('old_provider_id', 'new_provider_id')), edges)
+            self.assertIsNotNone(inactive.released_at)
+            self.assertEqual((inactive.settlement_base, inactive.provider_income, active.provider_income),
+                             (0, 0, payout))
+            if returning:
+                self.assertEqual((active.pk, active.provider_business_cycle),
+                                 (first_assignment.pk, first_assignment.provider_business_cycle))
+            self.assertEqual((order.status, order.payment_status), ('COMPLETED', 'PAID'))
+            self.assertIsNone(order.settled_at)
+            self.assertFalse(order.transactions.exists())
+            print(self.store.slug, order.order_no, debit.request.request_id, 'COMPLETED/PAID', 'unsettled',
+                  f'handoffs={edges}', flush=True)
+            deadline = max(aftersale_deadline(order), order.consumption_ready_at)
+            event = order.transfer_limit_seats.get().events.order_by('sequence').first()
+            with settlement_time(deadline):
+                old_account_id = event.old_account_id
+                event.old_account_id = self.account.pk
+                event.save(update_fields=['old_account'])
+                with self.assertRaisesRegex(SettlementError, '服务前改派原分账待核对'):
+                    process_order(order.pk)
+                self.assertFalse(order.transactions.exists())
+                event.old_account_id = old_account_id
+                event.save(update_fields=['old_account'])
+                if returning:
+                    first, second = list(handoffs)
+                    original_snapshot = second.old_snapshot
+                    self.assertEqual(first.new_snapshot['provider_business_cycle'], inactive.provider_business_cycle)
+                    self.assertEqual(original_snapshot['provider_business_cycle'], inactive.provider_business_cycle)
+                    second.old_snapshot = original_snapshot | {'provider_business_cycle': inactive.provider_business_cycle + 1}
+                    second.save(update_fields=['old_snapshot'])
+                    self.assertEqual(second.new_snapshot['provider_business_cycle'], active.provider_business_cycle)
+                    with self.assertRaisesRegex(SettlementError, '服务前改派原分账待核对'):
+                        process_order(order.pk)
+                    self.assertFalse(order.transactions.exists())
+                    second.old_snapshot = original_snapshot
+                    second.save(update_fields=['old_snapshot'])
+                process_order(order.pk)
+                self.assertFalse(process_order(order.pk))
+            order.refresh_from_db()
+            self.card.refresh_from_db()
+            debit.request.refresh_from_db()
+            self.assertEqual(order.settled_at, deadline)
+            self.assertEqual(order.funding_benefits_resolved_at, deadline)
+            self.assertFalse(ConsumptionConfirmation.objects.filter(order=order).exists())
+            self.assertFalse(LicenseRefundVipDecision.objects.filter(order=order).exists())
+            self.assertEqual(order.funding_confirmation, initial_confirmation)
+            self.assertEqual(debit.request.response, initial_result)
+            self.assertEqual(self.card.principal_hundredths, OPENING_FEN * 10 - 10_000)
+            self.assertFalse(order.transactions.filter(wallet__account=candidates[-2]).exists())
+            self.assertCountEqual(order.transactions.values_list('tx_type', 'amount'),
+                                  [('INCOME', payout), ('SHOP_INCOME', 1000 - payout)])
+            self.assertEqual(order.transactions.get(tx_type='INCOME').wallet.account_id, target.pk)
+            self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').wallet_id, get_platform_wallet().pk)
+            self.assert_wallet_unchanged()
+            print(self.store.slug, self.sale.proof.trade_no, f'card={self.card.pk}', order.order_no,
+                  debit.request.request_id, f'debit={debit.pk}', f'handoffs={edges}', 'settled',
+                  f'exited={candidates[-2].pk}:0', f'active={target.pk}:{payout}',
+                  f'shop={1000 - payout} tenths', 'vip_off_no_consumption', flush=True)
+
+    @override_settings(PRESTART_HANDOFF_ENABLED=True)
+    def test_original_price_card_rejects_fixed_handoff_before_any_seat_write(self):
+        from orders.transfer_limit import record_locked
+
+        order = self.card_paid_order()
+        with store_context(self.store):
+            replacement = make_provider(deposit_mode='CASH', deposit_paid=40000)
+            target = get_or_create_account_for_legacy_user(replacement)
+            replacement.escort_profile.account = target
+            replacement.escort_profile.save(update_fields=['account'])
+            self.service.commission_type = 'FIXED'
+            self.service.commission_fixed = 250
+            self.service.save(update_fields=['commission_type', 'commission_fixed'])
+            order_before = Order.objects.filter(pk=order.pk).values().get()
+            assignments_before = list(order.providers.order_by('pk').values())
+            logs_before = list(order.status_logs.order_by('pk').values())
+            debit_before = StoreCardOrderPayment.objects.filter(order=order).values().get()
+            receipt_before = IdempotencyKey.objects.filter(pk=debit_before['request_id']).values().get()
+            card_before = self.card.order_payments.get().principal_after_hundredths
+
+        staff = self.staff_http(['order:view', 'order:dispatch'])
+        with patch('orders.transfer_limit.record_locked', wraps=record_locked) as record_seat:
+            response = staff.post(f'/api/admin/orders/{order.pk}/transfer/', {
+                'reason': '接替规则已改为固定抽成', 'transfers': [{'old_provider_id': self.provider.pk,
+                                                               'new_provider_id': target.pk}],
+            }, format='json')
+        print(self.store.slug, order.order_no, self.payload()['client_request_id'], response.status_code,
+              response.data['code'], response.data.get('msg'), f'seat_writes={record_seat.call_count}', flush=True)
+        self.assertIn('原价店存卡服务前改派只支持比例抽成', response.data['msg'])
+        record_seat.assert_not_called()
+        with store_context(self.store):
+            self.card.refresh_from_db()
+            self.assertEqual(Order.objects.filter(pk=order.pk).values().get(), order_before)
+            self.assertEqual(list(order.providers.order_by('pk').values()), assignments_before)
+            self.assertEqual(list(order.status_logs.order_by('pk').values()), logs_before)
+            self.assertFalse(order.prestart_handoffs.exists())
+            self.assertFalse(order.transfer_limit_seats.exists())
+            self.assertFalse(order.transactions.exists())
+            self.assertEqual(StoreCardOrderPayment.objects.filter(order=order).values().get(), debit_before)
+            self.assertEqual(IdempotencyKey.objects.filter(pk=debit_before['request_id']).values().get(), receipt_before)
+            self.assertEqual(self.card.principal_hundredths, card_before)
+            self.assert_wallet_unchanged()
+        replay = self.pay()
+        self.assertEqual(replay.data.get('fundResult'), receipt_before['response'], replay.data)
 
     def test_staff_prestart_full_refund_restores_only_the_paid_card_once(self):
         order = self.card_paid_order()

@@ -213,6 +213,38 @@ def _commands(data):
     return commands, reason.strip()
 
 
+def _replacement_commission(order, service, profile, locked_game_profile, *, subsidy, points_order):
+    from .commission import resolve
+    from .pricing import PricingError, resolve_active_promotion
+
+    try:
+        from .models import OrderPointsRedemption
+        points_receipt = OrderPointsRedemption.objects.filter(order=order).first() if points_order else None
+        # A later sales promotion does not change an already paid
+        # game order or prevent resolving its incoming game rate.
+        promotion = None if order.game_commission_snapshot else resolve_active_promotion(service)
+        if order.game_commission_snapshot:
+            # Use the game profile already locked by reassignment.
+            from .game_commission import payment_snapshot
+            from .commission import metadata
+            evidence = payment_snapshot(service, profile=locked_game_profile, existing_order=True,
+                provider=profile,
+                legacy_service_rate=not bool(order.game_commission_snapshot.get('personal_rules')))
+            if not evidence:
+                raise ValueError('原订单游戏抽成范围待核对')
+            plan = metadata('PERCENT', evidence['rate'], 0, 'game_commission', locked=True)
+            plan['game_commission_snapshot'] = evidence
+        else:
+            plan = resolve(service, subsidy.basis if subsidy else points_receipt.deal_units if points_receipt else order.amount,
+                           profile=profile, promotion=promotion,
+                           existing_game_order=bool(order.game_commission_snapshot))
+    except (PricingError, ValueError) as exc:
+        raise IllegalTransitionError(str(exc)) from exc
+    if order.game_commission_snapshot and not plan.get('game_commission_snapshot'):
+        raise IllegalTransitionError('原订单游戏抽成范围待核对，不能使用其他抽成规则改派')
+    return plan
+
+
 def reassign(order_id, data, *, operator, operator_user=None):
     """Atomically preserve paid facts and give each replacement a fresh rule."""
     from wallet.store_card_payment import is_card_principal_order
@@ -243,7 +275,8 @@ def reassign(order_id, data, *, operator, operator_user=None):
             return order, []
         if order.status != Order.Status.GRABBED or order.in_service_at or order.payment_status != Order.PaymentStatus.PAID:
             raise IllegalTransitionError('订单已开始、取消或付款状态变化，请刷新后核对')
-        if order.amount != order.original_amount and is_card_principal_order(order):
+        card_order = is_card_principal_order(order)
+        if card_order and order.amount != order.original_amount:
             raise IllegalTransitionError('店存卡折扣订单须保留原指定陪玩，可办理开始前原卡全退')
         from .precise_settlement_models import OrderPreciseSettlement
         precise = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
@@ -350,8 +383,6 @@ def reassign(order_id, data, *, operator, operator_user=None):
         if ProviderReport.objects.filter(order=order).filter(Q(provider_account_id__in=changed_ids) |
                 Q(provider_account__isnull=True, provider_id__in=changed_user_ids)).exists():
             raise IllegalTransitionError('所选陪玩已有履约报单，请先核对')
-        from .commission import resolve
-        from .pricing import PricingError, resolve_active_promotion
         from .models import GameCategory, GameCommissionProfile, OrderPlatformSubsidy, OrderPlatformSubsidyShare
         from .settlement import compute_provider_income, aggregate_order_split
         service, legacy_minimum_review = _purchased_service(order, catalog_service,
@@ -424,6 +455,13 @@ def reassign(order_id, data, *, operator, operator_user=None):
                 raise IllegalTransitionError('百分位安全箱的改派补贴须先核对')
             if required_team_size(order) != 1:
                 raise IllegalTransitionError('多人补贴订单的分摊基数需先核对')
+
+        card_plan = None
+        if card_order:
+            card_plan = _replacement_commission(order, service, profiles[new_ids[0]], locked_game_profile,
+                                                subsidy=subsidy, points_order=points_order)
+            if card_plan['commission_type'] != 'PERCENT':
+                raise IllegalTransitionError('原价店存卡服务前改派只支持比例抽成')
         from .transfer_limit import record_locked
         seat_events = record_locked(order, commands)
         from wallet.refund_recovery_order import sample_unstarted_clock
@@ -436,33 +474,10 @@ def reassign(order_id, data, *, operator, operator_user=None):
             old = active[old_id]
             if old.settlement_base < old.provider_income:
                 raise IllegalTransitionError('原陪玩结算份额无效，请先核对')
-            try:
-                from .models import OrderPointsRedemption
-                points_receipt = OrderPointsRedemption.objects.filter(order=order).first() if points_order else None
-                # A later sales promotion does not change an already paid
-                # game order or prevent resolving its incoming game rate.
-                promotion = None if order.game_commission_snapshot else resolve_active_promotion(service)
-                if order.game_commission_snapshot:
-                    # Reuse the current locking read captured above. A plain
-                    # query here could reuse a snapshot from before a racing
-                    # store configuration change committed.
-                    from .game_commission import payment_snapshot
-                    from .commission import metadata
-                    evidence = payment_snapshot(service, profile=locked_game_profile, existing_order=True,
-                        provider=profiles[new_id],
-                        legacy_service_rate=not bool(order.game_commission_snapshot.get('personal_rules')))
-                    if not evidence:
-                        raise ValueError('原订单游戏抽成范围待核对')
-                    plan = metadata('PERCENT', evidence['rate'], 0, 'game_commission', locked=True)
-                    plan['game_commission_snapshot'] = evidence
-                else:
-                    plan = resolve(service, subsidy.basis if subsidy else points_receipt.deal_units if points_receipt else order.amount,
-                                   profile=profiles[new_id], promotion=promotion,
-                                   existing_game_order=bool(order.game_commission_snapshot))
-            except (PricingError, ValueError) as exc:
-                raise IllegalTransitionError(str(exc)) from exc
-            if order.game_commission_snapshot and not plan.get('game_commission_snapshot'):
-                raise IllegalTransitionError('原订单游戏抽成范围待核对，不能使用其他抽成规则改派')
+            plan = card_plan
+            if plan is None:
+                plan = _replacement_commission(order, service, profiles[new_id], locked_game_profile,
+                                               subsidy=subsidy, points_order=points_order)
             old_snapshot = _snapshot(old)
             if handoff_notice_enabled():
                 old_snapshot['provider_business_cycle'] = old.provider_business_cycle

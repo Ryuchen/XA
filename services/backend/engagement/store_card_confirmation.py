@@ -3,6 +3,7 @@ from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
 from orders.settlement import SettlementError
+from orders.store_card_handoff import verified_card_service_assignment
 from wallet.money import LEGACY_COIN_UNITS
 from wallet.store_card_payment import lock_existing_order_card, verified_original_card_payment
 
@@ -14,10 +15,13 @@ def settled_card_payment(order, *, new_benefit):
         raise SettlementError(str(exc)) from exc
     if (order.status != 'COMPLETED' or order.payment_status != 'PAID' or not order.settled_at
             or order.refund_records.exists() or hasattr(payment, 'principal_return')
-            or order.addon_intents.filter(payment__isnull=False).exists() or order.status_logs.filter(action='TRANSFER').exists()
-            or order.provider_income + order.shop_income != order.amount
-            or list(order.providers.values_list('provider_account_id', 'provider_income', 'settled_at')) != [
-                (order.provider_account_id, order.provider_income, order.settled_at)]):
+            or order.addon_intents.filter(payment__isnull=False).exists()
+            or order.provider_income + order.shop_income != order.amount):
+        raise SettlementError('店存卡服务的原扣款、已完成服务和分账待核对')
+    assignments = list(order.providers.select_for_update().order_by('pk'))
+    assignment = verified_card_service_assignment(order, payment, assignments)
+    if (assignment.provider_account_id, assignment.provider_income, assignment.settled_at) != (
+            order.provider_account_id, order.provider_income, order.settled_at):
         raise SettlementError('店存卡服务的原扣款、已完成服务和分账待核对')
     expected = {}
     if order.provider_income:

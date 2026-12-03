@@ -243,7 +243,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                 or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
             raise SettlementError('店存卡订单的收益与原扣款须另行核对')
         try:
-            lock_existing_order_card(order)
+            card_payment, _ = lock_existing_order_card(order)
         except ValueError as exc:
             raise SettlementError(str(exc)) from exc
         units = LEGACY_COIN_UNITS
@@ -268,8 +268,11 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
 
     rows = list(order.providers.select_for_update().order_by('pk'))
     if card_order:
+        from .store_card_handoff import verified_card_service_assignment
+
+        rows = [verified_card_service_assignment(order, card_payment, rows)]
         split = compute_split(order.original_amount, order.commission_rate)
-        if (len(rows) != 1 or rows[0].released_at or order.commission_type != 'PERCENT'
+        if (order.commission_type != 'PERCENT'
                 or rows[0].commission_type != 'PERCENT' or rows[0].commission_rate != order.commission_rate
                 or (rows[0].provider_id, rows[0].provider_account_id) != (order.provider_id, order.provider_account_id)
                 or (order.provider_income, order.shop_income) != (split.provider_income, order.amount - split.provider_income)
