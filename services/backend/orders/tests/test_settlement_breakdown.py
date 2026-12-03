@@ -1,4 +1,5 @@
 from copy import deepcopy
+from datetime import timedelta
 import hashlib
 import json
 from unittest import skipUnless
@@ -17,7 +18,7 @@ from console.models import AdminMembership
 from orders.addon_payment_models import OrderAddonPayment
 from orders.models import (
     Order, OrderParticipationSegment, OrderProvider, OrderSegmentPersonSettlement,
-    OrderSegmentSettlementManifest,
+    OrderSegmentReportSubmission, OrderSegmentSettlementManifest, OrderSegmentSubmissionImage,
 )
 from orders.tests import test_release_flow as flow
 from orders.tests import test_segment_addon_settlement as addon_fixture
@@ -26,7 +27,7 @@ from stores.context import resolve_store, store_context
 from stores.db import transaction
 from stores.models import Store
 from stores.tests_hosts import xinan_store
-from wallet.models import IncomeHold, Transaction, Wallet
+from wallet.models import IncomeHold, SettlementClockEvidence, Transaction, Wallet
 
 
 BREAKDOWN_SETTINGS = dict(
@@ -256,6 +257,43 @@ class SettlementBreakdownTest(APITransactionTestCase):
         self.assertEqual(line['settlement_status'], 'PENDING')
         self.assertEqual(data['totals']['net_income_raw'], 4800)
         self.assertEqual(data['unknown_items'], [])
+
+        def pending():
+            result = self.read(order, replacement)
+            self.assertEqual([row['segment_id'] for row in result['main_segments']], [current.pk])
+            return (result['status'], result['main_segments'][0]['pending_income_raw'],
+                    result['totals']['pending_income_raw'])
+
+        with flow.settlement_time(self.settlement_time + timedelta(seconds=1)):
+            self.login(replacement)
+            self.ok(self.act(order, current, 'open', 'tail-open'))
+            self.ok(self.act(order, current, 'upload', 'tail-image', image=flow.screenshot()))
+            self.ok(self.act(order, current, 'submit', 'tail-submit-1', version=0))
+            self.ok(self.review(order, current, 'reject', 1, remark='请补交本段战绩'))
+            self.login(replacement)
+            self.ok(self.act(order, current, 'submit', 'tail-submit-2', version=1))
+            self.ok(self.review(order, current, 'approve', 2))
+            previous, approved = OrderSegmentReportSubmission.objects.filter(
+                report__segment=current).order_by('version')
+            self.assertEqual((previous.status, approved.status), ('REJECTED', 'APPROVED'))
+            self.assertTrue(previous.result_images.exists())
+            self.assertEqual(pending(), ('PENDING', 4800, 4800))
+
+            clock = SettlementClockEvidence.objects.get(
+                order=order, subject_type='SUBMISSION', subject_id=approved.pk, operation='SUBMIT')
+            clock_row = SettlementClockEvidence.objects.filter(pk=clock.pk)
+            clock_row.update(clock_evidence={**clock.clock_evidence, 'database_identity': 'wrong-store'})
+            self.assertEqual(pending(), ('REVIEW', None, None))
+            clock_row.update(clock_evidence=clock.clock_evidence)
+            self.assertEqual(pending(), ('PENDING', 4800, 4800))
+
+            original_images = list(approved.result_images.all())
+            self.assertTrue(original_images)
+            approved.result_images.all().delete()
+            self.assertTrue(previous.result_images.exists())
+            self.assertEqual(pending(), ('REVIEW', None, None))
+            OrderSegmentSubmissionImage.objects.bulk_create(original_images)
+            self.assertEqual(pending(), ('PENDING', 4800, 4800))
 
     def test_two_providers_see_only_their_own_segment_and_income(self):
         order, replacement, old, current = self.finished_order()
