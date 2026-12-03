@@ -31,6 +31,7 @@ from wallet.models import IdempotencyKey, ProviderReport, Transaction, Wallet
 class DualHourlyRefundTest(APITransactionTestCase):
     databases = {'default', 'store_a'} if settings.ISOLATED_CONTROL_PLANE else {'default'}
     databases |= {'store_b'} if 'store_b' in settings.DATABASES else set()
+    reset_sequences = True
     login = flow.ReleaseFlowTest.login
     ok = flow.ReleaseFlowTest.ok
 
@@ -154,21 +155,50 @@ class DualHourlyRefundTest(APITransactionTestCase):
         self.assertEqual(self.ok(result)['status'], 'APPROVED')
         return result
 
+    def test_transferred_shared_coupon_uses_original_seat_payment(self):
+        self.check_transferred_shared_coupon()
+
+    def test_transferred_shared_coupon_matures_in_xinan_with_colliding_ids(self):
+        if 'store_b' not in self.databases:
+            self.skipTest('需要登记的第二门店测试库')
+        first_order, first_coupon, first_voucher = self.check_transferred_shared_coupon()
+        first_store = self.store
+
+        self.set_up_xinan()
+        order, coupon, voucher = self.check_transferred_shared_coupon(
+            face=600, provider_incomes=(154, 236, 560), deductions=(70, 100))
+        self.assertEqual(self.store.slug, 'xinan')
+        self.assertEqual((order.pk, coupon.pk, voucher), (first_order.pk, first_coupon.pk, first_voucher))
+
+        with store_context(first_store):
+            original = Order.objects.get(pk=order.pk)
+            self.assertEqual(list(original.transactions.exclude(tx_type__in=['INCOME', 'SHOP_INCOME'])
+                                  .order_by('pk').values_list('tx_type', 'amount')),
+                             [('PAY', -1600), ('REFUND', 300)])
+            self.assertEqual(original.platform_service_fees.get().fee_coin_hundredths, 170)
+            self.assertEqual((original.coupon_discount, original.used_coupons.get().pk), (400, voucher))
+
     @override_settings(PLATFORM_IDENTITY_ENABLED=True, SEGMENT_STANDARD_TRANSFER_ENABLED=True,
                        SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
                        SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True)
-    def test_transferred_shared_coupon_uses_original_seat_payment(self):
+    def check_transferred_shared_coupon(self, *, face=400, provider_incomes=(156, 234, 640), deductions=(100, 150)):
         from coupons.models import SharedHourlyCouponPayment
         from engagement.confirmation import aftersale_deadline, process_order
         from orders.dual_hourly_transfer_refund import PROOF
         from orders.platform_service_fee_refunds import fee_after_refunds
         from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
 
-        self.store = resolve_store()
+        self.store = current_store() or resolve_store()
         PlatformServiceFeeTests.authorize_store(self)
-        order, coupon = self.shared_coupon_order()
+        order, coupon = self.shared_coupon_order(face=face)
+        seat_paid = 1000 - face // 2
+        paid = 2 * seat_paid
+        returned = seat_paid - 500
+        balance = 100000 - paid + returned
+        original_net = (2000 - returned) * 10
+        fee_amount = original_net // 100
         payment = order.transactions.get(tx_type='PAY')
-        self.assertEqual(payment.amount, -1600)
+        self.assertEqual((payment.amount, order.coupon_discount, payment.wallet.balance), (-paid, face, 100000 - paid))
         incoming, account, event, handover = self.transfer_hourly_seat(
             order, minutes=20, retained=400, transferred=600)
         other = event.previous_segment.attribution.segments.get(provider_account=self.other_account)
@@ -190,7 +220,7 @@ class DualHourlyRefundTest(APITransactionTestCase):
             self.login(incoming)
             ready = self.ok(self.client.get(self.early_url(order)))
             self.assertEqual((ready['actual_seconds'], ready['billable_seconds'],
-                              ready['ready_refund_amount'], ready['can_apply_refund']), (2100, 1800, 300, True))
+                              ready['ready_refund_amount'], ready['can_apply_refund']), (2100, 1800, returned, True))
             with transaction.atomic():
                 SharedHourlyCouponPayment.objects.filter(payment=payment).update(signed_terms='bad-signature')
                 self.assertEqual(self.refund_by_http(order, incoming).status_code, 409)
@@ -206,20 +236,21 @@ class DualHourlyRefundTest(APITransactionTestCase):
         self.assertIsNone(order.work_stints.get(account=self.other_account).completed_at)
         self.assertFalse(order.platform_service_fees.exists())
         self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount')),
-                         [('PAY', -1600), ('REFUND', 300)])
+                         [('PAY', -paid), ('REFUND', returned)])
         refund = order.refund_records.get()
         self.assertEqual((refund.pk, refund.customer_transaction.wallet_id), (receipt['refund_id'], payment.wallet_id))
         source = DefaultPaymentSource.objects.get(snapshot__order=order)
         self.assertEqual((source.refunded_amount, source.allocation.refunded_amount, source.allocation.lot.remaining),
-                         (300, 300, 98700))
-        self.assertEqual(order.used_coupons.get().status, 'USED')
+                         (returned, returned, balance))
+        voucher = order.used_coupons.get()
+        self.assertEqual(voucher.status, 'USED')
         self.assertEqual(refund.benefit_effects['order_coupon_results'][0]['outcome'], 'NOT_RETURNED')
         proof = refund.benefit_effects[PROOF]
         self.assertEqual(proof['shared_coupon']['threshold'], 2000)
         self.assertEqual([(row['original'], row['paid']) for row in proof['shared_coupon']['seats']],
-                         [(1000, 800), (1000, 800)])
-        # D101 rounds the 96 and 144 internal-unit deductions up to whole coins.
-        self.assertEqual(dict(proof['deductions']), {event.previous_segment_id: 100, event.next_segment_id: 150})
+                         [(1000, seat_paid), (1000, seat_paid)])
+        self.assertEqual(dict(proof['deductions']),
+                         {event.previous_segment_id: deductions[0], event.next_segment_id: deductions[1]})
         self.assertEqual(proof['rounding_to_store'], 10)
 
         self.submit_completion(order, self.other, order.in_service_at + timedelta(hours=1))
@@ -234,20 +265,22 @@ class DualHourlyRefundTest(APITransactionTestCase):
             fee = order.platform_service_fees.get()
             self.assertEqual((fee.status, fee.payment_id, fee.original_coin_hundredths,
                               fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
-                             ('ACCRUED', payment.pk, 20000, 17000, 170), fee.review_reason)
-            self.assertEqual(fee_after_refunds(fee), (170, None))
+                             ('ACCRUED', payment.pk, 20000, original_net, fee_amount), fee.review_reason)
+            self.assertEqual(fee_after_refunds(fee), (fee_amount, None))
             for record, changes in (
                 (SharedHourlyCouponPayment.objects.filter(payment=payment), {'signed_terms': 'bad-signature'}),
-                (Transaction.objects.filter(pk=refund.customer_transaction_id), {'amount': 290, 'balance_after': 98690}),
+                (Transaction.objects.filter(pk=refund.customer_transaction_id),
+                 {'amount': returned - 10, 'balance_after': balance - 10}),
             ):
                 with transaction.atomic():
                     record.update(**changes)
                     self.assertEqual(fee_after_refunds(fee), (None, 'REFUND_EVIDENCE_UNVERIFIED'))
                     transaction.set_rollback(True)
-            self.assertEqual(fee_after_refunds(fee), (170, None))
+            self.assertEqual(fee_after_refunds(fee), (fee_amount, None))
         self.assertEqual(dict(order.transactions.filter(tx_type='INCOME').values_list('wallet__account_id', 'amount')),
-                         {self.affected_account.pk: 156, account.pk: 234, self.other_account.pk: 640})
-        self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').amount, 270)
+                         dict(zip((self.affected_account.pk, account.pk, self.other_account.pk), provider_incomes)))
+        self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').amount, paid - returned - sum(provider_incomes))
+        return order, coupon, voucher.pk
 
     def test_transferred_paid_seat_plan_totals_time_once_and_preserves_the_other_seat(self):
         self.check_transferred_seat_return()
@@ -255,6 +288,10 @@ class DualHourlyRefundTest(APITransactionTestCase):
     def test_transferred_paid_seat_refund_matures_in_xinan(self):
         if 'store_b' not in self.databases:
             self.skipTest('需要登记的第二门店测试库')
+        self.set_up_xinan()
+        self.check_transferred_seat_return(late_signing=True)
+
+    def set_up_xinan(self):
         Store.objects.update_or_create(slug='xinan', defaults={
             'name': '兴安', 'database_alias': 'store_b', 'status': Store.Status.ACTIVE,
             'initialized_at': timezone.now(),
@@ -262,7 +299,6 @@ class DualHourlyRefundTest(APITransactionTestCase):
         self.enterContext(store_context(resolve_store('xinan', publish_snapshot=False)))
         self.client = APIClient(HTTP_HOST='xa.esports.club')
         self.set_up_hourly_fixtures()
-        self.check_transferred_seat_return(late_signing=True)
 
     @override_settings(SEGMENT_STANDARD_TRANSFER_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        ORIGINAL_ATTRIBUTION_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
