@@ -53,6 +53,27 @@ const orderStates = [
   { value: "completed", label: "已完成" },
   { value: "cancelled", label: "已取消" },
 ]
+export function bossRefundLabels(order: Row) {
+  const summary = order.refund_summary
+  const { refundAmount, refundRemaining, refundRecords } = bossOrderPresentation(order)
+  // The original-seat summary supplies explicit nulls even if the reservation origin is unavailable.
+  const needsReview = order.escort_mode === "DOUBLE" &&
+    ["小时", "时", "hour", "人·小时", "份"].includes(order.quantity_unit) &&
+    summary?.amount === null && summary.remaining_amount === null &&
+    refundRecords.some(record => record.amount === null && record.wallet_credit === null)
+  const format = (amount: unknown, review = needsReview) =>
+    review && amount === null ? "待核对" : money(amount, summary?.coin_units_per_coin) + coinText(" 浪花")
+
+  return {
+    card: needsReview ? "退款待核对" : `已退 ${format(refundAmount)}`,
+    total: format(summary?.amount),
+    remaining: format(refundRemaining),
+    records: refundRecords.map((record): Row & { amountLabel: string } => ({
+      ...record,
+      amountLabel: format(record.amount, needsReview && record.wallet_credit === null),
+    })),
+  }
+}
 function isUnconfirmed(order: Row) {
   return bossOrderPresentation(order).isUnconfirmed
 }
@@ -119,7 +140,7 @@ export function OrdersPage() {
           <OrderSource order={order} />
           <div className="boss-order-card-meta"><div><span>陪玩安排</span><strong>{providerNames(order, store.provider_name_prefix)}</strong></div><div><span>下单时间</span><strong>{date(order.created_at)}</strong></div></div>
           {order.aftersale_status === "OPEN" && !isUnconfirmed(order) && <p className="boss-order-card-note">售后处理中</p>}
-          {order.refund_summary && !isUnconfirmed(order) && <p className="boss-order-card-refund">已退 {money(bossOrderPresentation(order).refundAmount, order.refund_summary.coin_units_per_coin)} {coinText(" 浪花")}</p>}
+          {order.refund_summary && !isUnconfirmed(order) && <p className="boss-order-card-refund">{bossRefundLabels(order).card}</p>}
           <div className="boss-order-card-footer"><p>{!isUnconfirmed(order) ? order.fulfillment : label(order.payment_status)}</p><div className="boss-actions"><Link to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>查看详情<ChevronRight size={16} /></Link>{(order.allowed_actions || []).includes("SELECT_PROVIDER") && !isUnconfirmed(order) && <Button asChild><Link to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>查看报名</Link></Button>}</div></div>
         </article>)}</div>
       </State>
@@ -164,6 +185,7 @@ export function OrderPage() {
     return { order, aftersale, aftersaleError }
   }, [id, store.slug, session.revision])
   const order = load.data?.order,
+    refundLabels = order?.refund_summary ? bossRefundLabels(order) : null,
     details = orderBusinessDetails(order || {}, "boss"),
     giftOrder = !!(order?.is_gift_snapshot ?? order?.service?.is_gift),
     can = (action: string) =>
@@ -677,25 +699,18 @@ export function OrderPage() {
                     {canAftersale && <Button variant="outline" className="boss-order-section-action" onClick={() => openOrderDialog("aftersale")} disabled={busy || load.loading || !!load.error}>提交或核对售后申请</Button>}
                   </Panel>
                 )}
-                {!isUnconfirmed(order) && order.refund_summary && (
+                {!isUnconfirmed(order) && refundLabels && (
                   <Panel icon={WalletCards} title="退款记录">
                     <Info
                       entries={[
-                        [
-                          "累计退款",
-                          money(order.refund_summary.amount, order.refund_summary.coin_units_per_coin) + coinText(" 浪花"),
-                        ],
-                        [
-                          "退款后保留金额",
-                          money(bossOrderPresentation(order).refundRemaining, order.refund_summary.coin_units_per_coin) +
-                            coinText(" 浪花"),
-                        ],
+                        ["累计退款", refundLabels.total],
+                        ["退款后保留金额", refundLabels.remaining],
                       ]}
                     />
-                    {bossOrderPresentation(order).refundRecords.map((item) => (
+                    {refundLabels.records.map((item) => (
                       <div key={item.id} className="boss-list-row">
                         <div>
-                          <strong>{money(item.amount, order.refund_summary.coin_units_per_coin)} {coinText(" 浪花")}</strong>
+                          <strong>{item.amountLabel}</strong>
                           <p>{item.reason}</p>
                           {item.wallet_credit === null ? <p>原路入账待核对</p> : item.wallet_credit && (
                             <p>实际退回 {money(item.wallet_credit.amount, item.wallet_credit.coin_units_per_coin)} {coinUnit()}</p>
