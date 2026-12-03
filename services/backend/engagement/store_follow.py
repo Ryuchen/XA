@@ -1,11 +1,15 @@
 """Current-store follow state for one membership cycle."""
+from django.db import DatabaseError, InterfaceError
 from django.db.models import Count, F, Q
 from django.utils import timezone
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
 
+from club_accounts.authentication import ClubAccountAuthentication, ClubAccountAuthenticationUnavailable
 from club_accounts.models import ClubAccount
+from club_accounts.tokens import account_for_claims
 from console.pagination import ConsolePagination
 from console.permissions import HasConsolePerm, IsConsoleUser
 from stores.closure import closure_refusal_response
@@ -79,6 +83,14 @@ class BossStoreFollowView(APIView):
             raise PermissionDenied('老板账号不可用')
         if not account.license_membership_active or account.business_cycle != request.account.business_cycle:
             return _conflict()
+        # The login may have changed while this command waited for the account lock.
+        if isinstance(request.successful_authenticator, ClubAccountAuthentication):
+            try:
+                account_for_claims(request.auth)
+            except TokenError as exc:
+                raise AuthenticationFailed(str(exc)) from exc
+            except (DatabaseError, InterfaceError) as exc:
+                raise ClubAccountAuthenticationUnavailable() from exc
 
         fingerprint = f'v1:{account.business_cycle}:{int(following)}'
         receipt = IdempotencyKey.objects.filter(account=account, request_id=key).first()
