@@ -62,8 +62,8 @@ class StoreCardRevenueTest(TransactionTestCase):
             with transaction.atomic():
                 OrderFinancialLock.objects.all().delete()
                 same_month = self.read_only_roi(card.store.database_alias, finance, first, next_month)
-                self.assertIsNone(same_month['operating']['provider_cost_fen'])
-                self.assertEqual(same_month['operating']['unknown_cost_order_ids'], [order_id])
+                self.assertEqual(same_month['operating']['provider_cost_fen'], 600)
+                self.assertEqual(same_month['operating']['unknown_cost_order_ids'], [])
                 transaction.set_rollback(True)
             self.assert_totals(same_month, (1000, 200, 800))
             with patch.object(QuerySet, 'select_for_update', autospec=True,

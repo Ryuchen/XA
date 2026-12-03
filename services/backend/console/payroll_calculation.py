@@ -718,10 +718,11 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                                                      if fee_cost is not None else None),
         }
     from .roi_period import (
-        CARD_PRINCIPAL_ORDER, main_order_waiver_cost, ordinary_negotiation_cost, period_revenue,
-        points_negotiation_cost, service_payment_cost, unverified_points_waiver_arrivals,
+        main_order_waiver_cost, ordinary_negotiation_cost, period_revenue, points_negotiation_cost,
+        service_payment_cost, unverified_points_waiver_arrivals,
     )
     from .payroll_refund_performance import read_card_refunds_without_locks
+    from .store_card_roi import card_cost_orders, costs as card_costs
     revenue = period_revenue(start, end)
     net_consumption = raw_to_fen(revenue['net_units']) if revenue['net_units'] is not None else None
     paid_consumption = raw_to_fen(revenue['paid_units']) if revenue['paid_units'] is not None else None
@@ -765,11 +766,19 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                    | set(pending_shop_credits.values()) | points_transfer_ids)
     for order in Order.objects.filter(pk__in=related_ids - set(candidates)).prefetch_related('providers'):
         candidates[order.pk] = order
-    # Original card revenue is verified separately. Its provider costs still need reconciliation.
-    card_cost_review = set(Order.objects.filter(pk__in=candidates).filter(CARD_PRINCIPAL_ORDER)
-                           .values_list('pk', flat=True))
+    card_orders = {order.pk: order for order in card_cost_orders(candidates, start, end)}
+    if card_orders and not include_platform_service_fees and (
+            settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED
+            or Order.objects.filter(pk__in=card_orders, platform_service_fees__isnull=False).exists()):
+        fee_cost = None
     event_costs = {}
-    invalid_events = set(revenue['invalid_order_ids']) | set(revenue['invalid_points_order_ids']) | card_cost_review
+    invalid_events = set(revenue['invalid_order_ids']) | set(revenue['invalid_points_order_ids'])
+    for order in card_orders.values():
+        if order.pk not in invalid_events:
+            result = card_costs(order, start, end)
+            if result is not None:
+                event_costs[order.pk] = result
+    card_cost_review = card_orders.keys() - event_costs.keys()
     from orders.main_order_waiver import WAIVER_REFUND_QUERY
     waiver_refunds = defaultdict(list)
     for row in OrderRefund.objects.filter(
@@ -780,7 +789,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                             .values_list('order_id', flat=True))
     unverified_service_costs = set()
     for order in candidates.values():
-        if order.pk not in invalid_events and order.amount > 0:
+        if order.pk not in invalid_events and order.pk not in card_orders and order.amount > 0:
             if order.pk in waiver_refunds:
                 result = main_order_waiver_cost(waiver_refunds[order.pk], start, end)
             elif order.is_gift_snapshot:
@@ -826,7 +835,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                 event_costs[order.pk] = result
             else:
                 unverified_service_costs.add(order.pk)
-    rows = [row for row in rows if row.pk not in event_costs and row.pk not in card_cost_review]
+    rows = [row for row in rows if row.pk not in event_costs and row.pk not in card_orders]
     from orders.analytics import partial_share_rows
     partial = defaultdict(list)
     # Existing analytics deliberately refuses estimates when a partial refund
@@ -941,7 +950,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
     while month <= last:
         run = PayrollRun.objects.filter(month=month).first()
         if run:
-            value = snapshot_salary(run.snapshot, month, first, last)
+            value = snapshot_salary(run.snapshot, month, first, last) if verified_payroll_run_lines(run) else None
             salary_cost = add_known(salary_cost, value)
             estimated_salary_cost = add_known(estimated_salary_cost, value)
             if value is None:
@@ -999,7 +1008,9 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
         warnings.append('部分订单的付款或退款流水待核对，期间净消费暂不可用')
     if revenue['invalid_points_order_ids']:
         warnings.append('部分订单的退还积分流水待核对，退还积分统计暂不可用')
-    if cost_review:
+    if card_cost_review:
+        warnings.append('部分店存卡订单的陪玩收益未入账或凭证待核对，经营成本及 ROI 待核对')
+    if cost_review - card_cost_review:
         warnings.append('部分订单的付款、退款或加购与成本发生期间不同，经营成本及 ROI 待核对')
     if unknown:
         warnings.append('部分订单的退款后陪玩成本无法由现有分账和冲正凭证证明，经营ROI待核对')

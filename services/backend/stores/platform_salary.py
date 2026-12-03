@@ -5,6 +5,7 @@ from uuid import UUID
 
 from django.conf import settings
 from django.db import DatabaseError, transaction
+from django.db.models import Q
 from django.utils.dateparse import parse_date
 from django.utils import timezone
 from rest_framework.response import Response
@@ -269,6 +270,42 @@ class PlatformSalaryRosterView(APIView):
             return Response({'code': 403, 'msg': '无平台薪资配置权限'}, status=403)
 
 
+def _fee_review_blocks_profit(month, stores, fee_report):
+    """Distinguish a fee period under reconciliation from fee-off legacy activity."""
+    from console.payroll_calculation import month_bounds
+    from orders.models import OrderRefund, PlatformServiceFeeAccrual
+    from orders.platform_service_fee_cancellation import CANCELLATION_MARKER
+
+    if settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
+        return True
+    with timezone.override(timezone.get_default_timezone()):
+        start, end = month_bounds(month)
+    reviews = {row['slug']: row for row in fee_report['stores'] if row['status'] != 'VERIFIED'}
+    for store in stores:
+        row = reviews.get(store.slug)
+        if row is None:
+            continue
+        facts = row['fees']
+        if row['status'] != 'REVIEW' or facts is None or facts['snapshot_changed']:
+            return True
+        pending = set(facts['pending_accrual_order_ids']) | set(facts['pending_refund_order_ids'])
+        if not pending:
+            continue
+        try:
+            with store_context(store):
+                if PlatformServiceFeeAccrual.objects.filter(order_id__in=pending).exists():
+                    return True
+                if OrderRefund.objects.filter(order_id__in=pending,
+                                              benefit_effects__has_key=CANCELLATION_MARKER).filter(
+                    Q(customer_transaction__created_at__gte=start, customer_transaction__created_at__lt=end)
+                    | Q(customer_transaction__isnull=True, created_at__gte=start, created_at__lt=end)
+                ).exists():
+                    return True
+        except (DatabaseError, ValueError):
+            return True
+    return False
+
+
 class PlatformLedgerView(APIView):
     authentication_classes = [PlatformAuthentication]
     permission_classes = [IsPlatformAuthenticated]
@@ -295,7 +332,7 @@ class PlatformLedgerView(APIView):
         supplemental_salary = sum(PlatformSalarySupplement.objects.filter(recognition_month=first).values_list('amount_fen', flat=True))
         public_salary = sum(row.net_fen for row in confirmations) + supplemental_salary
         rows, store_profit, store_cost = [], 0, 0
-        stores = platform_stores_for(request.platform_account, 'salary:view').order_by('id')
+        stores = list(platform_stores_for(request.platform_account, 'salary:view').order_by('id'))
         from console.payroll_calculation import operating_roi
         for store in stores:
             row = {'slug': store.slug, 'name': store.name, 'status': 'UNAVAILABLE', 'operating': None}
@@ -317,10 +354,30 @@ class PlatformLedgerView(APIView):
                 pass
             rows.append(row)
         complete = bool(rows) and salary_complete and not missing and all(row['status'] == 'OK' for row in rows)
-        from .platform_service_fee_ledger import platform_fee_period
-        fees = platform_fee_period(request.platform_account, request.auth, first)
-        # Recheck global access after both cross-database scans.
-        if not can_access(request, 'platform_ledger:view'):
+        from .platform_service_fee_ledger import FEE_ACTION, _store_identity, platform_fee_period
+
+        operating_scope = {_store_identity(store) for store in stores}
+        fees, fee_scope, directory_changed = platform_fee_period(
+            request.platform_account, request.auth, first, for_combined_ledger=True)
+        if (complete and not directory_changed and operating_scope == fee_scope and fees['status'] != 'VERIFIED'
+                and _fee_review_blocks_profit(first, stores, fees)):
+            complete = False
+        current_operating = {_store_identity(store) for store in platform_stores_for(request.platform_account, 'salary:view')}
+        current_fees = {_store_identity(store) for store in platform_stores_for(request.platform_account, FEE_ACTION)}
+        same_scope = operating_scope == fee_scope == current_operating == current_fees
+        if directory_changed or not same_scope:
+            complete = False
+            stable_scope = current_operating & current_fees & fee_scope
+            rows = [row for store, row in zip(stores, rows) if _store_identity(store) in stable_scope]
+            stable_fee_slugs = {identity[1] for identity in stable_scope}
+            fees = {**fees, 'status': 'REVIEW', 'accrued_coin_hundredths': None, 'reversed_coin_hundredths': None,
+                    'net_coin_hundredths': None, 'net_coins': None,
+                    'stores': [row for row in fees['stores'] if row['slug'] in stable_fee_slugs]}
+        try:
+            actor = account_for_token(request.auth)
+        except TokenError:
+            return Response({'code': 403, 'msg': '无平台总账权限'}, status=403)
+        if not is_admin_host(request.get_host()) or not platform_may(actor, 'platform_ledger:view'):
             return Response({'code': 403, 'msg': '无平台总账权限'}, status=403)
         total_cost = store_cost + public_salary if complete else None
         profit = store_profit - public_salary if complete else None

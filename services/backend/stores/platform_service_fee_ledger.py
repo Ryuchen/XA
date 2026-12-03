@@ -21,7 +21,8 @@ def _store_identity(store):
     return store.pk, store.slug, store.database_alias, store.initialized_at
 
 
-def platform_fee_period(account, token, month):
+def platform_fee_period(account, token, month, *, for_combined_ledger=False):
+    """Include stable store identities and directory drift only for the combined ledger."""
     stores = list(platform_stores_for(account, FEE_ACTION).order_by('slug'))
     if not stores and not platform_may(account, FEE_ACTION):
         raise PermissionDenied('无平台服务费查看权限')
@@ -45,17 +46,25 @@ def platform_fee_period(account, token, month):
     except TokenError as exc:
         raise PermissionDenied('平台服务费查看权限或门店范围已变化') from exc
     current = {_store_identity(store) for store in platform_stores_for(actor, FEE_ACTION)}
-    if current != {_store_identity(store) for store in stores} or (not current and not platform_may(actor, FEE_ACTION)):
+    scanned = {_store_identity(store) for store in stores}
+    directory_changed = current != scanned
+    if ((not current and not platform_may(actor, FEE_ACTION))
+            or (directory_changed and (not for_combined_ledger or not platform_may(actor, 'platform_ledger:view')))):
         raise PermissionDenied('平台服务费查看权限或门店范围已变化')
+    if directory_changed:
+        rows = [row for store, row in zip(stores, rows) if _store_identity(store) in current]
 
-    complete = all(row['status'] == 'VERIFIED' for row in rows)
+    complete = not directory_changed and all(row['status'] == 'VERIFIED' for row in rows)
     accrued = sum(row['fees']['accrued_coin_hundredths'] for row in rows) if complete else None
     reversed_amount = sum(row['fees']['reversed_coin_hundredths'] for row in rows) if complete else None
     net = accrued - reversed_amount if complete else None
-    return {'month': month.strftime('%Y-%m'), 'status': 'VERIFIED' if complete else 'REVIEW',
+    report = {'month': month.strftime('%Y-%m'), 'status': 'VERIFIED' if complete else 'REVIEW',
             'coin_units_per_coin': COIN_HUNDREDTHS, 'stores': rows,
             'accrued_coin_hundredths': accrued, 'reversed_coin_hundredths': reversed_amount,
             'net_coin_hundredths': net, 'net_coins': whole_coins(net)}
+    if for_combined_ledger:
+        return report, scanned & current, directory_changed
+    return report
 
 
 class PlatformServiceFeeLedgerView(APIView):
