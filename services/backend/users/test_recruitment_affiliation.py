@@ -3,6 +3,8 @@ from unittest import skipUnless
 
 from django.conf import settings
 from django.db import connections
+from django.db.models import F
+from django.db.models.functions import Collate
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
@@ -10,6 +12,7 @@ from rest_framework.test import APIClient, APITestCase
 from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
+from common.mysql_test_support import require_disposable_mysql
 from console.models import AdminAuditLog
 from console.recruitment_admission import PERMISSIONS, SCOPE
 from console.reservation_deadlines import save_deadlines
@@ -22,15 +25,17 @@ from stores.tests_hosts import xinan_store
 from users import test_recruitment_order_entry_mysql as order_entry
 from users import test_recruitment_readmission as recruitment
 from users.models import EscortProfile, ProviderRegistration, RecruitmentAdmission, RecruitmentResult
+from users.provider_registration import identity_hash
 from users.recruitment_eligibility import (
     MISSING_CURRENT_ADMISSION, recruitment_acceptance_error, roster_recruitment_errors,
 )
 from wallet.models import CashDepositTopup, IdempotencyKey, Transaction, Wallet
 
 
-@skipUnless(settings.ISOLATED_CONTROL_PLANE and 'store_a' in settings.DATABASES and 'store_b' in settings.DATABASES
-            and all(connections[alias].vendor == 'sqlite' for alias in ('default', 'store_a', 'store_b')),
-            'Requires two isolated SQLite stores and a separate control database')
+@skipUnless(settings.ISOLATED_CONTROL_PLANE and {'store_a', 'store_b'} <= settings.DATABASES.keys()
+            and connections['default'].vendor in {'sqlite', 'mysql'}
+            and all(connections[alias].vendor == connections['default'].vendor for alias in ('store_a', 'store_b')),
+            'Requires two isolated SQLite or registered MySQL stores and a separate control database')
 @override_settings(
     PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'], LEGACY_FORCE_AUTH_COMPAT=False,
     WECHAT_MOCK_LOGIN=False, WECHAT_H5_APPID='wx-test', WECHAT_H5_SECRET='test-secret',
@@ -44,6 +49,9 @@ class RecruitmentAffiliationTests(recruitment.ReentryFixtures, APITestCase):
     wechat_callback = order_entry.ReadmittedOrderEntryTests.wechat_callback
 
     def setUp(self):
+        if connections['default'].vendor == 'mysql':
+            for alias in self.databases:
+                require_disposable_mysql(connections[alias])
         store, _ = Store.objects.update_or_create(slug='shenglang', defaults={
             'name': '声浪隔离复验', 'database_alias': 'store_a', 'status': Store.Status.ACTIVE,
             'initialized_at': timezone.now(),
@@ -77,23 +85,45 @@ class RecruitmentAffiliationTests(recruitment.ReentryFixtures, APITestCase):
         self.assertEqual((progress['id'], progress['status'], progress['assessment']['passed']),
                          (current['id'], 'APPROVED', True))
 
+        original = ProviderRegistration.objects.filter(pk=self.original.pk)
         result = RecruitmentResult.objects.filter(pk=assessment['id'])
-        result.update(identity_hash='f' * 64)
-        self.assertEqual(self.client.post(self.admit, body, format='json').status_code, 409)
-        self.assertEqual(self.owner.get(recruitment.INTAKE_URL).status_code, 409)
-        self.assertEqual(profile.order_acceptance_error(require_current_schedule=False), MISSING_CURRENT_ADMISSION)
-        self.assertEqual(roster_recruitment_errors([self.account]), {self.account.pk: MISSING_CURRENT_ADMISSION})
+        digest = self.original.id_number_hash
+        different_digest = identity_hash(self.identity('002'))
+        lookalike = digest.translate(str.maketrans('0123456789', '０１２３４５６７８９'))
+        self.assertNotEqual(digest, different_digest)
+        self.assertNotEqual(digest.encode(), lookalike.encode())
 
-        result.update(identity_hash=self.original.id_number_hash)
+        with store_context(xinan_store()) as second:
+            neighbour = ClubAccount.objects.create(pk=self.account.pk, username='foreign-reentry',
+                                                   account_type='PROVIDER', business_cycle=self.account.business_cycle)
+        for scenario, original_digest, result_digest in (
+            ('other-identity', digest, different_digest),
+            ('lookalike', digest, lookalike),
+            ('empty', '', ''),
+            ('noncanonical', digest.upper(), digest.upper()),
+        ):
+            with self.subTest(scenario=scenario):
+                original.update(id_number_hash=original_digest)
+                result.update(identity_hash=result_digest)
+                if scenario == 'lookalike' and connections['store_a'].vendor == 'mysql':
+                    self.assertTrue(result.alias(ordinary_digest=Collate('identity_hash', 'utf8mb4_unicode_ci')).filter(
+                        ordinary_digest=F('reentry_application__original_application__id_number_hash'),
+                    ).exists())
+                self.assertEqual(self.client.post(self.admit, body, format='json').status_code, 409)
+                self.assertEqual(self.owner.get(recruitment.INTAKE_URL).status_code, 409)
+                self.assertEqual(profile.order_acceptance_error(require_current_schedule=False), MISSING_CURRENT_ADMISSION)
+                self.assertEqual(roster_recruitment_errors([self.account]), {self.account.pk: MISSING_CURRENT_ADMISSION})
+                with store_context(second):
+                    self.assertEqual(recruitment_acceptance_error(neighbour), '')
+                    self.assertEqual(roster_recruitment_errors([neighbour]), {neighbour.pk: ''})
+
+        original.update(id_number_hash=digest)
+        result.update(identity_hash=digest)
         self.assertEqual(self.accepted(self.client.post(self.admit, body, format='json')), receipt)
         self.assertEqual(self.success(self.owner.get(recruitment.INTAKE_URL)), progress)
         self.assertEqual(self.success(self.owner.get(me)), owner_profile)
         self.assertEqual(profile.order_acceptance_error(require_current_schedule=False), '')
         self.assertEqual(roster_recruitment_errors([self.account]), {self.account.pk: ''})
-        with store_context(xinan_store()):
-            neighbour = ClubAccount.objects.create(pk=self.account.pk, username='foreign-reentry',
-                                                   account_type='PROVIDER', business_cycle=self.account.business_cycle)
-            self.assertEqual(recruitment_acceptance_error(neighbour), '')
         self.assertIn(self.owner.get(me, HTTP_HOST='xa.esports.club').status_code, (401, 403))
         self.assertIn(self.client.post(self.admit, body, format='json', HTTP_HOST='xa.esports.club').status_code,
                       (401, 403))

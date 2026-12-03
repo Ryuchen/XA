@@ -3,6 +3,7 @@ from django.db.models import F, OuterRef, Q, Subquery
 
 
 POSITION_CODE_PATTERN = r'[a-z][a-z0-9-]{0,31}'
+IDENTITY_HASH_PATTERN = r'[0-9a-f]{64}'
 
 
 class RecruitmentPosition(models.Model):

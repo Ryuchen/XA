@@ -27,7 +27,7 @@ from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize
 
 from .models import ProviderRegistration, RecruitmentAdmission, RecruitmentPosition, RecruitmentResult
 from .recruitment_eligibility import current_readmission_evidence
-from .recruitment_models import POSITION_CODE_PATTERN, RecruitmentReentryApplication
+from .recruitment_models import IDENTITY_HASH_PATTERN, POSITION_CODE_PATTERN, RecruitmentReentryApplication
 
 
 INTAKE_SCOPE = 'recruitment.reentry-intake'
@@ -56,7 +56,7 @@ def _lock_provider(account_id):
 def _original_and_retirement(account):
     original = ProviderRegistration.objects.select_for_update().filter(account=account,
         status=ProviderRegistration.Status.APPROVED, recruitment_rule__isnull=False).first()
-    if original is None or not re.fullmatch(r'[0-9a-f]{64}', original.id_number_hash):
+    if original is None or not re.fullmatch(IDENTITY_HASH_PATTERN, original.id_number_hash):
         raise AdmissionConflict('原招聘申请或本人身份待核对')
     first_admission = RecruitmentAdmission.objects.select_for_update().filter(application=original, account=account,
         admitted_by_id=original.reviewer_id, admitted_at=original.reviewed_at,

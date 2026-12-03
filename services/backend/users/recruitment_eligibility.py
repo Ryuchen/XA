@@ -1,9 +1,10 @@
 """Recruitment eligibility for new business in a provider's current cycle."""
-from django.db.models import F
+from django.db.models import CharField, F, Func
 
 from stores.context import current_database
 
 from .models import ProviderRegistration, RecruitmentAdmission, RecruitmentResult
+from .recruitment_models import IDENTITY_HASH_PATTERN
 
 
 MISSING_CURRENT_ADMISSION = '本店招聘录取凭证待核对，请完成当前周期录取'
@@ -34,7 +35,12 @@ def _current_admissions(account_ids):
 
 
 def current_readmission_evidence(account_ids):
-    return _current_admissions(account_ids).filter(reentry_application__isnull=False,
+    # HEX encodes the stored bytes as uppercase ASCII on both MySQL and SQLite.
+    return _current_admissions(account_ids).alias(
+        assessment_identity_hex=Func('assessment_result__identity_hash', function='HEX', output_field=CharField()),
+        original_identity_hex=Func('reentry_application__original_application__id_number_hash',
+                                   function='HEX', output_field=CharField()),
+    ).filter(reentry_application__isnull=False,
         account_id=F('reentry_application__account_id'), business_cycle=F('reentry_application__business_cycle'),
         reentry_application__original_application__account_id=F('account_id'),
         reentry_application__original_application__status=ProviderRegistration.Status.APPROVED,
@@ -42,7 +48,8 @@ def current_readmission_evidence(account_ids):
         assessment_result__reentry_application_id=F('reentry_application_id'),
         assessment_result__position_rule_id=F('reentry_application__recruitment_rule_id'),
         assessment_result__application_revision=F('reentry_application__revision'),
-        assessment_result__identity_hash=F('reentry_application__original_application__id_number_hash'),
+        reentry_application__original_application__id_number_hash__regex=rf'\A{IDENTITY_HASH_PATTERN}\Z',
+        assessment_identity_hex=F('original_identity_hex'),
         assessment_result__stage=RecruitmentResult.Stage.ASSESSMENT, assessment_result__passed=True,
     )
 
