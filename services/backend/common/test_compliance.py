@@ -8,7 +8,7 @@ from django.test import TestCase, override_settings
 from rest_framework.exceptions import ValidationError
 
 from common.compliance import (
-    BUILTIN_RULES_SHA256, BUILTIN_RULES_V1, CONTENT_FIELDS,
+    BUILTIN_RULES_SHA256, BUILTIN_RULES_V1, PROVIDER_FEED_TEXT, REQUIRED_CONTENT_FIELDS,
     ComplianceUnavailable, ComplianceViolation, actor_label_for_account, check_content,
     check_content_against_rules, current_rules, normalize_rules,
     normalize_text, record_content_receipt, record_store_receipt, rules_sha256, serialize_rules,
@@ -36,7 +36,7 @@ class ComplianceTextTests(TestCase):
         self.assertEqual({field for rule in interpretation for field in rule['applies_to']},
                          {'SERVICE_RULES', 'SERVICE_DETAILS', 'GAMEPLAY_RULES', 'GAMEPLAY_DETAILS'})
         self.assertEqual({field for rule in BUILTIN_RULES_V1 if rule['enabled'] for field in rule['applies_to']},
-                         CONTENT_FIELDS)
+                         REQUIRED_CONTENT_FIELDS)
         self.assertEqual(rules_sha256(BUILTIN_RULES_V1), BUILTIN_RULES_SHA256)
         self.assertEqual(serialize_rules(BUILTIN_RULES_V1), serialize_rules(copy.deepcopy(BUILTIN_RULES_V1)))
 
@@ -79,6 +79,25 @@ class ComplianceTextTests(TestCase):
         )
         self.assertEqual(historical.version, 1)
         self.assertEqual(historical.digest, BUILTIN_RULES_SHA256)
+
+    def test_feed_text_requires_explicit_coverage_in_each_version(self):
+        rules = list(copy.deepcopy(BUILTIN_RULES_V1))
+        with self.assertRaises(ComplianceUnavailable):
+            check_content_against_rules(PROVIDER_FEED_TEXT, '今晚在线', rules, version=1)
+        rules[0]['applies_to'].append(PROVIDER_FEED_TEXT)
+        with self.assertRaises(ValidationError):
+            normalize_rules(rules, require_publishable=True)
+        rules[0]['applies_to'].remove(PROVIDER_FEED_TEXT)
+        common = next(rule for rule in rules if rule['code'] == 'EXTREME_WORD_COMMON')
+        common['applies_to'].append(PROVIDER_FEED_TEXT)
+        receipt = check_content_against_rules(PROVIDER_FEED_TEXT, '今晚在线', rules, version=2)
+        self.assertEqual(receipt.version, 2)
+        with self.assertRaises(ComplianceViolation) as blocked:
+            check_content_against_rules(PROVIDER_FEED_TEXT, f"<{common['terms'][0]}>", rules, version=2)
+        self.assertEqual(blocked.exception.code, 'EXTREME_WORD_COMMON')
+        common['enabled'] = False
+        with self.assertRaises(ComplianceUnavailable):
+            check_content_against_rules(PROVIDER_FEED_TEXT, '今晚在线', rules, version=2)
 
     def test_literal_matching_never_executes_rule_text_as_regex(self):
         rules = list(copy.deepcopy(BUILTIN_RULES_V1))

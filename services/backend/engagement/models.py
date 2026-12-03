@@ -914,6 +914,91 @@ class StoreFollow(models.Model):
         ]
 
 
+class ProviderFeedDraft(models.Model):
+    """Private text saved by a provider during one store membership cycle."""
+
+    MAX_TEXT_LENGTH = 2000
+    MAX_REQUEST_ID_LENGTH = 64
+
+    author = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    business_cycle = models.PositiveIntegerField()
+    version = models.PositiveIntegerField(default=1)
+    text = models.TextField(max_length=MAX_TEXT_LENGTH)
+    client_request_id = models.CharField(max_length=MAX_REQUEST_ID_LENGTH)
+    submitted_at = models.DateTimeField(auto_now_add=True)
+    withdrawn_at = models.DateTimeField(null=True, blank=True)
+    current_publication = models.ForeignKey(
+        'ProviderFeedPublication', null=True, blank=True, on_delete=models.PROTECT, related_name='+',
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['author', 'client_request_id'], name='provider_feed_draft_request'),
+            models.CheckConstraint(condition=models.Q(business_cycle__gt=0), name='provider_feed_draft_cycle'),
+            models.CheckConstraint(condition=models.Q(version__gt=0), name='provider_feed_draft_version_positive'),
+        ]
+
+
+class ProviderFeedReviewRequest(models.Model):
+    """The text submitted for review, fixed to one version of a private draft."""
+
+    draft = models.ForeignKey(ProviderFeedDraft, on_delete=models.PROTECT, related_name='+')
+    author = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    draft_version = models.PositiveIntegerField()
+    submitted_text = models.TextField(max_length=ProviderFeedDraft.MAX_TEXT_LENGTH)
+    client_request_id = models.CharField(max_length=ProviderFeedDraft.MAX_REQUEST_ID_LENGTH)
+    submitted_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['author', 'client_request_id'], name='provider_feed_review_request_key'),
+            models.CheckConstraint(condition=models.Q(draft_version__gt=0), name='provider_feed_review_version_positive'),
+        ]
+
+
+class ProviderFeedModerationGrant(models.Model):
+    """Store-local authority tied to the staff account and its membership."""
+
+    account = models.OneToOneField('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    account_no = models.CharField(max_length=32)
+    membership_id = models.PositiveBigIntegerField()
+    is_active = models.BooleanField()
+    version = models.PositiveIntegerField()
+
+
+class ProviderFeedModerationAction(models.Model):
+    class Kind(models.TextChoices):
+        GRANT = 'GRANT'
+        REVOKE = 'REVOKE'
+        APPROVE = 'APPROVE'
+        REJECT = 'REJECT'
+        PUBLISH = 'PUBLISH'
+        TAKE_DOWN = 'TAKE_DOWN'
+
+    actor = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    client_request_id = models.CharField(max_length=64)
+    request_sha256 = models.CharField(max_length=64)
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    review = models.ForeignKey(ProviderFeedReviewRequest, null=True, on_delete=models.PROTECT, related_name='+')
+    compliance_receipt = models.OneToOneField(
+        'console.ContentComplianceReceipt', null=True, on_delete=models.PROTECT, related_name='+',
+    )
+    result = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['actor', 'client_request_id'], name='provider_feed_moderation_request'),
+        ]
+
+
+class ProviderFeedPublication(models.Model):
+    """Published snapshot through the immutable approval and submitted text."""
+
+    approval = models.OneToOneField(ProviderFeedModerationAction, on_delete=models.PROTECT, related_name='+')
+    published_at = models.DateTimeField(auto_now_add=True)
+
+
 class H5Page(models.Model):
     """One stable public link per page kind in this store database."""
 

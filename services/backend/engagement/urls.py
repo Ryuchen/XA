@@ -3,6 +3,10 @@ from .views import (MemberView, HomeFeedView, ContentView, PointsView, RewardsVi
     RedeemView, ClaimsView, LotteryView, OpenLotteryCampaignsView)
 from .kook_views import KookBindingView
 from .h5_public import PublicH5PageView
+from .provider_feed_api import (
+    ProviderFeedDraftCreateView, ProviderFeedDraftDetailView,
+    ProviderFeedPublicationView, ProviderFeedReviewRequestCreateView, ProviderFeedReviewRequestDetailView,
+)
 from .store_follow import BossStoreFollowView
 
 urlpatterns = [
@@ -10,6 +14,13 @@ urlpatterns = [
     path('h5-pages/<uuid:token>/', PublicH5PageView.as_view()),
     path('me/', MemberView.as_view()),
     path('feed/', HomeFeedView.as_view()),
+    path('provider-feed/drafts/', ProviderFeedDraftCreateView.as_view()),
+    path('provider-feed/drafts/<int:draft_id>/', ProviderFeedDraftDetailView.as_view()),
+    path('provider-feed/drafts/<int:draft_id>/review-requests/', ProviderFeedReviewRequestCreateView.as_view()),
+    path('provider-feed/drafts/<int:draft_id>/review-requests/<int:review_id>/',
+         ProviderFeedReviewRequestDetailView.as_view()),
+    path('provider-feed/publications/', ProviderFeedPublicationView.as_view()),
+    path('provider-feed/publications/<int:publication_id>/', ProviderFeedPublicationView.as_view()),
     path('content/', ContentView.as_view()),
     path('content/<int:pk>/', ContentView.as_view()),
     path('points/', PointsView.as_view()),

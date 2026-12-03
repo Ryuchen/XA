@@ -226,8 +226,10 @@ from orders.platform_service_fee import PlatformServiceFeeView
 from orders.platform_service_fee_period import PlatformServiceFeePeriodView
 from .recruitment_position_rules import RecruitmentPositionRulesListView, RecruitmentPositionRulesView
 from .recruitment_application_results import RecruitmentApplicationResultsView
+from engagement.provider_feed_api import admin_provider_feed_patterns
 
 urlpatterns = [
+    path('provider-feed/', include(admin_provider_feed_patterns)),
     path('recruitment/positions/', RecruitmentPositionRulesListView.as_view()),
     path('recruitment/positions/<slug:code>/', RecruitmentPositionRulesView.as_view()),
     path('recruitment/applications/<int:application_id>/results/', RecruitmentApplicationResultsView.as_view()),

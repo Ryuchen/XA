@@ -31,13 +31,15 @@ GAMEPLAY_RULES = 'GAMEPLAY_RULES'
 GAMEPLAY_DETAILS = 'GAMEPLAY_DETAILS'
 PROVIDER_DISPLAY_NAME = 'PROVIDER_DISPLAY_NAME'
 PROVIDER_REGISTRATION_DISPLAY_NAME = 'PROVIDER_REGISTRATION_DISPLAY_NAME'
+PROVIDER_FEED_TEXT = 'PROVIDER_FEED_TEXT'
 
-CONTENT_FIELDS = frozenset({
+REQUIRED_CONTENT_FIELDS = frozenset({
     STORE_NAME, STORE_INTRODUCTION,
     SERVICE_RULES, SERVICE_DETAILS,
     GAMEPLAY_RULES, GAMEPLAY_DETAILS,
     PROVIDER_DISPLAY_NAME, PROVIDER_REGISTRATION_DISPLAY_NAME,
 })
+CONTENT_FIELDS = REQUIRED_CONTENT_FIELDS | {PROVIDER_FEED_TEXT}
 CATEGORIES = frozenset({'EXTREME_WORD', 'INTERPRETATION_CLAUSE', 'NICKNAME_RESERVED'})
 SERVICE_TEXT_FIELDS = frozenset({SERVICE_RULES, SERVICE_DETAILS, GAMEPLAY_RULES, GAMEPLAY_DETAILS})
 RULE_KEYS = frozenset({'code', 'category', 'applies_to', 'terms', 'message', 'enabled'})
@@ -84,12 +86,12 @@ class RuleSnapshot:
     source: str
 
 
-def normalize_text(value: str) -> str:
+def normalize_text(value: str, *, plain_text=False) -> str:
     """Normalize literal matching text without evaluating regex or markup."""
     if not isinstance(value, str):
         raise TypeError('合规文本必须是字符串')
     value = unicodedata.normalize('NFKC', html.unescape(value))
-    value = strip_tags(value).casefold()
+    value = (value if plain_text else strip_tags(value)).casefold()
     return ''.join(char for char in value if char.isalnum())
 
 
@@ -129,6 +131,8 @@ def normalize_rules(rules, *, require_publishable=False):
             _invalid(f'规则 {code} 包含不支持的适用字段')
         if len(set(applies_to)) != len(applies_to):
             _invalid(f'规则 {code} 的适用字段重复')
+        if PROVIDER_FEED_TEXT in applies_to and (code != 'EXTREME_WORD_COMMON' or category != 'EXTREME_WORD'):
+            _invalid('陪玩动态正文只适用通用禁用词规则')
         terms = raw['terms']
         if not isinstance(terms, list) or not 1 <= len(terms) <= MAX_TERMS:
             _invalid(f'规则 {code} 必须包含 1 至 {MAX_TERMS} 个词条')
@@ -166,7 +170,7 @@ def normalize_rules(rules, *, require_publishable=False):
         if not SERVICE_TEXT_FIELDS.issubset(interpretation_fields):
             _invalid('解释权条款规则必须覆盖服务规则、服务详情、玩法规则和玩法详情')
         covered = {field for rule in enabled for field in rule['applies_to']}
-        missing = sorted(CONTENT_FIELDS - covered)
+        missing = sorted(REQUIRED_CONTENT_FIELDS - covered)
         if missing:
             _invalid(f'启用规则尚未覆盖全部字段：{", ".join(missing)}')
     return normalized
@@ -188,7 +192,7 @@ def _builtin_snapshot():
     return RuleSnapshot(BUILTIN_VERSION, copy.deepcopy(BUILTIN_RULES_V1), BUILTIN_RULES_SHA256, 'BUILTIN_V1')
 
 
-def current_rules() -> RuleSnapshot:
+def current_rules(*, for_update=False) -> RuleSnapshot:
     """Read the published control-plane snapshot, failing closed when invalid.
 
     Built-in v1 is only an explicit test/bootstrap fallback. Production must
@@ -197,7 +201,8 @@ def current_rules() -> RuleSnapshot:
     """
     from stores.models import ComplianceRuleState, ComplianceRuleVersion
     try:
-        state = ComplianceRuleState.objects.filter(pk=1).first()
+        states = ComplianceRuleState.objects.filter(pk=1)
+        state = (states.select_for_update() if for_update else states).first()
         if state is None:
             if ComplianceRuleVersion.objects.exists():
                 raise ComplianceUnavailable()
@@ -226,7 +231,11 @@ def _evaluate(field, value, rules, *, version, digest, allow_reserved):
         raise ValueError(f'不支持的合规字段：{field}')
     if type(allow_reserved) is not bool:
         raise TypeError('allow_reserved 必须是布尔值')
-    content = normalize_text(value)
+    if field == PROVIDER_FEED_TEXT and not any(
+        rule['enabled'] and PROVIDER_FEED_TEXT in rule['applies_to'] for rule in rules
+    ):
+        raise ComplianceUnavailable('当前合规规则尚未启用动态正文校验')
+    content = normalize_text(value, plain_text=field == PROVIDER_FEED_TEXT)
     content_sha256 = hashlib.sha256(value.encode('utf-8')).hexdigest()
     matched = []
     exempted = []
@@ -252,7 +261,7 @@ def _evaluate(field, value, rules, *, version, digest, allow_reserved):
     return ComplianceCheck(version, digest, content_sha256, tuple(matched), tuple(exempted))
 
 
-def check_content(field, value, allow_reserved=False, *, enabled=None) -> ComplianceCheck | None:
+def check_content(field, value, allow_reserved=False, *, enabled=None, lock_rules=False) -> ComplianceCheck | None:
     """Check current content, or return ``None`` when its store has opted out.
 
     ``enabled`` is used by the platform store serializer so the value in the
@@ -271,7 +280,9 @@ def check_content(field, value, allow_reserved=False, *, enabled=None) -> Compli
         raise TypeError('enabled 必须是布尔值')
     if not enabled:
         return None
-    snapshot = current_rules()
+    snapshot = current_rules(for_update=True) if lock_rules else current_rules()
+    if field == PROVIDER_FEED_TEXT and snapshot.source != 'DATABASE':
+        raise ComplianceUnavailable('动态正文需要平台已发布的合规规则')
     return _evaluate(field, value, snapshot.rules, version=snapshot.version,
                      digest=snapshot.rules_sha256, allow_reserved=allow_reserved)
 
