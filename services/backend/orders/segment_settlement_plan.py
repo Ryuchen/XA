@@ -66,6 +66,17 @@ def _fail(message):
     raise SettlementError(message)
 
 
+def approved_report_submission(report):
+    """Return the current approved version with its own result images."""
+    if not report or report.status != 'APPROVED':
+        return None
+    submission = report.submissions.order_by('-version').first()
+    if (submission and submission.status == 'APPROVED' and submission.version == report.version
+            and submission.result_images.exists()):
+        return submission
+    return None
+
+
 def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _allow_points=False,
                                   _preview_unstarted=False, _allow_subsidy=False, _allow_recorded_refunds=False,
                                   _sa08_gross_refund=None):
@@ -380,14 +391,12 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
         elif native_first_case_pending:
             blockers.append('同一席位的首笔积分售后尚未结束')
         for segment_id in ids:
-            report = reports.get(segment_id)
-            submission = report.submissions.order_by('-version').first() if report else None
+            submission = approved_report_submission(reports.get(segment_id))
             segment = by_id[segment_id]
-            if (not report or report.status != 'APPROVED' or not submission or submission.status != 'APPROVED'
-                    or submission.version != report.version or not submission.submitted_at
+            if (not submission or not submission.submitted_at
                     or submission.submitted_at > now or not submission.reviewed_at or submission.reviewed_at > now
                     or submission.reviewed_at < submission.submitted_at or not submission.reviewer_id
-                    or not submission.entry_image or not submission.completion_image or not submission.result_images.exists()
+                    or not submission.entry_image or not submission.completion_image
                     or submission.entry_image.name != segment.entry_image.name
                     or submission.completion_image.name != segment.completion_image.name):
                 blockers.append('本人履约报单未全部通过审核'); break

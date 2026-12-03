@@ -29,6 +29,7 @@ from .models import (
     OrderProvider,
     OrderSegmentFinancialSnapshot,
     OrderSegmentPersonSettlement,
+    OrderSegmentReport,
     OrderSegmentSettlementManifest,
 )
 from .settlement import SettlementError
@@ -193,6 +194,23 @@ def _report_versions_match(row):
         return False
 
 
+def _unverified_approved_reports(segment_ids):
+    from .segment_settlement import _report_versions
+    from .segment_settlement_plan import approved_report_submission
+
+    approved = OrderSegmentReport.objects.filter(segment_id__in=segment_ids, status='APPROVED')
+    invalid = set()
+    for report in approved:
+        if approved_report_submission(report) is None:
+            invalid.add(report.segment_id)
+            continue
+        try:
+            _report_versions(SimpleNamespace(segment_ids=[report.segment_id]))
+        except (SettlementError, KeyError, TypeError, ValueError):
+            invalid.add(report.segment_id)
+    return invalid
+
+
 def _manifest_main(order, account, segments, unknowns):
     manifest = OrderSegmentSettlementManifest.objects.filter(order=order).first()
     plan = manifest.plan if manifest and isinstance(manifest.plan, dict) else {}
@@ -239,6 +257,7 @@ def _manifest_main(order, account, segments, unknowns):
 
     settlement = OrderSegmentPersonSettlement.objects.select_related('income_transaction__wallet').filter(
         manifest=manifest, account=account).first() if manifest else None
+    unverified_reports = _unverified_approved_reports(expected_ids) if segment_net_valid and not settlement else set()
     posted = None
     record_valid = False
     if settlement:
@@ -271,7 +290,7 @@ def _manifest_main(order, account, segments, unknowns):
         else:
             posted = 0
 
-    main_net = person_income if segment_net_valid and (settlement is None or record_valid) else None
+    main_net = person_income if segment_net_valid and not unverified_reports and (settlement is None or record_valid) else None
     pending = None
     if main_net is not None and posted is not None and 0 <= posted <= main_net:
         pending = main_net - posted
@@ -294,6 +313,10 @@ def _manifest_main(order, account, segments, unknowns):
     for segment in segments:
         line_unknowns = []
         net = amounts.get(segment.pk) if segment_net_valid else None
+        if segment.pk in unverified_reports:
+            net = None
+            line_unknowns.append(_unknown('SEGMENT_REPORT_EVIDENCE_INVALID',
+                '已审核报单凭证待核对，履约段净收益未知', segment_id=segment.pk))
         if settlement and posted is not None and posted > 0 and len(segments) > 1:
             line_posted = None
             line_frozen = None
