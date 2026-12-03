@@ -1,4 +1,5 @@
 """Store-owned JSAPI checkout, reconciliation and payment notifications."""
+from collections.abc import Mapping
 from datetime import timedelta
 from urllib.parse import urlsplit
 
@@ -15,6 +16,7 @@ from rest_framework.views import APIView
 
 from club_accounts.models import ClubAccount, WechatIdentity
 from club_accounts.permissions import IsClubAccountAuthenticated
+from engagement.models import PointFundingLot
 from integrations.wechatpay_callback_headers import MAX_BODY_BYTES, raw_signed_headers
 from integrations.wechatpay_gateway import WeChatPayGateway, WeChatPayInputError, WeChatPayOutcomeUnknown, WeChatPayResponseError
 from integrations.wechatpay_payment_evidence import parse_payment_notification, payment_from_authenticated_query
@@ -22,7 +24,8 @@ from stores.closure import ClosureError, assert_new_activity_allowed, new_activi
 from stores.db import transaction
 
 from .book_write_gate import admit_wallet_write
-from .wechat_recharge import RechargeIntentConflict, prepare_recharge
+from .money import convert_coin_units
+from .wechat_recharge import RechargeIntentConflict, _validate_request, prepare_recharge
 from .wechat_recharge_gateway import MerchantUnavailable, load_merchant
 from .wechat_recharge_models import WeChatRechargeIntent
 from .wechat_recharge_posting import (
@@ -69,6 +72,46 @@ def _receipt_reply(intent):
     if verified_refund_observation(intent):
         return _reply(intent, 'PENDING')
     return _reply(intent, 'AWAITING_STAFF')
+
+
+def _posted_checkout_reply(request):
+    account = request.account
+    if not isinstance(request.data, Mapping):
+        return None
+    key = request.data.get('client_request_id')
+    if not isinstance(key, str):
+        return None
+    intent = WeChatRechargeIntent.objects.select_related('channel_receipt__recharge').filter(
+        buyer_id=account.pk, buyer__business_cycle=account.business_cycle,
+        buyer__account_type=ClubAccount.AccountType.BOSS, buyer__is_active=True, buyer__can_login=True,
+        buyer__license_membership_active=True, client_request_id=key, channel_receipt__recharge__isnull=False).first()
+    if intent is None:
+        return None
+    amount = request.data.get('amount_fen')
+    _validate_request(account, intent.appid, intent.mchid, amount, key)
+    if (intent.buyer_cycle, intent.amount_fen, intent.client_request_id) != (account.business_cycle, amount, key):
+        raise RechargeIntentConflict('充值编号已用于其他金额、收款商户或账号周期')
+    receipt = intent.channel_receipt
+    _verify_receipt(receipt)
+    record = _verify_posted(receipt.recharge, receipt)
+    _verify_checkout_funding_lot(intent, record)
+    return _reply(intent, 'POSTED')
+
+
+def _verify_checkout_funding_lot(intent, record):
+    lot = PointFundingLot.objects.filter(source_key=f'recharge:{record.pk}', account_id=intent.buyer_id,
+        points_rate=intent.points_rate).values_list('coin_units_per_coin', 'remaining').first()
+    if lot is None:
+        raise RechargeIntentConflict('原微信充值本金批次待核对')
+    units, remaining = lot
+    # Approved deferred gifts have their own funding lot.
+    credited = record.amount if getattr(record, 'gift_approval', None) else record.total_amount
+    try:
+        limit = convert_coin_units(credited, record.coin_units_per_coin, units)
+    except ValueError as exc:
+        raise RechargeIntentConflict('原微信充值本金批次金额待核对') from exc
+    if remaining > limit:
+        raise RechargeIntentConflict('原微信充值本金批次金额待核对')
 
 
 def _require_original_merchant(intent, protocol):
@@ -224,7 +267,12 @@ class WeChatRechargeCheckoutView(APIView):
         if request.account.account_type != ClubAccount.AccountType.BOSS:
             raise PermissionDenied('仅老板可发起本店充值')
         try:
-            protocol, enabled, notify_url = load_merchant(request.store)
+            try:
+                protocol, enabled, notify_url = load_merchant(request.store)
+            except MerchantUnavailable:
+                if receipt := _posted_checkout_reply(request):
+                    return receipt
+                raise
             if not enabled and not WeChatRechargeIntent.objects.filter(buyer=request.account,
                     client_request_id=request.data.get('client_request_id')).exists():
                 raise MerchantUnavailable('本店暂不受理新的微信支付')
