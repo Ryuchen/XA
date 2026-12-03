@@ -1,4 +1,5 @@
 """Award once from the first conclusively eligible payment of an original invitation."""
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
@@ -128,6 +129,20 @@ def _verified_wallet_posting_order(candidates):
     return balance == last.balance_after
 
 
+def _wallet_reorder_blocks(candidates, positions):
+    by_posting = sorted(positions, key=lambda position: candidates[position][1])
+    start = 0
+    rightmost = -1
+    for index, position in enumerate(positions):
+        rightmost = max(rightmost, by_posting[index])
+        # Close a block when the two orders contain the same prefix of wallet payments.
+        if rightmost != position:
+            continue
+        if start < index:
+            yield positions[start], position, [candidates[i] for i in by_posting[start:index + 1]]
+        start = index + 1
+
+
 def _restore_wallet_payment_order(candidates):
     positions_by_wallet = defaultdict(list)
     for position, (_, _, _, payment) in enumerate(candidates):
@@ -137,25 +152,18 @@ def _restore_wallet_payment_order(candidates):
     times = [paid_at or order.created_at for paid_at, _, order, _ in candidates]
     ordered = candidates.copy()
     for wallet_id, positions in positions_by_wallet.items():
-        by_posting = sorted((candidates[position] for position in positions), key=lambda candidate: candidate[1])
-        moved = [position for position, candidate in zip(positions, by_posting)
-                 if candidates[position][1] != candidate[1]]
-        if not moved:
-            continue
-        start, end = moved[0], moved[-1]
-        start_at, end_at = times[start], times[end]
-        overlapping_source = any(
-            start_at <= at <= end_at
-            and (not isinstance(payment, Transaction) or payment.wallet_id != wallet_id)
-            for at, (_, _, _, payment) in zip(times, candidates)
-        )
-        affected = [candidate for position, candidate in zip(positions, by_posting) if start <= position <= end]
-        if overlapping_source or not _verified_wallet_posting_order(affected):
-            # Keep review ahead of every candidate at the disputed time, including ties.
-            review_at = times.index(start_at)
-            ordered[review_at] = (None, 0, candidates[review_at][2], None)
-            continue
-        ordered[start:end + 1] = affected
+        for start, end, affected in _wallet_reorder_blocks(candidates, positions):
+            # Include equal timestamps at either edge of the disputed block.
+            review_at = bisect_left(times, times[start])
+            stop = bisect_right(times, times[end])
+            overlapping_source = any(
+                not isinstance(payment, Transaction) or payment.wallet_id != wallet_id
+                for _, _, _, payment in candidates[review_at:stop]
+            )
+            if overlapping_source or not _verified_wallet_posting_order(affected):
+                ordered[review_at] = (None, 0, candidates[review_at][2], None)
+                continue
+            ordered[start:end + 1] = affected
     return ordered
 
 
