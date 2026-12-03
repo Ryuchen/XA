@@ -271,6 +271,10 @@ class OrderConsumer(AsyncWebsocketConsumer):
     async def club_feed_update(self, event):
         account = await self.active_account()
         if account is not None and account.account_type == ClubAccount.AccountType.BOSS and account.can_view:
+            from engagement.notifier import broadcast_is_visible
+            data = event.get('data') or {}
+            if 'id' in data and not await broadcast_is_visible(data['id']):
+                return
             await self.send(text_data=json.dumps({'type': 'club_feed_update', 'data': {}}))
 
     async def vip_config_update(self, event):

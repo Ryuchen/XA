@@ -343,11 +343,14 @@ class BroadcastViewSet(EnvelopeViewSetMixin, ListModelMixin, RetrieveModelMixin,
                    if getattr(serializer.instance, key) != value}
         # Keeping an existing record readable, hiding it, or repeating an
         # already-applied request does not create a new content opportunity.
-        hiding_only = changed == {'is_visible'} and serializer.validated_data['is_visible'] is False
-        if changed and not hiding_only:
+        hiding = 'is_visible' in changed and serializer.validated_data['is_visible'] is False
+        if changed and not (hiding and changed == {'is_visible'}):
             from stores.license_benefits import require_content_operations
             require_content_operations()
-        serializer.save()
+        row = serializer.save()
+        if hiding and row.published_at is not None:
+            from .notifier import notify_broadcast_hidden_after_commit
+            notify_broadcast_hidden_after_commit()
 
     @transaction.atomic
     def update(self, request, *args, **kwargs):

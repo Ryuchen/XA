@@ -1,8 +1,28 @@
-"""Refresh claim queues after committed business changes."""
+"""Refresh engagement views after committed business changes."""
 import logging
 from asgiref.sync import async_to_sync
+from channels.db import database_sync_to_async
 from channels.layers import get_channel_layer
+from django.utils import timezone
 from stores.db import transaction
+
+
+def notify_broadcast_hidden_after_commit():
+    def send():
+        layer = get_channel_layer()
+        if layer is not None:
+            async_to_sync(layer.group_send)('club_bosses', {'type': 'club_feed_update', 'data': {}})
+    transaction.on_commit(send, robust=True)
+
+
+@database_sync_to_async
+def broadcast_is_visible(broadcast_id):
+    if type(broadcast_id) is not int or broadcast_id <= 0:
+        return False
+    from .models import Broadcast
+    now = timezone.now()
+    return Broadcast.objects.filter(pk=broadcast_id, published_at__isnull=False, is_visible=True,
+                                    starts_at__lte=now, expires_at__gt=now).exists()
 
 
 def notify_claims_after_commit():
