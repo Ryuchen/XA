@@ -447,6 +447,32 @@ def _read_reward_claims(store):
     return count, facts, blockers, 'VERIFIED'
 
 
+def _paid_withdrawal_proof(store, withdrawal):
+    """Return the matched store payout and control audit references."""
+    from wallet.withdraw_notifications import _verify_message_fact
+    from wallet.withdraw_release import matches_paid_fee
+
+    from .models import PlatformWithdrawalAuditReceipt
+    from .platform_withdrawal_audit import read_event, receipt_matches
+
+    event = withdrawal.platform_events.using(store.database_alias).filter(action='paid').first()
+    if event is None:
+        return None
+    try:
+        if not _verify_message_fact(withdrawal, 'paid', event) or not matches_paid_fee(withdrawal, event.detail):
+            return None
+        facts = read_event(store, withdrawal.pk, event.pk)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    receipt = PlatformWithdrawalAuditReceipt.objects.select_related('audit').filter(
+        store_id=store.pk, tenant_event_id=event.pk,
+    ).first()
+    if receipt is None or not receipt_matches(receipt, store, facts):
+        return None
+    return {'event_id': event.pk, 'audit_id': receipt.audit_id}
+
+
 def _read_withdrawals(store):
     rows = WithdrawRequest.objects.using(store.database_alias).filter(status__in=[
         WithdrawRequest.Status.PENDING,
@@ -455,10 +481,23 @@ def _read_withdrawals(store):
         WithdrawRequest.Status.PLATFORM_APPROVED,
         WithdrawRequest.Status.PAYMENT_UNKNOWN,
     ])
-    return _status_rows(
+    count, facts, blockers, state = _status_rows(
         rows, resource='withdrawal', blocker_code='WITHDRAWALS_IN_FLIGHT',
         amounts=('amount', 'tax_amount', 'actual_amount'),
     )
+    paid = WithdrawRequest.objects.using(store.database_alias).filter(
+        workflow_version=2, status=WithdrawRequest.Status.PAID,
+    ).order_by('pk')
+    for withdrawal in paid.iterator():
+        fact = {'id': withdrawal.pk, 'type': 'withdrawal', 'status': withdrawal.status}
+        proof = _paid_withdrawal_proof(store, withdrawal)
+        if proof is not None:
+            facts.append({**fact, 'receipt_state': 'VERIFIED', **proof})
+            continue
+        facts.append({**fact, 'receipt_state': 'REVIEW'})
+        blockers.append(_record_blocker('WITHDRAWAL_RECEIPT_REVIEW', 'withdrawal', withdrawal.pk))
+        count, state = None, 'UNVERIFIABLE'
+    return count, facts, blockers, state
 
 
 _READERS = {
