@@ -1485,6 +1485,198 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
                     print(store.slug, 'card37-hold', denied.status_code, 'card37-before-edit',
                           replay.data['errorCode'], 'debits=2 returns=2', flush=True)
 
+    @override_settings(PRESTART_HANDOFF_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+                       REQUIRE_ORDER_EVIDENCE_IMAGES=True)
+    def test_discounted_card_pays_one_prestart_replacement_in_each_store(self):
+        original_store = self.store
+        for store in (original_store, self.make_store('xinan', 'store_b')):
+            with self.subTest(store=store.slug), patch.object(self, 'store', store):
+                if store != original_store:
+                    self.prepare_card_order_owner()
+                self.assert_discounted_handoff_settlement(locked=True)
+
+    @override_settings(PRESTART_HANDOFF_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+                       REQUIRE_ORDER_EVIDENCE_IMAGES=True)
+    def test_discounted_card_without_override_uses_replacement_level(self):
+        self.assert_discounted_handoff_settlement(locked=False)
+
+    def assert_discounted_handoff_settlement(self, *, locked):
+        from engagement.confirmation import aftersale_deadline, process_order
+        from users.models import EscortLevel
+
+        income = 880 if locked else 770
+        shop_income = 1050 - income
+
+        _, card = self.open_discounted_card()
+        with store_context(self.store):
+            self.service.price = 1100
+            self.service.commission_override = locked
+            self.service.save(update_fields=['price', 'commission_override'])
+            if not locked:
+                self.provider.escort_profile.level = EscortLevel.objects.create(name='原席档位', commission_rate=20)
+                self.provider.escort_profile.save(update_fields=['level'])
+            level = EscortLevel.objects.create(name='接替档位', commission_rate=30)
+            replacement = make_provider(deposit_mode='CASH', deposit_paid=40000, level=level)
+            target = get_or_create_account_for_legacy_user(replacement)
+            replacement.escort_profile.account = target
+            replacement.escort_profile.save(update_fields=['account'])
+            former = self.boss_http(bearer='Bearer ' + issue_account_tokens(self.provider)[0])
+            incoming = self.boss_http(bearer='Bearer ' + issue_account_tokens(target)[0])
+        payment_fields = {'card_id': card.pk, 'expected_amount': 1050}
+        paid = self.pay(**payment_fields)
+        self.assertEqual(paid.status_code, 200, paid.data)
+        with store_context(self.store):
+            order = Order.objects.get(pk=paid.data['data']['id'])
+            confirmation = order.funding_confirmation
+            debit = order.store_card_payment
+            original_result = debit.request.response
+            self.assertIs(original_result['data']['commission_override'], locked)
+            self.assertEqual(original_result['data']['commission_rate'], 20)
+            self.service.commission_override = True
+            self.service.commission_rate = 30
+            self.service.save(update_fields=['commission_override', 'commission_rate'])
+        staff = self.staff_http(['report:view', 'report:audit', 'order:view', 'order:dispatch', 'order:settle'])
+        transfer_url = f'/api/admin/orders/{order.pk}/transfer/'
+        fields = {'reason': '折扣卡服务前一次合法改派', 'transfers': [
+            {'old_provider_id': self.provider.pk, 'new_provider_id': target.pk},
+        ]}
+        if locked:
+            corruptions = ({'expected_income': None}, {'commission_override': None},
+                           {'expected_income': 880.0}, {'commission_fixed': False}, {'amount': 1050.0})
+            for changes in corruptions:
+                with self.subTest(receipt=changes):
+                    damaged = dict(original_result['data'])
+                    for key, value in changes.items():
+                        if value is None:
+                            damaged.pop(key)
+                        else:
+                            damaged[key] = value
+                    with store_context(self.store):
+                        IdempotencyKey.objects.filter(pk=debit.request_id).update(
+                            response=original_result | {'data': damaged})
+                    try:
+                        blocked = staff.post(transfer_url, fields, format='json')
+                        self.assertIn('原价签证或原分账待核对', blocked.data['msg'])
+                        with store_context(self.store):
+                            order.refresh_from_db()
+                            card.refresh_from_db()
+                            self.assertEqual(order.provider_account_id, self.provider.pk)
+                            self.assertFalse(order.prestart_handoffs.exists())
+                            self.assertFalse(order.transfer_limit_seats.exists())
+                            self.assertFalse(order.transactions.exists())
+                            self.assertEqual(card.principal_hundredths, OPENING_FEN * 10 - 10500)
+                    finally:
+                        with store_context(self.store):
+                            IdempotencyKey.objects.filter(pk=debit.request_id).update(response=original_result)
+        else:
+            with store_context(self.store):
+                level.commission_rate = 4
+                level.save(update_fields=['commission_rate'])
+            blocked = staff.post(transfer_url, fields, format='json')
+            self.assertIn('实付不足以覆盖接替陪玩原价应得', blocked.data['msg'])
+            with store_context(self.store):
+                self.assertFalse(order.transfer_limit_seats.exists())
+                self.assertFalse(order.prestart_handoffs.exists())
+                self.assertFalse(order.transactions.exists())
+                level.commission_rate = 30
+                level.save(update_fields=['commission_rate'])
+        with store_context(self.store):
+            # Neither a new active promotion nor a new catalog override is part of the purchase.
+            if not locked:
+                self.service.commission_rate = 4
+                self.service.save(update_fields=['commission_rate'])
+            make_promotion(discount_rate=80, commission_type='FIXED', commission_fixed=50)
+        response = staff.post(transfer_url, fields, format='json')
+        self.assertEqual(response.data['code'], 0, response.data)
+        again = staff.post(transfer_url, fields | {'transfers': [
+            {'old_provider_id': target.pk, 'new_provider_id': self.provider.pk},
+        ]}, format='json')
+        self.assertIn('仅支持服务前一次合法改派', again.data['msg'])
+        self.assertEqual(self.pay(**payment_fields).data.get('fundResult'), original_result)
+        if not locked:
+            payload = original_result['data']
+            for corrupt in ({'commission_source': 'not-a-rule'},
+                            {'provider': payload['provider'] | {'id': replacement.pk}}):
+                with self.subTest(original_receipt=corrupt):
+                    with store_context(self.store):
+                        IdempotencyKey.objects.filter(pk=debit.request_id).update(
+                            response=original_result | {'data': payload | corrupt})
+                    try:
+                        denied = self.pay(**payment_fields)
+                        self.assertEqual(denied.status_code, 409, denied.data)
+                        self.assertEqual(denied.data.get('errorCode'), 'FUND_RESULT_UNAVAILABLE', denied.data)
+                        self.assertNotIn('fundResult', denied.data)
+                        with store_context(self.store):
+                            self.assertFalse(order.transactions.exists())
+                            self.assertEqual(StoreCardOrderPayment.objects.filter(card=card).count(), 1)
+                            card.refresh_from_db()
+                            self.assertEqual(card.principal_hundredths, OPENING_FEN * 10 - 10500)
+                    finally:
+                        with store_context(self.store):
+                            IdempotencyKey.objects.filter(pk=debit.request_id).update(response=original_result)
+            with store_context(self.store):
+                handoff = order.prestart_handoffs.get()
+                original_share = handoff.old_snapshot
+                handoff.old_snapshot = {key: value for key, value in original_share.items() if key != 'card_payment_origin'}
+                handoff.save(update_fields=['old_snapshot'])
+            try:
+                review = self.pay(**payment_fields)
+                self.assertEqual(review.data.get('errorCode'), 'FUND_RESULT_UNAVAILABLE', review.data)
+            finally:
+                with store_context(self.store):
+                    handoff.old_snapshot = original_share
+                    handoff.save(update_fields=['old_snapshot'])
+            self.assertEqual(self.pay(**payment_fields).data.get('fundResult'), original_result)
+        blocked = former.post(f'/api/orders/orders/{order.pk}/start/',
+            {'entry_image': screenshot(), 'client_request_id': 'former-discounted-card-start'}, format='multipart')
+        self.assertNotEqual(blocked.data['code'], 0, blocked.data)
+        self.approve_fulfilled_order(order, incoming, staff)
+        with store_context(self.store):
+            order.refresh_from_db()
+            handoff = order.prestart_handoffs.get()
+            self.assertEqual((handoff.old_snapshot['provider_income'], handoff.new_snapshot['provider_income']),
+                             (880, income))
+            self.assertEqual((order.original_amount, order.amount, order.provider_income, order.shop_income),
+                             (1100, 1050, income, shop_income))
+            self.assertEqual(handoff.new_snapshot['settlement_base'], 1050)
+            deadline = max(aftersale_deadline(order), order.consumption_ready_at)
+            with settlement_time(deadline):
+                old_share = handoff.old_snapshot
+                handoff.old_snapshot = old_share | {'provider_income': 840}
+                handoff.save(update_fields=['old_snapshot'])
+                with self.assertRaisesRegex(SettlementError, '服务前改派原分账待核对'):
+                    process_order(order.pk)
+                self.assertFalse(order.transactions.exists())
+                handoff.old_snapshot = old_share
+                handoff.save(update_fields=['old_snapshot'])
+                saved = handoff.new_snapshot
+                for changes in ({'provider_income': float(income)}, {'commission_fixed': False}):
+                    handoff.new_snapshot = saved | changes
+                    handoff.save(update_fields=['new_snapshot'])
+                    with self.assertRaisesRegex(SettlementError, '服务前改派原分账待核对'):
+                        process_order(order.pk)
+                    self.assertFalse(order.transactions.exists())
+                handoff.new_snapshot = saved
+                handoff.save(update_fields=['new_snapshot'])
+                process_order(order.pk)
+                self.assertFalse(process_order(order.pk))
+            order.refresh_from_db()
+            card.refresh_from_db()
+            self.assertEqual(order.settled_at, deadline)
+            self.assertEqual(order.funding_confirmation, confirmation)
+            self.assertIsNotNone(order.providers.get(provider_account=self.provider).released_at)
+            self.assertFalse(order.transactions.filter(wallet__account=self.provider).exists())
+            self.assertEqual(card.principal_hundredths, OPENING_FEN * 10 - 10500)
+            self.assertEqual(order.transactions.get(tx_type='INCOME').wallet.account_id, target.pk)
+            self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').wallet_id, get_platform_wallet().pk)
+            self.assertCountEqual(order.transactions.values_list('tx_type', 'amount'),
+                                  [('INCOME', income), ('SHOP_INCOME', shop_income)])
+            self.assertEqual(StoreCardOrderPayment.objects.filter(card=card).count(), 1)
+            self.assert_wallet_unchanged()
+            print(self.store.slug, order.order_no, debit.request.request_id, 'card debit 10500 hundredths',
+                  f'original 1100 paid 1050 former 0 replacement {income} shop {shop_income} tenths', flush=True)
+        self.assertEqual(self.pay(**payment_fields).data.get('fundResult'), original_result)
+
     @override_settings(ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True)
     def test_snapshot_price_keeps_original_provider_income_and_posts_actual_shop_remainder(self):
         original_store = self.store
@@ -1522,21 +1714,6 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
         self.assertEqual(paid.status_code, 200, paid.data)
         with store_context(self.store):
             order = Order.objects.get(pk=paid.data['data']['id'])
-            replacement = make_provider(deposit_mode='CASH', deposit_paid=40000)
-            replacement_account = get_or_create_account_for_legacy_user(replacement)
-            replacement.escort_profile.account = replacement_account
-            replacement.escort_profile.save(update_fields=['account'])
-        staff = self.staff_http(['order:view', 'order:dispatch'])
-        with self.settings(PRESTART_HANDOFF_ENABLED=True):
-            transfer = staff.post(f'/api/admin/orders/{order.pk}/transfer/', {
-                'reason': '隔离验收改派限制', 'transfers': [{'old_provider_id': self.provider.pk,
-                                                            'new_provider_id': replacement_account.pk}],
-            }, format='json')
-        self.assertIn('店存卡折扣订单须保留原指定陪玩', transfer.data['msg'])
-        with store_context(self.store):
-            order.refresh_from_db()
-            self.assertEqual(order.provider_account_id, self.provider.pk)
-            self.assertFalse(order.prestart_handoffs.exists())
             self.service.commission_rate = 55
             self.service.save(update_fields=['commission_rate'])
         self.complete_and_approve(order)

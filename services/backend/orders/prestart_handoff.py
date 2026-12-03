@@ -213,20 +213,23 @@ def _commands(data):
     return commands, reason.strip()
 
 
-def _replacement_commission(order, service, profile, locked_game_profile, *, subsidy, points_order):
-    from .commission import resolve
+def _replacement_commission(order, service, profile, locked_game_profile, *, subsidy, points_order, discounted_card=False):
+    from .commission import metadata, resolve
     from .pricing import PricingError, resolve_active_promotion
+
+    if discounted_card and order.commission_override:
+        return metadata(order.commission_type, order.commission_rate, order.commission_fixed,
+                        order.commission_source, locked=True, custom=True)
 
     try:
         from .models import OrderPointsRedemption
         points_receipt = OrderPointsRedemption.objects.filter(order=order).first() if points_order else None
         # A later sales promotion does not change an already paid
         # game order or prevent resolving its incoming game rate.
-        promotion = None if order.game_commission_snapshot else resolve_active_promotion(service)
+        promotion = None if discounted_card or order.game_commission_snapshot else resolve_active_promotion(service)
         if order.game_commission_snapshot:
             # Use the game profile already locked by reassignment.
             from .game_commission import payment_snapshot
-            from .commission import metadata
             evidence = payment_snapshot(service, profile=locked_game_profile, existing_order=True,
                 provider=profile,
                 legacy_service_rate=not bool(order.game_commission_snapshot.get('personal_rules')))
@@ -235,7 +238,13 @@ def _replacement_commission(order, service, profile, locked_game_profile, *, sub
             plan = metadata('PERCENT', evidence['rate'], 0, 'game_commission', locked=True)
             plan['game_commission_snapshot'] = evidence
         else:
-            plan = resolve(service, subsidy.basis if subsidy else points_receipt.deal_units if points_receipt else order.amount,
+            basis = order.amount
+            if discounted_card:
+                basis = order.original_amount
+                service = copy(service)
+                service.commission_override = False
+                service.commission_rate = None
+            plan = resolve(service, subsidy.basis if subsidy else points_receipt.deal_units if points_receipt else basis,
                            profile=profile, promotion=promotion,
                            existing_game_order=bool(order.game_commission_snapshot))
     except (PricingError, ValueError) as exc:
@@ -276,8 +285,7 @@ def reassign(order_id, data, *, operator, operator_user=None):
         if order.status != Order.Status.GRABBED or order.in_service_at or order.payment_status != Order.PaymentStatus.PAID:
             raise IllegalTransitionError('订单已开始、取消或付款状态变化，请刷新后核对')
         card_order = is_card_principal_order(order)
-        if card_order and order.amount != order.original_amount:
-            raise IllegalTransitionError('店存卡折扣订单须保留原指定陪玩，可办理开始前原卡全退')
+        discounted_card = card_order and order.amount != order.original_amount
         from .precise_settlement_models import OrderPreciseSettlement
         precise = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
         if precise:
@@ -457,11 +465,20 @@ def reassign(order_id, data, *, operator, operator_user=None):
                 raise IllegalTransitionError('多人补贴订单的分摊基数需先核对')
 
         card_plan = None
+        card_income = None
         if card_order:
+            if discounted_card and (precise or subsidy or points_order):
+                raise IllegalTransitionError('折扣店存卡改派仅支持同店纯卡单陪')
             card_plan = _replacement_commission(order, service, profiles[new_ids[0]], locked_game_profile,
-                                                subsidy=subsidy, points_order=points_order)
+                                                subsidy=subsidy, points_order=points_order,
+                                                discounted_card=discounted_card)
             if card_plan['commission_type'] != 'PERCENT':
-                raise IllegalTransitionError('原价店存卡服务前改派只支持比例抽成')
+                label = '折扣' if discounted_card else '原价'
+                raise IllegalTransitionError(f'{label}店存卡服务前改派只支持比例抽成')
+            if discounted_card:
+                from .store_card_handoff import discounted_handoff_income, seal_discounted_handoff_origin
+
+                card_income, original_card_payment = discounted_handoff_income(order, commands, assignments, card_plan)
         from .transfer_limit import record_locked
         seat_events = record_locked(order, commands)
         from wallet.refund_recovery_order import sample_unstarted_clock
@@ -479,7 +496,10 @@ def reassign(order_id, data, *, operator, operator_user=None):
                 plan = _replacement_commission(order, service, profiles[new_id], locked_game_profile,
                                                subsidy=subsidy, points_order=points_order)
             old_snapshot = _snapshot(old)
-            if handoff_notice_enabled():
+            if discounted_card:
+                old_snapshot['card_payment_origin'] = seal_discounted_handoff_origin(
+                    order, original_card_payment, old, seat_events[0])
+            if discounted_card or handoff_notice_enabled():
                 old_snapshot['provider_business_cycle'] = old.provider_business_cycle
             if precise:
                 old_snapshot.update(assignment_id=old.pk, provider_id=old.provider_id,
@@ -488,7 +508,10 @@ def reassign(order_id, data, *, operator, operator_user=None):
                 plan['commission_fixed'] = _fixed_for_assignment(order, active, old, plan['commission_fixed'])
             elif points_order and plan['commission_type'] == 'FIXED':
                 plan['commission_fixed'] = min(plan['commission_fixed'], order.amount)
-            income = compute_provider_income(old.settlement_base, plan['commission_type'], plan['commission_rate'], plan['commission_fixed'])
+            income = card_income
+            if income is None:
+                income = compute_provider_income(old.settlement_base, plan['commission_type'],
+                                                 plan['commission_rate'], plan['commission_fixed'])
             base = old.settlement_base
             old.settlement_base = old.provider_income = old.commission_fixed = 0
             old.released_at = now
@@ -515,7 +538,7 @@ def reassign(order_id, data, *, operator, operator_user=None):
                     raise IllegalTransitionError('接替陪玩存在历史补贴，请先核对')
                 target.amount = funded; target.save(update_fields=['amount'])
             new_snapshot = _snapshot(incoming)
-            if handoff_notice_enabled():
+            if discounted_card or handoff_notice_enabled():
                 new_snapshot['provider_business_cycle'] = incoming.provider_business_cycle
             if legacy_minimum_review is not None:
                 new_snapshot['legacy_minimum_review'] = legacy_minimum_review

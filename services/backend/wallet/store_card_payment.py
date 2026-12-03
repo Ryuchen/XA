@@ -103,30 +103,47 @@ def _card_order_amount(original, rate):
     return payable
 
 
-def _discounted_price_facts(order, payment):
+def _discounted_price_facts(order, payment, *, original_result=None):
     from orders.settlement import compute_split
 
     terms = payment.card.opening_terms()
     rate = terms.rate_for_service(store_slug=current_store().slug, service_id=order.service_id,
                                   is_companion_service=True)
-    if (rate is None or rate >= 100 or not order.provider_account_id or order.commission_type != 'PERCENT'
-            or type(order.commission_rate) is not int or not 0 <= order.commission_rate <= 100
-            or order.original_amount * order.commission_rate % 100
+    account_id, commission_type, commission_rate = order.provider_account_id, order.commission_type, order.commission_rate
+    income, shop_income = order.provider_income, order.shop_income
+    if original_result is not None:
+        provider = original_result.get('provider')
+        if (not isinstance(provider, dict)
+                or any(type(provider.get(key)) is not int or provider[key] <= 0 for key in ('id', 'account_id'))
+                or type(original_result.get('expected_income')) is not int
+                or type(original_result.get('commission_fixed')) is not int or original_result['commission_fixed'] != 0
+                or original_result.get('commission_override') is not order.commission_override
+                or not isinstance(original_result.get('commission_source'), str)
+                or not original_result['commission_source']
+                or original_result.get('inviter_commission', 0)):
+            raise ValueError('店存卡原付款分账回执待核对')
+        account_id = provider.get('account_id')
+        commission_type = original_result.get('commission_type')
+        commission_rate = original_result.get('commission_rate')
+        income = original_result.get('expected_income')
+        shop_income = order.amount - income
+    if (rate is None or rate >= 100 or not account_id or commission_type != 'PERCENT'
+            or type(commission_rate) is not int or not 0 <= commission_rate <= 100
+            or order.original_amount * commission_rate % 100
             or order.amount != _card_order_amount(order.original_amount, rate)
             or order.source_order_id or order.is_gift_snapshot or order.promotion_id
             or any((order.boss_discount, order.promo_discount, order.coupon_discount, order.inviter_commission))):
         raise ValueError('店存卡原价、适用范围或抽成规则待核对')
-    original_split = compute_split(order.original_amount, order.commission_rate)
-    if (order.amount < original_split.provider_income or order.provider_income != original_split.provider_income
-            or order.shop_income != order.amount - order.provider_income):
+    original_split = compute_split(order.original_amount, commission_rate)
+    if (order.amount < original_split.provider_income or income != original_split.provider_income
+            or shop_income != order.amount - income):
         raise ValueError('店存卡原价陪玩份额和实扣分账待核对')
     return {
         'store': terms.store_slug, 'order_no': order.order_no, 'service_id': order.service_id,
         'card_id': payment.card_id, 'opening_credit_id': payment.opening_credit_id,
         'opening_version': terms.tier_version, 'rate': rate, 'original_amount': order.original_amount,
-        'amount': order.amount, 'units': LEGACY_COIN_UNITS, 'provider_account_id': order.provider_account_id,
-        'commission_rate': order.commission_rate, 'provider_income': order.provider_income,
-        'shop_income': order.shop_income,
+        'amount': order.amount, 'units': LEGACY_COIN_UNITS, 'provider_account_id': account_id,
+        'commission_rate': commission_rate, 'provider_income': income, 'shop_income': shop_income,
     }
 
 
@@ -166,8 +183,31 @@ def verified_original_card_payment(order):
     if order.amount != order.original_amount:
         signature = confirmation.get('price_signature') if isinstance(confirmation, dict) else None
         try:
-            if not isinstance(signature, str) or signing.loads(signature, salt=_PRICE_SALT) != _discounted_price_facts(order, payment):
+            # A pre-start replacement changes the live payee, never the signed purchase.
+            if (not isinstance(result, dict) or type(receipt.response['code']) is not int
+                    or not isinstance(result.get('payment'), dict)
+                    or any(type(result['payment'].get(key)) is not int for key in expected if key != 'source')
+                    or any(type(result.get(key)) is not int for key in ('id', 'amount', 'original_amount'))
+                    or (result['amount'], result['original_amount']) != (order.amount, order.original_amount)):
+                raise ValueError('店存卡原付款分账回执待核对')
+            facts = _discounted_price_facts(order, payment, original_result=result)
+            signed_facts = signing.loads(signature, salt=_PRICE_SALT) if isinstance(signature, str) else None
+            if (signed_facts != facts or any(type(signed_facts[key]) is not type(value)
+                                             for key, value in facts.items())):
                 raise ValueError('店存卡原价签证与原分账不一致')
+            handoffs = list(order.prestart_handoffs.all()[:2])
+            if len(handoffs) > 1:
+                raise ValueError('店存卡服务前改派原付款来源待核对')
+            if handoffs:
+                from orders.store_card_handoff import verify_discounted_handoff_origin
+
+                verify_discounted_handoff_origin(order, payment, handoffs[0], result)
+            elif (result['provider']['id'] != order.provider_id or facts != _discounted_price_facts(order, payment)
+                  or result['commission_source'] != order.commission_source):
+                raise ValueError('店存卡原付款分账回执与原席不一致')
+            if order.commission_override and (facts['commission_rate'], result['commission_source'], 0) != (
+                    order.commission_rate, order.commission_source, order.commission_fixed):
+                raise ValueError('店存卡原单抽成覆盖与原分账不一致')
         except (signing.BadSignature, ValueError) as exc:
             raise ValueError('店存卡原价签证或原分账待核对') from exc
         expected_source['price_signature'] = signature
