@@ -1,5 +1,9 @@
 """Explicit platform roles; store employee IDs never confer platform authority."""
 
+from django.db import DatabaseError, InterfaceError
+from rest_framework.exceptions import PermissionDenied
+from rest_framework_simplejwt.exceptions import TokenError
+
 from .models import PlatformAccount, PlatformRoleGrant, Store
 
 
@@ -59,6 +63,20 @@ def platform_may(account, action, *, store_slug=None):
     return PlatformRoleGrant.objects.filter(
         account=account, role__in=allowed_roles, scope_slug__in=scopes, is_active=True,
     ).exists()
+
+
+def require_live_platform_access(token, action, *, store_slug=None):
+    from .platform_auth import PlatformAuthenticationUnavailable, account_for_token
+
+    try:
+        actor = account_for_token(token)
+        allowed = platform_may(actor, action, store_slug=store_slug)
+    except TokenError as exc:
+        raise PermissionDenied('平台权限或门店范围已变化') from exc
+    except (DatabaseError, InterfaceError) as exc:
+        raise PlatformAuthenticationUnavailable() from exc
+    if not allowed:
+        raise PermissionDenied('平台权限或门店范围已变化')
 
 
 def platform_stores_for(account, action):

@@ -17,7 +17,7 @@ from .hosts import is_admin_host
 from .models import (PlatformAccount, PlatformAuditEvent, PlatformRoleGrant,
                      PlatformSalaryConfirmation, PlatformSalaryPeriod, PlatformSalaryPlan, PlatformSalarySupplement, Store)
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication, account_for_token
-from .platform_permissions import platform_may, platform_stores_for
+from .platform_permissions import platform_may, platform_stores_for, require_live_platform_access
 
 
 def month_value(value):
@@ -270,7 +270,7 @@ class PlatformSalaryRosterView(APIView):
             return Response({'code': 403, 'msg': '无平台薪资配置权限'}, status=403)
 
 
-def _fee_review_blocks_profit(month, stores, fee_report):
+def _fee_review_blocks_profit(month, stores, fee_report, token):
     """Distinguish a fee period under reconciliation from fee-off legacy activity."""
     from console.payroll_calculation import month_bounds
     from orders.models import OrderRefund, PlatformServiceFeeAccrual
@@ -291,6 +291,7 @@ def _fee_review_blocks_profit(month, stores, fee_report):
         pending = set(facts['pending_accrual_order_ids']) | set(facts['pending_refund_order_ids'])
         if not pending:
             continue
+        require_live_platform_access(token, 'platform_ledger:view')
         try:
             with store_context(store):
                 if PlatformServiceFeeAccrual.objects.filter(order_id__in=pending).exists():
@@ -336,11 +337,12 @@ class PlatformLedgerView(APIView):
         from console.payroll_calculation import operating_roi
         for store in stores:
             row = {'slug': store.slug, 'name': store.name, 'status': 'UNAVAILABLE', 'operating': None}
+            if not store.initialized_at:
+                row['status'] = 'NOT_INITIALIZED'
+                rows.append(row)
+                continue
+            require_live_platform_access(request.auth, 'platform_ledger:view')
             try:
-                if not store.initialized_at:
-                    row['status'] = 'NOT_INITIALIZED'
-                    rows.append(row)
-                    continue
                 with store_context(store):
                     if store.database_alias not in settings.DATABASES:
                         raise ValueError('数据库不可用')
@@ -360,7 +362,7 @@ class PlatformLedgerView(APIView):
         fees, fee_scope, directory_changed = platform_fee_period(
             request.platform_account, request.auth, first, for_combined_ledger=True)
         if (complete and not directory_changed and operating_scope == fee_scope and fees['status'] != 'VERIFIED'
-                and _fee_review_blocks_profit(first, stores, fees)):
+                and _fee_review_blocks_profit(first, stores, fees, request.auth)):
             complete = False
         current_operating = {_store_identity(store) for store in platform_stores_for(request.platform_account, 'salary:view')}
         current_fees = {_store_identity(store) for store in platform_stores_for(request.platform_account, FEE_ACTION)}

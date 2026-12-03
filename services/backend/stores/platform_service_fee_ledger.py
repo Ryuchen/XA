@@ -11,7 +11,7 @@ from orders.platform_service_fee_period import fee_period
 from .context import store_context
 from .hosts import is_admin_host
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication, account_for_token
-from .platform_permissions import platform_may, platform_stores_for
+from .platform_permissions import platform_may, platform_stores_for, require_live_platform_access
 
 
 FEE_ACTION = 'platform_service_fee:view'
@@ -32,6 +32,10 @@ def platform_fee_period(account, token, month, *, for_combined_ledger=False):
         if not store.initialized_at:
             row['status'] = 'NOT_INITIALIZED'
         else:
+            if for_combined_ledger:
+                require_live_platform_access(token, 'platform_ledger:view')
+            else:
+                require_live_platform_access(token, FEE_ACTION, store_slug=store.slug)
             try:
                 with store_context(store):
                     if store.database_alias in settings.DATABASES:
@@ -49,7 +53,8 @@ def platform_fee_period(account, token, month, *, for_combined_ledger=False):
     scanned = {_store_identity(store) for store in stores}
     directory_changed = current != scanned
     if ((not current and not platform_may(actor, FEE_ACTION))
-            or (directory_changed and (not for_combined_ledger or not platform_may(actor, 'platform_ledger:view')))):
+            or (directory_changed and not for_combined_ledger)
+            or (for_combined_ledger and not platform_may(actor, 'platform_ledger:view'))):
         raise PermissionDenied('平台服务费查看权限或门店范围已变化')
     if directory_changed:
         rows = [row for store, row in zip(stores, rows) if _store_identity(store) in current]

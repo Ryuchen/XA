@@ -46,6 +46,91 @@ class PlatformSalaryTests(TransactionTestCase):
         self.scoped, self.scoped_client = self.make_actor('pay-scoped', 'FINANCE', 'xinan')
         self.month = '2026-11'
 
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+                       REQUIRE_ORDER_EVIDENCE_IMAGES=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+                       CELERY_TASK_ALWAYS_EAGER=False)
+    def test_fee_and_operating_scans_stop_on_finance_revocation_after_cross_month_refund(self):
+        from django.utils import timezone
+
+        from console.payroll_calculation import operating_roi
+        from orders.platform_service_fee_period import fee_period
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+
+        self.first.initialized_at = timezone.now()
+        self.first.save(update_fields=['initialized_at'])
+        flow = PlatformServiceFeeTests(
+            methodName='test_late_legacy_refund_with_original_case_reverses_only_the_retained_fee',
+        )
+        self.addCleanup(flow.doCleanups)
+        flow.store = self.first
+        flow.client = APIClient(HTTP_HOST='sl.esports.club')
+        with store_context(self.first):
+            flow.setUp()
+            fee, charge_month, refund_month = flow.exercise_late_legacy_refund(partial_only=True)
+            refund = fee.order.refund_records.get()
+            reversal = fee.reversals.get(order_refund=refund)
+        platform_fees = '/api/admin/platform/service-fees'
+        report_month = {'month': refund_month.strftime('%Y-%m')}
+        global_grant = PlatformRoleGrant.objects.filter(account=self.finance, scope_slug='*')
+        store_grant = PlatformRoleGrant.objects.create(account=self.finance, role='FINANCE', scope_slug=self.first.slug)
+
+        cases = (
+            (platform_fees, 'stores.platform_service_fee_ledger.fee_period', fee_period),
+            ('/api/admin/platform/ledger', 'console.payroll_calculation.operating_roi', operating_roi),
+            ('/api/admin/platform/ledger', 'stores.platform_service_fee_ledger.fee_period', fee_period),
+        )
+        for path, target, read_store in cases:
+            with self.subTest(path=path, read=read_store.__name__):
+                global_grant.update(is_active=True)
+                scanned = []
+
+                def read_then_revoke(*args):
+                    scanned.append(current_store().slug)
+                    result = read_store(*args)
+                    if len(scanned) == 1:
+                        global_grant.update(is_active=False)
+                    return result
+
+                with patch(target, side_effect=read_then_revoke):
+                    response = self.client.get(path, report_month)
+                self.assertEqual(response.status_code, 403, response.data)
+                self.assertNotIn('data', response.data)
+                self.assertEqual(scanned, [self.first.slug])
+
+        for month, accrued, reversed_fee in ((charge_month, 1010, 0), (refund_month, 0, 400)):
+            report = flow.ok(self.client.get(platform_fees, {'month': month.strftime('%Y-%m')}))
+            self.assertEqual([row['slug'] for row in report['stores']], [self.first.slug])
+            self.assertEqual((report['status'], report['accrued_coin_hundredths'],
+                              report['reversed_coin_hundredths'], report['net_coin_hundredths']),
+                             ('VERIFIED', accrued, reversed_fee, accrued - reversed_fee))
+
+        PlatformRoleGrant.objects.create(account=self.finance, role='ORDER_VIEWER', scope_slug=self.second.slug)
+
+        def revoke_last_fee_scope(month):
+            self.assertEqual(current_store().slug, self.first.slug)
+            result = fee_period(month)
+            PlatformRoleGrant.objects.filter(pk=store_grant.pk).update(is_active=False)
+            return result
+
+        with patch('stores.platform_service_fee_ledger.fee_period', side_effect=revoke_last_fee_scope) as read:
+            response = self.client.get(platform_fees, report_month)
+        read.assert_called_once()
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertNotIn('data', response.data)
+
+        with store_context(self.first):
+            role = flow.staff.admin_membership.roles.get()
+            role.permissions = [*role.permissions, 'roi:view']
+            role.save(update_fields=['permissions'])
+            flow.login(flow.staff)
+            day = timezone.localdate(reversal.refunded_at).isoformat()
+            data = flow.ok(flow.client.get('/api/admin/operating-roi/', {'start_date': day, 'end_date': day}))
+            self.assertEqual(data['operating']['platform_service_fee']['cost_fen'], -40)
+            self.assertEqual(list(fee.order.refund_records.values_list('pk', 'customer_transaction_id')),
+                             [(refund.pk, refund.customer_transaction_id)])
+            self.assertEqual(list(fee.reversals.values_list('pk', 'refund_transaction_id', 'retained_fee_coin_hundredths')),
+                             [(reversal.pk, refund.customer_transaction_id, 610)])
+
     def setup_store_roi(self, store, cost):
         with store_context(store):
             account = ClubAccount.objects.create_account(username='shop-operator', password='test-password', account_type='STAFF')
@@ -59,6 +144,126 @@ class PlatformSalaryTests(TransactionTestCase):
             snapshot['fingerprint'] = fingerprint(snapshot)
             PayrollRun.objects.create(month=date(2026, 11, 1), fingerprint=snapshot['fingerprint'],
                                       snapshot=snapshot, confirmed_by=account)
+
+    def test_control_read_failure_stops_platform_fee_and_operating_reads(self):
+        from django.db import InterfaceError, OperationalError, connections
+
+        from console.payroll_calculation import operating_roi
+        from orders.platform_service_fee_period import fee_period
+        from .platform_auth import PlatformAuthenticationUnavailable, account_for_token
+        from .platform_permissions import platform_may
+
+        self.client.raise_request_exception = False
+        month = {'month': self.month}
+        fee_path = '/api/admin/platform/service-fees'
+        ledger_path = '/api/admin/platform/ledger'
+        first = self.first.slug
+        second = self.second.slug
+        cases = (
+            (fee_path, [('fee', first)]),
+            (ledger_path, [('operating', first)]),
+            (ledger_path, [('operating', first), ('operating', second), ('fee', first)]),
+        )
+        controls = (
+            ('stores.platform_auth.account_for_token', account_for_token),
+            ('stores.platform_permissions.platform_may', platform_may),
+        )
+        for path, prior in cases:
+            for target, read_control in controls:
+                for error in (OperationalError, InterfaceError):
+                    with self.subTest(path=path, prior=prior, control=target, error=error.__name__):
+                        reads, faults, later_store_sql = [], [], []
+
+                        def read_fee(*args):
+                            reads.append(('fee', current_store().slug))
+                            return fee_period(*args)
+
+                        def read_operating(*args):
+                            reads.append(('operating', current_store().slug))
+                            return operating_roi(*args)
+
+                        def fail_control_once(*args, **kwargs):
+                            if reads == prior and not faults:
+                                faults.append(True)
+                                raise error('isolated control read unavailable')
+                            return read_control(*args, **kwargs)
+
+                        def observe_other_store(execute, sql, params, many, context):
+                            if faults:
+                                later_store_sql.append(sql)
+                            return execute(sql, params, many, context)
+
+                        with (patch(target, side_effect=fail_control_once),
+                              patch('stores.platform_service_fee_ledger.fee_period', side_effect=read_fee),
+                              patch('console.payroll_calculation.operating_roi', side_effect=read_operating),
+                              connections['store_b'].execute_wrapper(observe_other_store)):
+                            response = self.client.get(path, month)
+                        self.assertEqual(len(faults), 1)
+                        self.assertEqual(response.status_code, 503, getattr(response, 'data', None))
+                        self.assertEqual(response.data['msg'], PlatformAuthenticationUnavailable.default_detail)
+                        self.assertNotIn('data', response.data)
+                        self.assertEqual(reads, prior)
+                        self.assertEqual(later_store_sql, [])
+
+        def disconnected_store(*args):
+            raise OperationalError('isolated store database unavailable')
+
+        with connections['store_b'].execute_wrapper(disconnected_store):
+            for path in (fee_path, ledger_path):
+                response = self.client.get(path, month)
+                self.assertEqual(response.status_code, 200, getattr(response, 'data', None))
+                report = response.data['data']
+                fees = report['platform_service_fee'] if path == ledger_path else report
+                self.assertEqual((fees['status'], fees['net_coin_hundredths']), ('REVIEW', None))
+                self.assertEqual({row['slug']: row['status'] for row in fees['stores']},
+                                 {first: 'VERIFIED', second: 'UNAVAILABLE'})
+                if path == ledger_path:
+                    row = next(row for row in report['stores'] if row['slug'] == second)
+                    self.assertEqual((row['status'], row['operating']), ('UNAVAILABLE', None))
+
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=False)
+    def test_control_read_failure_stops_pending_fee_evidence_reads(self):
+        from django.db import InterfaceError, OperationalError
+
+        from .platform_auth import PlatformAuthenticationUnavailable, account_for_token
+        from .platform_salary import _fee_review_blocks_profit
+
+        for store, cost, host in ((self.first, 100, 'sl.esports.club'), (self.second, 200, 'xa.esports.club')):
+            self.setup_store_roi(store, cost)
+            self.settle_wallet_order(store, host, with_fee=False)
+        month = self.close_platform_salary()
+        path = '/api/admin/platform/ledger'
+        report = self.client.get(path, month).data['data']
+        self.assertTrue(report['complete'])
+        self.assertEqual([row['status'] for row in report['platform_service_fee']['stores']], ['REVIEW', 'REVIEW'])
+        self.client.raise_request_exception = False
+        for error in (OperationalError, InterfaceError):
+            with self.subTest(error=error.__name__):
+                evidence_reads, faults = [], []
+
+                def read_context(store):
+                    evidence_reads.append(store.slug)
+                    return store_context(store)
+
+                def fail_before_second_store(token):
+                    if evidence_reads and not faults:
+                        faults.append(True)
+                        raise error('isolated control read unavailable')
+                    return account_for_token(token)
+
+                def read_evidence(*args):
+                    with (patch('stores.platform_auth.account_for_token', side_effect=fail_before_second_store),
+                          patch('stores.platform_salary.store_context', side_effect=read_context)):
+                        return _fee_review_blocks_profit(*args)
+
+                with patch('stores.platform_salary._fee_review_blocks_profit', side_effect=read_evidence) as read:
+                    response = self.client.get(path, month)
+                read.assert_called_once()
+                self.assertEqual(len(faults), 1)
+                self.assertEqual(response.status_code, 503, getattr(response, 'data', None))
+                self.assertEqual(response.data['msg'], PlatformAuthenticationUnavailable.default_detail)
+                self.assertNotIn('data', response.data)
+                self.assertEqual(evidence_reads, [self.first.slug])
 
     @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=False)
     def test_current_formal_fee_review_keeps_combined_profit_unknown(self):
