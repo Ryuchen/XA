@@ -4852,9 +4852,9 @@ class TransactionViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
     def get_serializer(self, *args, **kwargs):
         serializer = super().get_serializer(*args, **kwargs)
         if args:
-            from wallet.addon_transactions import addon_links
+            from .transaction_addons import addon_links_with_segments
             instances = args[0] if kwargs.get('many') else [args[0]]
-            serializer.context['addon_links'] = addon_links(item.pk for item in instances)
+            serializer.context['addon_links'] = addon_links_with_segments(instances)
         return serializer
 
     def get_queryset(self):

@@ -834,7 +834,33 @@ class PointsTransferAddonSettlementTest(TestCase):
         self._preexisting_addon_and_funding(check_manifest_integrity=True)
 
     def test_second_transfer_after_addon_handover_preserves_funding_and_settlement(self):
-        self._preexisting_addon_and_funding(second_transfer=True)
+        from console.test_invite_referral_binding import _staff
+        from orders.models import OrderAddonPayment
+
+        order, payment_id = self._preexisting_addon_and_funding(second_transfer=True)
+        with store_context(self.second):
+            reader, _, _ = _staff('transaction:view')
+            payment = OrderAddonPayment.objects.select_related('buyer_transaction', 'intent').get(pk=payment_id)
+            receipts = list(OrderSegmentAddonSettlement.objects.filter(payment=payment).select_related(
+                'income_transaction').order_by('segment_id'))
+            old, middle, returned = receipts
+            self.assertEqual(old.income_transaction.wallet_id, returned.income_transaction.wallet_id)
+            self.assertNotEqual(old.income_transaction.wallet_id, middle.income_transaction.wallet_id)
+            self.assertEqual(payment.intent.segment_id, old.segment_id)
+            expected = [(receipt.income_transaction, receipt.segment_id) for receipt in receipts]
+            expected.append((payment.buyer_transaction, payment.intent.segment_id))
+        url = '/api/admin/transactions/'
+        response = reader.get(url, {'order_no_exact': order.order_no, 'page_size': 100})
+        self.assertEqual(response.status_code, 200, response.data)
+        rows = {row['id']: row for row in response.data['data']['list']}
+        for tx, segment_id in expected:
+            response = reader.get(f'{url}{tx.pk}/')
+            self.assertEqual(response.status_code, 200, response.data)
+            row = response.data['data']
+            self.assertEqual(row, rows[tx.pk])
+            self.assertEqual((row['addon']['payment_id'], row['addon']['segment_id'],
+                              row['amount'], row['coin_units_per_coin']),
+                             (payment_id, segment_id, tx.amount, tx.coin_units_per_coin))
 
     @_requires_formal_aftersale
     def test_addon_refund_then_second_transfer_recalculates_funding(self):
@@ -1436,6 +1462,7 @@ class PointsTransferAddonSettlementTest(TestCase):
                             transaction.set_rollback(True)
                 with store_context(self.first):
                     self.assertFalse(LicenseAddonBenefitsReview.objects.exists())
+        return order, payment_id
 
     @_requires_formal_aftersale
     def test_transfer_addon_shared_funding_and_independent_settlement(self):
