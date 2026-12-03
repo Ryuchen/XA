@@ -272,7 +272,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         if (len(rows) != 1 or rows[0].released_at or order.commission_type != 'PERCENT'
                 or rows[0].commission_type != 'PERCENT' or rows[0].commission_rate != order.commission_rate
                 or (rows[0].provider_id, rows[0].provider_account_id) != (order.provider_id, order.provider_account_id)
-                or (order.provider_income, order.shop_income) != (split.provider_income, split.shop_income)
+                or (order.provider_income, order.shop_income) != (split.provider_income, order.amount - split.provider_income)
                 or order.inviter_commission):
             raise SettlementError('店存卡原价和单陪分账快照待核对')
     if rows:

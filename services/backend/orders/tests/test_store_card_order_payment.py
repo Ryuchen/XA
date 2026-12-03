@@ -142,8 +142,8 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
 
     def complete_and_approve(self, order):
         with store_context(self.store):
-            provider_http = APIClient(HTTP_HOST='sl.esports.club',
-                HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.provider)[0])
+            bearer = 'Bearer ' + issue_account_tokens(self.provider)[0]
+        provider_http = self.boss_http(bearer=bearer)
         staff = self.staff_http(['report:view', 'report:audit', 'order:view', 'order:settle'])
         for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
             response = provider_http.post(f'/api/orders/orders/{order.pk}/{action}/',
@@ -947,7 +947,7 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
             self.assertEqual(price_requests.call_count, 1)
         denied = self.pay(expected_amount=OPENING_FEN, client_request_id='xa-card-new-price-after-wait')
         self.assertEqual(denied.status_code, 409, denied.data)
-        self.assertIn('确认原价并指定一名陪玩', denied.data['msg'])
+        self.assertIn('无其他优惠并指定一名陪玩', denied.data['msg'])
         with store_context(self.store):
             self.assertEqual(StoreCardOrderPayment.objects.get().debited_hundredths, OPENING_FEN * 10)
             self.assertEqual(Order.objects.count(), 1)
@@ -967,3 +967,195 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
             self.assertFalse(StoreCardOrderPayment.objects.exists())
             self.assertFalse(IdempotencyKey.objects.filter(request_id=self.payload()['client_request_id']).exists())
             self.assert_wallet_unchanged()
+
+
+    def open_discounted_card(self):
+        with store_context(self.store):
+            draft = save_store_card_draft(self.sale.clerk, configuration={
+                'name': '开卡价九五折', 'opening_fen': OPENING_FEN, 'minimum_renewal_fen': 100,
+                'principal_ceiling_fen': 900_000, 'price_rate': 95, 'eligible_service_ids': [self.service.pk],
+            })
+            approved = review_store_card_tier(self.token, store_slug=self.store.slug, tier_id=draft.pk,
+                                             expected_version=draft.version, decision='APPROVED', reason='隔离验收')
+            tier = set_store_card_tier_enabled(self.sale.clerk, approved, expected_version=approved.version, enabled=True)
+            sale = self.seed_bank_payment(self.sale.clerk, self.sale.registrar, self.account, tier,
+                                          'XA-CARD-SNAPSHOT-OPENING', OPENING_FEN)
+            return sale, self.credit(sale, 'xa-card-snapshot-credit').receipt.card
+
+    def test_snapshot_price_survives_tier_edit_refund_and_bank_hold_in_both_stores(self):
+        original_store = self.store
+        for store in (original_store, self.make_store('xinan', 'store_b')):
+            with self.subTest(store=store.slug), patch.object(self, 'store', store):
+                if store != original_store:
+                    self.prepare_card_order_owner()
+                sale, card = self.open_discounted_card()
+                with store_context(store):
+                    self.service.price = 1100
+                    self.service.save(update_fields=['price'])
+                staff = self.staff_http(['order:view', 'order:refund'])
+                first_result = None
+                for request_id in ('card37-before-edit', 'card37-after-edit'):
+                    request = {'card_id': card.pk, 'expected_amount': 1050, 'client_request_id': request_id}
+                    stale = self.pay(**(request | {'expected_amount': 1045}))
+                    self.assertEqual((stale.data['code'], stale.data['errorCode']), (409, 'PRICE_CHANGED'), stale.data)
+                    paid = self.pay(**request)
+                    self.assertEqual(paid.status_code, 200, paid.data)
+                    result = paid.data['data']
+                    same_paid = self.pay(**request)
+                    self.assertEqual(same_paid.data['errorCode'], 'FUND_ALREADY_PROCESSED', same_paid.data)
+                    self.assertEqual(same_paid.data['fundResult'], paid.data)
+                    self.assertEqual(result['payment']['amount'], 10500)
+                    with store_context(store):
+                        order = Order.objects.get(pk=result['id'])
+                        card.refresh_from_db()
+                        debit = order.store_card_payment
+                        self.assertEqual((order.status, order.payment_status, order.original_amount, order.amount,
+                                          order.provider_income, order.shop_income), ('GRABBED', 'PAID', 1100, 1050, 880, 170))
+                        self.assertEqual((debit.request.request_id, debit.principal_before_hundredths,
+                                          card.principal_hundredths),
+                                         (request_id, OPENING_FEN * 10, OPENING_FEN * 10 - 10500))
+                        self.assert_wallet_unchanged()
+                    url = f'/api/admin/orders/{order.pk}/refund'
+                    preview = staff.get(url + '-preview/')
+                    self.assertEqual(preview.data['data']['refund_amount'], 1050, preview.data)
+                    refund_request = {'reason': '开工前退原卡', 'client_request_id': request_id + '-refund',
+                                      'plan_token': preview.data['data']['plan_token']}
+                    partial = staff.post(url + '/', refund_request | {'refund_amount': 500}, format='json')
+                    self.assertEqual(partial.data['errorCode'], 'REFUND_PARTIAL_UNSETTLED', partial.data)
+                    for _ in range(2):
+                        refund = staff.post(url + '/', refund_request, format='json')
+                        self.assertEqual((refund.status_code, refund.data['code']), (200, 0), refund.data)
+                    with store_context(store):
+                        card.refresh_from_db()
+                        order.refresh_from_db()
+                        returned = StoreCardOrderReturn.objects.get(payment=debit)
+                        self.assertEqual((order.status, order.payment_status, card.principal_hundredths,
+                                          returned.returned_hundredths),
+                                         ('CANCELLED', 'REFUNDED', OPENING_FEN * 10, 10500))
+                        self.assertFalse(order.transactions.exists())
+                        print(store.slug, store.database_alias, sale.proof.trade_no, f'card={card.pk}',
+                              request_id, order.order_no, 'GRABBED/PAID->CANCELLED/REFUNDED',
+                              f'principal={debit.principal_before_hundredths}->{debit.principal_after_hundredths}'
+                              f'->{returned.principal_after_hundredths}', f'return={returned.pk}', flush=True)
+                        if first_result is None:
+                            first_result = paid.data
+                            draft = save_store_card_draft(self.sale.clerk, product=sale.tier,
+                                expected_version=sale.tier.version, configuration={
+                                    'name': '改为九折并替换范围', 'opening_fen': OPENING_FEN, 'minimum_renewal_fen': 100,
+                                    'principal_ceiling_fen': 900_000, 'price_rate': 90,
+                                    'eligible_service_ids': [make_service(price=1000).pk],
+                                })
+                            approved = review_store_card_tier(self.token, store_slug=store.slug, tier_id=draft.pk,
+                                expected_version=draft.version, decision='APPROVED', reason='隔离验收改档')
+                            set_store_card_tier_enabled(self.sale.clerk, approved,
+                                                       expected_version=approved.version, enabled=True)
+                with store_context(store):
+                    reversal = self.record_reversal(sale, 'XA-CARD-SNAPSHOT-REVERSAL')
+                denied = self.pay(card_id=card.pk, expected_amount=1050, client_request_id='card37-hold')
+                self.assertEqual(denied.status_code, 409, denied.data)
+                self.assertIn('银行冲正待财务核对', denied.data['msg'])
+                with store_context(store):
+                    verify_store_card_bank_reversal(sale.clerk, **self.confirm_fields(reversal))
+                    sale.proof.refresh_from_db()
+                    self.assertEqual(sale.proof.status, 'REVERSED')
+                verified_hold = self.pay(card_id=card.pk, expected_amount=1050, client_request_id='card37-hold')
+                self.assertEqual((verified_hold.status_code, verified_hold.data), (409, denied.data))
+                replay = self.pay(card_id=card.pk, expected_amount=1050, client_request_id='card37-before-edit')
+                self.assertEqual(replay.data['errorCode'], 'FUND_ALREADY_PROCESSED', replay.data)
+                self.assertEqual(replay.data['fundResult'], first_result)
+                refund_replay = staff.post(url + '/', refund_request, format='json')
+                self.assertEqual((refund_replay.status_code, refund_replay.data['code']), (200, 0), refund_replay.data)
+                with store_context(store):
+                    self.assertEqual(StoreCardOrderPayment.objects.filter(card=card).count(), 2)
+                    self.assertEqual(StoreCardOrderReturn.objects.filter(payment__card=card).count(), 2)
+                    self.assertEqual(StoreCardOrderPayment.objects.filter(card=self.card).count(), 0)
+                    opening = StoreCardOrderPayment.objects.filter(card=card).first().opening_credit
+                    self.assertEqual((opening.cash_proof_id, opening.credited_hundredths), (sale.proof.pk, OPENING_FEN * 10))
+                    self.assert_wallet_unchanged()
+                    print(store.slug, 'card37-hold', denied.status_code, 'card37-before-edit',
+                          replay.data['errorCode'], 'debits=2 returns=2', flush=True)
+
+    @override_settings(ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True)
+    def test_snapshot_price_keeps_original_provider_income_and_posts_actual_shop_remainder(self):
+        original_store = self.store
+        for store in (original_store, self.make_store('xinan', 'store_b')):
+            with self.subTest(store=store.slug), patch.object(self, 'store', store):
+                if store != original_store:
+                    self.prepare_card_order_owner()
+                self.assert_discounted_card_settlement()
+
+    def assert_discounted_card_settlement(self):
+        from engagement.confirmation import aftersale_deadline, process_order
+
+        sale, card = self.open_discounted_card()
+        with store_context(self.store):
+            self.service.commission_rate = 4
+            self.service.save(update_fields=['commission_rate'])
+        insufficient = self.pay(card_id=card.pk, expected_amount=950)
+        self.assertEqual(insufficient.status_code, 409, insufficient.data)
+        self.assertIn('店存卡实付不足以覆盖陪玩原价应得', insufficient.data['msg'])
+        print(self.store.slug, self.payload()['client_request_id'], insufficient.status_code,
+              insufficient.data['msg'], 'paid=950 original_provider=960 tenths', flush=True)
+        with store_context(self.store):
+            self.assertFalse(Order.objects.exists())
+            self.assertFalse(StoreCardOrderPayment.objects.filter(card=card).exists())
+            card.refresh_from_db()
+            self.assertEqual(card.principal_hundredths, OPENING_FEN * 10)
+            self.service.price = 1100
+            self.service.commission_rate = 20
+            self.service.save(update_fields=['price', 'commission_rate'])
+        with self.settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True):
+            blocked = self.pay(card_id=card.pk, expected_amount=1050)
+        self.assertEqual(blocked.status_code, 409, blocked.data)
+        self.assertIn('平台费用尚未接通', blocked.data['msg'])
+        paid = self.pay(card_id=card.pk, expected_amount=1050)
+        self.assertEqual(paid.status_code, 200, paid.data)
+        with store_context(self.store):
+            order = Order.objects.get(pk=paid.data['data']['id'])
+            replacement = make_provider(deposit_mode='CASH', deposit_paid=40000)
+            replacement_account = get_or_create_account_for_legacy_user(replacement)
+            replacement.escort_profile.account = replacement_account
+            replacement.escort_profile.save(update_fields=['account'])
+        staff = self.staff_http(['order:view', 'order:dispatch'])
+        with self.settings(PRESTART_HANDOFF_ENABLED=True):
+            transfer = staff.post(f'/api/admin/orders/{order.pk}/transfer/', {
+                'reason': '隔离验收改派限制', 'transfers': [{'old_provider_id': self.provider.pk,
+                                                            'new_provider_id': replacement_account.pk}],
+            }, format='json')
+        self.assertIn('店存卡折扣订单须保留原指定陪玩', transfer.data['msg'])
+        with store_context(self.store):
+            order.refresh_from_db()
+            self.assertEqual(order.provider_account_id, self.provider.pk)
+            self.assertFalse(order.prestart_handoffs.exists())
+            self.service.commission_rate = 55
+            self.service.save(update_fields=['commission_rate'])
+        self.complete_and_approve(order)
+        with store_context(self.store):
+            order.refresh_from_db()
+            deadline = max(aftersale_deadline(order), order.consumption_ready_at)
+            with settlement_time(deadline):
+                original_confirmation = order.funding_confirmation
+                Order.objects.filter(pk=order.pk).update(
+                    funding_confirmation=original_confirmation | {'price_signature': 'damaged'})
+                with self.assertRaisesRegex(SettlementError, '原价签证或原分账待核对'):
+                    process_order(order.pk)
+                self.assertFalse(order.transactions.exists())
+                Order.objects.filter(pk=order.pk).update(funding_confirmation=original_confirmation)
+                process_order(order.pk)
+                self.assertFalse(process_order(order.pk))
+            order.refresh_from_db()
+            card.refresh_from_db()
+            self.assertIsNotNone(order.settled_at)
+            self.assertEqual((order.status, order.payment_status), ('COMPLETED', 'PAID'))
+            self.assertEqual(order.providers.get().provider_income, 880)
+            self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').wallet_id, get_platform_wallet().pk)
+            self.assertCountEqual(order.transactions.values_list('tx_type', 'amount'),
+                                  [('INCOME', 880), ('SHOP_INCOME', 170)])
+            debit = order.store_card_payment
+            self.assertEqual((debit.opening_credit.cash_proof_id, debit.request.request_id),
+                             (sale.proof.pk, self.payload()['client_request_id']))
+            self.assertEqual(card.principal_hundredths, OPENING_FEN * 10 - 10500)
+            self.assert_wallet_unchanged()
+            print(self.store.slug, self.store.database_alias, sale.proof.trade_no, f'card={card.pk}',
+                  debit.request.request_id, order.order_no, 'GRABBED/PAID->COMPLETED/PAID', 'debit=10500 hundredths',
+                  'provider=880 shop=170 tenths', f'card_principal={card.principal_hundredths}', flush=True)

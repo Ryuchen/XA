@@ -215,6 +215,7 @@ def _commands(data):
 
 def reassign(order_id, data, *, operator, operator_user=None):
     """Atomically preserve paid facts and give each replacement a fresh rule."""
+    from wallet.store_card_payment import is_card_principal_order
     from .direct_payment_models import DirectPaymentIntent
     from .financial_lock import lock_order_money
     from .services import ensure_provider_dispatch_locks, lock_provider_dispatch, refresh_escort_status
@@ -242,6 +243,8 @@ def reassign(order_id, data, *, operator, operator_user=None):
             return order, []
         if order.status != Order.Status.GRABBED or order.in_service_at or order.payment_status != Order.PaymentStatus.PAID:
             raise IllegalTransitionError('订单已开始、取消或付款状态变化，请刷新后核对')
+        if order.amount != order.original_amount and is_card_principal_order(order):
+            raise IllegalTransitionError('店存卡折扣订单须保留原指定陪玩，可办理开始前原卡全退')
         from .precise_settlement_models import OrderPreciseSettlement
         precise = OrderPreciseSettlement.objects.filter(order=order).select_related('payment__wallet').first()
         if precise:

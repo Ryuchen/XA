@@ -705,7 +705,7 @@ class CreateOrderView(APIView):
                     or any(data.get(field) for field in ('promotion', 'user_coupon', 'discount_selection_token',
                            'points_checkout_test_token', 'gift_balance_amount', 'compensation_balance_amount',
                            'inviter_commission_rate'))):
-                raise StoreCardOrderConflict('店存卡当前只支持确认原价并指定一名陪玩的本店服务')
+                raise StoreCardOrderConflict('店存卡当前只支持无其他优惠并指定一名陪玩的本店服务')
             if assignment_notice_enabled() or enforcement_enabled() or settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
                 raise StoreCardOrderConflict('本店订单通知、分账或平台费用尚未接通店存卡付款')
         # Do not take payment for an order that must enter an automatic pool
@@ -985,8 +985,27 @@ class CreateOrderView(APIView):
                 if not wallet.is_active:
                     return Response({'code': 403, 'msg': '钱包不可用'})
             else:
-                from wallet.store_card_payment import lock_card_for_order
-                card_funding = lock_card_for_order(request.account, card_id, locked_service, amount)
+                from wallet.store_card_payment import StoreCardOrderConflict, lock_card_for_order
+                amount, card_funding = lock_card_for_order(request.account, card_id, locked_service, original_amount)
+                if amount != original_amount:
+                    from dataclasses import replace
+                    from .commission import resolve, snapshot
+                    from .pricing import PricingError
+                    from .settlement import ProviderShare
+
+                    try:
+                        current_commission = resolve(locked_service, original_amount, profile=current_profile)
+                    except PricingError as exc:
+                        raise StoreCardOrderConflict(str(exc)) from exc
+                    if (snapshot(current_commission) != data['commission_snapshot']
+                            or current_commission['commission_rate'] != split.commission_rate):
+                        raise StoreCardOrderConflict('陪玩原价抽成已变化，请重新确认')
+                    if original_amount * split.commission_rate % 100:
+                        raise StoreCardOrderConflict('陪玩原价应得无法按当前订单单位入账')
+                    if amount < split.provider_income:
+                        raise StoreCardOrderConflict('店存卡实付不足以覆盖陪玩原价应得，门店补资待核对')
+                    split = replace(split, shop_income=amount - split.provider_income)
+                    selected_shares = [ProviderShare(amount, 'PERCENT', split.commission_rate, 0, split.provider_income)]
             from engagement.service_funding_route import use_order_funding_allocation
             funding_allocated = wallet is not None and use_order_funding_allocation(amount=amount,
                     funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False))
@@ -999,7 +1018,8 @@ class CreateOrderView(APIView):
             if submitted_units is not None and submitted_units != units:
                 return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
                                  'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
-            if expected_amount is not None and expected_amount != convert_coin_units(data['amount'], LEGACY_COIN_UNITS, units):
+            quoted_amount = amount if card_id is not None else data['amount']
+            if expected_amount is not None and expected_amount != convert_coin_units(quoted_amount, LEGACY_COIN_UNITS, units):
                 return Response({'code': 409, 'errorCode': 'PRICE_CHANGED', 'msg': '价格或优惠已变化，请刷新报价后重新确认'})
             if expected_quote is not None and any(
                     convert_coin_units(data[key], LEGACY_COIN_UNITS, units) != value for key, value in expected_quote.items()):
@@ -1392,6 +1412,8 @@ class CreateOrderView(APIView):
                     raise rest_serializers.ValidationError('百分位分账原席位或付款凭证待核对')
             result_data = OrderSerializer(order, context={'request': request}).data
             if card_payment is not None:
+                from wallet.store_card_payment import seal_discounted_order_price
+                seal_discounted_order_price(order, card_payment)
                 result_data['card_benefits'] = order.funding_confirmation['benefits']
                 result_data['payment'] = {
                     'source': 'CARD_PRINCIPAL', 'card_id': card_payment.card_id,
@@ -1463,13 +1485,13 @@ class StoreCardOrderCreateView(CreateOrderView):
         if 'points_checkout_test_token' in data or 'preview_points_hundredths' in data:
             raise StoreCardOrderConflict('店存卡付款暂不支持积分抵扣')
         if data.keys() - self.request_fields:
-            raise StoreCardOrderConflict('店存卡当前只支持指定一名陪玩并按原价付款，请核对付款资料')
+            raise StoreCardOrderConflict('店存卡当前只支持指定一名陪玩并按卡价付款，请核对付款资料')
         if any(type(data.get(field)) is not int or not 0 < data[field] < 2 ** 63
                for field in ('card_id', 'service_id', 'provider_id')):
             return Response({'code': 400, 'msg': '请选择本店店存卡、服务和一名陪玩'}, status=400)
         if (data.get('dispatch_mode') != 'BOSS_SELECT'
                 or type(data.get('expected_amount')) is not int or data['expected_amount'] <= 0):
-            return Response({'code': 400, 'msg': '请指定一名陪玩并确认服务原价'}, status=400)
+            return Response({'code': 400, 'msg': '请指定一名陪玩并确认实付卡价'}, status=400)
         if type(data.get('coin_units_per_coin')) is not int or data['coin_units_per_coin'] != LEGACY_COIN_UNITS:
             return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
                              'msg': '请按当前店存卡订单记账单位确认价格'}, status=409)

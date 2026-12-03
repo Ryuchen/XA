@@ -1,5 +1,6 @@
 """Restricted principal for one ordinary service order."""
 from django.core.exceptions import ValidationError
+from django.core import signing
 from django.db import models
 from django.db.models import Count, F, Q, Sum
 from rest_framework.exceptions import ValidationError as RequestValidationError
@@ -11,6 +12,9 @@ from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN, LEGACY_COIN_U
 from wallet.store_card_bank import OriginalEvidenceQuerySet, StoreCardBankEntry, require_no_bank_reversal_on_card
 from wallet.store_card_funding import StoreCardCredit, require_locked_card_opening_credit
 from wallet.store_card_models import BossCard, StoreCardReceipt
+
+
+_PRICE_SALT = 'wallet.store_card_order_price'
 
 
 class StoreCardOrderConflict(RequestValidationError):
@@ -86,6 +90,57 @@ def is_card_principal_order(order):
             or hasattr(order, 'store_card_payment'))
 
 
+def _card_order_amount(original, rate):
+    from orders.discount_options import _rounded_price
+
+    if rate == 100:
+        return original
+    if rate is None:
+        raise ValueError('本卡无法按开卡条款支付该服务')
+    payable = _rounded_price(original, rate)
+    if not 0 < payable <= original:
+        raise ValueError('本卡卡价无法按当前订单单位付款')
+    return payable
+
+
+def _discounted_price_facts(order, payment):
+    from orders.settlement import compute_split
+
+    terms = payment.card.opening_terms()
+    rate = terms.rate_for_service(store_slug=current_store().slug, service_id=order.service_id,
+                                  is_companion_service=True)
+    if (rate is None or rate >= 100 or not order.provider_account_id or order.commission_type != 'PERCENT'
+            or type(order.commission_rate) is not int or not 0 <= order.commission_rate <= 100
+            or order.original_amount * order.commission_rate % 100
+            or order.amount != _card_order_amount(order.original_amount, rate)
+            or order.source_order_id or order.is_gift_snapshot or order.promotion_id
+            or any((order.boss_discount, order.promo_discount, order.coupon_discount, order.inviter_commission))):
+        raise ValueError('店存卡原价、适用范围或抽成规则待核对')
+    original_split = compute_split(order.original_amount, order.commission_rate)
+    if (order.amount < original_split.provider_income or order.provider_income != original_split.provider_income
+            or order.shop_income != order.amount - order.provider_income):
+        raise ValueError('店存卡原价陪玩份额和实扣分账待核对')
+    return {
+        'store': terms.store_slug, 'order_no': order.order_no, 'service_id': order.service_id,
+        'card_id': payment.card_id, 'opening_credit_id': payment.opening_credit_id,
+        'opening_version': terms.tier_version, 'rate': rate, 'original_amount': order.original_amount,
+        'amount': order.amount, 'units': LEGACY_COIN_UNITS, 'provider_account_id': order.provider_account_id,
+        'commission_rate': order.commission_rate, 'provider_income': order.provider_income,
+        'shop_income': order.shop_income,
+    }
+
+
+def seal_discounted_order_price(order, payment):
+    if order.amount == order.original_amount:
+        return
+    try:
+        facts = _discounted_price_facts(order, payment)
+    except ValueError as exc:
+        raise StoreCardOrderConflict(str(exc)) from exc
+    order.funding_confirmation['price_signature'] = signing.dumps(facts, salt=_PRICE_SALT)
+    order.save(update_fields=['funding_confirmation'])
+
+
 def verified_original_card_payment(order):
     store = current_store()
     if not store or order._state.db != current_database():
@@ -108,6 +163,14 @@ def verified_original_card_payment(order):
                 or type(terms['vip_enabled']) is not bool or terms['points_enabled'] is not False):
             raise ValueError('店存卡原付款权益凭证待核对')
         expected_source['benefits'] = terms
+    if order.amount != order.original_amount:
+        signature = confirmation.get('price_signature') if isinstance(confirmation, dict) else None
+        try:
+            if not isinstance(signature, str) or signing.loads(signature, salt=_PRICE_SALT) != _discounted_price_facts(order, payment):
+                raise ValueError('店存卡原价签证与原分账不一致')
+        except (signing.BadSignature, ValueError) as exc:
+            raise ValueError('店存卡原价签证或原分账待核对') from exc
+        expected_source['price_signature'] = signature
     if (not isinstance(result, dict) or result.get('payment') != expected
             or (result.get('id'), result.get('order_no')) != (order.pk, order.order_no)
             or not receipt.request_id or not receipt.request_fingerprint or receipt.scope != 'order.create'
@@ -115,7 +178,7 @@ def verified_original_card_payment(order):
             or (proof.store_slug, proof.boss_cycle) != (store.slug, order.business_cycle)
             or opening.receipt.card_id != payment.card_id or opening.receipt.kind != StoreCardReceipt.Kind.OPENING
             or not proof.bank_entry_id or not proof.purchase_order_id
-            or not (order.amount == order.original_amount > 0) or order.required_provider_count != 1
+            or not 0 < order.amount <= order.original_amount or order.required_provider_count != 1
             or payment.debited_hundredths != convert_coin_units(order.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
             or payment.principal_before_hundredths != payment.principal_after_hundredths + payment.debited_hundredths
             or confirmation != expected_source
@@ -261,17 +324,17 @@ def lock_card_for_order(account, card_id, service, amount):
             and not (service.service_category_id and service.service_category.is_gift)
             and type(service).objects.filter(visible_service_q(), pk=service.pk).exists(),
         )
+        amount = _card_order_amount(amount, rate)
     except ValueError as exc:
         raise StoreCardOrderConflict(str(exc)) from exc
-    if rate != 100:
-        raise StoreCardOrderConflict('本卡无法按开卡条款支付该原价服务')
     try:
         verify_card_balance(card, buyer.business_cycle)
     except ValueError as exc:
         raise StoreCardOrderConflict(str(exc)) from exc
     if card.principal_hundredths < convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
         raise StoreCardOrderConflict('所选店存卡本金不足')
-    return card, opening, {'vip_enabled': operation.vip_enabled, 'points_enabled': operation.points_enabled}
+    benefits = {'vip_enabled': operation.vip_enabled, 'points_enabled': operation.points_enabled}
+    return amount, (card, opening, benefits)
 
 
 def debit_locked_order_card(order, card, opening_credit, benefits, request_id):
