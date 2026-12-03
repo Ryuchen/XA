@@ -1,4 +1,4 @@
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useSearchParams } from "react-router"
 import { ApiError, getSession, getStoreSlug, requestId } from "@xa/shared"
 import { adminClient, errorMessage, request } from "@/api/request"
@@ -29,6 +29,30 @@ function GroupsWorkspace({ scope }: { scope: string }) {
   const createRequest = useRef<{ name: string; client_request_id: string } | null>(null)
   const ready = !!groups.data && !groups.loading && !groups.error
   const group = ready ? groups.rows.find(row => String(row.id) === params.get("group")) as Group | undefined : undefined
+  const { reload, setData } = groups
+  const hasSnapshot = !!groups.data
+
+  useEffect(() => {
+    if (!hasSnapshot) return
+    let verification: AbortController | undefined
+    function recheckAccess() {
+      verification?.abort()
+      const controller = new AbortController()
+      verification = controller
+      const { signal } = controller
+      void request({ url: groupsPath + "/", params: { page_size: 1 }, signal }).catch(cause => {
+        if (signal.aborted || !(cause instanceof ApiError) || cause.status !== 403) return
+        setData(null)
+        setCreating(false)
+        void reload()
+      })
+    }
+    window.addEventListener("focus", recheckAccess)
+    return () => {
+      verification?.abort()
+      window.removeEventListener("focus", recheckAccess)
+    }
+  }, [hasSnapshot, reload, setData])
 
   return <div className="space-y-4">
     <PageHeader title="用户群" description="管理本店群成员与活动通知。">
