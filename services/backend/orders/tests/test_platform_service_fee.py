@@ -481,14 +481,9 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             self.assertIsNone(self.ok(self.client.get(period_path, month))['net_coin_hundredths'])
             transaction.set_rollback(True)
 
-    def exercise_late_legacy_refund(
-        self, *, separate_refund_month=False, renewed_license=False, partial_only=False, initial_duration=None,
-    ):
+    def prepare_late_legacy_refund(self):
         from engagement.confirmation import aftersale_deadline
-        from stores.db import transaction
 
-        grants = self.authorize_store(renewal_offset=-timedelta(days=1) if renewed_license else None,
-                                      initial_duration=timedelta(days=4) if renewed_license else initial_duration)
         self.service.price = 10100
         self.service.save(update_fields=['price'])
         buyer = self.accounts[self.boss.pk]
@@ -518,6 +513,19 @@ class PlatformServiceFeeTests(APITransactionTestCase):
             'reason': '原售后期内提交的核对申请', 'client_request_id': 'platform-fee-original-case',
         }, format='json'))
         self.assertLess(order.aftersales.get(pk=case['id']).created_at, aftersale_deadline(order))
+        return order, fee, first_of_refund_month
+
+    def exercise_late_legacy_refund(
+        self, *, separate_refund_month=False, renewed_license=False, partial_only=False, initial_duration=None,
+    ):
+        from stores.db import transaction
+
+        grants = self.authorize_store(renewal_offset=-timedelta(days=1) if renewed_license else None,
+                                      initial_duration=timedelta(days=4) if renewed_license else initial_duration)
+        order, fee, first_of_refund_month = self.prepare_late_legacy_refund()
+        fee_month = timezone.localtime(fee.settled_at).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        base = f'/api/admin/orders/{order.pk}/'
+        partial_request = {'reason': '按原售后退部分店币', 'coin_units_per_coin': 100}
 
         self.login(self.staff)
         refund_time_default = OrderRefund._meta.get_field('created_at')
@@ -640,6 +648,87 @@ class PlatformServiceFeeTests(APITransactionTestCase):
                          [(refund.pk, 'platform-fee-partial', refund.customer_transaction_id)])
         self.assertEqual(list(fee.reversals.values_list('pk', 'refund_transaction_id', 'reversed_fee_coin_hundredths')),
                          [(reversal.pk, refund.customer_transaction_id, 400)])
+
+    @skipUnless(settings.DATABASES['default']['ENGINE'] == 'django.db.backends.mysql',
+                '需要隔离 MySQL 核对同号退款的订单行锁')
+    def test_concurrent_partial_refund_replays_one_credit_and_one_next_month_fee_reversal(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from time import monotonic, sleep
+
+        from django.db import connections
+        from common.mysql_test_support import mysql_locking_sessions, require_disposable_mysql
+        from stores.db import transaction
+
+        with store_context(self.store):
+            observer = transaction.get_connection()
+            require_disposable_mysql(observer)
+            self.authorize_store(initial_duration=timedelta(days=60))
+            order, fee, refund_at = self.prepare_late_legacy_refund()
+            payment_id = fee.payment_id
+            wallet = Wallet.objects.get(user=self.boss)
+            original_balance = wallet.balance
+            self.login(self.staff)
+            base = f'/api/admin/orders/{order.pk}/'
+            url = base + 'refund/'
+
+            def replay():
+                try:
+                    client = APIClient(**self.client.defaults)
+                    client.credentials(HTTP_AUTHORIZATION='Bearer ' + self.tokens[self.staff.pk])
+                    return client.post(url, payload, format='json')
+                finally:
+                    connections.close_all()
+
+            with (patch('django.utils.timezone.now', return_value=refund_at),
+                  patch.object(OrderRefund._meta.get_field('created_at'), '_get_default', return_value=refund_at),
+                  ThreadPoolExecutor(max_workers=1) as pool):
+                amount = {'refund_amount': 40000, 'coin_units_per_coin': 100}
+                preview = self.ok(self.client.get(base + 'refund-preview/', amount))
+                self.assertTrue(preview['eligible'], preview)
+                payload = {**amount, 'reason': '按原售后退部分店币', 'client_request_id': 'platform-fee-partial',
+                           'plan_token': preview['plan_token']}
+                with transaction.atomic():
+                    first = self.ok(self.client.post(url, payload, format='json'))
+                    refund = order.refund_records.get(client_request_id=payload['client_request_id'])
+                    reversal = fee.reversals.get(order_refund=refund)
+                    concurrent = pool.submit(replay)
+                    deadline = monotonic() + 8
+                    while monotonic() < deadline and not concurrent.done():
+                        if mysql_locking_sessions(observer, Order._meta.db_table, row_id=order.pk):
+                            break
+                        sleep(0.02)
+                    else:
+                        self.fail('同号退款未等待原订单行锁')
+                self.assertEqual(self.ok(concurrent.result(timeout=15)), first)
+
+            self.assertEqual(list(order.refund_records.values_list('pk', 'client_request_id', 'customer_transaction_id')),
+                             [(refund.pk, payload['client_request_id'], refund.customer_transaction_id)])
+            credits = order.transactions.filter(tx_type=Transaction.TxType.REFUND, wallet=wallet)
+            self.assertEqual(list(credits.values_list('pk', 'amount', 'coin_units_per_coin', 'status')),
+                             [(refund.customer_transaction_id, 4000, 10, Transaction.Status.SUCCESS)])
+            wallet.refresh_from_db()
+            self.assertEqual(wallet.balance - original_balance, 4000)
+            self.assertEqual(list(order.platform_service_fees.values_list('pk', 'payment_id', 'fee_coin_hundredths')),
+                             [(fee.pk, payment_id, 1010)])
+            self.assertEqual(list(fee.reversals.values_list(
+                'pk', 'order_refund_id', 'refund_transaction_id', 'refund_month',
+                'net_original_coin_hundredths', 'retained_fee_coin_hundredths', 'reversed_fee_coin_hundredths',
+            )), [(reversal.pk, refund.pk, refund.customer_transaction_id, refund_at.date(), 61000, 610, 400)])
+
+            actor = PlatformAccount.objects.create(username='fee-race-finance', phone='13800001206',
+                                                   is_phone_verified=True)
+            PlatformRoleGrant.objects.create(account=actor, role=PlatformRoleGrant.Role.FINANCE,
+                                             scope_slug=self.store.slug)
+            token, _ = issue_tokens(actor, 'SMS', actor.phone)
+            finance = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + token)
+            for month, accrued, reversed_fee in (
+                (timezone.localdate(fee.settled_at), 1010, 0), (refund_at.date(), 0, 400),
+            ):
+                report = self.ok(finance.get('/api/admin/platform/service-fees', {'month': month.strftime('%Y-%m')}))
+                self.assertEqual((report['status'], report['accrued_coin_hundredths'],
+                                  report['reversed_coin_hundredths'], report['net_coin_hundredths']),
+                                 ('VERIFIED', accrued, reversed_fee, accrued - reversed_fee))
+                self.assertEqual([row['slug'] for row in report['stores']], [self.store.slug])
 
     def test_late_refund_reuses_the_payment_grant_after_continuous_renewal(self):
         from orders.platform_service_fee_refunds import _adjustment_facts
