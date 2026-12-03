@@ -61,12 +61,80 @@ class RecruitmentAffiliationTests(recruitment.ReentryFixtures, APITestCase):
         self.client = APIClient(HTTP_HOST=self.host)
         super().setUp()
 
+    def test_first_admission_rejects_mismatched_digest_without_claiming_request(self):
+        actor = self.seed_first_application(deposit_mode='CASH')
+        _, assessment = self.record_pair('first-identity')
+        body = {'revision': self.original.revision, 'level_id': self.level.pk, 'identity_confirmed': True,
+                'deposit_confirmed': True, 'deposit_paid': self.original.deposit_required,
+                'assessment_result_id': assessment['id'], 'client_request_id': 'first-admission'}
+        self.assertGreater(body['deposit_paid'], 0)
+        digest = self.original.id_number_hash
+        lookalike = digest.translate(str.maketrans('0123456789', '０１２３４５６７８９'))
+        self.assertNotEqual(digest.encode(), lookalike.encode())
+
+        application = ProviderRegistration.objects.filter(pk=self.original.pk)
+        results = RecruitmentResult.objects.filter(application=self.original)
+        assessment_result = results.filter(pk=assessment['id'])
+        admission_audit = AdminAuditLog.objects.filter(path=self.admit)
+        request_key = IdempotencyKey.objects.filter(account=actor, request_id=body['client_request_id'])
+        opening_wallets = list(Wallet.objects.order_by('pk').values_list('pk', 'balance'))
+        for scenario, original_digest, result_digest in (
+            ('lookalike', digest, lookalike),
+            ('empty', '', ''),
+        ):
+            with self.subTest(scenario=scenario):
+                application.update(id_number_hash=original_digest)
+                results.update(identity_hash=original_digest)
+                assessment_result.update(identity_hash=result_digest)
+                if scenario == 'lookalike' and connections['store_a'].vendor == 'mysql':
+                    self.assertTrue(assessment_result.alias(ordinary_digest=Collate(
+                        'identity_hash', 'utf8mb4_unicode_ci',
+                    )).filter(ordinary_digest=F('application__id_number_hash')).exists())
+                denied = self.client.post(self.admit, body, format='json')
+                self.assertEqual(denied.status_code, 409, denied.data)
+                current = application.get()
+                self.assertEqual((current.status, current.account_id), ('PENDING', None))
+                self.assertFalse(RecruitmentAdmission.objects.exists())
+                self.assertFalse(admission_audit.exists())
+                self.assertFalse(request_key.exists())
+                self.assertFalse(ClubAccount.objects.filter(username=current.username).exists())
+                self.assertFalse(EscortProfile.objects.exists())
+                self.assertEqual(list(Wallet.objects.order_by('pk').values_list('pk', 'balance')), opening_wallets)
+                self.assertFalse(CashDepositTopup.objects.exists())
+                self.assertFalse(Transaction.objects.exists())
+
+        application.update(id_number_hash=digest)
+        results.update(identity_hash=digest)
+        receipt = self.accepted(self.client.post(self.admit, body, format='json'))
+        self.assertEqual(self.accepted(self.client.post(self.admit, body, format='json')), receipt)
+        self.assertEqual(RecruitmentAdmission.objects.get(application=self.original).pk, receipt['admission_id'])
+        self.assertEqual(admission_audit.count(), 1)
+        self.assertEqual(request_key.get().scope, SCOPE)
+        deposit = CashDepositTopup.objects.get(source_registration=self.original)
+        self.assertEqual((deposit.account_id, deposit.amount), (receipt['account_id'], body['deposit_paid']))
+        self.assertEqual(Transaction.objects.count(), 1)
+        self.assertEqual(deposit.platform_transaction.balance_after - deposit.platform_transaction.balance_before,
+                         deposit.platform_transaction.amount)
+
     def test_readmission_replay_owner_progress_and_worker_require_same_identity(self):
         self.seed_retired()
         current = self.submit_reentry()
         _, assessment = self.record_pair('current-identity', reentry=current)
         body = self.admission_body(current, assessment['id'])
         actor = self.authenticate_admin(PERMISSIONS)
+        digest = self.original.id_number_hash
+        lookalike = digest.translate(str.maketrans('0123456789', '０１２３４５６７８９'))
+        self.assertNotEqual(digest.encode(), lookalike.encode())
+        result = RecruitmentResult.objects.filter(pk=assessment['id'])
+        result.update(identity_hash=lookalike)
+        denied = self.client.post(self.admit, body, format='json')
+        self.assertEqual(denied.status_code, 409, denied.data)
+        self.assertFalse(RecruitmentAdmission.objects.filter(reentry_application_id=current['id']).exists())
+        self.assertEqual(AdminAuditLog.objects.filter(resource='recruitment-admission').count(), 1)
+        self.assertFalse(IdempotencyKey.objects.filter(account=actor, scope=SCOPE).exists())
+        self.assertFalse(CashDepositTopup.objects.exists())
+        self.assertFalse(Transaction.objects.exists())
+        result.update(identity_hash=digest)
         receipt = self.accepted(self.client.post(self.admit, body, format='json'))
         self.assertEqual((receipt['account_id'], receipt['business_cycle'], receipt['assessment_result_id']),
                          (self.account.pk, self.account.business_cycle, assessment['id']))
@@ -86,12 +154,8 @@ class RecruitmentAffiliationTests(recruitment.ReentryFixtures, APITestCase):
                          (current['id'], 'APPROVED', True))
 
         original = ProviderRegistration.objects.filter(pk=self.original.pk)
-        result = RecruitmentResult.objects.filter(pk=assessment['id'])
-        digest = self.original.id_number_hash
         different_digest = identity_hash(self.identity('002'))
-        lookalike = digest.translate(str.maketrans('0123456789', '０１２３４５６７８９'))
         self.assertNotEqual(digest, different_digest)
-        self.assertNotEqual(digest.encode(), lookalike.encode())
 
         with store_context(xinan_store()) as second:
             neighbour = ClubAccount.objects.create(pk=self.account.pk, username='foreign-reentry',

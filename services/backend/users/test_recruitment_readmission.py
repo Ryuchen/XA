@@ -45,18 +45,21 @@ class ReentryFixtures:
         self.assertEqual(response.status_code, 201, getattr(response, 'data', None))
         return response.data['data']
 
-    def seed_retired(self):
+    def seed_first_application(self, *, deposit_mode='EARNINGS'):
         actor = self.authenticate_admin([*PERMISSIONS, 'recruitment:assess', 'escort:retire'])
         position = RecruitmentPosition.objects.create(code='reentry-coach-fresh')
         self.rule = position.rules.create(version=1, title='隔离教练', accepting=True, validity_days=30, operator=actor,
                                           training_standard='训练要求', assessment_standard='考核要求')
         self.client.credentials()
         self.original = self.submit(position_code=position.code, expected_position_version=1,
-                                    client_request_id='original-intake', deposit_mode='EARNINGS')
+                                    client_request_id='original-intake', deposit_mode=deposit_mode)
         self.results = f'/api/admin/recruitment/applications/{self.original.pk}/results/'
         self.admit = f'/api/admin/provider-registrations/{self.original.pk}/admit/'
         self.reentry = self.admit.replace('/admit/', '/reentry/')
-        actor = self.authenticate_admin([*PERMISSIONS, 'recruitment:assess', 'escort:retire'])
+        return self.authenticate_admin([*PERMISSIONS, 'recruitment:assess', 'escort:retire'])
+
+    def seed_retired(self):
+        actor = self.seed_first_application()
         self.original_results = self.record_pair('original')
         self.first_body = {'revision': self.original.revision, 'level_id': self.level.pk, 'identity_confirmed': True,
                            'assessment_result_id': self.original_results[1]['id'], 'client_request_id': 'original-admit'}

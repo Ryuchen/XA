@@ -1,10 +1,10 @@
 """Recruitment eligibility for new business in a provider's current cycle."""
-from django.db.models import CharField, F, Func
+from django.db.models import F
 
 from stores.context import current_database
 
 from .models import ProviderRegistration, RecruitmentAdmission, RecruitmentResult
-from .recruitment_models import IDENTITY_HASH_PATTERN
+from .recruitment_models import IDENTITY_HASH_PATTERN, identity_hash_hex
 
 
 MISSING_CURRENT_ADMISSION = '本店招聘录取凭证待核对，请完成当前周期录取'
@@ -35,11 +35,9 @@ def _current_admissions(account_ids):
 
 
 def current_readmission_evidence(account_ids):
-    # HEX encodes the stored bytes as uppercase ASCII on both MySQL and SQLite.
     return _current_admissions(account_ids).alias(
-        assessment_identity_hex=Func('assessment_result__identity_hash', function='HEX', output_field=CharField()),
-        original_identity_hex=Func('reentry_application__original_application__id_number_hash',
-                                   function='HEX', output_field=CharField()),
+        assessment_identity_hex=identity_hash_hex('assessment_result__identity_hash'),
+        original_identity_hex=identity_hash_hex('reentry_application__original_application__id_number_hash'),
     ).filter(reentry_application__isnull=False,
         account_id=F('reentry_application__account_id'), business_cycle=F('reentry_application__business_cycle'),
         reentry_application__original_application__account_id=F('account_id'),
