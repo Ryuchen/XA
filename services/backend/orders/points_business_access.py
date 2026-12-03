@@ -792,6 +792,28 @@ def checkout(*, account, service):
         yield buyer, selected
 
 
+def lock_service_participant_wallets(members):
+    """Verify participant profiles and existing wallets in account order."""
+    from users.models import EscortProfile
+    from wallet.models import Wallet
+
+    accounts = [row[0] for row in members]
+    if not all(accounts) or len(set(accounts)) != len(accounts):
+        raise ValidationError('积分履约账号待核对')
+    profiles = list(EscortProfile.objects.select_for_update().filter(account_id__in=accounts)
+                    .order_by('account_id', 'pk'))
+    wallets = list(Wallet.objects.select_for_update().filter(
+        Q(account_id__in=accounts) | Q(user_id__in=[row[1] for row in members]))
+        .order_by('account_id', 'pk'))
+    expected = dict(members)
+    if ([(row.account_id, row.user_id) for row in profiles] != members
+            or len({row.account_id for row in wallets}) != len(wallets)
+            or any(row.account_id not in expected or row.user_id != expected[row.account_id]
+                   or not row.is_active for row in wallets)
+            or (len(members) == 2 and len(wallets) != 2)):
+        raise ValidationError('积分陪玩钱包或账号归属待核对')
+
+
 @contextmanager
 def service_order(order_id, *, phase, addon=False, combined=False, extra_receipt_id=None,
                   refund_payment_id=None):
@@ -1129,25 +1151,7 @@ def service_order(order_id, *, phase, addon=False, combined=False, extra_receipt
             ).filter(Q(started_at__isnull=False) | Q(released_at__isnull=True)).values('provider_account_id')
             assignments = assignments.filter(provider_account_id__in=involved)
         members = list(assignments.order_by('provider_account_id').values_list('provider_account_id', 'provider_id'))
-        # Refund and settlement acquire the same existing profiles and wallets
-        # in account order, including an unaffected second participant.
-        from users.models import EscortProfile
-        from wallet.models import Wallet
-        accounts = [row[0] for row in members]
-        if not all(accounts) or len(set(accounts)) != len(accounts):
-            raise ValidationError('积分履约账号待核对')
-        profiles = list(EscortProfile.objects.select_for_update().filter(account_id__in=accounts)
-                        .order_by('account_id', 'pk'))
-        wallets = list(Wallet.objects.select_for_update().filter(
-            Q(account_id__in=accounts) | Q(user_id__in=[row[1] for row in members]))
-            .order_by('account_id', 'pk'))
-        expected = dict(members)
-        if ([(row.account_id, row.user_id) for row in profiles] != members
-                or len({row.account_id for row in wallets}) != len(wallets)
-                or any(row.account_id not in expected or row.user_id != expected[row.account_id]
-                       or not row.is_active for row in wallets)
-                or (len(members) == 2 and len(wallets) != 2)):
-            raise ValidationError('积分陪玩钱包或账号归属待核对')
+        lock_service_participant_wallets(members)
     if phase == 'assignment' and (order.payment_status != Order.PaymentStatus.PAID or order.refund_records.exists()):
         raise ValidationError('积分订单当前不可安排陪玩')
     if phase == 'report' and order.payment_status not in (Order.PaymentStatus.PAID, Order.PaymentStatus.PARTIALLY_REFUNDED, Order.PaymentStatus.REFUNDED):

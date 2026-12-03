@@ -927,6 +927,15 @@ def convert_reservation_to_order(
         inviter = data.get('inviter')
         inviter_account = data['inviter_account']
 
+        if points_quote and points_permits(account=buyer_account, service=locked_service, phase='checkout', kind='service'):
+            from .points_business_access import lock_service_participant_wallets
+            members = (sorted((account.pk, user.pk) for account, user in zip(data['provider_accounts'], data['providers']))
+                       if selected_shares else [(reservation.provider_account_id, provider.pk)])
+            try:
+                lock_service_participant_wallets(members)
+            except serializers.ValidationError as exc:
+                raise ReservationQuoteChanged('RESERVATION_PROVIDER_WALLET_REVIEW', _first_error(exc.detail)) from exc
+
         wallet = get_wallet(
             account=buyer_account, user=buyer_user, for_update=True,
         )
