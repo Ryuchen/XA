@@ -1149,7 +1149,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         legacy_provider_ids = set(LegacyAccountMap.objects.filter(account_id=account.pk).values_list('legacy_user_id', flat=True))
     from .legacy_funding_refunds import requires_proof, verify_posted as mixed_return_posted
     from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verified_wallet_credit
-    from .main_order_waiver import PARTIAL_PROOF, read_waiver_credit, waiver_evidence
+    from .main_order_waiver import DUAL_PROOF, PARTIAL_PROOF, read_waiver_credit, waiver_evidence
     from .points_service_refund import points_cutover_refund_ids, verify_refund_history_locked
     from .points_native_transfer_refund import applies as native_points_transfer
     from .points_native_transfer_recovery import KEY as NATIVE_POINTS_RECOVERY
@@ -1172,7 +1172,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
                    and gift_proof.deposit.deficit.refund_id == row.pk else None)
         item = {'id':row.pk,'amount':row.amount,'created_at':row.created_at,'reason':row.reason,'client_request_id':row.client_request_id}
         effects = row.benefit_effects if isinstance(row.benefit_effects, dict) else {}
-        waiver_credit = read_waiver_credit(row) if PARTIAL_PROOF in effects and (detailed or customer_owner) else None
+        exact_waiver = PARTIAL_PROOF in effects or DUAL_PROOF in effects
+        waiver_credit = read_waiver_credit(row) if exact_waiver and (detailed or customer_owner) else None
         allocations = row.negotiated_allocation if isinstance(row.negotiated_allocation, list) else []
         discount_refund = requires_discount_refund_proof(row)
         native_recovery = (row.recovered_amount or NATIVE_POINTS_RECOVERY in effects or
@@ -1244,7 +1245,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             credit = gift_credits.get(row.pk)
             item['wallet_credit'] = ({'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
                                       'transaction_id': credit.pk} if credit else None)
-        if PARTIAL_PROOF in effects and (detailed or customer_owner):
+        if exact_waiver and (detailed or customer_owner):
             item['wallet_credit'] = ({
                 'amount': waiver_credit.amount, 'coin_units_per_coin': waiver_credit.coin_units_per_coin,
                 'transaction_id': waiver_credit.pk,
@@ -1301,7 +1302,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
                     item.update(wallet_deduction=precise_share.wallet_deduction, deposit_deduction=precise_share.deposit_deduction)
                 if native_share:
                     item['pending_deduction'] = native_share.pending_deduction
-            if PARTIAL_PROOF in effects:
+            if exact_waiver:
                 item['recovered_amount'] = row.recovered_amount if waiver_credit else None
                 if waiver_credit:
                     proof = waiver_evidence(row)

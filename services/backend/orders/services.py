@@ -602,7 +602,9 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
     from engagement.selected_funding_precision import uses_precise_funding
     from .early_completion_returns import has_posted_return
     from .legacy_negotiation_wallet import has_cutover_refund
-    from .main_order_waiver import has_partial_waivers
+    from .main_order_waiver import has_partial_waivers, has_pending_waiver
+    if order.required_provider_count == 2 and has_pending_waiver(order):
+        return []
     precise_funding = uses_precise_funding(order)
     if precise_funding:
         from .segment_native_wallet import requires_transfer_proof

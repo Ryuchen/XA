@@ -88,6 +88,7 @@ def primary_cash_basis(payment, settled_at, gross, refunds, *, team_period_end=N
             or payment.reversal_of_id or payment.reversals.exists() or payment.created_at > settled_at
             or payment.balance_after != payment.balance_before + payment.amount):
         raise ValueError('主单原付款待核对')
+    from .main_order_waiver import DUAL_PROOF
     from .platform_service_fee import team_fee_proof_required, verify_team_fee_settlement
     from .precise_discount import requires_proof as discount_proof_required
     from .precise_vip_discount import fee_proof_required as vip_fee_proof_required, verify_fee_settlement
@@ -101,7 +102,9 @@ def primary_cash_basis(payment, settled_at, gross, refunds, *, team_period_end=N
                 from .early_completion_hours import dual_hourly_fee_basis
 
                 return dual_hourly_fee_basis(payment, settled_at, gross, refunds[0])
-            team_credits = _verified_team_refund_credits(order, payment, settled_at, refunds)
+            if not (len(refunds) == 1 and isinstance(refunds[0].benefit_effects, dict)
+                    and DUAL_PROOF in refunds[0].benefit_effects):
+                team_credits = _verified_team_refund_credits(order, payment, settled_at, refunds)
         elif not verify_team_fee_settlement(order, payment, settled_at, team_period_end=team_period_end):
             raise ValueError('双陪原分账待核对')
     plan = getattr(order, 'precise_settlement', None)

@@ -36,6 +36,10 @@ def _lock_case(case_id):
 def _scope(order, case, *, zero=False):
     if case.addon_payment_id is not None:
         raise ValidationError('该售后仅适用于指定加购，不能修改主单协商方案')
+    if order.required_provider_count == 2:
+        from .main_order_waiver import has_pending_waiver
+        if has_pending_waiver(order):
+            raise NegotiationProposalConflict('本单已有待补的免单，请沿原审批办理')
     from .points_checkout_test import ordinary_production_enabled
     if ordinary_production_enabled():
         from .models import OrderAddonRefund
