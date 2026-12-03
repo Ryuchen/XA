@@ -109,6 +109,56 @@ def _original_buyer_debit(order, payment):
         return False
 
 
+def _verified_wallet_posting_order(candidates):
+    debits = [payment for _, _, _, payment in candidates]
+    first, last = debits[0], debits[-1]
+    if not all(_original_buyer_debit(order, payment) for _, _, order, payment in candidates):
+        return False
+    # Checkout inserts the PAY row while holding this wallet's row lock.
+    # Confirm the ledger from the first to the last debit continues in those same units.
+    ledger = Transaction.objects.filter(
+        wallet_id=first.wallet_id, pk__range=(first.pk, last.pk),
+    ).order_by('pk').values_list('status', 'coin_units_per_coin', 'balance_before', 'amount', 'balance_after')
+    balance = first.balance_before
+    for status, units, before, amount, after in ledger.iterator():
+        if (status != Transaction.Status.SUCCESS or units != first.coin_units_per_coin
+                or before != balance or after != before + amount):
+            return False
+        balance = after
+    return balance == last.balance_after
+
+
+def _restore_wallet_payment_order(candidates):
+    positions_by_wallet = defaultdict(list)
+    for position, (_, _, _, payment) in enumerate(candidates):
+        if isinstance(payment, Transaction):
+            positions_by_wallet[payment.wallet_id].append(position)
+
+    times = [paid_at or order.created_at for paid_at, _, order, _ in candidates]
+    ordered = candidates.copy()
+    for wallet_id, positions in positions_by_wallet.items():
+        by_posting = sorted((candidates[position] for position in positions), key=lambda candidate: candidate[1])
+        moved = [position for position, candidate in zip(positions, by_posting)
+                 if candidates[position][1] != candidate[1]]
+        if not moved:
+            continue
+        start, end = moved[0], moved[-1]
+        start_at, end_at = times[start], times[end]
+        overlapping_source = any(
+            start_at <= at <= end_at
+            and (not isinstance(payment, Transaction) or payment.wallet_id != wallet_id)
+            for at, (_, _, _, payment) in zip(times, candidates)
+        )
+        affected = [candidate for position, candidate in zip(positions, by_posting) if start <= position <= end]
+        if overlapping_source or not _verified_wallet_posting_order(affected):
+            # Keep review ahead of every candidate at the disputed time, including ties.
+            review_at = times.index(start_at)
+            ordered[review_at] = (None, 0, candidates[review_at][2], None)
+            continue
+        ordered[start:end + 1] = affected
+    return ordered
+
+
 def _payment_candidates(orders, *, registered_at=None):
     payments = defaultdict(list)
     for row in Transaction.objects.filter(
@@ -167,7 +217,7 @@ def _payment_candidates(orders, *, registered_at=None):
                            payment.pk if payment else 0, order, payment))
     # An order must exist before its original payment. This bounds review without assigning a payment time.
     candidates.sort(key=lambda candidate: (candidate[0] or candidate[2].created_at, candidate[1], candidate[2].pk))
-    return candidates
+    return _restore_wallet_payment_order(candidates)
 
 
 def _verified_provider_debits(execution, buyer_wallet_id, as_of):
