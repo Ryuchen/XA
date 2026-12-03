@@ -342,6 +342,77 @@ def report_has_valid_order_share(report):
                          and report.order.provider_account_id != report.provider_account_id))
 
 
+def _read_dual_full_waiver(order):
+    """Return no result for other paths, or unknown amounts for damaged waiver evidence."""
+    from console.models import AdminAuditLog
+    from orders.main_order_waiver import AUDIT_RESOURCE, DUAL_PROOF, is_waiver_refund, read_waiver_credit, waiver_evidence
+
+    refunds = list(order.refund_records.all())
+    if not any(is_waiver_refund(refund) for refund in refunds) and not (
+            order.status == 'COMPLETED' and order.payment_status == 'REFUNDED'
+            and AdminAuditLog.objects.filter(resource=AUDIT_RESOURCE, object_id=str(order.pk),
+                                            request_body__has_key='dual_seats').exists()):
+        return None
+    if len(refunds) == 1:
+        refund = refunds[0]
+        if isinstance(refund.benefit_effects, dict) and DUAL_PROOF in refund.benefit_effects:
+            try:
+                credit = read_waiver_credit(refund)
+                if credit is not None:
+                    return credit.coin_units_per_coin, waiver_evidence(refund)['providers']
+            except (TypeError, KeyError):
+                pass
+    return None, ()
+
+
+def project_dual_full_waiver_report(data, report, context):
+    """Present verified zero service income while retaining the original report approval."""
+    from stores.context import current_store
+    from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+
+    order = report.order if report.order_id else None
+    if (not order or order.required_provider_count != 2
+            or (order.payment_status != 'REFUNDED' and not order.refunded_at)):
+        return
+    store = current_store()
+    if not store or report._state.db != store.database_alias or order._state.db != store.database_alias:
+        return
+    cache = context.setdefault('_dual_full_waiver_reports', {})
+    key = (store.database_alias, order.pk)
+    if key not in cache:
+        cache[key] = _read_dual_full_waiver(order)
+    result = cache[key]
+    if result is None:
+        return
+
+    refund_units, seats = result
+    share = report_order_share(report)
+    valid_report = bool(share and report_has_valid_order_share(report))
+    verified = valid_report and not report.transaction_id and any(
+        (seat['assignment_id'], seat['provider_account_id'], seat['provider_cycle'])
+        == (share.pk, share.provider_account_id, share.provider_business_cycle) for seat in seats
+    )
+    income = 0 if verified else None
+    api_units = data.get('coin_units_per_coin', LEGACY_COIN_UNITS)
+    approved = report.status == ProviderReport.Status.APPROVED
+    original = (convert_coin_units(report.payout_amount, LEGACY_COIN_UNITS, api_units)
+                if approved and valid_report else None)
+    payout = income if api_units == COIN_HUNDREDTHS else original
+    data.update(
+        original_payout_amount=original,
+        payout_amount=payout if approved and verified else None,
+        expected_income=income, settlement_status='SETTLED' if verified else 'REVIEW', settled_at=None,
+        precise_income={'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': income,
+                        'posted_income': income, 'posted_at': None},
+    )
+    summary = data.get('refund_summary')
+    actor = getattr(context.get('request'), 'account', None)
+    if summary is not None and actor and actor.account_type == 'PROVIDER' and actor.pk == report.provider_account_id:
+        summary.update(net_income=income, remaining_frozen_amount=income,
+                       income_coin_units_per_coin=refund_units if verified else None,
+                       income_breakdown_unavailable=not verified)
+
+
 def legacy_report_commission(report):
     """Preserve the existing approval priority, including an approved zero rate."""
     if report.status == ProviderReport.Status.APPROVED:

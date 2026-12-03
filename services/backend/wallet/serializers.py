@@ -13,12 +13,17 @@ class PointsReportReadMixin:
 
     def to_representation(self, instance):
         request = self.context.get('request')
-        if getattr(request, 'method', None) == 'GET':
+        is_read = getattr(request, 'method', None) == 'GET'
+        if is_read:
             from .reporting import formal_points_report_fields
             self._formal_points_fields = formal_points_report_fields(instance, check_approval=self.check_formal_approval)
         try:
             from orders.amount_contract import project_report_amounts
-            return project_report_amounts(super().to_representation(instance), self.context, instance)
+            data = project_report_amounts(super().to_representation(instance), self.context, instance)
+            if is_read:
+                from .reporting import project_dual_full_waiver_report
+                project_dual_full_waiver_report(data, instance, self.context)
+            return data
         finally:
             self._formal_points_fields = None
             self._report_financial_snapshot = None

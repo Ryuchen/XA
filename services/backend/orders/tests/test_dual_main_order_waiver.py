@@ -1,4 +1,5 @@
 import json
+from contextlib import ExitStack
 from datetime import timedelta
 from unittest import skipUnless
 from unittest.mock import patch
@@ -13,7 +14,7 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from console.models import AdminAuditLog
 from engagement.confirmation import aftersale_deadline, process_order
 from engagement.models import DefaultPaymentSource, RechargePackage
-from orders.main_order_waiver import SCOPE, verify_waiver_deposit_origin
+from orders.main_order_waiver import SCOPE, read_waiver_credit, verify_waiver_deposit_origin
 from orders.models import Order
 from orders.services import _settle_order
 from orders.state_machine import log_only
@@ -148,8 +149,7 @@ class DualMainOrderWaiverFixture:
             'affected_provider_account_ids': [self.accounts[self.team[0].pk].pk],
         }, format='json'))
 
-    def approved_second_report(self, order):
-        person = self.team[1]
+    def approve_report(self, order, person):
         self.login(person)
         report = order.provider_reports.get(provider=person)
         self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
@@ -248,7 +248,7 @@ class DualMainOrderWaiverTest(DualMainOrderWaiverFixture, APITestCase):
                 'explanation': '核对同一原付款', 'coin_units_per_coin': 100,
             }, format='json')
             self.assertEqual(competing.status_code, 409, competing.data)
-            report = self.approved_second_report(second)
+            report = self.approve_report(second, self.team[1])
             mature_at = max(aftersale_deadline(second),
                             report.submitted_at + timedelta(hours=second.service_freeze_hours)) + timedelta(seconds=1)
             with fixture.flow.settlement_time(mature_at):
@@ -287,6 +287,99 @@ class DualMainOrderWaiverTest(DualMainOrderWaiverFixture, APITestCase):
             self.assertEqual(list(order.transactions.filter(tx_type='SHOP_INCOME').values_list('amount', flat=True)),
                              [3535, 100])
             self.assertEqual(self.ok(self.approve(body)), posted)
+
+    def test_reports_distinguish_verified_zero_from_damaged_waivers_in_both_stores(self):
+        def capture(execute, sql, params, many, context):
+            if sql.lstrip().split()[0].upper() in {'INSERT', 'UPDATE', 'DELETE', 'REPLACE'}:
+                mutations.append((context['connection'].alias, sql))
+            return execute(sql, params, many, context)
+
+        def get_readonly(path, params=None):
+            with ExitStack() as stack:
+                for alias in self.databases:
+                    stack.enter_context(connections[alias].execute_wrapper(capture))
+                data = self.ok(self.client.get(path, params))
+            self.assertEqual(mutations, [])
+            return data
+
+        def assert_report(row, report, units, *, verified):
+            income = 0 if verified else None
+            original = report.payout_amount * units // 10
+            self.assertEqual((row['id'], row['status'], row['amount'], row['commission_rate'],
+                              row['original_payout_amount'], row['expected_income'], row['payout_amount']),
+                             (report.pk, 'APPROVED', report.amount * units // 10, report.commission_rate,
+                              original, income, original if verified and units == 10 else income))
+            self.assertEqual((row['settlement_status'], row['settled_at']),
+                             ('SETTLED' if verified else 'REVIEW', None))
+            self.assertEqual(row['precise_income'], {
+                'coin_units_per_coin': 100, 'expected_income': income, 'posted_income': income, 'posted_at': None,
+            })
+            self.assertTrue(row['submitted_at'] and row['audited_at'] and row['entry_image_url']
+                            and row['completion_image_url'] and row['result_image_urls'])
+
+        mutations = []
+        for store, host, units in ((self.shenglang, 'sl.esports.club', 10), (self.xinan, 'xa.esports.club', 100)):
+            with self.subTest(store=store.slug), store_context(store), override_settings(
+                    WALLET_HUNDREDTHS_API_ENABLED=units == 100):
+                order = self.paid_team(host, units=units)
+                reports = [self.approve_report(order, person) for person in self.team]
+                body = self.body(order, units=units)
+                if units == 10:
+                    with transaction.atomic():
+                        self.login(self.admin)
+                        ordinary = fixture.WaiverFixture.ordinary_request(self, order, body, 'ordinary-dual-report-refund')
+                        self.ok(self.client.post(*ordinary, format='json'))
+                        row = get_readonly(f'/api/admin/reports/{reports[0].pk}/')
+                        self.assertEqual((row['order_payment_status'], row['payout_amount']), ('REFUNDED', 400))
+                        self.assertNotIn('original_payout_amount', row)
+                        transaction.set_rollback(True)
+                posted = self.ok(self.approve(body))
+                refund = order.refund_records.get()
+                before = list(order.transactions.order_by('pk').values_list('pk', 'tx_type', 'amount'))
+
+                with patch('orders.main_order_waiver.read_waiver_credit', wraps=read_waiver_credit) as read_credit:
+                    rows = get_readonly('/api/admin/reports/', {'status': 'APPROVED'})['list']
+                    read_credit.assert_called_once()
+                self.assertEqual({row['id'] for row in rows}, {report.pk for report in reports})
+                first_detail = get_readonly(f'/api/admin/reports/{reports[0].pk}/')
+                assert_report(first_detail, reports[0], units, verified=True)
+                for person, report in zip(self.team, reports):
+                    assert_report(next(row for row in rows if row['id'] == report.pk), report, units, verified=True)
+                    self.login(person)
+                    mine = get_readonly('/api/wallet/reports/', {'order_id': order.pk})
+                    self.assertEqual([row['id'] for row in mine], [report.pk])
+                    assert_report(mine[0], report, units, verified=True)
+                    summary = mine[0]['refund_summary']
+                    self.assertEqual((summary['net_income'], summary['income_coin_units_per_coin'],
+                                      summary['income_breakdown_unavailable'], summary['remaining_frozen_amount']),
+                                     (0, units, False, 0))
+
+                with transaction.atomic():
+                    if units == 10:
+                        refund.benefit_effects = {}
+                        refund.save(update_fields=['benefit_effects'])
+                    else:
+                        approval = AdminAuditLog.objects.get(pk=posted['approval_id'])
+                        approval.request_body = {**approval.request_body, 'order_amount': 1}
+                        approval.save(update_fields=['request_body'])
+                    self.login(self.admin)
+                    report = reports[0]
+                    row = get_readonly(f'/api/admin/reports/{report.pk}/')
+                    assert_report(row, report, units, verified=False)
+                    self.login(self.team[0])
+                    mine = get_readonly('/api/wallet/reports/', {'order_id': order.pk})[0]
+                    assert_report(mine, report, units, verified=False)
+                    summary = mine['refund_summary']
+                    self.assertEqual((summary['net_income'], summary['income_coin_units_per_coin'],
+                                      summary['income_breakdown_unavailable'], summary['remaining_frozen_amount']),
+                                     (None, None, True, None))
+                    transaction.set_rollback(True)
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('pk', 'tx_type', 'amount')), before)
+                self.assertFalse(order.transactions.filter(tx_type=Transaction.TxType.INCOME).exists())
+                for report, amount in zip(reports, (400, 250)):
+                    report.refresh_from_db()
+                    self.assertEqual((report.status, report.payout_amount, report.transaction_id),
+                                     (ProviderReport.Status.APPROVED, amount, None))
 
     def test_candidate_rejections_leave_original_pay_and_no_approval(self):
         with store_context(self.shenglang):
