@@ -7,6 +7,7 @@ from rest_framework.test import APIClient
 from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
+from coupons.models import Coupon, UserCoupon
 from engagement.models import LotteryBatch, LotteryCampaign, LotteryDraw, LotteryPrize, MemberProfile, PointLedger, RewardClaim, RewardItem
 from engagement.retirement import preview_retirement, retire
 from engagement.services import change_points
@@ -92,21 +93,38 @@ class LotteryPhysicalClaimTest(TestCase):
             staff = self.client_for(actor, 'admin.esports.club')
             prize = RewardItem.objects.get(code='physical-prize')
             points = RewardItem.objects.get(code='point-prize')
+            old_coupon = Coupon.objects.create(name='已发历史券', amount=100, is_public=False,
+                                               total_qty=1, claimed_qty=1)
+            owned_coupon = UserCoupon.objects.create(account=owner, coupon=old_coupon)
+            stranger = ClubAccount.objects.create_account(username='lottery-stranger', account_type='BOSS')
+            stranger_client = self.client_for(stranger, 'sl.esports.club')
         paused = staff.post(f"/api/admin/lotteries/{self.body['campaign_id']}/configure/", {
             'version': self.body['version'], 'enabled': False,
             'prizes': [{'reward': prize.pk, 'probability': 10000}, {'reward': points.pk, 'probability': 0}],
         }, format='json')
         self.assertEqual(paused.status_code, 200, paused.data)
-        disabled = staff.patch(f'/api/admin/club-rewards/{prize.pk}/', {'is_active': False}, format='json')
+        disabled = staff.patch(f'/api/admin/club-rewards/{prize.pk}/', {
+            'name': '停用后改名的积分奖', 'kind': 'POINTS', 'point_value': 1, 'is_active': False,
+        }, format='json')
         self.assertEqual(disabled.status_code, 200, disabled.data)
-        self.assertFalse(disabled.data['data']['is_active'])
+        current_prize = disabled.data['data']
+        self.assertEqual((current_prize['name'], current_prize['kind'], current_prize['is_active']),
+                         ('停用后改名的积分奖', 'POINTS', False))
 
         self.assertEqual(boss.get('/api/club/claims/').data['data'], [won['claim']])
-        self.assertEqual(boss.get(path).data['data'], won['claim'])
+        self.assertEqual((won['claim']['name_snapshot'], won['claim']['kind_snapshot'], won['claim']['status']),
+                         ('原实体奖', 'PHYSICAL', 'PENDING'))
         payload = {'details': self.details, 'expected_details': {}}
+        self.assertEqual(stranger_client.get(path).status_code, 404)
+        self.assertEqual(stranger_client.patch(path, payload, format='json').status_code, 404)
+        self.assertEqual(boss.get(path).data['data'], won['claim'])
+        pending_replay = boss.post(self.lottery, self.body, format='json')
+        self.assertEqual(pending_replay.status_code, 200, pending_replay.data)
+        self.assertEqual((pending_replay.data['data']['batch_id'], pending_replay.data['data']['id'],
+                          pending_replay.data['data']['claim']), (won['batch_id'], won['id'], won['claim']))
         submitted = boss.patch(path, payload, format='json')
         self.assertEqual(submitted.status_code, 200, submitted.data)
-        self.assertEqual(submitted.data['data']['status'], 'PENDING')
+        self.assertEqual(submitted.data['data'], {**won['claim'], 'details': self.details})
         self.assertEqual(boss.patch(path, payload, format='json').data, submitted.data)
         replay = boss.post(self.lottery, self.body, format='json')
         self.assertEqual(replay.status_code, 200, replay.data)
@@ -114,6 +132,13 @@ class LotteryPhysicalClaimTest(TestCase):
                          (won['batch_id'], won['id'], submitted.data['data']))
         new_draw = boss.post(self.lottery, {**self.body, 'client_request_id': 'disabled-new-draw'}, format='json')
         self.assertEqual(new_draw.status_code, 400, new_draw.data)
+        self.assertEqual(boss.get('/api/club/claims/').data['data'], [submitted.data['data']])
+        self.assert_original_book(left, owner, claim_id)
+        with store_context(left):
+            coupons = UserCoupon.objects.filter(account=owner).values_list('pk', 'coupon_id', 'status', 'order_id', 'used_at')
+            self.assertEqual(list(coupons), [(owned_coupon.pk, old_coupon.pk, 'UNUSED', None, None)])
+            old_coupon.refresh_from_db()
+            self.assertEqual(old_coupon.claimed_qty, 1)
 
         other, neighbor, other_won = self.award(right, 'xa.esports.club', '邻店同号奖')
         self.assertEqual((other.pk, other_won['id'], other_won['claim']['id']), (owner.pk, won['id'], claim_id))
@@ -121,14 +146,9 @@ class LotteryPhysicalClaimTest(TestCase):
         self.assertEqual(neighbor_replay.status_code, 200, neighbor_replay.data)
         self.assertEqual(neighbor_replay.data['data']['claim'], other_won['claim'])
         self.assertEqual(neighbor.get(path).data['data'], other_won['claim'])
-        with store_context(left):
-            stranger = ClubAccount.objects.create_account(username='lottery-stranger', account_type='BOSS')
-            stranger_client = self.client_for(stranger, 'sl.esports.club')
-        for outsider, scope, status in ((neighbor, 'sl.esports.club', 401),
-                                         (boss, 'xa.esports.club', 401),
-                                         (stranger_client, 'sl.esports.club', 404)):
-            self.assertEqual(outsider.get(path, HTTP_HOST=scope).status_code, status)
-            self.assertEqual(outsider.patch(path, payload, format='json', HTTP_HOST=scope).status_code, status)
+        for outsider, scope in ((neighbor, 'sl.esports.club'), (boss, 'xa.esports.club')):
+            self.assertEqual(outsider.get(path, HTTP_HOST=scope).status_code, 401)
+            self.assertEqual(outsider.patch(path, payload, format='json', HTTP_HOST=scope).status_code, 401)
         self.assertEqual(neighbor.post(self.lottery, self.body, format='json', HTTP_HOST='sl.esports.club').status_code, 401)
 
         process = f'/api/admin/club-claims/{claim_id}/process/'
