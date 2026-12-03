@@ -376,7 +376,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     serializer_class = AfterSaleSerializer
     default_perm = 'order:view'
     required_perms = {'resolve':'order:settle', 'refund':'order:refund', 'open_negotiation':'support:edit',
-                      'waive':'aftersale:waive_order',
+                      'waive':'aftersale:waive_order', 'waiver_receipt':'aftersale:waive_order',
                       'negotiation_proposal':'support:edit', 'negotiation_preview':'support:edit',
                       'negotiation_funding':'order:refund', 'negotiation_execution':'order:refund',
                       'subsidy_negotiation_execution':'order:refund', 'withdrawal_holds':'aftersale:withdraw_hold',
@@ -421,6 +421,12 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         except (ValueError, SettlementError, WalletAddressingError) as exc:
             raise serializers.ValidationError(str(exc)) from exc
         return Response({'code': 0, 'data': result})
+
+    @waive.mapping.get
+    def waiver_receipt(self, request):
+        from .main_order_waiver_receipt import read_waiver_receipt
+
+        return read_waiver_receipt(request)
 
     @action(detail=True, methods=['get', 'post'], url_path='negotiation-proposal')
     @scoped_refund_case_action
