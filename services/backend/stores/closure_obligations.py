@@ -189,6 +189,7 @@ def _read_other_rights(store):
     from wallet.wechat_recharge_external_refunds import external_refund_completed
     from wallet.wechat_recharge_termination import verified_channel_closure
     from .models import StoreClosureNotice
+    from .platform_pass_repayment_read import reconciliation_snapshot
 
     # MemberBenefitGrant has a claim time but no fulfillment/consumption state.
     # Read safe facts for change detection without turning an empty table into 0.
@@ -230,6 +231,28 @@ def _read_other_rights(store):
             code, resource, pk = 'WECHAT_RECHARGE_ORDER_UNRESOLVED', 'wechat_recharge_intent', order.pk
         facts.append({'id': pk, 'type': resource, 'amount_fen': order.amount_fen})
         blockers.append(_record_blocker(code, resource, pk))
+    resource = 'provider_pass_refund'
+    try:
+        repayment = reconciliation_snapshot(store)
+    except (DatabaseError, InterfaceError):
+        facts.append({'type': resource, 'status': 'READ_FAILED'})
+        blockers.append(_store_blocker(store, 'PASS_REFUND_REPAYMENT_READ_FAILED', resource))
+    else:
+        if not repayment['refunds'] and repayment['status'] != 'OK':
+            facts.append({'type': resource, 'status': repayment['status']})
+            blockers.append(_store_blocker(store, 'PASS_REFUND_REPAYMENT_REVIEW', resource))
+        # A shared receipt only reduces this obligation once allocated to the refund.
+        for refund in repayment['refunds']:
+            remaining = refund['remaining_coin_hundredths']
+            if remaining == 0:
+                continue
+            pk = refund['refund_id']
+            status = 'REVIEW' if remaining is None else 'OUTSTANDING'
+            facts.append({
+                'id': pk, 'type': resource, 'status': status,
+                'remaining_coin_hundredths': remaining,
+            })
+            blockers.append(_record_blocker(f'PASS_REFUND_REPAYMENT_{status}', resource, pk))
     return (
         None, facts, blockers, 'UNVERIFIABLE',
     )

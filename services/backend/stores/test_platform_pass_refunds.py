@@ -45,7 +45,7 @@ class PlatformPassRefundTests(TestCase):
             with store_context(store):
                 self.create_shortfall(amount)
 
-    def create_shortfall(self, amount):
+    def create_shortfall(self, amount, *, pk=None):
         provider = make_provider(deposit_mode='EARNINGS')
         account = get_or_create_account_for_legacy_user(provider)
         wallet = get_wallet(account=account, user=provider)
@@ -57,7 +57,7 @@ class PlatformPassRefundTests(TestCase):
             starts_at=now + timedelta(hours=1), expires_at=now + timedelta(hours=25))
         returned = Transaction.objects.create(wallet=wallet, tx_type='PASS_PURCHASE', amount=amount,
                                                balance_before=0, balance_after=amount, reversal_of=payment)
-        return ProviderPassRefund.objects.create(purchase=purchase, account=account, amount=amount,
+        return ProviderPassRefund.objects.create(pk=pk, purchase=purchase, account=account, amount=amount,
             funded_amount=0, shortfall_amount=amount, provider_transaction=returned,
             original_starts_at=purchase.starts_at, original_expires_at=purchase.expires_at)
 
@@ -174,6 +174,13 @@ class PlatformPassRefundTests(TestCase):
         remaining = next(item for item in reconciliation['refunds'] if item['refund_id'] == refund_id)
         self.assertEqual((remaining['remaining_amount'], remaining['remaining_coin_hundredths']), (0, 9))
         self.assertEqual(reconciliation['claims'][0]['receipt']['unallocated_amount'], 1)
+        from stores.closure_obligations import closure_obligation_readiness
+
+        with store_context(self.second):
+            self.assertIn({
+                'code': 'PASS_REFUND_REPAYMENT_OUTSTANDING', 'resource': 'provider_pass_refund',
+                'reference': f'provider_pass_refund:{refund_id}',
+            }, closure_obligation_readiness(self.second)['blockers'])
         with store_context(self.second):
             self.assertEqual(PassRefundRepaymentAllocation.objects.filter(refund_id=refund_id).count(), 1)
             ProviderPassRefund.objects.filter(pk=refund_id).update(funded_tail_hundredths=0, shortfall_amount=80)

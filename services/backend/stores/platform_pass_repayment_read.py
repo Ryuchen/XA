@@ -48,9 +48,10 @@ def _pages(query, *, chronological=None):
         cursor = last.pk if chronological is None else (last.created_at, last.pk)
 
 
-def read(token, slug):
+def reconciliation_snapshot(store):
+    """Reconcile the selected store's original receipts without writing or auditing."""
+    slug = store.slug
     with transaction.atomic(using='default'):
-        actor, store = _locked_finance(token, slug)
         claims_qs = PlatformPassRepaymentClaim.objects.filter(store=store).order_by('created_at', 'id')
         ops_qs = PlatformPassRepaymentOperation.objects.filter(claim__store=store).select_related('claim').order_by('created_at', 'id')
         points_qs = (PlatformPointsFundingOperation.objects.filter(claim__store=store).select_related('claim').order_by('created_at', 'id')
@@ -291,12 +292,6 @@ def read(token, slug):
                             row['receipt']['allocated_coin_hundredths'] = row['receipt']['unallocated_coin_hundredths'] = None
                 for row in refunds:
                     row['allocated_amount'] = row['remaining_amount'] = row['remaining_coin_hundredths'] = None
-        # Do not upgrade a long-running read transaction to a write. SQLite
-        # cannot safely upgrade concurrent readers, and the snapshot should be
-        # released promptly before recording the read audit.
-        transaction.on_commit(lambda: PlatformAuditEvent.objects.create(account=actor,
-            action='pass_repayment.read_reconciliation', target_store_slug=slug,
-            target_type='store', target_id=str(store.pk), detail={'status': status}), using='default')
         return {'slug': slug, 'currency_name': store.currency_name, 'status': status,
                 'claims': rows, 'refunds': refunds,
                 'points_operations': [{'operation_id': str(op.pk), 'request_id': str(op.request_id),
@@ -311,6 +306,17 @@ def read(token, slug):
                     'created_at': op.created_at.isoformat(), 'actor_id': str(op.actor_id),
                     'result': verified_results.get(op.pk), 'rejection_message': op.void_reason or op.rejection_message or None}
                     for op in operations], 'read_at': timezone.now().isoformat()}
+
+
+def read(token, slug):
+    with transaction.atomic(using='default'):
+        actor, store = _locked_finance(token, slug)
+        snapshot = reconciliation_snapshot(store)
+        # Record the finance read audit after releasing the read transaction.
+        transaction.on_commit(lambda: PlatformAuditEvent.objects.create(account=actor,
+            action='pass_repayment.read_reconciliation', target_store_slug=slug,
+            target_type='store', target_id=str(store.pk), detail={'status': snapshot['status']}), using='default')
+        return snapshot
 
 
 class PlatformPassRepaymentReconciliationView(APIView):

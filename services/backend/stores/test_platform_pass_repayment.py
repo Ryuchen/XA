@@ -1,26 +1,30 @@
 from uuid import uuid4
 from unittest.mock import patch
 
+from django.conf import settings
 from django.db import DatabaseError
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from stores.context import resolve_store, store_context
+from stores.context import store_context
 from stores.models import (PlatformAccount, PlatformAuditEvent, PlatformPassRepaymentClaim,
                            PlatformPassRepaymentOperation, PlatformRoleGrant)
 from stores.platform_auth import issue_tokens
-from stores.tests_hosts import xinan_store
 from users.models import PassRefundRepaymentAction, PassRefundRepaymentAllocation, PassRefundRepaymentReceipt
 
 
 @override_settings(ALLOWED_HOSTS=['*'], PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True)
 class PlatformPassRepaymentTests(TestCase):
     databases = {'default', 'store_b'}
+    if settings.ISOLATED_CONTROL_PLANE:
+        databases = databases | {'store_a'}
 
     def setUp(self):
-        self.first, self.second = resolve_store(), xinan_store()
         from console.grab_config import save_grab_window
+        from wallet.test_wallet_precision_audit import WalletPrecisionAuditTests
+
+        self.first, self.second = WalletPrecisionAuditTests.make_stores(self)
         for store in (self.first, self.second):
             with store_context(store):
                 save_grab_window(30, 0, lambda *args: None)
@@ -127,6 +131,92 @@ class PlatformPassRepaymentTests(TestCase):
             first = PlatformPassRefundTests.create_shortfall(self, 300)
             second = PlatformPassRefundTests.create_shortfall(self, 400)
             return first.pk, second.pk
+
+    def test_closure_keeps_non_ok_repayment_report_without_refunds(self):
+        from stores.closure_obligations import closure_obligation_readiness
+
+        def preflight(store):
+            with store_context(store):
+                return closure_obligation_readiness(store)
+
+        def repayment_blockers(snapshot):
+            return [row for row in snapshot['blockers'] if row['resource'] == 'provider_pass_refund']
+
+        first_empty = preflight(self.first)
+        second_empty = preflight(self.second)
+        self.assertEqual(repayment_blockers(first_empty), [])
+        self.assertEqual(repayment_blockers(second_empty), [])
+
+        response = self.post('xinan')
+        self.assertEqual(response.status_code, 200, response.data)
+        claim = PlatformPassRepaymentClaim.objects.get(pk=response.data['data']['claim_id'])
+        claims = PlatformPassRepaymentClaim.objects.filter(pk=claim.pk)
+        claims.update(tenant_receipt_id=None, recorded_at=None)
+        pending = self.reconciliation().data['data']
+        self.assertEqual((pending['status'], pending['refunds']), ('PENDING', []))
+        pending = preflight(self.second)
+
+        claims.update(tenant_receipt_id=claim.tenant_receipt_id, recorded_at=claim.recorded_at,
+                      payload_digest='0' * 64)
+        broken = self.reconciliation().data['data']
+        self.assertEqual((broken['status'], broken['refunds']), ('REVIEW', []))
+        broken = preflight(self.second)
+        for snapshot in (pending, broken):
+            self.assertEqual(repayment_blockers(snapshot), [{
+                'code': 'PASS_REFUND_REPAYMENT_REVIEW', 'resource': 'provider_pass_refund',
+                'reference': f'store:{self.second.pk}',
+            }])
+            self.assertIn({'code': 'OTHER_RIGHTS', 'count': None}, snapshot['metrics'])
+            self.assertNotEqual(snapshot['facts_sha256'], second_empty['facts_sha256'])
+        self.assertNotEqual(pending['facts_sha256'], broken['facts_sha256'])
+        self.assertEqual(preflight(self.first), first_empty)
+
+    def test_closure_keeps_verified_but_unallocated_pass_refund_in_its_store(self):
+        from django.db import connections
+        from django.test.utils import CaptureQueriesContext
+        from stores.closure_obligations import closure_obligation_readiness
+        from stores.test_platform_pass_refunds import PlatformPassRefundTests
+
+        with store_context(self.first):
+            foreign = PlatformPassRefundTests.create_shortfall(self, 400, pk=809146)
+        with store_context(self.second):
+            refund = PlatformPassRefundTests.create_shortfall(self, 300, pk=809146)
+        self.assertEqual(refund.pk, foreign.pk)
+        claim_id = self.post('xinan').data['data']['claim_id']
+        self.assertEqual(self.action(claim_id, 'verify', {'request_id': str(uuid4())}).status_code, 200)
+
+        def preflight(store):
+            with store_context(store):
+                return closure_obligation_readiness(store)
+
+        def pass_codes(snapshot):
+            return {row['code'] for row in snapshot['blockers']
+                    if row['reference'] == f'provider_pass_refund:{refund.pk}'}
+
+        with (CaptureQueriesContext(connections['default']) as control_queries,
+              CaptureQueriesContext(connections['store_b']) as tenant_queries):
+            before = preflight(self.second)
+        for queries in (control_queries, tenant_queries):
+            self.assertFalse(any(query['sql'].lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE'))
+                                 for query in queries))
+        self.assertEqual(pass_codes(before), {'PASS_REFUND_REPAYMENT_OUTSTANDING'})
+        self.assertEqual(before['facts_sha256'], preflight(self.second)['facts_sha256'])
+
+        for amount in (200, 100):
+            result = self.action(claim_id, 'allocate', {
+                'request_id': str(uuid4()), 'refund_id': refund.pk, 'amount': amount,
+            })
+            self.assertEqual(result.status_code, 200, result.data)
+            if amount == 200:
+                partial = preflight(self.second)
+                self.assertEqual(pass_codes(partial), {'PASS_REFUND_REPAYMENT_OUTSTANDING'})
+                self.assertNotEqual(partial['facts_sha256'], before['facts_sha256'])
+        self.assertEqual(pass_codes(preflight(self.second)), set())
+        self.assertEqual(pass_codes(preflight(self.first)), {'PASS_REFUND_REPAYMENT_OUTSTANDING'})
+
+        PlatformPassRepaymentClaim.objects.filter(pk=claim_id).update(payload_digest='0' * 64)
+        self.assertEqual(pass_codes(preflight(self.second)), {'PASS_REFUND_REPAYMENT_REVIEW'})
+        self.assertEqual(pass_codes(preflight(self.first)), {'PASS_REFUND_REPAYMENT_OUTSTANDING'})
 
     def test_verify_and_partial_allocations_with_retry_and_overallocation(self):
         from wallet.models import get_platform_wallet
