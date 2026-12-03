@@ -7,12 +7,14 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import DatabaseError, close_old_connections
+from django.db import DatabaseError, close_old_connections, connections
 from django.test import TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient
 
 from club_accounts.models import ClubAccount
-from engagement.models import MemberProfile, PointFundingLot, PointLedger
+from engagement.models import MemberProfile, PointFundingLot, PointLedger, RechargePackage
+from engagement.recharge_pricing import recharge_quote
 from wallet.models import ClosureReturnCase, ClosureReturnEvent, ClosureReturnOutbox, RechargeRecord, Transaction, Wallet, get_platform_wallet
 
 from .closure_clock import CLOCK_SOURCE, ControlClockEvidence
@@ -141,7 +143,7 @@ class PlatformClosureReturnTests(TransactionTestCase):
                 amount=amount, balance_after=amount, remark='闭店返还测试积分',
             )
 
-    def verified_recharge(self, store, account, wallet, amount, *, gift=0):
+    def verified_recharge(self, store, account, wallet, amount, *, gift=0, bonus_snapshot=None):
         self.recharge_sequence += 1
         trade_no = f'{store.slug}-closure-cash-{account.pk}-{self.recharge_sequence}'
         record = RechargeRecord.objects.create(
@@ -149,7 +151,7 @@ class PlatformClosureReturnTests(TransactionTestCase):
             amount=amount, gift_amount=gift, trade_no=trade_no,
             receipt_key=hashlib.sha256(trade_no.casefold().encode()).hexdigest(),
             proof_image='recharges/closure-return-proof.jpg',
-            bonus_snapshot={
+            bonus_snapshot=bonus_snapshot if bonus_snapshot is not None else {
                 'amount': amount, 'gift_amount': gift, 'remaining': amount,
                 'matches': [], 'version': '0' * 64, 'points_rule': 'VIP_AT_PAYMENT',
             },
@@ -184,7 +186,6 @@ class PlatformClosureReturnTests(TransactionTestCase):
 
         from club_accounts.models import WechatIdentity
         from club_accounts.services import get_or_create_account_for_legacy_user
-        from engagement.models import RechargePackage
         from integrations.test_wechatpay_payment_evidence import PaymentEvidenceTest
         from integrations.wechatpay_payment_evidence import query_payment_evidence
         from orders.tests.factories import make_console_user
@@ -1483,6 +1484,104 @@ class PlatformClosureReturnTests(TransactionTestCase):
         self.assertEqual(preflight(self.first)['snapshot_sha256'], neighbor_before)
         self.second.refresh_from_db()
         self.assertEqual(self.second.status, Store.Status.ACTIVE)
+
+    def test_preflight_retains_mixed_gift_after_principal_return_and_checks_original_terms(self):
+        fixtures = {}
+        case_ids = {}
+        for store, gift in ((self.first, 400), (self.second, 1000)):
+            with store_context(store):
+                RechargePackage.objects.bulk_create([
+                    RechargePackage(amount=3500, gift_amount=gift // 2, active=True),
+                    RechargePackage(amount=800, gift_amount=0, active=True),
+                    RechargePackage(amount=500, gift_amount=200, active=True),
+                ])
+                boss = self.boss(807110, 'return-mixed-terms', '混合充值核对')
+                wallet = Wallet.objects.create(account=boss, balance=0)
+                quote = recharge_quote(8000)
+                self.assertEqual((quote['gift_amount'], quote['remaining']), (gift, 200))
+                record, lot = self.verified_recharge(store, boss, wallet, 8000, gift=gift, bonus_snapshot=quote)
+                self.points(boss, 0)
+                fixtures[store.slug] = (boss, record, lot, wallet)
+                if store == self.second:
+                    other = self.boss(807111, 'other-mixed-terms', '另一老板')
+                    other_wallet = Wallet.objects.create(account=other, balance=0)
+                    other_quote = recharge_quote(600)
+                    self.assertEqual((other_quote['gift_amount'], other_quote['remaining']), (200, 100))
+                    self.verified_recharge(store, other, other_wallet, 600, gift=200, bonus_snapshot=other_quote)
+                    self.points(other, 0)
+                RechargePackage.objects.update(active=False)
+            self.enter_settlement(store)
+            prepared = self.prepare(store, boss, expected_wallet_units=8000 + gift, expected_principal_units=8000)
+            self.assertEqual(prepared.status_code, 201, prepared.content)
+            case_ids[store.slug] = prepared.data['data']['case_id']
+            paid = self.payment(store, case_ids[store.slug], amount_fen=8000)
+            self.assertEqual(paid.status_code, 200, paid.content)
+
+        def preflight(store):
+            response = self.finance_client.get(
+                f'/api/admin/platform/store-management/{store.pk}/closure/settlement-readiness',
+            )
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertFalse(response.data['data']['can_finalize'])
+            return response.data['data']['funds']
+
+        boss, record, lot, wallet = fixtures[self.second.slug]
+        detail_url = self.url(self.second, f'/{case_ids[self.second.slug]}')
+        detail_response = self.finance_client.get(detail_url)
+        self.assertEqual(detail_response.status_code, 200, detail_response.content)
+        receipt = detail_response.data['data']
+        self.assertEqual((receipt['account_id'], receipt['business_cycle'], receipt['paid_fen']),
+                         (boss.pk, boss.business_cycle, 8000))
+        _, left = self.listed(self.first, boss.pk)
+        _, right = self.listed(self.second, boss.pk)
+        self.assertEqual((left['principal_units'], left['gift_units']), (0, 400))
+        self.assertEqual((right['principal_units'], right['gift_units']), (0, 1000))
+        neighbor = preflight(self.first)
+        with (CaptureQueriesContext(connections['default']) as control_queries,
+              CaptureQueriesContext(connections[wallet._state.db]) as store_queries):
+            proven = preflight(self.second)
+        for queries in (control_queries, store_queries):
+            self.assertTrue(all(query['sql'].lstrip().upper().startswith(('SELECT', 'BEGIN', 'COMMIT'))
+                                for query in queries), queries.captured_queries)
+        self.assertEqual((proven['status'], proven['totals']['gift_units'], proven['totals']['paid_fen']),
+                         ('BLOCKED', 1200, 8000))
+
+        snapshot = record.bonus_snapshot
+        first_tier, second_tier = snapshot['matches']
+        for label, changes, code in (
+            ('missing_version', {'bonus_snapshot': {**snapshot, 'version': None}}, 'CASH_TERMS_MISMATCH'),
+            ('empty_matches', {'bonus_snapshot': {**snapshot, 'matches': [], 'remaining': snapshot['amount']}},
+             'CASH_TERMS_MISMATCH'),
+            ('bad_subtotal', {'bonus_snapshot': {**snapshot, 'matches': [
+                {**first_tier, 'gift_total': 999}, second_tier,
+            ]}}, 'CASH_TERMS_MISMATCH'),
+            ('bad_count', {'bonus_snapshot': {**snapshot, 'matches': [
+                {**first_tier, 'count': 1, 'gift_total': 500}, second_tier,
+            ]}}, 'CASH_TERMS_MISMATCH'),
+            ('bad_total', {'bonus_snapshot': {**snapshot, 'matches': [
+                {**first_tier, 'gift_amount': 499, 'gift_total': 998}, second_tier,
+            ]}}, 'CASH_TERMS_MISMATCH'),
+            ('bad_remainder', {'bonus_snapshot': {**snapshot, 'remaining': 201}}, 'CASH_TERMS_MISMATCH'),
+            ('other_owner', {'account_id': other.pk}, 'CASH_SOURCE_UNVERIFIED'),
+            ('other_cycle', {'account_business_cycle': boss.business_cycle + 1}, 'CASH_CYCLE_MISMATCH'),
+        ):
+            with self.subTest(label=label), store_context(self.second), transaction.atomic():
+                RechargeRecord.objects.filter(pk=record.pk).update(**changes)
+                unknown = preflight(self.second)
+                self.assertEqual((unknown['status'], unknown['totals']), ('UNKNOWN', None))
+                self.assertIn({'code': code, 'resource': 'boss_account', 'reference': f'account:{boss.pk}'},
+                              unknown['blockers'])
+                self.assertEqual(preflight(self.first), neighbor)
+                readback = self.finance_client.get(detail_url)
+                self.assertEqual(readback.status_code, 200, readback.content)
+                self.assertEqual(readback.data['data'], receipt)
+                wallet.refresh_from_db()
+                lot.refresh_from_db()
+                self.assertEqual((wallet.balance, wallet.frozen_amount), (1000, 0))
+                self.assertEqual((lot.remaining, lot.gift_remaining), (1000, 1000))
+                self.assertEqual(Transaction.objects.filter(wallet=wallet, tx_type='CLOSURE_PAYMENT').count(), 1)
+                transaction.set_rollback(True)
+        self.assertEqual(preflight(self.second), proven)
 
     def test_preflight_binds_paid_receipts_to_the_original_owner_posting_and_request(self):
         def preflight(store):

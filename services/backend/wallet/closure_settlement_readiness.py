@@ -11,16 +11,17 @@ from django.db import DatabaseError, InterfaceError
 from django.utils import timezone
 
 from club_accounts.models import ClubAccount
+from engagement.models import PointFundingLot
 from stores.context import store_context
 from stores.db import transaction
 from stores.models import PlatformAuditEvent
 
 from .book_snapshot import read_wallet_book
 from .closure_return_audit import _matches as audit_matches, read_event
-from .closure_return_sources import CASH_LOT_KINDS, verified_source_balances
+from .closure_return_sources import CASH_LOT_KINDS, RECHARGE_KEY, verified_source_balances
 from .closure_returns import (COIN_TOTAL_FIELDS, PRINCIPAL_RETURN_FEE, SETTLED_STATUSES,
                               ClosureReturnError, _payment_fee, closure_return_list)
-from .models import ClosureReturnCase, ClosureReturnOutbox
+from .models import ClosureReturnCase, ClosureReturnOutbox, RechargeRecord
 from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 
@@ -435,6 +436,62 @@ def _row_facts(row):
     )}, **{key: row[key] for key in ('coin_units_per_coin', 'tail_hundredths') if key in row}}
 
 
+def _gift_quote_reconciles(snapshot, amount, gift):
+    if not isinstance(snapshot, dict):
+        return False
+    version = snapshot.get('version')
+    matches = snapshot.get('matches')
+    if (not isinstance(version, str) or not SHA256.fullmatch(version)
+            or not isinstance(matches, list) or not matches
+            or type(snapshot.get('amount')) is not int or snapshot['amount'] != amount
+            or type(snapshot.get('gift_amount')) is not int or snapshot['gift_amount'] != gift
+            or type(snapshot.get('remaining')) is not int):
+        return False
+
+    remaining = amount
+    credited = 0
+    matched_ids = set()
+    for tier in matches:
+        if (not isinstance(tier, dict) or any(type(tier.get(field)) is not int
+                for field in ('id', 'amount', 'gift_amount', 'count', 'gift_total'))):
+            return False
+        if tier['id'] < 1 or tier['id'] in matched_ids or tier['amount'] < 1 or tier['gift_amount'] < 0:
+            return False
+        matched_ids.add(tier['id'])
+        count, remaining = divmod(remaining, tier['amount'])
+        subtotal = count * tier['gift_amount']
+        if not count or count != tier['count'] or subtotal != tier['gift_total']:
+            return False
+        credited += subtotal
+    return remaining == snapshot['remaining'] and credited == gift
+
+
+def _unverified_gift_terms(rows):
+    # Verify the original matched tiers using the persisted amounts in their
+    # own units. They do not contain the full table behind the version hash.
+    cycles = {row['account_id']: row['business_cycle'] for row in rows if (row['gift_units'] or 0) > 0}
+    if not cycles:
+        return set()
+    lots = PointFundingLot.objects.filter(
+        account_id__in=cycles, kind=PointFundingLot.Kind.RECHARGE, gift_remaining__gt=0,
+    ).values_list('account_id', 'source_key')
+    sources = []
+    unverified = set()
+    for account_id, source_key in lots:
+        match = RECHARGE_KEY.fullmatch(source_key)
+        if match is None:
+            unverified.add(account_id)
+        else:
+            sources.append((int(match[1]), account_id, cycles[account_id]))
+    records = RechargeRecord.objects.filter(pk__in={source[0] for source in sources}).values_list(
+        'pk', 'account_id', 'account_business_cycle', 'amount', 'gift_amount', 'bonus_snapshot',
+    )
+    verified = {(pk, account_id, cycle) for pk, account_id, cycle, amount, gift, snapshot in records
+                if _gift_quote_reconciles(snapshot, amount, gift)}
+    return unverified | {account_id for source, account_id, cycle in sources
+                         if (source, account_id, cycle) not in verified}
+
+
 def _build_funds(store):
     account_total = ClubAccount.objects.filter(account_type=ClubAccount.AccountType.BOSS).count()
     # The existing function always computes all rows before slicing. Dynamic
@@ -457,6 +514,7 @@ def _build_funds(store):
     units = listing['summary'].get('coin_units_per_coin', LEGACY_COIN_UNITS)
     if units == COIN_HUNDREDTHS:
         status_counts['TAIL_SETTLED'] = listing['summary']['counts'].get('TAIL_SETTLED', 0)
+    unverified_gift_terms = _unverified_gift_terms(rows)
     for row in rows:
         facts_accounts.append(_row_facts(row))
         account_id = row.get('account_id')
@@ -487,6 +545,9 @@ def _build_funds(store):
             complete = False
         if (row.get('gift_units') or 0) > 0 or (row.get('compensation_units') or 0) > 0:
             blockers.append(_blocker('NON_PRINCIPAL_BALANCE', account_id=account_id, business_cycle=cycle))
+            blocked_accounts.add(account_id)
+        if account_id in unverified_gift_terms:
+            blockers.append(_blocker('CASH_TERMS_MISMATCH', account_id=account_id, business_cycle=cycle))
             blocked_accounts.add(account_id)
         if 'NEW_AVAILABLE_BALANCE' in reasons:
             blockers.append(_blocker('NEW_AVAILABLE_BALANCE', account_id=account_id, business_cycle=cycle))
