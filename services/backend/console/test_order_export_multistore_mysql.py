@@ -1,23 +1,30 @@
 import csv
 import io
+from datetime import timedelta
 from unittest import skipUnless
+from unittest.mock import patch
 
 from django.conf import settings
 from django.db import connection, connections
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient, APITransactionTestCase
+from rest_framework_simplejwt.tokens import AccessToken
 
 from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import require_disposable_mysql
 from console.models import AdminAuditLog, AdminMembership, AdminRole
+from console.store_roles import ORDER_EXPORT_AUDIT_FINANCE, ORDER_EXPORT_AUDIT_VIEW
 from orders.models import Order
 from orders.tests.factories import make_console_user, make_order, make_service, make_user
 from stores.context import resolve_store, store_context
+from stores.license_codes import _activate_after_verified_store_auth, issue
+from stores.license_status import status_for_store
 from stores.models import PlatformAccount, PlatformRoleGrant, Store, StoreOrderExportAudit
 from stores.platform_auth import issue_tokens
+from stores.tests_foundation import admin
 from stores.tests_hosts import xinan_store
 
 
@@ -159,6 +166,64 @@ class StaffOrderExportStoreIsolationTest(APITransactionTestCase):
                          {(second.slug, exports[second.slug])})
         self.assertEqual(scoped_finance.get(PLATFORM_AUDIT_URL).status_code, 403)
         self.assertEqual(platform.get(STORE_AUDIT_URL).status_code, 401)
+
+    @override_settings(LICENSE_BENEFIT_ENFORCEMENT_ENABLED=True)
+    def test_expired_license_retains_recent_store_audit_and_platform_history(self):
+        first, second = self.export_stores()
+        finance, _ = self.audit_actor(first, ORDER_EXPORT_AUDIT_FINANCE, [ORDER_EXPORT_AUDIT_VIEW])
+        other_finance, _ = self.audit_actor(second, ORDER_EXPORT_AUDIT_FINANCE, [ORDER_EXPORT_AUDIT_VIEW])
+        ordinary, _ = self.audit_actor(first, 'audit_staff', ['audit:view', 'order:export'])
+        issuer = self.platform_actor(PlatformRoleGrant.Role.SUPER_ADMIN, '*', phone='10000000041')
+        platform = self.platform_actor(PlatformRoleGrant.Role.FINANCE, '*', phone='10000000042')
+        scoped = self.platform_actor(PlatformRoleGrant.Role.FINANCE, first.slug, phone='10000000043')
+        issuer_token = AccessToken(issuer.defaults['HTTP_AUTHORIZATION'].removeprefix('Bearer '))
+        license_code, code = issue(
+            issuer_token, store_slug=first.slug, tier='PRO', kind='INITIAL',
+            ends_at=timezone.now() + timedelta(days=20),
+        )
+        with store_context(first):
+            owner = admin('export-audit-license-owner', super_admin=True)
+        _activate_after_verified_store_auth(store=first, actor_id=owner.pk, code=code)
+        self.assertEqual(license_code.contract.store_id, first.pk)
+        now = timezone.now()
+
+        token, order_no, _, _ = self.create_store_export(first, 'expiry')
+        exporter = self.client_for(token)
+        exported = []
+        for when in (now + timedelta(seconds=1), now + timedelta(days=1, seconds=1)):
+            with patch('django.utils.timezone.now', return_value=when):
+                response = exporter.get(URL, {'order_no_exact': order_no})
+            self.rows(response)
+            exported.append(response['X-Export-Id'])
+        outside, boundary = exported
+
+        token, order_no, _, _ = self.create_store_export(second, 'expiry')
+        other = self.client_for(token).get(URL, {'order_no_exact': order_no})
+        self.rows(other)
+
+        with patch('django.utils.timezone.now', return_value=now + timedelta(days=2)):
+            self.assertEqual(self.audit_ids(finance, STORE_AUDIT_URL),
+                             {(first.slug, outside), (first.slug, boundary)})
+
+        read_at = now + timedelta(days=31, seconds=1)
+        decision = status_for_store(first, now=read_at)
+        self.assertEqual(decision['status'], 'EXPIRED')
+        self.assertEqual(decision['feature_modes']['AUDIT_LOG_VIEW'], 'READ_ONLY')
+        with patch('django.utils.timezone.now', return_value=read_at):
+            self.assertEqual(self.audit_ids(finance, STORE_AUDIT_URL), {(first.slug, boundary)})
+            self.assertEqual(self.audit_ids(finance, STORE_AUDIT_URL, export_id=boundary),
+                             {(first.slug, boundary)})
+            self.assertEqual(self.audit_ids(finance, STORE_AUDIT_URL, export_id=outside), set())
+            self.assertEqual(self.audit_ids(finance, STORE_AUDIT_URL, export_id=other['X-Export-Id']), set())
+            self.assertEqual(finance.get(STORE_AUDIT_URL, {'store_slug': second.slug}).status_code, 400)
+            self.assertEqual(ordinary.get(STORE_AUDIT_URL, {'export_id': boundary}).status_code, 403)
+            self.assertEqual(other_finance.get(STORE_AUDIT_URL, {'export_id': boundary}).status_code, 403)
+            self.assertEqual(self.audit_ids(platform, PLATFORM_AUDIT_URL, store_slug=first.slug),
+                             {(first.slug, outside), (first.slug, boundary)})
+            self.assertEqual(self.audit_ids(platform, PLATFORM_AUDIT_URL, export_id=outside),
+                             {(first.slug, outside)})
+            self.assertEqual(scoped.get(PLATFORM_AUDIT_URL, {'export_id': outside}).status_code, 403)
+            self.assertEqual(platform.get(STORE_AUDIT_URL, {'export_id': boundary}).status_code, 401)
 
     def rows(self, response):
         self.assertEqual(response.status_code, 200, getattr(response, 'data', response.content))
