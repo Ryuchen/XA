@@ -79,6 +79,9 @@ class StaffAuditionMySQLTest(TransactionTestCase):
     def test_execute_rechecks_receiver_revoke_after_group_lock_wait(self):
         self.run_in_stores(self.revoked_receiver)
 
+    def test_handoff_preserves_confirmation_and_execution_receipt(self):
+        self.run_in_stores(self.handoff_receipt)
+
     def exercise(self, count, *, expired=False, pause_book=False, cutover=False, delayed_quote=False):
         self.run_in_stores(lambda slug: self.scenario(
             slug, count, expired=expired, pause_book=pause_book, cutover=cutover, delayed_quote=delayed_quote))
@@ -258,6 +261,84 @@ class StaffAuditionMySQLTest(TransactionTestCase):
         print(f'SA05 {slug} group={group_id} waiting={sessions} audition={entry["id"]} '
               f'original_expiry={entry["expires_at"]} confirmation={confirmation["id"]} '
               f'revoked=403 pay_after_revoke=0 order={paid["order_id"]} pay_after_restore_and_replay=1', flush=True)
+
+    def handoff_receipt(self, slug):
+        manager, group_id, [(original, role), (next_staff, supervisor_role), (final_staff, final_role)] = (
+            self.group_for_receivers(3))
+        for staff_role in (supervisor_role, final_role):
+            self.ok(manager.patch(f'/api/admin/roles/{staff_role.pk}/', {
+                'permissions': [*staff_role.permissions, 'chat:supervise'],
+            }, format='json'))
+        receiver, successor, reader = [self.api(account) for account in (original, next_staff, final_staff)]
+        boss = self.accounts[self.boss.pk]
+        self.ok(self.recharge())
+        entry = self.request_for_receiver(boss, receiver, 'handoff-audition')
+        work, detail = f"{STAFF}{entry['id']}/", f"{USER}{entry['id']}/"
+        self.ok(receiver.post(f'{work}open/', {'group_id': group_id}, format='json'))
+        self.prepare(self.provider)
+        recording = self.upload(self.provider, '交接试音')
+        candidate = self.ok(self.post(f'{detail}candidates/', {'recording_id': recording['id']}))
+        self.login(self.boss)
+        quote = self.ok(self.post(f'{detail}quote/', {'candidate_id': candidate['id'], 'payment_method': 'WALLET'}))
+        confirm = {'quote_token': quote['quote_token'], 'client_request_id': 'handoff-confirm'}
+        authorization = self.ok(self.post(f'{detail}confirm/', confirm))['confirmation']
+        execution = {'confirmation_id': authorization['id'], 'client_request_id': 'handoff-execute'}
+        session_id = self.ok(receiver.get(work))['session_id']
+        transfer = f'/api/admin/chat-sessions/{session_id}/transfer/'
+
+        self.ok(receiver.post(transfer, {'expected_version': 1, 'account_id': next_staff.pk}, format='json'))
+        self.assertEqual(receiver.post(f'{work}execute/', execution, format='json').status_code, 404)
+        self.ok(manager.patch(f'/api/admin/roles/{role.pk}/', {
+            'permissions': [permission for permission in role.permissions if permission != 'order:dispatch'],
+        }, format='json'))
+        self.assertEqual(receiver.post(f'{work}execute/', execution, format='json').status_code, 403)
+        pending = self.ok(successor.get(work))
+        self.assertEqual(pending['status'], 'CONFIRMED')
+        self.assertEqual(pending['confirmation'], authorization)
+        self.assertIsNone(pending['execution_request_id'])
+        self.assertEqual(self.ok(self.post(f'{detail}confirm/', confirm))['confirmation'], authorization)
+        self.assertFalse(Transaction.objects.filter(tx_type='PAY').exists())
+
+        paid = self.ok(successor.post(f'{work}execute/', execution, format='json'))
+        wallet = Wallet.objects.get(account=boss)
+        balance = wallet.balance
+        ledger_fields = ('pk', 'order_id', 'tx_type', 'amount', 'balance_before', 'balance_after', 'operator_account_id')
+        ledger = list(wallet.transactions.order_by('pk').values_list(*ledger_fields))
+        self.ok(successor.post(transfer, {'expected_version': 2, 'account_id': final_staff.pk}, format='json'))
+        self.assertEqual(successor.post(f'{work}execute/', execution, format='json').status_code, 404)
+        recovered = self.ok(reader.get(work))
+        self.assertEqual(recovered['confirmation'], authorization)
+        self.assertEqual((recovered['status'], recovered['order_id'], recovered['executed_by_id']),
+                         ('EXECUTED', paid['order_id'], next_staff.pk))
+        self.assertEqual(recovered['execution_request_id'], execution['client_request_id'])
+        supervisor_detail = {key: value for key, value in recovered.items() if key != 'execution_request_id'}
+        self.assertEqual(self.ok(successor.get(work)), supervisor_detail)
+        other_host = 'xa.esports.club' if slug == 'shenglang' else 'sl.esports.club'
+        self.assertEqual(successor.get(work, HTTP_HOST=other_host).status_code, 401)
+        self.assertEqual(successor.post(
+            f'{work}execute/', execution, format='json', HTTP_HOST=other_host).status_code, 401)
+        self.assertEqual(self.ok(reader.post(f'{work}execute/', execution, format='json')), paid)
+        for mismatch in ({**execution, 'client_request_id': 'unrelated'}, {**execution, 'confirmation_id': 999999}):
+            self.assertEqual(reader.post(f'{work}execute/', mismatch, format='json').status_code, 409)
+
+        self.ok(manager.post(f'{STAFF}groups/', {
+            'name': StaffAuditionGroup.objects.get(pk=group_id).name,
+            'member_ids': [next_staff.pk],
+        }, format='json'))
+        self.assertEqual(self.ok(reader.get(work)), supervisor_detail)
+        self.assertEqual(reader.post(f'{work}execute/', execution, format='json').status_code, 404)
+        owner_detail = self.ok(self.client.get(detail))
+        self.assertEqual(owner_detail['confirmation'], authorization)
+        self.assertNotIn('execution_request_id', owner_detail)
+        self.assertEqual(StaffAudition.objects.get(pk=entry['id']).confirmations.count(), 1)
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertEqual(list(Transaction.objects.filter(tx_type='PAY').values_list(
+            'order_id', 'amount', 'operator_account_id')), [(paid['order_id'], -quote['amount'], next_staff.pk)])
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, balance)
+        self.assertEqual(list(wallet.transactions.order_by('pk').values_list(*ledger_fields)), ledger)
+        print(f'SA05 {slug} audition={entry["id"]} confirmation={authorization["id"]} '
+              f'original_request={execution["client_request_id"]} order={paid["order_id"]} pay=1', flush=True)
 
     def post_concurrently(self, paths, payload, staff):
         store = current_store()

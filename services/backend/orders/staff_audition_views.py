@@ -437,7 +437,10 @@ class StaffAuditionView(StoreAuditionView):
         if not audition:
             raise NotFound('委托不存在')
         check_staff(account, audition.session, audition.group)
-        return ok(detail(request, audition, staff=True))
+        body = detail(request, audition, staff=True)
+        if StaffAudition.objects.filter(pk=audition.pk, session__claimed_by=account, group__members=account).exists():
+            body['execution_request_id'] = audition.execution_request_id or None
+        return ok(body)
 
 
 class StaffAuditionActionView(StoreAuditionView):
@@ -482,8 +485,8 @@ class StaffAuditionActionView(StoreAuditionView):
             check_staff(account, session, group, for_write=True)
             if action == 'execute' and audition.status == 'EXECUTED':
                 confirmation = latest(audition)
-                if confirmation is None or (audition.executed_by_id, audition.execution_request_id, confirmation.pk) != (
-                        account.pk, data['client_request_id'], data['confirmation_id']):
+                if confirmation is None or (audition.execution_request_id, confirmation.pk) != (
+                        data['client_request_id'], data['confirmation_id']):
                     raise AuditionConflict('委托已执行，请核对原订单')
                 posting = ConfirmedAuditionPayment(audition, confirmation).original_posting(request)
                 return ok({**summary(audition), **({'payment': posting} if posting else {})})
