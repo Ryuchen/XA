@@ -23,6 +23,7 @@ from wallet.settlement_clocks import require_clock
 
 from .financial_lock import lock_order_money
 from .models import AfterSale, Order, OrderRefund, PlatformServiceFeeAccrual
+from .points_main_order_waiver import FULL_EQUIVALENT, POINTS_BASIS, POINTS_PROOF
 from .refund_math import paid_coin_refund_burden
 from .refunds import posted_settlement
 from .settlement import compute_provider_income
@@ -34,10 +35,11 @@ SOURCE = 'FREE_ORDER'
 PROOF = 'main_order_waiver_v1'
 PARTIAL_PROOF = 'main_order_partial_waiver_v1'
 DUAL_PROOF = 'main_order_dual_waiver_v1'
-WAIVER_PROOFS = (PROOF, PARTIAL_PROOF, DUAL_PROOF)
+WAIVER_PROOFS = (PROOF, PARTIAL_PROOF, DUAL_PROOF, POINTS_PROOF)
 AUDIT_RESOURCE = 'main-order-waiver-approval'
 WAIVER_REFUND_QUERY = (Q(benefit_effects__source=SOURCE) | Q(benefit_effects__has_key=PROOF)
-                      | Q(benefit_effects__has_key=PARTIAL_PROOF) | Q(benefit_effects__has_key=DUAL_PROOF))
+                      | Q(benefit_effects__has_key=PARTIAL_PROOF) | Q(benefit_effects__has_key=DUAL_PROOF)
+                      | Q(benefit_effects__has_key=POINTS_PROOF))
 PARTIAL_STEP = LEGACY_COIN_UNITS  # SA07 specifies 0.1 yuan, or one store coin.
 
 
@@ -107,7 +109,7 @@ def has_pending_waiver(order):
 def posted_waivers():
     other_refunds = OrderRefund.objects.filter(order_id=OuterRef('order_id')).exclude(pk=OuterRef('pk'))
     return OrderRefund.objects.filter(
-        Q(benefit_effects__has_key=PROOF, order__required_provider_count=1)
+        Q(Q(benefit_effects__has_key=PROOF) | Q(benefit_effects__has_key=POINTS_PROOF), order__required_provider_count=1)
         | Q(benefit_effects__has_key=DUAL_PROOF, order__required_provider_count=2),
         benefit_effects__source=SOURCE,
         order__status=Order.Status.COMPLETED, order__payment_status=Order.PaymentStatus.REFUNDED,
@@ -124,7 +126,7 @@ def posted_waivers():
     ).filter(~Exists(other_refunds))
 
 
-def _original_shares(order, history=None, *, dual=False):
+def _original_shares(order, history=None, *, dual=False, points=False):
     expected_status = Order.PaymentStatus.PARTIALLY_REFUNDED if history else Order.PaymentStatus.PAID
     expected_mode, count = (Order.EscortMode.DOUBLE, 2) if dual else (Order.EscortMode.SINGLE, 1)
     routes = (Order.DispatchRoute.PUBLIC, Order.DispatchRoute.STAFF) if dual else (Order.DispatchRoute.PUBLIC,)
@@ -134,12 +136,13 @@ def _original_shares(order, history=None, *, dual=False):
             or order.escort_mode != expected_mode or order.required_provider_count != count
             or order.dispatch_route not in routes or (not dual and order.requires_boss_selection)
             or order.is_gift_snapshot or order.source_order_id or order.experience_kind
-            or not 0 < order.amount == order.original_amount or order.funding_terms is not None
+            or order.amount <= 0
+            or (not points and (order.amount != order.original_amount or order.funding_terms is not None))
             or order.inviter_id or order.inviter_account_id or order.inviter_commission or order.promotion_id
             or order.boss_discount or order.promo_discount or order.coupon_discount or order.commission_allocation_pending
             or order.consumption_confirmed_at or posted_settlement(order)
             or (not history and (order.refunded_at or order.refund_records.exists()))
-            or hasattr(order, 'points_redemption') or hasattr(order, 'reservation')
+            or (not points and hasattr(order, 'points_redemption')) or hasattr(order, 'reservation')
             or hasattr(order, 'platform_subsidy') or hasattr(order, 'direct_payment') or order.used_coupons.exists()
             or order.addon_intents.filter(payment__isnull=False).exists()
             or order.status_logs.filter(action__in=(['GRAB'] if dual else ['GRAB', 'TRANSFER'])).exists()
@@ -148,7 +151,11 @@ def _original_shares(order, history=None, *, dual=False):
         kind = '普通无转单双陪主单' if dual else '普通指定单陪主单'
         raise ValidationError(f'只可免除已完成、未结算和未退款的{kind}')
     rows = list(order.providers.select_for_update().order_by('provider_account_id')[:count + 1])
-    _verify_shares(order, rows, count)
+    if points:
+        if dual or len(rows) != 1:
+            raise ValidationError('积分主单首次全免仅支持原指定单陪')
+    else:
+        _verify_shares(order, rows, count)
     return rows
 
 
@@ -171,7 +178,7 @@ def _verify_shares(order, shares, count):
         raise ValueError('原单陪玩份额或抽成待核对')
 
 
-def _funding(order, shares, history=None):
+def _funding(order, shares, history=None, *, points=False):
     cycles = {row.provider_account_id: row.provider_business_cycle for row in shares}
     owners = dict(ClubAccount.objects.filter(pk__in=[order.customer_account_id, *cycles],
         license_membership_active=True).values_list('pk', 'business_cycle'))
@@ -192,11 +199,16 @@ def _funding(order, shares, history=None):
                 or (provider.account_id, provider.user_id) != (share.provider_account_id, share.provider_id)):
             raise ValidationError('原付款或陪玩钱包归属待核对')
         recipients.append((provider, profile))
-    snapshot = verify_default_principal_posting(order, buyer)
-    sources = verified_sources(order, snapshot)
-    if any(row.kind != 'PREPAID' or (not history and row.refunded_amount) for row in sources):
-        raise ValidationError('只可免除原主单实扣的未退本金')
-    payment = order.transactions.get(tx_type=Transaction.TxType.PAY)
+    if points:
+        payment = order.points_redemption.payment
+        if payment.wallet_id != buyer.pk or payment.coin_units_per_coin != buyer.coin_units_per_coin:
+            raise ValidationError('积分免单需按原钱包单位退清原付款')
+    else:
+        snapshot = verify_default_principal_posting(order, buyer)
+        sources = verified_sources(order, snapshot)
+        if any(row.kind != 'PREPAID' or (not history and row.refunded_amount) for row in sources):
+            raise ValidationError('只可免除原主单实扣的未退本金')
+        payment = order.transactions.get(tx_type=Transaction.TxType.PAY)
     original_ids = history.transaction_ids if history else {payment.pk}
     if (payment.created_at > order.in_service_at
             or order.platform_service_fees.exists()
@@ -331,6 +343,14 @@ def _dual_case_scope(case, seats):
             raise ValueError('双陪售后范围与原履约席位待核对')
 
 
+def waiver_fingerprint(path, order_id, amount, units, reason, cycle, full_equivalent):
+    fields = {'order_id': order_id, 'refund_amount': amount, 'coin_units_per_coin': units,
+              'reason': reason, 'actor_cycle': cycle}
+    if full_equivalent is not None:
+        fields[FULL_EQUIVALENT] = full_equivalent
+    return fingerprint_for(path, fields)
+
+
 def _approval(order, case, receipt):
     body = receipt.response if isinstance(receipt.response, dict) else {}
     audit = AdminAuditLog.objects.filter(pk=body.get('approval_id'), resource=AUDIT_RESOURCE,
@@ -376,9 +396,8 @@ def _verified_approval(refund, data):
     if (input_units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS) or type(approval_amount) is not int
             or type(cycle) is not int or cycle <= 0
             or approval_amount != convert_coin_units(refund.amount, LEGACY_COIN_UNITS, input_units)
-            or fingerprint_for(approval.path, {'order_id': order.pk, 'refund_amount': approval_amount,
-                'coin_units_per_coin': input_units, 'reason': refund.reason, 'actor_cycle': cycle})
-               != refund.request_fingerprint):
+            or waiver_fingerprint(approval.path, order.pk, approval_amount, input_units, refund.reason, cycle,
+                                  terms.get(FULL_EQUIVALENT)) != refund.request_fingerprint):
         raise ValueError('免单原审批金额或请求凭证待核对')
     moment = terms.get('approved_at')
     approved_at = parse_datetime(moment) if isinstance(moment, str) else None
@@ -405,8 +424,21 @@ def _verified_plan(refund, data):
     partial = PARTIAL_PROOF in refund.benefit_effects
     pending_before = data.get('pending_before') if partial else (
         convert_coin_units(share.provider_income, LEGACY_COIN_UNITS, units) if share else None)
+    points = POINTS_PROOF in refund.benefit_effects
+    if points:
+        from .points_main_order_waiver import original_basis, verify_case_scope, verify_full_equivalent
+
+        receipt = order.points_redemption
+        basis = original_basis(order, share, receipt)
+        verify_case_scope(case, share, basis)
+        verify_full_equivalent(basis, terms, data)
+        if (basis != terms.get(POINTS_BASIS) or basis != data.get(POINTS_BASIS)
+                or units != receipt.payment.coin_units_per_coin):
+            raise ValueError('积分免单原批准与原待结收益待核对')
+        pending_before = basis['pending_income']
     if (data.get('refund_amount') != amount
-            or not share or share.provider_income != terms.get('pending_income') or not share.settlement_base
+            or not share or not share.settlement_base
+            or (not points and share.provider_income != terms.get('pending_income'))
             or refund.recovered_amount != wallet_debit + deposit_debit
             or refund.recovered_coin_units_per_coin != units or pending + refund.recovered_amount != amount + rounding
             or type(pending_before) is not int or pending_before < 0
@@ -647,6 +679,7 @@ def verify_posted_waiver(refund):
             or not data or not posted_waivers().filter(pk=refund.pk).exists()):
         raise ValueError('订单原全额免单凭证待核对')
     dual = DUAL_PROOF in refund.benefit_effects
+    points = POINTS_PROOF in refund.benefit_effects
     if dual:
         terms, case, seats = _verified_dual_plan(refund, data)
         if order.settled_at != refund.created_at:
@@ -655,23 +688,32 @@ def verify_posted_waiver(refund):
         terms, case, share = _verified_plan(refund, data)
         seats = [(data, share)]
     _verify_closed_case(refund, case)
-    snapshot = verify_default_principal_posting(order, credit.wallet)
-    sources = verified_sources(order, snapshot, lock=False)
-    payment = order.transactions.get(tx_type=Transaction.TxType.PAY)
+    if points:
+        from .points_service_refund import _plan
+
+        receipt, assets, _ = _plan(order, None, None, history_only=True, lock=False)
+        if [row.refund_id for row in assets] != [refund.pk]:
+            raise ValueError('积分免单缺少唯一原返还凭证')
+        payment = receipt.payment
+    else:
+        snapshot = verify_default_principal_posting(order, credit.wallet)
+        sources = verified_sources(order, snapshot, lock=False)
+        if any(row.kind != 'PREPAID' or row.refunded_amount != row.amount for row in sources):
+            raise ValueError('免单原本金批次或付款待核对')
+        payment = order.transactions.get(tx_type=Transaction.TxType.PAY)
     if (payment.pk != terms.get('payment_id') or payment.pk != data.get('payment_id')
-            or payment.pk >= credit.pk or payment.created_at > refund.created_at
-            or any(row.kind != 'PREPAID' or row.refunded_amount != row.amount for row in sources)):
+            or payment.pk >= credit.pk or payment.created_at > refund.created_at):
         raise ValueError('免单原本金批次或付款待核对')
     units = data['coin_units_per_coin']
     transaction_ids = {payment.pk, credit.pk}
     for seat, share in seats:
         debits, _ = _cash_debits(refund, seat, share)
-        if dual and (transaction_ids.intersection(debits) or any(pk <= credit.pk for pk in debits)):
-            raise ValueError('双陪免单承担流水重复或顺序不一致')
+        if (dual or points) and (transaction_ids.intersection(debits) or any(pk <= credit.pk for pk in debits)):
+            raise ValueError('免单承担流水重复或顺序不一致')
         transaction_ids.update(debits)
-    if dual and refund.deposit_deficits.count() != sum(bool(seat['deposit_deduction']) for seat, _ in seats):
-        raise ValueError('双陪押金承担回执待核对')
-    shop_amount = credit.amount - data['pending_deduction'] if dual else convert_coin_units(
+    if (dual or points) and refund.deposit_deficits.count() != sum(bool(seat['deposit_deduction']) for seat, _ in seats):
+        raise ValueError('免单押金承担回执待核对')
+    shop_amount = credit.amount - data['pending_deduction'] if dual or points else convert_coin_units(
         order.shop_income, LEGACY_COIN_UNITS, units)
     shop_ids = _verified_shop_credits(refund, data, shop_amount)
     if (set(order.transactions.filter(status=Transaction.Status.SUCCESS).values_list('pk', flat=True))
@@ -723,14 +765,24 @@ def _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, ac
     units = plan['coin_units_per_coin']
     marker = next(key for key in WAIVER_PROOFS if key in refund.benefit_effects)
     partial, dual = marker == PARTIAL_PROOF, marker == DUAL_PROOF
+    points = marker == POINTS_PROOF
     closes_order = not partial or plan['remaining_refundable'] == 0
     amount = plan['refund_amount']
     trace = new_trace_id()
     posting = dict(order=order, event=SCOPE, trace_id=trace, log_after_commit=True, posting_clock=clock,
                    operator=legacy_operator, operator_account=actor, coin_units_per_coin=units)
-    refund_default_sources(order, refund.amount, wallet_units=units)
-    refund.customer_transaction = _credit_wallet(**posting, amount=amount, tx_type=Transaction.TxType.REFUND,
-        remark=f'主单免单返款：{order.order_no}', user_id=buyer.user_id, account_id=buyer.account_id)
+    if points:
+        from .points_service_refund import refund_assets_locked
+
+        assets = refund_assets_locked(order_id=order.pk, refund_id=refund.pk, waiver_clock=clock,
+                                      equivalent_units=plan[POINTS_BASIS]['equivalent_units'])
+        refund.customer_transaction = assets.coin_transaction
+        plan['points_refund_id'] = assets.pk
+        plan['returned_points_hundredths'] = assets.points_hundredths
+    else:
+        refund_default_sources(order, refund.amount, wallet_units=units)
+        refund.customer_transaction = _credit_wallet(**posting, amount=amount, tx_type=Transaction.TxType.REFUND,
+            remark=f'主单免单返款：{order.order_no}', user_id=buyer.user_id, account_id=buyer.account_id)
     refund.recovered_amount = plan['wallet_deduction'] + plan['deposit_deduction']
     refund.recovered_coin_units_per_coin = units
     refund.save(update_fields=['customer_transaction', 'recovered_amount', 'recovered_coin_units_per_coin'])
@@ -756,7 +808,7 @@ def _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, ac
     if partial:
         # Keep the original shop share even if an earlier waiver used cash.
         shop_amount = -payment.amount - (history.deducted_pending + plan['pending_before']) if closes_order else 0
-    elif dual:
+    elif dual or points:
         shop_amount = amount - plan['pending_deduction']
     else:
         shop_amount = convert_coin_units(order.shop_income, LEGACY_COIN_UNITS, units)
@@ -784,9 +836,15 @@ def _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, ac
     log_only(order, action='REFUND', operator=legacy_operator, operator_account=actor, reason=refund.reason)
     verify_posted_waiver(refund)
     if closes_order and settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
-        from .platform_service_fee import record_at_settlement
-        refunds = (*history.refunds, refund) if history else (refund,)
-        record_at_settlement(order, payment, clock.at, prior_refunds=refunds)
+        if points:
+            from .platform_service_fee_points import record_points_at_settlement
+
+            record_points_at_settlement(order, order.points_redemption)
+        else:
+            from .platform_service_fee import record_at_settlement
+
+            refunds = (*history.refunds, refund) if history else (refund,)
+            record_at_settlement(order, payment, clock.at, prior_refunds=refunds)
         if not order.platform_service_fees.filter(payment=payment, status=PlatformServiceFeeAccrual.Status.NOT_DUE,
                                                  fee_coin_hundredths=0).exists():
             raise ValueError('原付款结算前全额免单的平台服务费凭证待核对')
@@ -833,13 +891,13 @@ def _plan_funding(shares, recipients, basis, allocation, units, clock):
 
 
 @transaction.atomic
-def approve_waiver(request, *, order_id, refund_amount, input_units, reason, request_id):
+def approve_waiver(request, *, order_id, refund_amount, input_units, reason, request_id, full_equivalent=None):
     from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
     from .aftersale import append_history
 
     actor = current_waiver_staff(request.account, request.legacy_user)
-    fingerprint = fingerprint_for(request.path, {'order_id': order_id, 'refund_amount': refund_amount,
-        'coin_units_per_coin': input_units, 'reason': reason, 'actor_cycle': actor.business_cycle})
+    fingerprint = waiver_fingerprint(request.path, order_id, refund_amount, input_units, reason,
+                                    actor.business_cycle, full_equivalent)
     pause = None
     try:
         admit_wallet_write()
@@ -890,22 +948,25 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
     if order.refund_records.select_for_update().filter(client_request_id=request_id).exists():
         raise WaiverConflict('此操作编号已用于其他请求')
     dual = order.required_provider_count == 2
+    points = hasattr(order, 'points_redemption')
     if dual and refund_amount != convert_coin_units(order.amount, LEGACY_COIN_UNITS, input_units):
         raise ValidationError('双陪主单仅支持首次全额免单，请填写原实付金额')
-    history = verify_partial_waivers(order) if not dual and has_partial_waivers(order) else None
-    shares = _original_shares(order, history, dual=dual)
+    if points != (full_equivalent is not None):
+        raise ValidationError('积分主单首次全免须同时提交原成交等值和实退店币')
+    history = verify_partial_waivers(order) if not (points or dual) and has_partial_waivers(order) else None
+    shares = _original_shares(order, history, dual=dual, points=points)
     share = shares[0]
     allowed_case_statuses = ('OPEN', 'PARTIALLY_REFUNDED') if history and not receipt else ('OPEN',)
     if (case and (case.account_id != order.customer_account_id or case.status not in allowed_case_statuses
                   or case.addon_payment_id
                   or case.negotiation_proposals.exists() or case.withdrawal_holds.exists()
                   or case.income_adjustments.exists()
-                  or (not dual and (case.affected_segment_ids
+                  or (not dual and ((case.affected_segment_ids and not points)
                       or case.affected_provider_account_ids not in (None, [], [share.provider_account_id]))))):
         raise WaiverConflict('原售后范围或状态待核对')
     if not receipt and has_pending_waiver(order):
         raise WaiverConflict('本单已有免单审批，请使用原操作编号')
-    payment, buyer, recipients = _funding(order, shares, history)
+    payment, buyer, recipients = _funding(order, shares, history, points=points)
     clock = require_clock()
     deadline = aftersale_deadline(order)
     if not receipt and (not deadline or not order.completed_at <= clock.at < deadline):
@@ -919,6 +980,9 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
     partial = requested < order.amount
     if requested <= 0 or returned > remaining:
         raise ValidationError('免单金额超过原付款剩余可退金额')
+    if points and (requested != order.points_redemption.paid_units or full_equivalent != convert_coin_units(
+            order.points_redemption.deal_units, LEGACY_COIN_UNITS, input_units)):
+        raise ValidationError('首次全免的成交等值及实退店币须与原积分付款一致')
     if partial and (requested % PARTIAL_STEP or payment.coin_units_per_coin != units):
         raise ValidationError('部分免单金额须为整店币，且沿用原付款钱包精度')
     if partial and any(value is None for value in (order.service_clock_version, order.service_aftersale_hours,
@@ -930,13 +994,27 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
             _dual_case_scope(case, basis)
         approval_basis = {'dual_seats': basis}
     else:
-        pending_before = (_partial_pending_at_payment(order, share, payment) if partial else
-                          convert_coin_units(share.provider_income, LEGACY_COIN_UNITS, units))
+        approval_basis = {'assignment_id': share.pk}
+        if points:
+            from .points_main_order_waiver import initial_basis, verify_case_scope
+
+            points_basis = initial_basis(order, share, lock=True)
+            pending_before = points_basis['pending_income']
+            approval_basis.update({POINTS_BASIS: points_basis, FULL_EQUIVALENT: full_equivalent})
+            if case:
+                verify_case_scope(case, share, points_basis)
+            if receipt:
+                from .main_order_waiver_receipt import _verify_pending
+
+                _verify_pending(order, case, approval.request_body, receipt.response, partial=False)
+        else:
+            approval_basis['pending_income'] = share.provider_income
+            pending_before = (_partial_pending_at_payment(order, share, payment) if partial else
+                              convert_coin_units(share.provider_income, LEGACY_COIN_UNITS, units))
         if history:
             pending_before -= history.deducted_pending
         basis = [{'assignment_id': share.pk, 'pending_income': pending_before,
-                  'original_share_order_units': share.settlement_base}]
-        approval_basis = {'assignment_id': share.pk, 'pending_income': share.provider_income}
+                  'original_share_order_units': points_basis['equivalent_units'] if points else share.settlement_base}]
     allocation = paid_coin_refund_burden(coin_units=requested, original_price_weights={
         row['assignment_id']: row['original_share_order_units'] for row in basis})
     shop, seats = _plan_funding(shares, recipients, basis, allocation, units, clock)
@@ -994,10 +1072,13 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
     if partial:
         plan.update(pending_before=pending_before, pending_remaining=pending_before - totals['pending_deduction'],
                     remaining_refundable=remaining - returned)
+    if points:
+        plan[POINTS_BASIS] = points_basis
+        plan[FULL_EQUIVALENT] = convert_coin_units(points_basis['equivalent_units'], LEGACY_COIN_UNITS, units)
     if shortfall:
         result = {**plan, 'status': 'PENDING_FUNDS', 'shortfall': shortfall}
     else:
-        marker = DUAL_PROOF if dual else PARTIAL_PROOF if partial else PROOF
+        marker = POINTS_PROOF if points else DUAL_PROOF if dual else PARTIAL_PROOF if partial else PROOF
         refund = OrderRefund.objects.create(order=order, amount=requested, reason=reason,
             operator=request.legacy_user, operator_account=actor, created_at=clock.at,
             client_request_id=request_id, request_fingerprint=fingerprint,

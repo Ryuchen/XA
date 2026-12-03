@@ -166,12 +166,9 @@ def _capture(segment, assignment, *, fixed_rule_total, commission_source, share=
 
 def _points_shares(order, coverage, assignments, segments):
     """Verify paid assets and apply the basis for the saved commission rule."""
-    from .commission import fixed_specs
     from .models import OrderPointsRedemption
-    from .points_service_payment import MARKER, uses_native_payment
+    from .points_service_payment import MARKER
     from .points_service_refund import _plan as validate_payment_assets
-    from .points_funding_plan import plan_points_funding
-    from .settlement import build_provider_shares
     receipt = OrderPointsRedemption.objects.select_for_update().filter(order=order).first()
     if (not receipt or not isinstance(order.funding_terms, dict)
             or order.funding_terms.get(MARKER) != {'receipt_id': receipt.pk}
@@ -181,9 +178,19 @@ def _points_shares(order, coverage, assignments, segments):
             or order.refund_records.exists()):
         raise ValueError('积分付款和成交基数不一致')
     validate_payment_assets(order, None, receipt.deal_units)
+    return verified_points_shares(order, assignments, segments, receipt)
+
+
+def verified_points_shares(order, assignments, segments, receipt):
+    """Recompute the original shares from verified payment and frozen assignment inputs."""
+    from .commission import fixed_specs
+    from .delta_personal_commission import verify_assignment_evidence
+    from .points_funding_plan import plan_points_funding
+    from .points_service_payment import uses_native_payment
+    from .settlement import build_provider_shares
+
     by_account = {row.provider_account_id: row for row in assignments}
     ordered = [by_account[segment.provider_account_id] for segment in segments]
-    from .delta_personal_commission import verify_assignment_evidence
     if (any(row.settled_at for row in ordered) or sum(row.settlement_base for row in ordered) != receipt.paid_units
             or sum(row.provider_income for row in ordered) != order.provider_income
             or order.shop_income != max(receipt.paid_units - order.provider_income - order.inviter_commission, 0)

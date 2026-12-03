@@ -753,6 +753,8 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
     guard_main_settlement(order)
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order):
+        if has_pending_waiver(order):
+            return []
         from .models import OrderOriginalShareTransfer
         if OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists():
             from .segment_settlement import settle_due_segment_people

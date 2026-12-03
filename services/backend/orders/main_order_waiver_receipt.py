@@ -11,15 +11,15 @@ from engagement.default_funding_refunds import verified_sources, verify_default_
 from stores.db import connection, transaction
 from wallet.book_snapshot import read_wallet_book
 from wallet.models import IdempotencyKey, Transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
-from wallet.receipts import fingerprint_for
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
 
 from .main_order_waiver import (
     AUDIT_RESOURCE, PARTIAL_STEP, SCOPE, WaiverConflict, _approval, _dual_basis, _dual_case_scope,
-    _partial_pending_at_payment, current_waiver_staff, read_waiver_credit, verify_partial_waivers, waiver_evidence,
+    _partial_pending_at_payment, current_waiver_staff, read_waiver_credit, verify_partial_waivers, waiver_evidence, waiver_fingerprint,
 )
 from .models import Order
+from .points_main_order_waiver import FULL_EQUIVALENT, POINTS_BASIS, initial_basis, verify_case_scope, verify_full_equivalent
 from .refund_math import paid_coin_refund_burden
 
 
@@ -58,10 +58,12 @@ def _verify_dual_pending(order, case, terms, result, payment):
 
 
 def _verify_pending(order, case, terms, result, *, partial):
-    units = result['coin_units_per_coin']
+    units = result.get('coin_units_per_coin')
     dual = order.required_provider_count == 2
+    points = hasattr(order, 'points_redemption')
     deductions = (*FUNDING_TOTALS, 'rounding_to_store')
-    if any(type(result.get(key)) is not int or result[key] < 0 for key in deductions):
+    if (units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+            or any(type(result.get(key)) is not int or result[key] < 0 for key in (*deductions, 'refund_amount'))):
         raise WaiverConflict()
     pending, wallet, deposit, shortfall, rounding = (result[key] for key in deductions)
     if ('refund_id' in result or not shortfall or (dual and partial) or (not dual and rounding >= units)
@@ -79,7 +81,7 @@ def _verify_pending(order, case, terms, result, *, partial):
     payment = history.payment if history else order.transactions.select_related('wallet').get(tx_type=Transaction.TxType.PAY)
     approved_at = parse_datetime(terms['approved_at']) if isinstance(terms.get('approved_at'), str) else None
     deadline = aftersale_deadline(order)
-    if (payment.pk != result['payment_id']
+    if (payment.pk != result.get('payment_id')
             or (payment.wallet.account_id, payment.wallet.user_id) != (order.customer_account_id, order.customer_id)
             or not approved_at or not approved_at.tzinfo or not deadline
             or not max(case.created_at, order.completed_at, payment.created_at) <= approved_at < deadline):
@@ -88,21 +90,31 @@ def _verify_pending(order, case, terms, result, *, partial):
     if history is None:
         if order.transactions.filter(status=Transaction.Status.SUCCESS).exclude(pk=payment.pk).exists():
             raise WaiverConflict()
-        snapshot = verify_default_principal_posting(order, payment.wallet)
-        if any(row.kind != 'PREPAID' or row.refunded_amount for row in verified_sources(order, snapshot, lock=False)):
-            raise WaiverConflict()
+        if not points:
+            snapshot = verify_default_principal_posting(order, payment.wallet)
+            if any(row.kind != 'PREPAID' or row.refunded_amount for row in verified_sources(order, snapshot, lock=False)):
+                raise WaiverConflict()
 
     if dual:
         _verify_dual_pending(order, case, terms, result, payment)
         return
 
-    share = order.providers.get(pk=terms.get('assignment_id'), provider_account_id=result.get('provider_account_id'),
-                                provider_business_cycle=result.get('provider_cycle'))
-    if ((share.provider_account_id, share.provider_id) != (order.provider_account_id, order.provider_id)
-            or share.provider_income != terms.get('pending_income') or share.settled_at or share.released_at):
+    share = order.providers.filter(pk=terms.get('assignment_id'), provider_account_id=result.get('provider_account_id'),
+                                   provider_business_cycle=result.get('provider_cycle')).first()
+    if (not share or (share.provider_account_id, share.provider_id) != (order.provider_account_id, order.provider_id)
+            or (not points and share.provider_income != terms.get('pending_income')) or share.settled_at or share.released_at):
         raise WaiverConflict()
 
-    if partial:
+    if points:
+        basis = initial_basis(order, share, lock=False)
+        verify_case_scope(case, share, basis)
+        verify_full_equivalent(basis, terms, result)
+        if (partial or history or basis != terms.get(POINTS_BASIS) or basis != result.get(POINTS_BASIS)
+                or units != payment.coin_units_per_coin or result['refund_amount'] != -payment.amount
+                or pending != basis['pending_income'] or 'returned_points_hundredths' in result
+                or 'points_refund_id' in result):
+            raise WaiverConflict()
+    elif partial:
         if (units != payment.coin_units_per_coin or rounding
                 or terms.get('case_request_id') != case.client_request_id):
             raise WaiverConflict()
@@ -164,8 +176,8 @@ def _receipt_data(order_id, path, actor, legacy_user, request_id):
             or type(amount) is not int or type(units) is not int or not isinstance(terms.get('reason'), str)):
         raise WaiverConflict()
     receipt = IdempotencyKey.objects.get(account=actor, request_id=key, scope=SCOPE)
-    fingerprint = fingerprint_for(path, {'order_id': order_id, 'refund_amount': amount, 'coin_units_per_coin': units,
-                                        'reason': terms['reason'], 'actor_cycle': actor.business_cycle})
+    fingerprint = waiver_fingerprint(path, order_id, amount, units, terms['reason'], actor.business_cycle,
+                                    terms.get(FULL_EQUIVALENT))
     result = receipt.response
     if (key != receipt.request_id or fingerprint != receipt.request_fingerprint
             or not isinstance(result, dict) or result.get('status') not in ('PENDING_FUNDS', 'POSTED')
@@ -194,8 +206,13 @@ def _receipt_data(order_id, path, actor, legacy_user, request_id):
     else:
         _verify_posted(order, approval, receipt, result)
         outcome = 'refund_id'
+    fields = (*RECEIPT_FIELDS, outcome)
+    if POINTS_BASIS in terms:
+        fields += (FULL_EQUIVALENT,)
+        if outcome == 'refund_id':
+            fields += ('returned_points_hundredths',)
     return {'order_id': order_id, 'client_request_id': key, 'status': result['status'],
-            **{field: result[field] for field in (*RECEIPT_FIELDS, outcome)}}
+            **{field: result[field] for field in fields}}
 
 
 def read_waiver_receipt(request):
