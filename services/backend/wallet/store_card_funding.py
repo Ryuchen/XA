@@ -66,15 +66,18 @@ class StoreCardCredit(models.Model):
         raise ValidationError('店存卡入账流水不可删除')
 
 
-def _matches_original_credit(credit, proof):
+def _matches_original_credit(credit, proof, *, historical=False):
     receipt = credit.receipt
     card = receipt.card
     if proof.card_id is None:
         card_matches = card.opening_version == proof.product_version and credit.principal_before_hundredths == 0
     else:
         card_matches = card.pk == proof.card_id
+    original_version = proof.version
+    if historical and proof.status == proof.Status.REVERSED:
+        original_version -= 1
     return (
-        credit.cash_proof_id == proof.pk and credit.cash_proof_version == proof.version
+        credit.cash_proof_id == proof.pk and credit.cash_proof_version == original_version
         and credit.source_ref == proof.source_ref
         and (receipt.receipt_key, receipt.trade_no, receipt.paid_fen, receipt.kind)
         == (proof.receipt_key, proof.trade_no, proof.paid_fen, proof.kind)
@@ -86,7 +89,7 @@ def _matches_original_credit(credit, proof):
     )
 
 
-def _previous_credit(account, request, request_id, fingerprint, proof):
+def _previous_credit(account, request, request_id, fingerprint, proof, policy_version):
     if request is None:
         return None
     if (request.scope, request.request_id, request.request_fingerprint) != (_SCOPE, request_id, fingerprint):
@@ -94,12 +97,16 @@ def _previous_credit(account, request, request_id, fingerprint, proof):
     credit = StoreCardCredit.objects.select_related('receipt__card').filter(request=request).first()
     if (credit is None or request.response != {'credit_id': credit.pk}
             or credit.receipt.operator_id != account.pk or credit.operator_cycle != account.business_cycle
-            or not _matches_original_credit(credit, proof)):
+            or credit.policy_version != policy_version or not _matches_original_credit(credit, proof, historical=True)):
         raise ValueError('原店存卡入账结果缺少可核对的回执')
+    if proof.kind == StoreCardReceipt.Kind.OPENING and StoreCardReceipt.objects.filter(
+        card_id=credit.receipt.card_id, kind=StoreCardReceipt.Kind.OPENING,
+    ).exclude(pk=credit.receipt_id).exists():
+        raise ValueError('原开卡入账卡号待核对')
     return credit
 
 
-def require_locked_card_opening_credit(card, *, boss_cycle, lock=True):
+def require_locked_card_opening_credit(card, *, boss_cycle, lock=True, historical=False):
     from wallet.store_card_cash_proof import StoreCardCashProof
 
     openings = list(StoreCardCredit.objects.filter(receipt__card=card, receipt__kind=StoreCardReceipt.Kind.OPENING)
@@ -109,11 +116,13 @@ def require_locked_card_opening_credit(card, *, boss_cycle, lock=True):
     original = openings[0]
     proofs = StoreCardCashProof.objects
     opening_proof = (proofs.select_for_update() if lock else proofs).get(pk=original.cash_proof_id)
-    if (opening_proof.status != StoreCardCashProof.Status.VERIFIED or opening_proof.card_id is not None
+    verified = opening_proof.status == StoreCardCashProof.Status.VERIFIED
+    reversed_after_credit = historical and opening_proof.status == StoreCardCashProof.Status.REVERSED
+    if (not (verified or reversed_after_credit) or opening_proof.card_id is not None
             or (opening_proof.store_slug, opening_proof.boss_cycle) != (current_store().slug, boss_cycle)
-            or not _matches_original_credit(original, opening_proof)):
+            or not _matches_original_credit(original, opening_proof, historical=historical)):
         raise ValueError('原开卡入账依据或老板在店周期待核对')
-    require_verified_bank_source(opening_proof, lock=lock)
+    require_verified_bank_source(opening_proof, lock=lock, historical=historical)
     return original
 
 
@@ -126,7 +135,7 @@ def _lock_renewal_card(card_id, proof, *, new_credit):
         raise ValueError('只可为本店同一老板的原档正常卡续充')
     if new_credit:
         require_no_bank_reversal_on_card(card.pk)
-    require_locked_card_opening_credit(card, boss_cycle=proof.boss_cycle, lock=new_credit)
+    require_locked_card_opening_credit(card, boss_cycle=proof.boss_cycle, lock=new_credit, historical=not new_credit)
     return card
 
 
@@ -186,15 +195,15 @@ def credit_store_card_cash(account, *, boss, product, product_version, policy_ve
     with _locked_card_purchase(account, boss=boss, product=product, product_version=product_version,
                                policy_version=policy_version, trade_no=trade_no, receipt_version=receipt_version,
                                card=card, posting_request_id=request_id) as (store, tier, policy, proof, request_key):
-        require_verified_bank_source(proof, posting_actor=account, lock=request_key is None)
         fingerprint = fingerprint_for(_SCOPE, {
             'store': store.slug, 'operator_cycle': account.business_cycle, 'proof': proof.pk,
-            'proof_version': proof.version, 'source': proof.source_ref, 'receipt_key': proof.receipt_key,
+            'proof_version': receipt_version, 'source': proof.source_ref, 'receipt_key': proof.receipt_key,
             'bank_entry': proof.bank_entry_id, 'purchase_order': proof.purchase_order_id,
             'kind': proof.kind, 'card': proof.card_id, 'boss': proof.boss_id, 'boss_cycle': proof.boss_cycle,
             'product': tier.pk, 'product_version': tier.version, 'policy_version': policy.version, 'paid_fen': proof.paid_fen,
         })
-        previous = _previous_credit(account, request_key, request_id, fingerprint, proof)
+        previous = _previous_credit(account, request_key, request_id, fingerprint, proof, policy_version)
+        require_verified_bank_source(proof, posting_actor=account, lock=previous is None, historical=previous is not None)
         if previous is None:
             _require_unposted_receipt(proof)
         if card is None:

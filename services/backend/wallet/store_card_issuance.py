@@ -230,7 +230,10 @@ def _locked_card_purchase(account, *, boss, product, product_version, policy_ver
             lock = request_key is None
             _require_verifier(account, lock=lock)
             proof = _read_by_number(trade_no, lock=lock)
-            if proof.status != StoreCardCashProof.Status.VERIFIED or proof.version != receipt_version or not proof.source_ref:
+            current = proof.status == StoreCardCashProof.Status.VERIFIED and proof.version == receipt_version
+            historical = (request_key is not None and proof.status == StoreCardCashProof.Status.REVERSED
+                          and proof.version == receipt_version + 1)
+            if not (current or historical) or not proof.source_ref:
                 raise ValueError('本店实收回执未核实、已冲正或版本已变化')
             buyers = ClubAccount.objects.filter(
                 pk=boss.pk, account_type=ClubAccount.AccountType.BOSS, business_cycle=boss.business_cycle,

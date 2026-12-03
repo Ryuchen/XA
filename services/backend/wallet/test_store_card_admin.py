@@ -465,6 +465,125 @@ class StoreCardBankAPITest(StoreCardIssuanceFixtures, TransactionTestCase):
                     for model in money_models:
                         self.assertEqual(list(model.objects.order_by('pk').values()), saved_rows[model])
 
+    @skipUnless(settings.ISOLATED_CONTROL_PLANE, 'requires two isolated store databases')
+    def test_committed_credits_replay_original_receipts_after_bank_reversal_in_each_store(self):
+        from django.test.utils import CaptureQueriesContext
+
+        first = self.fixture()
+        second = self.fixture(self.make_store('xinan', 'store_b'))
+        opening_no = 'XA-PC01-CREDIT-REPLAY-OPEN'
+        renewal_no = 'XA-PC01-CREDIT-REPLAY-RENEW'
+        receipts = []
+        for staff, renewal_fen in ((first, 14_333), (second, 16_000)):
+            opened = self.post_bank_payment(staff, opening_no)
+            renewed = self.post_bank_payment(staff, renewal_no, renewal_fen, card_id=opened['card_id'])
+            receipts.append((opened, renewed))
+        self.assertEqual(receipts[0][0]['card_id'], receipts[1][0]['card_id'])
+        self.assertEqual(receipts[0][1]['id'], receipts[1][1]['id'])
+        models = (BossCard, StoreCardCredit, StoreCardReceipt, StoreReceiptClaim, IdempotencyKey, Wallet, Transaction)
+
+        for staff, original_receipts, target in ((first, receipts[0], 0), (second, receipts[1], 1)):
+            with self.subTest(store=staff.store.slug, kind=original_receipts[target]['kind']):
+                original = original_receipts[target]
+                card_id = original['card_id']
+                request = self.post_fields(original | {'policy_version': 1}, original['client_request_id'])
+                reversal_fen = original['paid_fen'] if target == 0 else 100
+                reversal = self.response_data(staff.finance.post(BANK, self.bank_fields(
+                    staff, 'XA-PC01-POSTED-REVERSAL', reversal_fen,
+                ) | {'reverses_trade_no': original['trade_no'], 'proof_image': proof_image('navy')},
+                    format='multipart'))
+                with store_context(staff.store):
+                    alternate = admin('pc01-http-alternate-verifier')
+                    self.assign(staff.grantor, alternate, [staff.verifier_role])
+                    alternate_client = self.staff_client(alternate)
+                    before = {model: list(model.objects.order_by('pk').values()) for model in models}
+                for checked in (False, True):
+                    if checked:
+                        self.response_data(staff.reviewer.post(VERIFY_REVERSAL, self.confirmation(reversal) |
+                                                              {'expected_version': 1}, format='json'))
+                    for credit in original_receipts:
+                        fields = self.post_fields(credit | {'policy_version': 1}, credit['client_request_id'])
+                        with CaptureQueriesContext(connections[staff.store.database_alias]) as captured:
+                            replay = self.response_data(staff.reviewer.post(POST, fields, format='json'))
+                        self.assertEqual(replay, credit)
+                        self.assertFalse(any(query['sql'].lstrip().upper().startswith(('INSERT ', 'UPDATE ', 'DELETE '))
+                                             for query in captured.captured_queries))
+                    risk = self.response_data(staff.reviewer.get(BANK, {'trade_no': original['trade_no']}))
+                    self.assertEqual((risk['recorded_reversal_fen'], risk['checked_reversal_fen'],
+                                      risk['verification']['credit_id'], risk['verification']['receipt_version']),
+                                     (reversal_fen, reversal_fen if checked else 0, original['id'],
+                                      3 if checked and target == 0 else 2))
+                blocked = staff.reviewer.post(ORDERS, self.order_fields(staff, 'XA-PC01-DURING-HOLD', 10_000,
+                                                                      card_id=card_id), format='json')
+                self.assertEqual(blocked.status_code, 409, blocked.content)
+                for changed in ({'receipt_version': request['receipt_version'] + 1}, {'policy_version': 2},
+                                {'trade_no': original_receipts[1 - target]['trade_no']},
+                                {'client_request_id': 'xa-pc01-new-credit-during-hold'}):
+                    resp = staff.reviewer.post(POST, request | changed, format='json')
+                    self.assertEqual(resp.status_code, 409, resp.content)
+                wrong_actor = alternate_client.post(POST, request, format='json')
+                self.assertIn(wrong_actor.status_code, (403, 409), wrong_actor.content)
+                other_slug = second.store.slug if staff == first else first.store.slug
+                wrong_store = staff.reviewer.post(POST, request, format='json', HTTP_X_STORE_SLUG=other_slug)
+                self.assertEqual(wrong_store.status_code, 400, wrong_store.content)
+
+                with store_context(staff.store):
+                    receipt = StoreCardReceipt.objects.filter(pk=original['receipt_id'])
+                    receipt.update(paid_fen=original['paid_fen'] + 1)
+                try:
+                    bad_credit = staff.reviewer.post(POST, request, format='json')
+                    self.assertEqual(bad_credit.status_code, 409, bad_credit.content)
+                    self.assertIn('原店存卡入账结果缺少可核对的回执', bad_credit.data['msg'])
+                finally:
+                    with store_context(staff.store):
+                        receipt.update(paid_fen=original['paid_fen'])
+                with store_context(staff.store):
+                    for model in models:
+                        self.assertEqual(list(model.objects.order_by('pk').values()), before[model])
+
+    @skipUnless(settings.ISOLATED_CONTROL_PLANE, 'requires two isolated store databases')
+    def test_opening_replay_rejects_receipt_linked_to_same_tier_neighbor(self):
+        from django.test.utils import CaptureQueriesContext
+
+        first = self.fixture()
+        other = self.fixture(self.make_store('xinan', 'store_b'))
+        opening_no = 'XA-PC01-OPENING-BINDING'
+        original = self.post_bank_payment(first, opening_no)
+        neighbor = self.post_bank_payment(first, 'XA-PC01-OPENING-NEIGHBOR')
+        other_original = self.post_bank_payment(other, opening_no)
+        for field in ('id', 'card_id', 'receipt_id', 'trade_no', 'client_request_id'):
+            self.assertEqual(original[field], other_original[field])
+        request = self.post_fields(original | {'policy_version': 1}, original['client_request_id'])
+        reversal = self.response_data(first.finance.post(BANK, self.bank_fields(
+            first, 'XA-PC01-OPENING-BINDING-REVERSAL', original['paid_fen'],
+        ) | {'reverses_trade_no': original['trade_no'], 'proof_image': proof_image('navy')},
+            format='multipart'))
+        self.response_data(first.reviewer.post(VERIFY_REVERSAL, self.confirmation(reversal) |
+                                              {'expected_version': 1}, format='json'))
+        with store_context(first.store):
+            cards = BossCard.objects.in_bulk([original['card_id'], neighbor['card_id']])
+            self.assertEqual(len(cards), 2)
+            self.assertEqual(len({(card.boss_id, card.product_id, card.opening_version)
+                                  for card in cards.values()}), 1)
+            receipt = StoreCardReceipt.objects.filter(pk=original['receipt_id'])
+            self.assertEqual(receipt.update(card_id=neighbor['card_id']), 1)
+        try:
+            with CaptureQueriesContext(connections[first.store.database_alias]) as captured:
+                response = first.reviewer.post(POST, request, format='json')
+            self.assertEqual(response.status_code, 409, response.content)
+            self.assertIn('原开卡入账卡号待核对', response.data['msg'])
+            self.assertFalse(any(query['sql'].lstrip().upper().startswith(('INSERT ', 'UPDATE ', 'DELETE '))
+                                 for query in captured.captured_queries))
+            self.assertEqual(self.response_data(other.reviewer.post(POST, request, format='json')), other_original)
+        finally:
+            with store_context(first.store):
+                receipt.update(card_id=original['card_id'])
+        self.assertEqual(self.response_data(first.reviewer.post(POST, request, format='json')), original)
+        blocked = first.reviewer.post(ORDERS, self.order_fields(
+            first, 'XA-PC01-OPENING-BINDING-HELD', 10_000, card_id=original['card_id'],
+        ), format='json')
+        self.assertEqual(blocked.status_code, 409, blocked.content)
+
     def test_failed_http_post_rolls_back_and_the_same_request_can_retry(self):
         staff = self.fixture()
         order = self.prepare(staff, 'XA-API-RETRY-ORDER')

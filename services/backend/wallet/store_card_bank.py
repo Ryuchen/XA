@@ -392,15 +392,16 @@ def verify_store_card_bank_reversal(account, *, trade_no, expected_version, cont
         return entry
 
 
-def require_verified_bank_source(proof, *, posting_actor=None, lock=True):
-    """Check the bank entry and original order under the same store lock as posting."""
+def require_verified_bank_source(proof, *, posting_actor=None, lock=True, historical=False):
+    """Check original bank evidence, including for a committed credit with a later reversal."""
     if not proof.bank_entry_id or not proof.purchase_order_id:
         raise ValueError('实收回执尚未关联独立银行到账与本店原单')
     entry = _bank_entry(proof.trade_no, lock=lock)
     order = StoreCardPurchaseOrder.objects.filter(pk=proof.purchase_order_id, store_slug=entry.store_slug).first()
     if (entry.pk != proof.bank_entry_id or entry.settlement != StoreCardBankEntry.Settlement.RECEIVED
             or entry.currency != 'CNY' or not order
-            or entry.reversals.exists() or (order.order_no, order.expected_fen) != (entry.purchase_reference, entry.paid_fen)
+            or (not historical and entry.reversals.exists())
+            or (order.order_no, order.expected_fen) != (entry.purchase_reference, entry.paid_fen)
             or not _same_facts(proof, _purchase_facts(entry, order)) or proof.source_ref != entry.source_ref
             or proof.content_sha256 != entry.content_sha256 or proof.proof_image.name != entry.proof_image.name
             or proof.registered_by_id != entry.recorded_by_id or proof.registered_cycle != entry.recorded_cycle
