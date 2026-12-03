@@ -1,4 +1,5 @@
-import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, useCurrentStore } from "@xa/shared"
+import { accountCycle, publicationPath, type Publication } from "./provider-feed"
+import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, useCurrentStore, useSession } from "@xa/shared"
 import { formatProviderName, ProviderName } from "./provider-name"
 import { useState } from "react"
 import { Link } from "react-router"
@@ -42,8 +43,38 @@ import {
   type Row,
 } from "./ui"
 
+const feedGiftRoute = /^\/club\/provider-feed\/publications\/(\d+)\/gifts\/$/
+
+function matchesGiftReceipt(intent: Intent, result: Row | undefined) {
+  const match = feedGiftRoute.exec(intent.path)
+  return !match || (
+    String(result?.source_publication?.id) === match[1] &&
+    result?.source_publication?.published_version === intent.payload.published_version &&
+    result?.gift_payment?.amount === intent.payload.expected_amount &&
+    result?.gift_payment?.coin_units_per_coin === intent.payload.coin_units_per_coin
+  )
+}
+
+export function feedGiftReceiptScope(cycle: number, orderId: string | number) {
+  return `feed-gift-receipt:${cycle}:${orderId}`
+}
+
 export function GiftsPage() {
   const store = useCurrentStore()
+  const session = useSession("boss")
+  const cycle = accountCycle(session.token)
+  const receiptOrder = useQuery().get("receipt_order")
+  return <GiftCheckout key={JSON.stringify([store.slug, session.user?.id, cycle, receiptOrder])}
+    cycle={cycle} receiptOrder={receiptOrder} />
+}
+
+function GiftCheckout({ cycle, receiptOrder }: { cycle?: number; receiptOrder: string | null }) {
+  const receiptOnly = receiptOrder !== null
+  const store = useCurrentStore()
+  const feedScope = cycle ? `feed-gift:${cycle}` : ""
+  function pendingGift() {
+    return readIntent("gift") ?? (feedScope ? readIntent(feedScope) : null)
+  }
   const query = useQuery(),
     orderId = query.get("order_id"),
     providerId = query.get("provider_id"),
@@ -54,9 +85,20 @@ export function GiftsPage() {
     [basket, setBasket] = useState<Record<number, number>>({}),
     [naming, setNaming] = useState(""),
     [receipt, setReceipt] = useState<Row | null>(null),
-    [intent, setIntent] = useState<Intent | null>(() => readIntent("gift")),
+    [intent, setIntent] = useState<Intent | null>(() => receiptOnly ? null : pendingGift()),
     { busy, run } = useAction(),
     { confirm, dialog } = useConfirm()
+  const savedReceipt = cycle && receiptOrder ? readIntent(feedGiftReceiptScope(cycle, receiptOrder)) : null
+  const canLookupReceipt = savedReceipt && !savedReceipt.blocked && feedGiftRoute.test(savedReceipt.path)
+  const publicationId = query.get("publication_id")
+  const publishedVersion = query.get("published_version")
+  const sourcePath = publicationId && /^\d+$/.test(publicationId) ? publicationPath(publicationId) : ""
+  async function checkPublication() {
+    if (!sourcePath) throw new Error("动态编号无效")
+    const source = await api.get<Publication>(sourcePath)
+    if (String(source.published_version) !== publishedVersion || String(source.author.id) !== providerId)
+      throw new Error("原动态版本或收礼陪玩已变化，请返回动态重新确认")
+  }
   const contextPath = queryUrl(
     "/orders/gifts/context/",
     orderId
@@ -65,7 +107,11 @@ export function GiftsPage() {
         ? { provider_id: providerId }
         : { browse: 1, search: keyword }
   )
-  const load = useLoad(() => api.get<any>(contextPath), [contextPath]),
+  const load = useLoad(async () => {
+    if (receiptOnly) return null
+    if (publicationId !== null) await checkPublication()
+    return api.get<any>(contextPath)
+  }, [contextPath, publicationId, publishedVersion, receiptOrder]),
     context = load.data
   const gifts = rows(context?.gifts),
     visibleGifts = gifts.filter(
@@ -92,7 +138,11 @@ export function GiftsPage() {
   const debit = recognizedUnits && Number.isSafeInteger(total) ? total : null
   const balanceKnown = recognizedUnits && Number.isSafeInteger(context?.prepaid_balance)
   function refreshIntent() {
-    setIntent(readIntent("gift"))
+    setIntent(pendingGift())
+  }
+  function rememberReceipt(original: Intent, result: Row) {
+    if (cycle && result.id && feedGiftRoute.test(original.path))
+      storeIntent(feedGiftReceiptScope(cycle, result.id), original)
   }
   function change(id: number, amount: number) {
     setBasket((values) => ({
@@ -102,14 +152,20 @@ export function GiftsPage() {
   }
   async function send(original: Intent) {
     try {
-      const result = await submitIntent("gift", original)
+      const scope = feedGiftRoute.test(original.path) ? feedScope : "gift"
+      const result = await submitIntent(scope, original, data => {
+        if (!matchesGiftReceipt(original, data)) return false
+        rememberReceipt(original, data)
+        return true
+      })
       setReceipt(result)
       setBasket({})
       setNaming("")
       load.reload()
     } catch (error) {
       if ((error as {errorCode?: string})?.errorCode === "WALLET_UNIT_CHANGED") {
-        if (readIntent("gift")?.id === original.id) storeIntent("gift", null)
+        const scope = feedGiftRoute.test(original.path) ? feedScope : "gift"
+        if (readIntent(scope)?.id === original.id) storeIntent(scope, null)
         load.reload()
       }
       throw error
@@ -117,34 +173,46 @@ export function GiftsPage() {
       refreshIntent()
     }
   }
-  async function lookup() {
-    if (!intent) return
-    const result = await api.post<any>("/orders/gifts/receipt/", {
-      path: intent.path,
-      payload: intent.payload,
-      client_request_id: intent.id,
+  async function lookup(original: Intent) {
+    const fromPublication = feedGiftRoute.test(original.path)
+    const result = await api.post<any>(fromPublication ? original.path + "receipt/" : "/orders/gifts/receipt/", {
+      ...(!fromPublication ? { path: original.path } : {}),
+      payload: original.payload,
+      client_request_id: original.id,
     })
-    if (result.status === "COMMITTED" && result.fundResult?.code === 0) {
-      storeIntent("gift", null)
-      setReceipt(result.fundResult.data)
-      refreshIntent()
-      load.reload()
-    } else
-      throw new Error(
-        "暂未查到确定结果，请保留凭证，稍后重试原请求或联系客服核对"
-      )
+    const data = result.fundResult?.data
+    if (result.status !== "COMMITTED" || result.fundResult?.code !== 0 || !data || !matchesGiftReceipt(original, data))
+      throw new Error(receiptOnly ? "暂未查到本单的确定回执，请返回订单核对" :
+        "暂未查到确定结果，请保留凭证，稍后重试原请求或联系客服核对")
+    if (receiptOnly) {
+      if (String(data.id) !== receiptOrder) throw new Error("赠礼回执与本单编号不匹配，请返回订单核对")
+      setReceipt(data)
+      return
+    }
+
+    rememberReceipt(original, data)
+    const scope = fromPublication ? feedScope : "gift"
+    if (readIntent(scope)?.id === original.id) storeIntent(scope, null)
+    setReceipt(data)
+    refreshIntent()
+    load.reload()
   }
   async function prepare() {
     if (!context || !recipient || !selected.length)
       throw new Error("请选择收礼陪玩与礼物")
-    if (readIntent("gift")) {
+    if (pendingGift()) {
       refreshIntent()
       throw new Error("请先核对上次赠送")
     }
+    if (publicationId !== null && selected.length !== 1) throw new Error("每次动态赠礼请选择一款礼物")
     if (selected.length > 30) throw new Error("一次最多选择 30 款礼物")
     if (namingDays && !naming.trim()) throw new Error("请填写想展示的冠名")
     if (!context.wallet_active || !balanceKnown || debit === null || debit > context.prepaid_balance)
       throw new Error("本金余额不足或暂不可用，礼物只能使用本金支付")
+    if (publicationId !== null) {
+      if (!feedScope) throw new Error("请重新登录后从动态赠礼")
+      await checkPublication()
+    }
     const current = await api.get<any>(contextPath),
       currentRecipient = rows(current.recipients).find(
         (item) => item.id === recipient.id
@@ -170,7 +238,7 @@ export function GiftsPage() {
       load.reload()
       throw new Error("礼物信息已更新，请重新核对后再赠送")
     }
-    const payload = {
+    const regularPayload = {
       items: selected.map((item) => ({
         gift_service_id: item.id,
         quantity: item.quantity,
@@ -204,10 +272,10 @@ export function GiftsPage() {
       ),
       confirm: "确认赠送",
       action: async () => {
-        if (readIntent("gift")) throw new Error("请先核对上次赠送")
+        if (pendingGift()) throw new Error("请先核对上次赠送")
         const original = {
           id: requestId("gift"),
-          path: orderId
+          path: sourcePath ? sourcePath + "gifts/" : orderId
             ? `/orders/orders/${orderId}/tip/`
             : "/orders/gifts/send/",
           display: {
@@ -218,9 +286,16 @@ export function GiftsPage() {
             amount: total,
             coin_units_per_coin: units,
           },
-          payload,
+          payload: sourcePath ? {
+            published_version: Number(publishedVersion),
+            gift_service_id: selected[0].id,
+            quantity: selected[0].quantity,
+            expected_amount: debit,
+            coin_units_per_coin: units,
+            naming_title: naming.trim(),
+          } : regularPayload,
         }
-        storeIntent("gift", original)
+        storeIntent(sourcePath ? feedScope : "gift", original)
         setIntent(original)
         await send(original)
       },
@@ -234,32 +309,38 @@ export function GiftsPage() {
   const canSend =
     !draftLocked &&
     !!recipient &&
+    (publicationId === null || selected.length === 1) &&
     selected.length > 0 &&
     context?.wallet_active &&
     balanceKnown && debit !== null && debit <= context.prepaid_balance &&
     !(namingDays > 0 && !naming.trim())
   return (
     <div className="boss-gifts-page">
-      <BackLink to={orderId ? "/order-detail?id=" + orderId : "/mine"}>
-        {orderId ? "返回订单" : "个人中心"}
+      <BackLink to={receiptOrder || orderId ? "/order-detail?id=" + (receiptOrder || orderId) : "/mine"}>
+        {receiptOrder || orderId ? "返回订单" : "个人中心"}
       </BackLink>
       <Title
-        title="把心意，送给 TA"
-        description="挑选常规好礼、节日限定或专属冠名。"
+        title={receiptOnly ? "动态赠礼回执" : "把心意，送给 TA"}
+        description={receiptOnly ? undefined : "挑选常规好礼、节日限定或专属冠名。"}
         action={
           <Button asChild variant="outline">
             <Link to="/orders?type=gift">查看礼物单</Link>
           </Button>
         }
       />
-      <Pending
+      {!receiptOnly && <Pending
         busy={busy}
         intent={intent}
         retry={() => {
           if (intent) void run(() => send(intent), "").catch(() => {})
         }}
-        resolve={() => void run(lookup, "").catch(() => {})}
-      />
+        resolve={() => { if (intent) void run(() => lookup(intent), "").catch(() => {}) }}
+        usesOrderRecords
+      />}
+      {receiptOnly && !receipt && (canLookupReceipt ? (
+        <Button variant="outline" disabled={busy}
+          onClick={() => void run(() => lookup(savedReceipt), "").catch(() => {})}>查询原动态赠礼回执</Button>
+      ) : <p>此设备没有本单的动态赠礼凭证，可返回订单查看付款记录。</p>)}
       {receipt && (
         <Panel className="boss-gift-receipt">
           <span className="boss-gift-receipt-icon">
@@ -267,7 +348,7 @@ export function GiftsPage() {
           </span>
           <h2>心意已送达</h2>
           <p className="boss-gift-receipt-amount">
-            {money(receipt.amount, receipt.coin_units_per_coin)}
+            {money(receipt.gift_payment?.amount ?? receipt.amount, receipt.gift_payment?.coin_units_per_coin ?? receipt.coin_units_per_coin)}
             <small>{coinUnit()}</small>
           </p>
           {receipt.quantity != null && (
@@ -281,6 +362,12 @@ export function GiftsPage() {
                   (Array.isArray(receipt.orders)
                     ? `已生成 ${receipt.orders.length} 笔礼物单`
                     : ""),
+              ],
+              [
+                "来源动态",
+                receipt.source_publication
+                  ? `#${receipt.source_publication.id} · 版本 ${receipt.source_publication.published_version}`
+                  : undefined,
               ],
               [
                 "冠名时长",
@@ -301,13 +388,13 @@ export function GiftsPage() {
             <Button asChild variant="outline">
               <Link to="/points?tab=claims">查看赠礼权益</Link>
             </Button>
-            <Button variant="ghost" onClick={() => setReceipt(null)}>
+            {!receiptOnly && <Button variant="ghost" onClick={() => setReceipt(null)}>
               继续挑选
-            </Button>
+            </Button>}
           </div>
         </Panel>
       )}
-      {!receipt && (
+      {!receipt && !receiptOnly && (
         <State {...load}>
           {context && (
             <>
@@ -389,7 +476,7 @@ export function GiftsPage() {
                   <header className="boss-gift-catalog-heading">
                     <div>
                       <h2 id="gift-catalog-heading">挑选心意</h2>
-                      <p>可跨款多选，每款最多 {context.max_quantity} 件</p>
+                      <p>{sourcePath ? "一次选择一款礼物" : "可跨款多选"}，每款最多 {context.max_quantity} 件</p>
                     </div>
                     <Badge variant="secondary">{count} 件已选</Badge>
                   </header>
@@ -451,7 +538,7 @@ export function GiftsPage() {
                         const addLocked =
                           draftLocked ||
                           (basket[item.id] || 0) >= context.max_quantity ||
-                          (!basket[item.id] && selected.length >= 30)
+                          (!basket[item.id] && selected.length >= (sourcePath ? 1 : 30))
                         return (
                           <article
                             className={
@@ -638,7 +725,7 @@ export function GiftsPage() {
                     title="赠礼与冠名说明"
                     returnLabel="返回礼物商城"
                   >
-                    礼物可跨款多选，数量上限、限量与价格以当前礼物信息为准。冠名天数随数量累计；确认赠送前请核对收礼陪玩、冠名内容与实际应付。赠送结果未明确时，请先查询原结果并核对礼物单和钱包，避免重复赠送。
+                    {sourcePath ? "动态赠礼每次可选一款。" : "礼物可跨款多选。"}数量上限、限量与价格以当前礼物信息为准。冠名天数随数量累计；确认赠送前请核对收礼陪玩、冠名内容与实际应付。赠送结果未明确时，请先查询原结果并核对礼物单和钱包，避免重复赠送。
                   </Explanation>
                 </aside>
               </div>

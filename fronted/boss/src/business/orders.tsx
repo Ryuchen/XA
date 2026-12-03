@@ -1,3 +1,5 @@
+import { feedGiftReceiptScope } from "./gifts"
+import { accountCycle } from "./provider-feed"
 import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, useCurrentStore, PrivateAudio, NegotiationProposalPanel, OrderJourney, OrderSource, OrderSyncBar, DualHourlyCompletion, useSession } from "@xa/shared"
 import { AddonRefundProposals } from "./addon-refund-proposals"
 import { formatProviderName, ProviderName } from "./provider-name"
@@ -179,6 +181,8 @@ export function OrderPage() {
       item.provider_account_id
         ? "a:" + item.provider_account_id
         : "u:" + item.provider_legacy_id
+  const cycle = accountCycle(session.token)
+  const giftReceipt = cycle && id && giftOrder ? readIntent(feedGiftReceiptScope(cycle, id)) : null
   const cancelScope = "cancel-order-" + id
   const cancelIntent = id && order ? readIntent(cancelScope) : null
   const pointsGrab = order?.points_payment?.state === "CONFIRMED" && order.commission_allocation_pending === true &&
@@ -496,6 +500,12 @@ export function OrderPage() {
                   </Panel>
                 )}
                 {!isUnconfirmed(order) && <DualHourlyCompletion role="boss" order={order} Button={Button} onChanged={load.reload} />}
+                {giftReceipt && !giftReceipt.blocked && (
+                  <Button asChild variant="outline"><Link to={queryUrl("/gifts", { receipt_order: order.id })}>核对动态赠礼</Link></Button>
+                )}
+                {order.status === "COMPLETED" && !giftOrder && (
+                  <Button asChild variant="outline"><Link to={queryUrl("/messages", { tab: "providers", service_order_id: order.id })}>去陪玩动态评价</Link></Button>
+                )}
                 {can("EVALUATE") && (
                   <Panel icon={Star} title="评价本次服务">
                     <form

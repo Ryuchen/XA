@@ -625,12 +625,15 @@ export function Pending({
   retry,
   resolve,
   busy = false,
+  usesOrderRecords = false,
 }: {
   intent: Intent | null
   retry: () => void
   resolve?: () => void
   busy?: boolean
+  usesOrderRecords?: boolean
 }) {
+  const usesPointsRecords = !usesOrderRecords && intent?.path.startsWith("/club/")
   const name =
       intent?.display?.name ||
       intent?.payload.expected_service?.name ||
@@ -647,7 +650,7 @@ export function Pending({
       {amount != null && <p>原应付：{money(amount, units)} {coinText(" 浪花")}</p>}
       {points != null && <p>原申请消耗：{points} 积分</p>}
       <p>
-        {intent.path.startsWith("/club/")
+        {usesPointsRecords
           ? "请保留原请求，核对积分和权益记录后再开始新的操作。"
           : "请保留原请求，核对订单和钱包记录后再开始新的操作。"}
       </p>
@@ -663,14 +666,14 @@ export function Pending({
         <Button asChild variant={intent.blocked ? "default" : "ghost"}>
           <Link
             to={
-              intent.path.startsWith("/club/")
+              usesPointsRecords
                 ? "/points?tab=claims"
                 : intent.path.includes("/reservations/")
                   ? "/reservations"
                   : "/orders"
             }
           >
-            {intent.path.startsWith("/club/")
+            {usesPointsRecords
               ? "查看权益记录"
               : intent.path.includes("/reservations/")
                 ? "查看预约"
