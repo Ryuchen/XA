@@ -874,30 +874,75 @@ class LicenseConsumptionPointsTests(TestCase):
                 'License控制库故障边界/多店隔离/平台财务提现/门店上下文路由属正式契约深水区（18-盘点 License控制库/多店隔离/平台财务待联调）；最终联调启用')
     def test_expired_license_keeps_existing_coupon_usable_but_prevents_new_claims(self):
         from coupons.models import Coupon, UserCoupon
+        from stores.license_status import status_for_store
+        from wallet.models import IdempotencyKey
+
+        grace_end = self.license.ends_at + timedelta(days=status_for_store(self.second)['grace_days'])
+        license_time = grace_end - timedelta(seconds=1)
+        # Move only the License clock so the original coupon and login remain valid.
+        license_clock = SimpleNamespace(now=lambda: license_time, is_naive=timezone.is_naive)
+        self.enterContext(patch('stores.license_status.timezone', license_clock))
+        self.enterContext(patch('stores.license_snapshot.timezone', license_clock))
         with store_context(self.second):
             original = Coupon.objects.create(name='已有券', discount_type='DIRECT', amount=100)
             future = Coupon.objects.create(name='待领取', discount_type='DIRECT', amount=100)
-            claimed = self.boss.post(f'/api/coupons/{original.pk}/claim/', {}, format='json')
+            original_claim_path = f'/api/coupons/{original.pk}/claim/'
+            self.assertEqual(status_for_store(self.second)['status'], 'GRACE')
+            claimed = self.boss.post(original_claim_path, {}, format='json')
             self.assertEqual(claimed.data['code'], 0, claimed.data)
             owned = UserCoupon.objects.get(account=self.account, coupon=original)
-            self.end_license_days_ago(8)
+            self.assertEqual(claimed.data['data'], {'id': owned.pk, 'status': 'UNUSED', 'replayed': False})
+            original_claim = (owned.claim_key, owned.claimed_at)
+
+            license_time = grace_end
+            self.assertEqual(status_for_store(self.second)['status'], 'EXPIRED')
             denied = self.boss.post(f'/api/coupons/{future.pk}/claim/', {}, format='json')
-            self.assertEqual(denied.status_code, 400)
+            self.assertEqual(denied.status_code, 400, denied.data)
+            self.assertIn('门店授权暂不允许领取新优惠券', str(denied.data))
             self.assertFalse(UserCoupon.objects.filter(account=self.account, coupon=future).exists())
             future.refresh_from_db()
             self.assertEqual(future.claimed_qty, 0)
+            replayed_claim = self.boss.post(original_claim_path, {}, format='json')
+            self.assertEqual(replayed_claim.data['data'], {'id': owned.pk, 'status': 'UNUSED', 'replayed': True})
             shown = self.boss.get('/api/coupons/mine/')
-            self.assertEqual(shown.data['code'], 0)
+            self.assertEqual(shown.data['code'], 0, shown.data)
             self.assertTrue(any(item['id'] == owned.pk for item in shown.data['data']))
+
             options = self.boss.post('/api/orders/discount-options-preview/',
                 {'service_id': self.service.pk}, format='json')
             self.assertEqual(options.data['code'], 0, options.data)
             chosen = next(row for row in options.data['data']['options'] if row['coupon_id'] == owned.pk)
-            result = self.boss.post('/api/orders/create/', self.payload(
-                discount_selection_token=chosen['selection_token'], expected_amount=chosen['amount']), format='json')
+            body = self.payload(client_request_id='license-expired-owned-coupon',
+                                discount_selection_token=chosen['selection_token'], expected_amount=chosen['amount'])
+            order_path = '/api/orders/create/'
+            result = self.boss.post(order_path, body, format='json')
             self.assertEqual(result.data['code'], 0, result.data)
+            order = Order.objects.get(pk=result.data['data']['id'])
             owned.refresh_from_db()
-            self.assertEqual(owned.status, 'USED')
+            used_at = owned.used_at
+            self.assertIsNotNone(used_at)
+
+            for path, payload in ((original_claim_path, {}), (order_path, body)):
+                crossed = self.boss.post(path, payload, format='json', HTTP_HOST='sl.esports.club')
+                self.assertEqual(crossed.status_code, 401, crossed.data)
+            replayed_order = self.boss.post(order_path, body, format='json')
+            self.assertEqual((replayed_order.data['errorCode'], replayed_order.data['fundResult']),
+                             ('FUND_ALREADY_PROCESSED', result.data))
+
+            owned.refresh_from_db()
+            original.refresh_from_db()
+            self.wallet.refresh_from_db()
+            self.assertEqual((owned.status, owned.order_id, owned.used_at, owned.claim_key, owned.claimed_at),
+                             ('USED', order.pk, used_at, *original_claim))
+            self.assertEqual((original.claimed_qty, UserCoupon.objects.filter(coupon=original).count()), (1, 1))
+            self.assertEqual((order.amount, order.coupon_discount, self.wallet.balance), (900, 100, 800))
+            self.assertEqual(list(order.transactions.filter(tx_type='PAY').values_list('wallet_id', 'amount')),
+                             [(self.wallet.pk, -900)])
+            receipt = IdempotencyKey.objects.get(account=self.account, request_id=body['client_request_id'])
+            self.assertEqual((receipt.scope, receipt.response), ('order.create', result.data))
+        with store_context(self.first):
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=body['client_request_id']).exists())
+            self.assertFalse(UserCoupon.objects.exists())
 
     @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True)
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
