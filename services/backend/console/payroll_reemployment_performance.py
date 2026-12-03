@@ -5,6 +5,7 @@ from rest_framework.exceptions import ValidationError
 
 from .payroll_calculation import month_bounds, round_ratio
 from .payroll_models import PayrollReemployment, PayrollReemploymentPlan, PayrollRun, PayrollSeparationSettlement
+from .payroll_reemployment_refund_waiver import reemployment_refund_waivers
 from .payroll_refund_performance import monthly_payment_refund_events
 
 
@@ -48,6 +49,9 @@ def derive_reemployment_performance(month, cutoff):
             if e['occurred_at'] < plans[0].effective_at and (e['account_id'] == reentry.account_id
                     or any(p.plan_snapshot.get('target_scope') == 'STORE' and p.plan_snapshot.get('performance_fen') for p in plans)):
                 blocked.add(reentry.account_id)
+        waivers = reemployment_refund_waivers(events, {reentry.account_id}, period_end=cycle_end, cutoff=cutoff)
+        waiver_ids = {(event['origin'], event['id']): waiver_id
+                      for waiver_id, event in waivers.get(reentry.account_id, [])}
         for index, plan in enumerate(plans):
             settings = plan.plan_snapshot
             limit = min(plans[index + 1].effective_at, cycle_end) if index + 1 < len(plans) else cycle_end
@@ -60,11 +64,16 @@ def derive_reemployment_performance(month, cutoff):
                           and (scope == 'STORE' or e['account_id'] == reentry.account_id)]
             sources = []
             for event in applicable:
-                sources.append({'kind': event['kind'], 'origin': event['origin'], 'id': event['id'],
+                source = {'kind': event['kind'], 'origin': event['origin'], 'id': event['id'],
                     'order_id': event['order_id'], 'payment_id': event.get('payment_id'),
                     'account_id': event['account_id'],
                     'occurred_at': event['occurred_at'].isoformat(), 'amount_fen': event['amount_fen'],
-                    'waived_separation_id': None, 'waived_reason': ''})
+                    'waived_separation_id': None, 'waived_reason': ''}
+                if event['kind'] == 'REFUND':
+                    waiver_id = waiver_ids.get((event['origin'], event['id']))
+                    if waiver_id is not None:
+                        source['waiver_id'] = waiver_id
+                sources.append(source)
             # Preserve later refunds only when their original payment is a
             # proved source in this version. They do not extend this interval
             # or add the refund to the old version's performance basis.
@@ -82,7 +91,7 @@ def derive_reemployment_performance(month, cutoff):
                         'order_id': event['order_id'], 'payment_id': event.get('payment_id'),
                         'occurred_at': event['occurred_at'].isoformat(), 'amount_fen': event['amount_fen'],
                         'separation_id': closeout.pk, 'reason': '原周期工资已结清，原周期不追扣'})
-            basis = sum(e['amount_fen'] for e in sources)
+            basis = sum(source['amount_fen'] for source in sources if 'waiver_id' not in source)
             amount = round_ratio(performance, max(0, min(target, basis)), target) if performance else 0
             old = previous.get(plan.pk)
             old_amount = old['performance_fen'] if old else 0
