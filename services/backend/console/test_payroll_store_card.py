@@ -12,12 +12,12 @@ from console.dictionary_models import BusinessDictionaryItem
 from console.payroll_calculation import plan_snapshot
 from console.payroll_models import PayrollEventBarrier, PayrollRun, SalaryActivity, SalaryAssignment, SalaryPlan
 from console.payroll_refund_performance import monthly_payment_refund_events
-from orders.models import Order, OrderStatusLog
+from orders.models import Order, OrderRefund, OrderStatusLog
 from orders.tests import test_store_card_order_payment as card_fixture
 from orders.tests.factories import make_order
 from stores.context import store_context
 from stores.db import transaction
-from wallet.models import StoreCardOrderPayment, StoreCardOrderReturn
+from wallet.models import BossCard, StoreCardOrderPayment, StoreCardOrderReturn, Transaction, Wallet
 from wallet.test_store_card_issuance import store_card_test_settings
 
 
@@ -29,6 +29,15 @@ from wallet.test_store_card_issuance import store_card_test_settings
                    WALLET_HUNDREDTHS_API_ENABLED=False)
 class StoreCardPayrollTest(TransactionTestCase):
     databases = card_fixture.StoreCardOrderPaymentTest.databases
+    reset_sequences = True
+
+    @staticmethod
+    def store_financial_state():
+        return {
+            model.__name__: list(model.objects.order_by('pk').values())
+            for model in (PayrollRun, Order, OrderRefund, BossCard, StoreCardOrderPayment,
+                          StoreCardOrderReturn, Wallet, Transaction)
+        }
 
     def test_prestart_card_return_preserves_unassigned_monthly_payroll(self):
         card = card_fixture.StoreCardOrderPaymentTest(
@@ -103,6 +112,55 @@ class StoreCardPayrollTest(TransactionTestCase):
                 self.assertEqual(monthly_payment_refund_events(next_month), [])
                 transaction.set_rollback(True)
 
+            other_store = card.make_store('xinan', 'store_b')
+            with patch.dict(vars(card), store=other_store):
+                card.prepare_card_order_owner()
+                other_order = card.card_paid_order()
+                other_operator = card.staff_http(['salary:view', 'salary:confirm'])
+                with store_context(other_store):
+                    other_paid = StoreCardOrderPayment.objects.get(order=other_order)
+                    other_request_id = other_paid.request.request_id
+                    other_position = BusinessDictionaryItem.objects.create(
+                        type='SALARY_POSITION', code='CARD_PAYROLL', name='兴安工资')
+                    other_plan = SalaryPlan.objects.create(position=other_position, name='兴安工资', base_fen=1600)
+                    SalaryAssignment.objects.create(month=month, account=card.sale.clerk, plan=other_plan,
+                                                    plan_snapshot=plan_snapshot(other_plan), created_by=card.sale.clerk)
+            self.assertEqual((other_order.pk, other_paid.pk, other_paid.card_id, other_request_id),
+                             (order.pk, paid.pk, paid.card_id, paid.request.request_id))
+            self.assertNotEqual(other_order.order_no, order.order_no)
+
+            if connection.vendor == 'sqlite':
+                self.enterContext(patch('console.payroll_event_barrier._acquire'))
+            else:
+                PayrollEventBarrier.objects.get_or_create(pk=1)
+                with store_context(other_store):
+                    PayrollEventBarrier.objects.get_or_create(pk=1)
+            self.enterContext(override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True))
+            preview_url = '/api/admin/payroll/preview/'
+            confirm_url = '/api/admin/payroll/confirm/'
+            with store_context(other_store):
+                other_preview = other_operator.get(preview_url, params).data['data']
+                other_confirm = other_operator.post(confirm_url, {**params, 'fingerprint': other_preview['fingerprint']},
+                                                     format='json')
+                self.assertEqual(other_confirm.status_code, 200, other_confirm.data)
+                self.assertEqual(other_confirm.data['data']['lines'][0]['total_fen'], 1600)
+                other_state = self.store_financial_state()
+                self.assertEqual(len(other_state['PayrollRun']), 1)
+
+            preview = operator.get(preview_url, params).data['data']
+            self.assertTrue(preview['can_confirm'], preview['warnings'])
+            confirm = {**params, 'fingerprint': preview['fingerprint']}
+
+            def assert_first_confirmation_rejected(message):
+                local_state = self.store_financial_state()
+                self.assertEqual(len(local_state['PayrollRun']), 0)
+                denied = operator.post(confirm_url, confirm, format='json')
+                self.assertEqual(denied.status_code, 400, denied.data)
+                self.assertIn(message, denied.data['msg'])
+                self.assertEqual(self.store_financial_state(), local_state)
+                with store_context(other_store):
+                    self.assertEqual(self.store_financial_state(), other_state)
+
             for record, changes in (
                 (order, {'refunded_at': later}),
                 (refund, {'created_at': later}),
@@ -114,7 +172,7 @@ class StoreCardPayrollTest(TransactionTestCase):
                     self.assertIn('原返款时点待核对', blocked.data['msg'])
                     with self.assertRaisesRegex(ValidationError, '原返款时点待核对'):
                         monthly_payment_refund_events(next_month)
-                    self.assertFalse(PayrollRun.objects.exists())
+                    assert_first_confirmation_rejected('原返款时点待核对')
                     transaction.set_rollback(True)
 
             with transaction.atomic():
@@ -149,24 +207,24 @@ class StoreCardPayrollTest(TransactionTestCase):
                 self.assertEqual(blocked.status_code, 400, blocked.data)
                 self.assertIn('原扣款凭证待核对', blocked.data['msg'])
                 self.assertEqual(monthly_payment_refund_events(next_month), [])
-                self.assertFalse(PayrollRun.objects.exists())
+                assert_first_confirmation_rejected('原扣款凭证待核对')
                 transaction.set_rollback(True)
 
-            if connection.vendor == 'sqlite':
-                self.enterContext(patch('console.payroll_event_barrier._acquire'))
-            else:
-                PayrollEventBarrier.objects.get_or_create(pk=1)
-            with override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True):
-                preview = operator.get('/api/admin/payroll/preview/', params).data['data']
-                self.assertTrue(preview['can_confirm'], preview['warnings'])
-                confirm = {**params, 'fingerprint': preview['fingerprint']}
-                response = operator.post('/api/admin/payroll/confirm/', confirm, format='json')
-                self.assertEqual(response.status_code, 200, response.data)
-                self.assertEqual(operator.post('/api/admin/payroll/confirm/', confirm, format='json').data,
-                                 response.data)
-                self.assertEqual(PayrollRun.objects.get(month=month).snapshot, preview)
-                with transaction.atomic():
-                    Order.objects.filter(pk=order.pk).update(refunded_at=later)
-                    replay = operator.post('/api/admin/payroll/confirm/', confirm, format='json')
-                    self.assertEqual(replay.data, response.data)
-                    transaction.set_rollback(True)
+            self.assertEqual(operator.get(preview_url, params).data['data'], preview)
+            response = operator.post(confirm_url, confirm, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data['data']['run_id'], other_confirm.data['data']['run_id'])
+            self.assertEqual(operator.post(confirm_url, confirm, format='json').data, response.data)
+            changed = '0' if confirm['fingerprint'][0] != '0' else '1'
+            wrong_fingerprint = changed + confirm['fingerprint'][1:]
+            conflict = operator.post(confirm_url, {**confirm, 'fingerprint': wrong_fingerprint}, format='json')
+            self.assertEqual(conflict.status_code, 409, conflict.data)
+            self.assertEqual(PayrollRun.objects.count(), 1)
+            self.assertEqual(PayrollRun.objects.get(month=month).snapshot, preview)
+            with store_context(other_store):
+                self.assertEqual(self.store_financial_state(), other_state)
+            with transaction.atomic():
+                Order.objects.filter(pk=order.pk).update(refunded_at=later)
+                replay = operator.post(confirm_url, confirm, format='json')
+                self.assertEqual(replay.data, response.data)
+                transaction.set_rollback(True)
