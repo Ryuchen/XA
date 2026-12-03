@@ -1,4 +1,4 @@
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, time, timedelta
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -19,7 +19,7 @@ from console import test_payroll_late_dispatch_precision as payroll_fixture
 from console.capacity_config import save_capacity
 from console.dictionary_models import BusinessDictionaryItem
 from console.grab_config import save_grab_window
-from console.payroll_calculation import plan_snapshot
+from console.payroll_calculation import fingerprint, plan_snapshot
 from console.payroll_models import (
     PayrollRefundApplication, PayrollRefundDeduction, PayrollRun, SalaryActivity, SalaryAssignment, SalaryPlan,
 )
@@ -27,15 +27,19 @@ from console.payroll_refund_performance import verify_refund_wallet_event
 from orders.grab_clock_contract import TOLERANCE_NS, sample as sample_grab_clock
 from orders.grab_round_opening import cutoff_bounds, opening_bounds
 from orders.grab_single_flow import resolve
-from orders.models import Order, OrderRefund
+from orders.models import (
+    GameCategory, Order, OrderAddonPayment, OrderRefund, ServiceAddonConfiguration, ServiceAddonPriceOption,
+)
 from orders.tasks import open_committed_grab_order
-from orders.tests.factories import make_console_user, make_provider
+from orders.tests.factories import make_console_user, make_provider, make_service
 from orders.tests.test_addon_configuration import staff_client
 from orders.tests.test_release_flow import screenshot
 from stores.context import store_context
 from stores.models import PlatformAccount, PlatformAuditEvent, PlatformRoleGrant, Store, StoreDomain
 from stores.platform_auth import issue_tokens
-from wallet.models import DEFAULT_PASS_DELAY_SECONDS, PASS_DELAY_SECONDS_KEY_PREFIX, PASS_TIER_NONE, SystemConfig
+from wallet.models import (
+    DEFAULT_PASS_DELAY_SECONDS, PASS_DELAY_SECONDS_KEY_PREFIX, PASS_TIER_NONE, SystemConfig, get_platform_wallet,
+)
 from wallet.services import get_wallet
 
 
@@ -120,7 +124,7 @@ class LateDispatchRefundTest(TransactionTestCase):
             commands = {row['sql'].split(maxsplit=1)[0].upper() for row in queries}
             self.assertEqual(commands - allowed, set(), alias)
 
-    def other_store_history(self, month):
+    def other_store_history(self, month, *, run_id=None):
         store, _ = Store.objects.update_or_create(slug='xinan', defaults={
             'name': '兴安', 'entity_prefix': 'XA', 'status': Store.Status.ACTIVE,
             'database_alias': 'store_b', 'initialized_at': timezone.now(),
@@ -139,7 +143,7 @@ class LateDispatchRefundTest(TransactionTestCase):
                                             plan_snapshot=plan_snapshot(plan), created_by=account)
             snapshot = self.data(client.get('/api/admin/payroll/preview/', {'month': month.strftime('%Y-%m')}))
             self.assertEqual(snapshot['totals']['total_fen'], 1700)
-            run = PayrollRun.objects.create(month=month, confirmed_by=account,
+            run = PayrollRun.objects.create(pk=run_id, month=month, confirmed_by=account,
                                            fingerprint=snapshot['fingerprint'], snapshot=snapshot)
         return run, client
 
@@ -285,7 +289,7 @@ class LateDispatchRefundTest(TransactionTestCase):
         self.assertEqual(refund_run.snapshot['totals']['total_fen'], 950)
         self.assert_readback_roles(refund_run)
 
-    def start_staff_order(self):
+    def start_staff_order(self, *, placed_at=None):
         role = self.dispatch.staff.admin_membership.roles.get()
         role.permissions += ['order:refund', 'support:edit']
         role.save(update_fields=['permissions'])
@@ -312,7 +316,8 @@ class LateDispatchRefundTest(TransactionTestCase):
         wallet.save(update_fields=['coin_units_per_coin'])
         player = self.bearer(account)
 
-        order, payment = self.place(boss_confirmation_method='站内咨询', boss_confirmation='确认全额使用本金')
+        with mysql_settlement_time(placed_at) if placed_at else nullcontext():
+            order, payment = self.place(boss_confirmation_method='站内咨询', boss_confirmation='确认全额使用本金')
         self.assertEqual(open_committed_grab_order.run(order.pk), 'OPENED')
         first_round = order.grab_pool_snapshot.rounds.get(number=1)
         receipt_precision = timedelta(microseconds=TOLERANCE_NS // 1000)
@@ -357,3 +362,271 @@ class LateDispatchRefundTest(TransactionTestCase):
         self.assertEqual(order.transactions.filter(tx_type='REFUND').count(), 1)
         # Read the order status written by the refund request, as payroll does.
         return OrderRefund.objects.select_related('order').get(order_id=order.pk)
+
+    @skipUnless(connection.vendor == 'mysql', 'Requires MySQL payroll confirmation')
+    def test_commission_after_same_employee_store_performance(self):
+        self.check_late_addon_compensation()
+
+    @skipUnless(connection.vendor == 'mysql', 'Requires MySQL payroll confirmation')
+    def test_addon_dispatched_before_first_supplement(self):
+        self.check_late_addon_compensation(verify_early=True)
+
+    @skipUnless(connection.vendor == 'mysql', 'Requires MySQL payroll confirmation')
+    def test_commission_after_legacy_store_performance(self):
+        self.check_late_addon_compensation(legacy_snapshot=True)
+
+    @skipUnless(connection.vendor == 'mysql', 'Requires MySQL payroll confirmation')
+    def test_commission_skips_open_month_without_store_performance(self):
+        self.check_late_addon_compensation(performance_fen=0)
+
+    @skipUnless(connection.vendor == 'mysql', 'Requires MySQL payroll confirmation')
+    def test_backfill_skips_addon_already_confirmed_in_later_month(self):
+        self.check_late_addon_compensation(backfill=True)
+
+    @override_settings(
+        GRAB_COMMITTED_OPENING_ENABLED=True, PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True,
+        BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True, ORIGINAL_ATTRIBUTION_ENABLED=True,
+        SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
+        ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True,
+        DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False, REFUND_DEPOSIT_DEFICIT_ENFORCE_ENABLED=True,
+    )
+    def check_late_addon_compensation(self, *, verify_early=False, legacy_snapshot=False, performance_fen=2000,
+                                     backfill=False):
+        self.enterContext(override_settings(MEDIA_ROOT=self.enterContext(TemporaryDirectory())))
+        system_wallet = get_platform_wallet()
+        self.assertEqual(system_wallet.balance, 0)
+        system_wallet.coin_units_per_coin = 100
+        system_wallet.save(update_fields=['coin_units_per_coin'])
+        service = self.dispatch.service
+        game = GameCategory.objects.create(name='迟核加购工资本店样本')
+        service.game_category = game
+        service.save(update_fields=['game_category'])
+        extra = make_service(name='工资核对加购', game_category=game, is_addon=True)
+        config = ServiceAddonConfiguration.objects.create(
+            service=service, addon=extra, enabled=True, condition_mode='NONE', version=1)
+        ServiceAddonPriceOption.objects.create(configuration=config, unit='HOUR', price=1500)
+        self.data(self.client.patch(f'/api/admin/salary-plans/{self.plan.pk}/', {
+            'revision': self.plan.revision, 'target_scope': 'STORE', 'performance_fen': performance_fen,
+            'target_fen': 20000,
+        }, format='json'))
+        original_month = timezone.localdate().replace(day=1)
+        middle_month = self.month_after(original_month)
+        last_month = self.month_after(middle_month)
+        if backfill:
+            placed_at = self.at(original_month) - timedelta(days=7)
+            order, main_debit, player = self.start_staff_order(placed_at=placed_at)
+            self.assertEqual(main_debit.created_at, placed_at)
+            original = self.close(original_month)
+        else:
+            original = self.close(original_month)
+            order, main_debit, player = self.start_staff_order()
+            self.assertGreater(main_debit.created_at, original.confirmed_at)
+        self.assertEqual(original.snapshot['lines'][0]['total_fen'], 1200)
+        buyer = self.bearer(self.dispatch.boss_account)
+        path = f'/api/orders/orders/{order.pk}/addons/'
+        selection = {'addon_id': extra.pk, 'unit': 'HOUR', 'quantity': 1,
+                     'configuration_version': 1, 'provider_account_id': order.provider_account_id}
+        last_second = timezone.make_aware(datetime.combine(middle_month, time.min)) - timedelta(seconds=1)
+        with mysql_settlement_time(last_second):
+            quote = self.data(buyer.post(path + 'quote/', selection, format='json'))
+            intent = self.data(buyer.post(path + 'intents/', {
+                **selection, 'request_id': '31-late-owner-addon', 'expected_amount': quote['amount_raw'],
+                'coin_units_per_coin': quote['coin_units_per_coin'],
+                'gift_balance_amount': 0, 'compensation_balance_amount': 0,
+            }, format='json'))
+            pay_path = path + f'intents/{intent["id"]}/pay/'
+            purchase = self.data(buyer.post(pay_path, {}, format='json'))
+            self.assertEqual(self.data(buyer.post(pay_path, {}, format='json'))['payment_id'], purchase['payment_id'])
+        payment = OrderAddonPayment.objects.select_related('intent', 'buyer_transaction').get(pk=purchase['payment_id'])
+        self.assertEqual((payment.paid_at, payment.buyer_transaction.created_at), (last_second, last_second))
+        self.assertEqual((payment.intent.amount, payment.buyer_transaction.amount), (1500, -15000))
+        if backfill:
+            self.assert_no_addon_on_backfill(order, payment, original, middle_month, last_month)
+            return
+        if not performance_fen:
+            self.assert_addon_commission_with_open_month(order, payment, original, middle_month, last_month)
+            return
+        with mysql_settlement_time(self.at(middle_month)):
+            month = middle_month.strftime('%Y-%m')
+            self.assign(month)
+            if verify_early:
+                self.assert_early_addon_compensation(order, payment, original, month, last_month)
+                return
+            preview = self.preview(month)
+            self.assertTrue(preview['can_confirm'], preview['warnings'])
+            middle = self.confirm(month, preview['fingerprint'])
+            line, = middle['lines']
+            addon_row, = line['late_addon_sources']
+            self.assertEqual((addon_row['payment_id'], addon_row['activity_id'], addon_row['performance_fen'],
+                              addon_row['commission_fen']), (payment.pk, None, 150, 0))
+            self.assertEqual(line['total_fen'], 2350)
+            middle_run = PayrollRun.objects.get(pk=middle['run_id'])
+            if legacy_snapshot:
+                # Load the historical snapshot format for this test fixture.
+                snapshot = middle_run.snapshot
+                snapshot['lines'][0]['late_addon_sources'][0].pop('counts_performance')
+                snapshot.pop('fingerprint')
+                middle_run.fingerprint = snapshot['fingerprint'] = fingerprint(snapshot)
+                PayrollRun.objects.filter(pk=middle_run.pk).update(snapshot=snapshot, fingerprint=middle_run.fingerprint)
+        with mysql_settlement_time(self.at(last_month)):
+            other_history = (self.other_store_history(original_month, run_id=original.pk)
+                             if 'store_b' in self.databases else None)
+            month = last_month.strftime('%Y-%m')
+            self.plan.refresh_from_db()
+            self.data(self.client.patch(f'/api/admin/salary-plans/{self.plan.pk}/', {
+                'revision': self.plan.revision, 'dispatch_day_bps': 2000, 'dispatch_night_bps': 2000,
+            }, format='json'))
+            assignment = self.assign(month)
+            self.assertEqual(assignment['plan_snapshot']['dispatch_day_bps'], 2000)
+            request = {'kind': 'DISPATCH', 'account': self.employee.pk, 'source_id': order.pk,
+                       'client_request_id': '31-late-owner-verified', 'reason': '核对原店派单和对应加购'}
+            activity = self.data(self.client.post(self.activity_url, request, format='json'), 201)
+            self.assertEqual(self.data(self.client.post(self.activity_url, request, format='json'))['id'], activity['id'])
+            preview = self.preview(month)
+            self.assertTrue(preview['can_confirm'], preview['warnings'])
+            confirmed = self.confirm(month, preview['fingerprint'])
+            self.assertEqual(self.confirm(month, preview['fingerprint'])['run_id'], confirmed['run_id'])
+            line, = confirmed['lines']
+            main, = line['late_adjustments']
+            self.assertEqual((main['activity_id'], main['payment_tx_id'], main['rate_bps'], main['amount_fen']),
+                             (activity['id'], main_debit.pk, 1000, 1000))
+            self.assertEqual(line['total_fen'], 2350)
+            addon, = line['late_addon_sources']
+            self.assertEqual(
+                (addon['payment_id'], addon['activity_id'], addon['original_run_id'], addon['rate_bps'],
+                 addon['commission_basis_fen'], addon['commission_fen'], addon['performance_fen'],
+                 addon['counts_performance']),
+                (payment.pk, activity['id'], original.pk, 1000, 1500, 150, 0, False),
+            )
+            self.assert_confirmed_history(original)
+            self.assert_confirmed_history(middle_run)
+            final_run = PayrollRun.objects.get(pk=confirmed['run_id'])
+            self.assert_confirmed_history(final_run)
+            if other_history:
+                other, other_reader = other_history
+                self.assertEqual(other.pk, original.pk)
+                self.assertEqual(other.snapshot['totals']['total_fen'], 1700)
+                self.assert_confirmed_history(other, other_reader, slug='xinan')
+        refund_month = self.month_after(last_month)
+        with mysql_settlement_time(self.at(refund_month)):
+            month = refund_month.strftime('%Y-%m')
+            self.assign(month)
+            line, = self.preview(month)['lines']
+            self.assertEqual((line['total_fen'], line['late_addon_sources']), (1200, []))
+            if legacy_snapshot:
+                self.assert_addon_refund_deduction(order, payment, buyer, player, line, month, final_run)
+
+    def historical_addon_scheduling(self, recognition_month):
+        # Older payroll grouped both amounts in the dispatch recognition month.
+        return patch('console.payroll_late_addon._first_open_month', return_value=recognition_month)
+
+    def assert_no_addon_on_backfill(self, order, payment, original, middle_month, last_month):
+        with mysql_settlement_time(self.at(last_month)):
+            later = last_month.strftime('%Y-%m')
+            self.assign(later)
+            activity = self.data(self.client.post(self.activity_url, {
+                'kind': 'DISPATCH', 'account': self.employee.pk, 'source_id': order.pk,
+                'client_request_id': '31-owner-before-backfill', 'reason': '先核迟到加购后回填空档月',
+            }, format='json'), 201)
+            with self.historical_addon_scheduling(last_month):
+                preview = self.preview(later)
+                self.assertTrue(preview['can_confirm'], preview['warnings'])
+                confirmation = self.confirm(later, preview['fingerprint'])
+            line, = confirmation['lines']
+            addon, = line['late_addon_sources']
+            self.assertEqual((line['total_fen'], addon['payment_id'], addon['activity_id'], addon['original_run_id'],
+                              addon['commission_fen'], addon['performance_fen'], addon['counts_performance']),
+                             (1500, payment.pk, activity['id'], original.pk, 150, 150, True))
+            confirmed_later = PayrollRun.objects.get(pk=confirmation['run_id'])
+            self.assertFalse(PayrollRun.objects.filter(month=middle_month).exists())
+        with mysql_settlement_time(self.at(last_month, day=6)):
+            earlier = middle_month.strftime('%Y-%m')
+            self.assign(earlier)
+            preview = self.preview(earlier)
+            self.assertTrue(preview['can_confirm'], preview['warnings'])
+            confirmation = self.confirm(earlier, preview['fingerprint'])
+            self.assertEqual(self.confirm(earlier, preview['fingerprint'])['run_id'], confirmation['run_id'])
+            self.assert_confirmed_history(original)
+            self.assert_confirmed_history(confirmed_later)
+            line, = confirmation['lines']
+            self.assertEqual((line['total_fen'], line['late_addon_sources']), (1200, []))
+
+    def assert_addon_commission_with_open_month(self, order, payment, original, middle_month, last_month):
+        with mysql_settlement_time(self.at(last_month)):
+            month = last_month.strftime('%Y-%m')
+            self.assign(month)
+            activity = self.data(self.client.post(self.activity_url, {
+                'kind': 'DISPATCH', 'account': self.employee.pk, 'source_id': order.pk,
+                'client_request_id': '31-owner-open-month', 'reason': '跨过未确认月份核对派单归属',
+            }, format='json'), 201)
+            preview = self.preview(month)
+            self.assertTrue(preview['can_confirm'], preview['warnings'])
+            confirmed = self.confirm(month, preview['fingerprint'])
+            self.assertEqual(self.confirm(month, preview['fingerprint'])['run_id'], confirmed['run_id'])
+            line, = confirmed['lines']
+            addon, = line['late_addon_sources']
+            self.assertEqual((line['total_fen'], addon['payment_id'], addon['activity_id'], addon['original_run_id'],
+                              addon['commission_fen'], addon['performance_fen']),
+                             (2350, payment.pk, activity['id'], original.pk, 150, 0))
+            self.assertFalse(PayrollRun.objects.filter(month=middle_month).exists())
+            self.assert_confirmed_history(original)
+
+    def assert_addon_refund_deduction(self, order, payment, buyer, player, line, month, commission_run):
+        case = self.data(self.client.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'affected_provider_account_ids': [order.provider_account_id],
+            'addon_payment_id': payment.pk, 'affected_segment_ids': [payment.intent.segment_id],
+            'reason': '核对迟核加购的实退', 'client_request_id': '31-late-addon-refund-case',
+        }, format='json'))
+        suffix = f'orders/{order.pk}/addons/payments/{payment.pk}/refund-proposals/'
+        staff_path = f'/api/admin/{suffix}'
+        proposal = self.data(self.client.post(staff_path, {
+            'request_id': '31-late-addon-refund', 'amount_raw': 5000, 'coin_units_per_coin': 100,
+            'explanation': '按协商结果退回部分加购实付', 'case_id': case['id'],
+        }, format='json'))
+        for participant in (buyer, player):
+            self.data(participant.post(f'/api/orders/{suffix}{proposal["id"]}/',
+                                       {'accepted': True}, format='json'))
+        execute = f'{staff_path}{proposal["id"]}/execute/'
+        receipt = self.data(self.client.post(execute, {}, format='json'))['execution_receipt']
+        self.assertEqual(self.data(self.client.post(execute, {}, format='json'))['execution_receipt'], receipt)
+        refund = payment.refund_records.get()
+        self.assertEqual(receipt['refund_id'], refund.pk)
+        credit = refund.buyer_transaction
+        self.assertEqual((refund.amount, credit.amount, credit.balance_after - credit.balance_before),
+                         (500, 5000, 5000))
+        preview = self.preview(month)
+        self.assertTrue(preview['can_confirm'], preview['warnings'])
+        refunded_line, = preview['lines']
+        self.assertEqual(refunded_line['performance_basis_fen'] - line['performance_basis_fen'], -500)
+        deduction = refunded_line['refund_deduction_plan']
+        entry, = deduction['entries']
+        self.assertEqual((entry['kind'], entry['refund_origin'], entry['refund_id'], entry['original_run_id'],
+                          deduction['deducted_fen'], refunded_line['total_fen']),
+                         ('COMMISSION', 'ADDON', refund.pk, commission_run.pk, 50, 1150))
+        confirmed = self.confirm(month, preview['fingerprint'])
+        self.assertEqual(self.confirm(month, preview['fingerprint'])['run_id'], confirmed['run_id'])
+        row = PayrollRefundDeduction.objects.get(addon_refund_id=refund.pk, account=self.employee)
+        self.assertEqual((row.original_run_id, row.amount_fen), (commission_run.pk, 50))
+        application = PayrollRefundApplication.objects.get(deduction=row)
+        self.assertEqual((application.run_id, application.amount_fen), (confirmed['run_id'], 50))
+        self.assert_confirmed_history(commission_run)
+
+    def assert_early_addon_compensation(self, order, payment, original, month, last_month):
+        body = {'kind': 'DISPATCH', 'account': self.employee.pk, 'source_id': order.pk,
+                'client_request_id': '31-owner-before-middle', 'reason': '先核对派单归属'}
+        activity = self.data(self.client.post(self.activity_url, body, format='json'), 201)
+        preview = self.preview(month)
+        self.assertTrue(preview['can_confirm'], preview['warnings'])
+        middle = self.confirm(month, preview['fingerprint'])
+        self.assertEqual(self.confirm(month, preview['fingerprint'])['run_id'], middle['run_id'])
+        line, = middle['lines']
+        main, = line['late_adjustments']
+        addon, = line['late_addon_sources']
+        self.assertEqual((main['amount_fen'], addon['payment_id'], addon['activity_id'], addon['original_run_id'],
+                          addon['commission_fen'], addon['performance_fen'], line['total_fen']),
+                         (1000, payment.pk, activity['id'], original.pk, 150, 150, 3500))
+        with mysql_settlement_time(self.at(last_month)):
+            month = last_month.strftime('%Y-%m')
+            self.assign(month)
+            final = self.confirm(month, self.preview(month)['fingerprint'])
+            self.assertEqual((final['lines'][0]['total_fen'], final['lines'][0]['late_addon_sources']), (1200, []))

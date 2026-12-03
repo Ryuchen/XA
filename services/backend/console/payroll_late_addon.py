@@ -15,14 +15,25 @@ def _next_month(month):
     return (month.replace(day=28) + timedelta(days=4)).replace(day=1)
 
 
+def _first_open_month(source_month, known_at, runs):
+    target = max(_next_month(source_month), timezone.localdate(known_at).replace(day=1))
+    while target in runs:
+        target = _next_month(target)
+    return target
+
+
 def _performance(basis, plan):
     if not plan['performance_fen']:
         return 0
     return round_ratio(plan['performance_fen'], max(0, min(plan['target_fen'], basis)), plan['target_fen'])
 
 
+def _counts_performance(source, plan):
+    return source.get('counts_performance', plan['target_scope'] == 'PERSON' or source['paid_after_confirmation'])
+
+
 def derive_late_addons(month, cutoff):
-    """Return each unrecognized add-on once, at its first open payroll period."""
+    """Return outstanding add-on compensation at its first open payroll period."""
     _, end = month_bounds(month)
     payments = list(OrderAddonPayment.objects.filter(paid_at__lt=end, paid_at__lte=cutoff,
         intent__order__direct_payment__isnull=True, intent__order__is_gift_snapshot=False)
@@ -34,12 +45,15 @@ def derive_late_addons(month, cutoff):
     owners = {item.order_id: item for item in SalaryActivity.objects.filter(
         kind='DISPATCH', is_void=False, created_at__lte=cutoff,
         order_id__in=[item.intent.order_id for item in payments])}
-    runs = {run.month: run for run in PayrollRun.objects.filter(month__lte=month).order_by('month')}
-    recognized = {}
-    for run in runs.values():
+    # Later confirmations also prevent duplicate recognition when backfilling an open month.
+    confirmed_runs = list(PayrollRun.objects.order_by('month'))
+    runs = {run.month: run for run in confirmed_runs if run.month <= month}
+    recognized = defaultdict(dict)
+    for run in confirmed_runs:
         for line in run.snapshot.get('lines', []):
             for item in line.get('late_addon_sources', []):
-                recognized[(item['payment_id'], item['account_id'])] = item
+                key = (item['original_run_id'], item['account_id'], item.get('reemployment_plan_id'))
+                recognized[key].setdefault(item['payment_id'], []).append((run.month, item))
     groups, blocked = defaultdict(list), set()
     for payment in payments:
         activity = owners.get(payment.intent.order_id)
@@ -61,7 +75,7 @@ def derive_late_addons(month, cutoff):
                                  and line['plan_snapshot']['performance_fen']
                                  and payment_times[payment.pk] > original.confirmed_at
                                  and not after_closeout)
-            if (not owner and not store_performance) or (payment.pk, account_id) in recognized:
+            if not owner and not store_performance:
                 continue
             if owner and any(row['payment_id'] == payment.pk for row in line.get('addon_sources', [])):
                 continue
@@ -78,21 +92,32 @@ def derive_late_addons(month, cutoff):
                     continue
                 if not owner:
                     continue  # Store performance is handled per actual version interval.
-            # A dispatch may be verified after an earlier payroll period that
-            # is still open. Do not put the add-on into that period before
-            # its owner was actually known; use the first open period from
-            # the later of verification and the original month's successor.
+            key = (original.pk, account_id, reemployment_plan.pk if reemployment_plan else None)
+            plan = reemployment_plan.plan_snapshot if reemployment_plan else line['plan_snapshot']
+            prior = recognized[key].get(payment.pk, ())
+            commission_due = owner and not any(row['bucket'] in ('DAY', 'NIGHT') for _, row in prior)
+            counts_performance = (bool(plan['performance_fen'])
+                                  and not after_closeout and reemployment_plan is None
+                                  and (plan['target_scope'] == 'PERSON'
+                                       or payment_times[payment.pk] > original.confirmed_at)
+                                  and not any(_counts_performance(row, plan) for _, row in prior))
+            if not commission_due and not counts_performance:
+                continue
             known_at = payment.buyer_transaction.created_at
-            if owner:
-                known_at = max(known_at, activity.created_at)
-            target = max(_next_month(source_month), timezone.localdate(known_at).replace(day=1))
-            while target in runs:
-                target = _next_month(target)
-            if target < month:
+            owner_month = (_first_open_month(source_month, max(known_at, activity.created_at), runs)
+                           if owner else None)
+            commission_month = owner_month if commission_due else None
+            # Store performance matures from payment, even if dispatch is still unverified.
+            performance_month = None
+            if counts_performance:
+                performance_month = (owner_month if plan['target_scope'] == 'PERSON'
+                                     else _first_open_month(source_month, known_at, runs))
+            if any(target and target < month for target in (commission_month, performance_month)):
                 blocked.add(account_id)
-            elif target == month:
-                groups[(original.pk, account_id, reemployment_plan.pk if reemployment_plan else None)].append(
-                    (payment, activity if owner else None, line, original, reemployment_plan, after_closeout))
+            if month in (commission_month, performance_month):
+                groups[key].append(
+                    (payment, activity if commission_month == month else None, line, original,
+                     reemployment_plan, performance_month == month))
 
     result = defaultdict(list)
     for (_, account_id, reemployment_plan_id), candidates in groups.items():
@@ -134,14 +159,14 @@ def derive_late_addons(month, cutoff):
             if plan['target_scope'] == 'PERSON':
                 perf_basis += terms.get('performance_source_basis_fen', terms['source_basis_fen'])
         # Previously paid late additions remain part of the rounding and
-        # original-month performance baseline; their later refunds are separate.
-        for source in recognized.values():
-            if (source['original_run_id'] == original.pk and source['account_id'] == account_id
-                    and source.get('reemployment_plan_id') == reemployment_plan_id):
+        # original-month performance baseline through the period being calculated.
+        for sources in recognized[(original.pk, account_id, reemployment_plan_id)].values():
+            for confirmed_month, source in sources:
+                if confirmed_month > month:
+                    continue
                 if source['bucket'] in baseline:
                     baseline[source['bucket']] += source['commission_basis_fen']
-                if source.get('counts_performance',
-                              plan['target_scope'] == 'PERSON' or source['paid_after_confirmation']):
+                if _counts_performance(source, plan):
                     perf_basis += source['original_period_net_fen']
         if plan['target_scope'] == 'STORE':
             for paid_run in runs.values():
@@ -150,7 +175,7 @@ def derive_late_addons(month, cutoff):
                         perf_basis += sum(source['original_period_net_fen']
                             for source in paid_line.get('late_store_order_sources', [])
                             if source['original_run_id'] == original.pk)
-        for payment, activity, _, _, _, after_closeout in candidates:
+        for payment, activity, _, _, _, counts_performance in candidates:
             shift = is_night(activity.performed_at, night_rules) if activity else None
             if activity and shift is None and plan['dispatch_day_bps'] != plan['dispatch_night_bps']:
                 blocked.add(account_id)
@@ -171,11 +196,8 @@ def derive_late_addons(month, cutoff):
                 if refund.payroll_refund_time < original_end and refund.payroll_refund_time <= original.confirmed_at))
             original_basis = baseline[bucket] if activity else 0
             commission = round_ratio(original_basis + commission_basis, rate, 10000) - round_ratio(original_basis, rate, 10000)
-            counts_performance = ((not after_closeout or reemployment_plan is not None) and
-                                  (plan['target_scope'] == 'PERSON' or
-                                   payment_times[payment.pk] > original.confirmed_at))
             performance = (_performance(perf_basis + original_net, plan) - _performance(perf_basis, plan)
-                           if counts_performance and not reemployment_plan else 0)
+                           if counts_performance else 0)
             result[account_id].append({'payment_id': payment.pk, 'activity_id': activity.pk if activity else None,
                 'account_id': account_id, 'original_run_id': original.pk, 'bucket': bucket, 'rate_bps': rate,
                 'reemployment_plan_id': reemployment_plan_id,
