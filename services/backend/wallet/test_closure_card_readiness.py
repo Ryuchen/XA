@@ -10,12 +10,14 @@ from django.test import TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient
 
+from stores.closure import ClosureError
 from stores.closure_clock import CLOCK_SOURCE, ControlClockEvidence
 from stores.context import store_context
 from stores.models import Store
 from wallet.closure_card_readiness import read_closure_store_card_facts
 from wallet.models import BossCard, PrepaidCardProduct, StoreCardReceipt, StoreReceiptClaim
-from wallet.store_card_bank import verify_store_card_bank_reversal
+from wallet.store_card_bank import StoreCardPurchaseOrder, prepare_store_card_purchase, verify_store_card_bank_reversal
+from wallet.store_card_funding import StoreCardCredit
 from wallet.test_store_card_issuance import OPENING_FEN, StoreCardIssuanceFixtures, store_card_test_settings
 
 
@@ -192,6 +194,59 @@ class ClosureCardReadinessTests(StoreCardIssuanceFixtures, TransactionTestCase):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response['Cache-Control'], 'no-store')
         return response.json()['data']
+
+    def test_notice_blocks_new_store_card_activity_and_keeps_original_receipts(self):
+        self.set_feature_mode('FULL')
+        other_store = self.make_store('xinan', 'store_b')
+        sale, opening = self.open_card(self.store)
+        other_sale, other_credit = self.open_card(other_store)
+        card = opening.receipt.card
+        self.assertEqual(card.pk, other_credit.receipt.card_id)
+        with store_context(self.store):
+            renewed = self.seed_renewal(sale, card, 'XA-CLOSURE-CREDITED-RENEWAL', 15_000)
+            renewal_credit = self.credit(renewed, 'closure-card-renewal')
+            unposted = self.seed_renewal(sale, card, 'XA-CLOSURE-KEEP-ORIGINAL', 14_333)
+            card.refresh_from_db()
+            before = (StoreCardPurchaseOrder.objects.count(), StoreCardCredit.objects.count(),
+                      card.principal_hundredths)
+        with self.closure_clock():
+            self.start_closure_notice(self.store)
+            for phase in ('NOTICE', 'SETTLEMENT_PENDING'):
+                if phase == 'SETTLEMENT_PENDING':
+                    self.now += timedelta(days=31)
+                    self.confirm_closure_expiry(self.store)
+                with self.subTest(phase=phase), store_context(self.store):
+                    for kind, selected_card, amount in (('OPENING', None, OPENING_FEN),
+                                                         ('RENEWAL', card, 14_333)):
+                        with self.assertRaises(ClosureError) as denied:
+                            prepare_store_card_purchase(
+                                sale.clerk, order_no=f'XA-CLOSURE-NEW-{kind}', boss=sale.boss,
+                                product=sale.tier, product_version=sale.tier.version,
+                                expected_fen=amount, card=selected_card,
+                            )
+                        self.assertEqual(denied.exception.code, 'STORE_CLOSURE_RESTRICTED')
+                    original = prepare_store_card_purchase(
+                        sale.clerk, order_no=sale.order.order_no, boss=sale.boss,
+                        product=sale.tier, product_version=sale.tier.version, expected_fen=OPENING_FEN,
+                    )
+                    self.assertEqual(original.pk, sale.order.pk)
+                    self.assertEqual(self.credit(sale, 'closure-card-opening').pk, opening.pk)
+                    self.assertEqual(self.credit(renewed, 'closure-card-renewal').pk, renewal_credit.pk)
+                    with self.assertRaises(ClosureError) as denied:
+                        self.credit(unposted, 'xa-closure-unposted')
+                    self.assertEqual(denied.exception.code, 'STORE_CLOSURE_RESTRICTED')
+                    card.refresh_from_db()
+                    self.assertEqual(
+                        (StoreCardPurchaseOrder.objects.count(), StoreCardCredit.objects.count(),
+                         card.principal_hundredths),
+                        before,
+                    )
+            with store_context(other_store):
+                prepared = prepare_store_card_purchase(
+                    other_sale.clerk, order_no='XA-CLOSURE-NEW-OPENING', boss=other_sale.boss,
+                    product=other_sale.tier, product_version=other_sale.tier.version, expected_fen=OPENING_FEN,
+                )
+                self.assertEqual(prepared.store_slug, other_store.slug)
 
     def test_platform_preflight_expansion_preserves_legacy_and_reports_same_store_card_evidence(self):
         self.set_feature_mode('FULL')

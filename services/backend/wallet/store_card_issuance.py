@@ -213,7 +213,6 @@ def _locked_card_purchase(account, *, boss, product, product_version, policy_ver
         ).first()
         if locked_store is None:
             raise ValueError('本店当前无法发卡')
-        assert_new_activity_allowed(locked_store)
         with store_context(locked_store), transaction.atomic(durable=posting and current_database() != 'default'):
             request_key = None
             if posting:
@@ -225,7 +224,9 @@ def _locked_card_purchase(account, *, boss, product, product_version, policy_ver
                 # The directory lock outlives the store commit. A waiting duplicate
                 # sees the committed key here and needs no locks on the original funds.
                 request_key = IdempotencyKey.objects.filter(account=account, request_id=posting_request_id).first()
-                if request_key is None:
+            if request_key is None:
+                assert_new_activity_allowed(locked_store)
+                if posting:
                     lock_order_money()
             lock = request_key is None
             _require_verifier(account, lock=lock)

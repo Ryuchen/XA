@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from club_accounts.models import ClubAccount
 from console.store_roles import CARD_BANK_REGISTRAR, CARD_BANK_VERIFIER
+from stores.closure import assert_new_activity_allowed
 from stores.context import current_database, current_store, store_context
 from stores.db import transaction
 from stores.models import Store
@@ -228,6 +229,7 @@ def prepare_store_card_purchase(account, *, order_no, boss, product, product_ver
             if order.order_no != order_no or any(getattr(order, key) != value for key, value in facts.items()):
                 raise ValueError('原开卡或续充单已存在，内容不符')
             return order
+        assert_new_activity_allowed(store)
         if card is not None:
             require_no_bank_reversal_on_card(card.pk)
         return StoreCardPurchaseOrder.objects.create(order_no=order_no, **facts)
