@@ -227,9 +227,12 @@ from orders.platform_service_fee_period import PlatformServiceFeePeriodView
 from .recruitment_position_rules import RecruitmentPositionRulesListView, RecruitmentPositionRulesView
 from .recruitment_application_results import RecruitmentApplicationResultsView
 from engagement.provider_feed_api import admin_provider_feed_patterns
+from stores.hosts import INVITE_ATTRIBUTION_LOOKUP_PATH
+from .invite_attribution_lookup import InviteAttributionLookupView
 
 urlpatterns = [
     path('provider-feed/', include(admin_provider_feed_patterns)),
+    path(INVITE_ATTRIBUTION_LOOKUP_PATH.removeprefix('/api/admin/'), InviteAttributionLookupView.as_view()),
     path('recruitment/positions/', RecruitmentPositionRulesListView.as_view()),
     path('recruitment/positions/<slug:code>/', RecruitmentPositionRulesView.as_view()),
     path('recruitment/applications/<int:application_id>/results/', RecruitmentApplicationResultsView.as_view()),

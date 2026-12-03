@@ -772,11 +772,17 @@ class UserViewSet(EnvelopeViewSetMixin, ModelViewSet):
         from engagement.models import ClubOperationConfig
         from engagement.services import config
         from engagement.vip_transition import transition_guard_enabled
+        has_invite = ('invite_code' in request.query_params
+                      or isinstance(request.data, Mapping) and 'invite_code' in request.data)
         if transition_guard_enabled():
             config()
             ClubOperationConfig.objects.select_for_update().get(pk=1)
-            list(ClubAccount.objects.select_for_update().filter(pk=kwargs.get('pk'),
-                account_type=ClubAccount.AccountType.BOSS).values_list('pk', flat=True))
+            if not has_invite:
+                list(ClubAccount.objects.select_for_update().filter(pk=kwargs.get('pk'),
+                    account_type=ClubAccount.AccountType.BOSS).values_list('pk', flat=True))
+        if has_invite:
+            from .invite_referral_binding import bind_invite
+            return bind_invite(request, self.get_object().pk)
         return super().update(request, *args, **kwargs)
 
     @action(detail=True, methods=['post'])

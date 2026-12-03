@@ -8,9 +8,11 @@ from .provider_feed_api import (
     ProviderFeedFavoritesView, ProviderFeedFavoriteView,
     ProviderFeedPublicationView, ProviderFeedReviewRequestCreateView, ProviderFeedReviewRequestDetailView,
 )
+from .invite_codes import BossInviteCodeView
 from .store_follow import BossStoreFollowView
 
 urlpatterns = [
+    path('invite-code/', BossInviteCodeView.as_view()),
     path('store-follow/', BossStoreFollowView.as_view()),
     path('h5-pages/<uuid:token>/', PublicH5PageView.as_view()),
     path('me/', MemberView.as_view()),
