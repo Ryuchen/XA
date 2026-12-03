@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from threading import Barrier
+from time import monotonic, sleep
 from unittest import skipUnless
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -13,17 +14,19 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from chat.models import ChatSession
+from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
-from common.mysql_test_support import mysql_settlement_time, require_disposable_mysql
+from common.mysql_test_support import mysql_locking_sessions, mysql_settlement_time, require_disposable_mysql
 from engagement.models import ClubOperationConfig, DefaultPaymentSource
-from orders.models import Order, StaffAudition
+from orders.models import Order, StaffAudition, StaffAuditionGroup
 from orders.tasks import expire_staff_auditions
 from orders.tests import test_audition_recording, test_release_flow as release_flow
-from orders.tests.factories import make_provider
+from orders.tests.factories import make_console_user, make_provider, make_user
 from site_messages.models import Message
 from stores.context import current_store, resolve_store, store_context
+from stores.db import transaction
 from stores.models import Store
-from wallet.models import Wallet
+from wallet.models import Transaction, Wallet
 
 
 USER = '/api/orders/staff-auditions/'
@@ -70,7 +73,17 @@ class StaffAuditionMySQLTest(TransactionTestCase):
     def test_quote_and_confirmation_recheck_store_clock_before_success(self):
         self.exercise(1, expired=True, delayed_quote=True)
 
+    def test_two_receivers_compete_for_one_group_slot(self):
+        self.run_in_stores(self.competing_receivers)
+
+    def test_execute_rechecks_receiver_revoke_after_group_lock_wait(self):
+        self.run_in_stores(self.revoked_receiver)
+
     def exercise(self, count, *, expired=False, pause_book=False, cutover=False, delayed_quote=False):
+        self.run_in_stores(lambda slug: self.scenario(
+            slug, count, expired=expired, pause_book=pause_book, cutover=cutover, delayed_quote=delayed_quote))
+
+    def run_in_stores(self, exercise):
         for alias in self.databases:
             require_disposable_mysql(connections[alias])
         routes = (('shenglang', 'sl.esports.club', 'store_a'), ('xinan', 'xa.esports.club', 'store_b'))
@@ -79,8 +92,7 @@ class StaffAuditionMySQLTest(TransactionTestCase):
             with self.subTest(store=slug), store_context(stores[slug]):
                 self.client = APIClient(HTTP_HOST=host)
                 release_flow.ReleaseFlowTest.setUp(self)
-                self.scenario(slug, count, expired=expired, pause_book=pause_book, cutover=cutover,
-                              delayed_quote=delayed_quote)
+                exercise(slug)
 
     @staticmethod
     def store(slug, alias):
@@ -91,6 +103,161 @@ class StaffAuditionMySQLTest(TransactionTestCase):
 
     def post(self, path, data):
         return self.client.post(path, data, format='json')
+
+    def api(self, account):
+        return APIClient(HTTP_HOST=self.client.defaults['HTTP_HOST'],
+                         HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
+
+    def group_for_receivers(self, count):
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'chat:view', 'chat:supervise', 'role:edit']
+        role.save(update_fields=['permissions'])
+        manager = self.api(self.accounts[self.admin.pk])
+        ClubOperationConfig.objects.get_or_create(pk=1)
+        receivers = []
+        for _ in range(count):
+            user = make_console_user(['order:dispatch', 'chat:view', 'chat:reply'])
+            account = get_or_create_account_for_legacy_user(user)
+            membership = user.admin_membership
+            membership.account = account
+            membership.save(update_fields=['account'])
+            receivers.append((account, membership.roles.get()))
+        group = self.ok(manager.post(f'{STAFF}groups/', {
+            'name': '接待客服争组', 'member_ids': [account.pk for account, _ in receivers],
+        }, format='json'))
+        return manager, group['id'], receivers
+
+    def request_for_receiver(self, boss, receiver, marker):
+        session = ChatSession.objects.create(account=boss)
+        self.ok(receiver.post(f'/api/admin/chat-sessions/{session.pk}/claim/',
+                              {'expected_version': 0}, format='json'))
+        return self.ok(self.api(boss).post(USER, {
+            'session_id': session.pk, 'service_id': self.service.pk, 'client_request_id': marker,
+        }, format='json'))
+
+    def while_group_locked(self, group_id, calls, *, while_waiting=None):
+        store = current_store()
+        table = StaffAuditionGroup._meta.db_table
+
+        def independently(call):
+            try:
+                with store_context(store):
+                    return call()
+            finally:
+                connections.close_all()
+
+        observer = connections[store.database_alias].copy()
+        try:
+            with ThreadPoolExecutor(max_workers=len(calls) + (while_waiting is not None)) as pool:
+                with transaction.atomic():
+                    StaffAuditionGroup.objects.select_for_update().get(pk=group_id)
+                    futures = [pool.submit(independently, call) for call in calls]
+                    deadline = monotonic() + 6
+                    while monotonic() < deadline and not any(future.done() for future in futures):
+                        sessions = mysql_locking_sessions(observer, table, row_id=group_id)
+                        if len(set(sessions)) == len(futures):
+                            break
+                        sleep(.025)
+                    else:
+                        self.fail(f'未观察到 {len(calls)} 个真实请求等待派单组行锁 #{group_id}')
+                    if while_waiting is not None:
+                        self.ok(pool.submit(independently, while_waiting).result(timeout=6))
+                        self.assertFalse(any(future.done() for future in futures))
+                return [future.result(timeout=15) for future in futures], sessions
+        finally:
+            observer.close()
+
+    def competing_receivers(self, slug):
+        manager, group_id, receivers = self.group_for_receivers(2)
+        clients = [self.api(account) for account, _ in receivers]
+        bosses = (self.accounts[self.boss.pk], get_or_create_account_for_legacy_user(make_user()))
+        entries = [self.request_for_receiver(boss, client, f'group-race-{index}')
+                   for index, (boss, client) in enumerate(zip(bosses, clients))]
+        paths = [f"{STAFF}{entry['id']}/" for entry in entries]
+        launch = {'group_id': group_id}
+
+        def open_entry(client, path):
+            return lambda: client.post(f'{path}open/', launch, format='json')
+
+        results, sessions = self.while_group_locked(
+            group_id, [open_entry(client, path) for client, path in zip(clients, paths)])
+        self.assertEqual(sorted(result.status_code for result in results), [200, 409])
+        winner = next(index for index, result in enumerate(results) if result.status_code == 200)
+        loser = 1 - winner
+        self.assertIn('本组已有待处理的试音委托', str(results[loser].data))
+        occupied = self.ok(manager.get(STAFF))
+        self.assertEqual([row['id'] for row in occupied if row['group_id'] == group_id
+                          and row['status'] in ('OPEN', 'CONFIRMED')], [entries[winner]['id']])
+        for index, (client, path) in enumerate(zip(clients, paths)):
+            self.assertEqual([row['id'] for row in self.ok(client.get(STAFF))], [entries[index]['id']])
+            self.assertEqual(client.get(paths[1 - index]).status_code, 404)
+            original = self.ok(client.get(path))
+            self.assertEqual(original['expires_at'], entries[index]['expires_at'])
+            self.assertEqual((original['status'], original['opened_by_id'], original['group_id']),
+                             ('OPEN', receivers[index][0].pk, group_id) if index == winner
+                             else ('REQUESTED', None, None))
+
+        original = StaffAudition.objects.get(active_group_id=group_id)
+        self.assertEqual(original.pk, entries[winner]['id'])
+        with mysql_settlement_time(original.expires_at):
+            expired = clients[winner].post(f'{paths[winner]}open/', launch, format='json')
+        self.assertEqual((expired.status_code, expired.data.get('errorCode')), (409, 'STAFF_AUDITION_EXPIRED'))
+        after = self.ok(manager.get(paths[winner]))
+        self.assertEqual((after['status'], after['expires_at'], after['order_id']),
+                         ('EXPIRED', entries[winner]['expires_at'], None))
+        self.assertFalse(StaffAudition.objects.filter(active_group_id=group_id).exists())
+        self.assertFalse(Order.objects.exists())
+        self.assertFalse(Transaction.objects.filter(tx_type='PAY').exists())
+        print(f'SA05 {slug} group={group_id} waiting={sessions} winner={original.pk} loser={entries[loser]["id"]} '
+              f'original_expiry={after["expires_at"]} lock_conflict=409 expired=409 pay=0', flush=True)
+
+    def revoked_receiver(self, slug):
+        manager, group_id, [(staff, role)] = self.group_for_receivers(1)
+        receiver = self.api(staff)
+        boss = self.accounts[self.boss.pk]
+        self.ok(self.recharge())
+        entry = self.request_for_receiver(boss, receiver, 'execute-wait-revoke')
+        work, detail = f"{STAFF}{entry['id']}/", f"{USER}{entry['id']}/"
+        self.ok(receiver.post(f'{work}open/', {'group_id': group_id}, format='json'))
+        self.prepare(self.provider)
+        recording = self.upload(self.provider, '等锁回归试音')
+        candidate = self.ok(self.post(f'{detail}candidates/', {'recording_id': recording['id']}))
+        self.login(self.boss)
+        quote = self.ok(self.post(f'{detail}quote/', {'candidate_id': candidate['id'], 'payment_method': 'WALLET'}))
+        authorized = {'quote_token': quote['quote_token'], 'client_request_id': 'execute-wait-confirm'}
+        confirmation = self.ok(self.post(f'{detail}confirm/', authorized))['confirmation']
+        before = self.ok(receiver.get(work))
+        wallet = Wallet.objects.get(account=boss)
+        before_balance = wallet.balance
+        execute = {'confirmation_id': confirmation['id'], 'client_request_id': 'execute-wait-original'}
+        role_url = f'/api/admin/roles/{role.pk}/'
+        reduced = [permission for permission in role.permissions if permission != 'order:dispatch']
+        (blocked,), sessions = self.while_group_locked(
+            group_id, [lambda: receiver.post(f'{work}execute/', execute, format='json')],
+            while_waiting=lambda: manager.patch(role_url, {'permissions': reduced}, format='json'))
+        self.assertEqual(blocked.status_code, 403, blocked.data)
+        self.assertEqual(receiver.get(work).status_code, 403)
+        self.assertEqual(self.ok(manager.get(work)), before)
+        self.assertEqual(self.ok(self.client.get(detail))['confirmation'], confirmation)
+        self.assertEqual(self.ok(self.post(f'{detail}confirm/', authorized))['confirmation'], confirmation)
+        self.assertFalse(Order.objects.exists())
+        self.assertFalse(Transaction.objects.filter(tx_type='PAY').exists())
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, before_balance)
+
+        self.ok(manager.patch(role_url, {'permissions': role.permissions}, format='json'))
+        self.assertEqual(self.ok(receiver.get(work)), before)
+        paid = self.ok(receiver.post(f'{work}execute/', execute, format='json'))
+        self.assertEqual(self.ok(receiver.post(f'{work}execute/', execute, format='json')), paid)
+        self.assertEqual((paid['status'], paid['expires_at']), ('EXECUTED', entry['expires_at']))
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertEqual(list(Transaction.objects.filter(tx_type='PAY').values_list(
+            'order_id', 'amount', 'operator_account_id')), [(paid['order_id'], -quote['amount'], staff.pk)])
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, before_balance - quote['amount'])
+        print(f'SA05 {slug} group={group_id} waiting={sessions} audition={entry["id"]} '
+              f'original_expiry={entry["expires_at"]} confirmation={confirmation["id"]} '
+              f'revoked=403 pay_after_revoke=0 order={paid["order_id"]} pay_after_restore_and_replay=1', flush=True)
 
     def post_concurrently(self, paths, payload, staff):
         store = current_store()
