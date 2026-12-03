@@ -2775,7 +2775,8 @@ class MaturedSettlementRealTest(APITestCase):
                     self.assertEqual(order.transactions.count(), len(entries))
                     transaction.set_rollback(True)
 
-    def _buy_precise_mixed_service(self, *, pure_principal=False, fixed_commission=None, signed_discount=False):
+    def _buy_precise_mixed_service(self, *, pure_principal=False, fixed_commission=None, signed_discount=False,
+                                   verify_compensation_source=False):
         from engagement.models import PointFundingLot
         from engagement.services import config
         from wallet.models import get_platform_wallet
@@ -2800,7 +2801,8 @@ class MaturedSettlementRealTest(APITestCase):
         account = self.accounts[self.boss.pk]
         buyer = get_wallet(account=account, user=self.boss)
         original_balance = 6200 if signed_discount else 4000 if pure_principal else 3100
-        Wallet.objects.filter(pk=buyer.pk).update(coin_units_per_coin=100, balance=original_balance)
+        Wallet.objects.filter(pk=buyer.pk).update(
+            coin_units_per_coin=100, balance=0 if verify_compensation_source else original_balance)
         if signed_mixed:
             lots = [('tail', 'PREPAID', 1), ('principal', 'PREPAID', 5499), ('gift', 'GIFT', 400),
                     ('compensation', 'COMPENSATION', 300)]
@@ -2809,9 +2811,13 @@ class MaturedSettlementRealTest(APITestCase):
         else:
             lots = [('tail', 'PREPAID', 1), ('principal', 'PREPAID', 2799)]
             lots.extend([('gift', 'GIFT', 200), ('compensation', 'COMPENSATION', 100)])
-        for source, kind, amount in lots:
-            PointFundingLot.objects.create(account=account, source_key=f'mixed-precise-{source}',
-                                           kind=kind, remaining=amount, coin_units_per_coin=100)
+        if verify_compensation_source:
+            compensation = self._post_checkout_funding(buyer, lots)
+        else:
+            compensation = None
+            for source, kind, amount in lots:
+                PointFundingLot.objects.create(account=account, source_key=f'mixed-precise-{source}',
+                                               kind=kind, remaining=amount, coin_units_per_coin=100)
         profile = self.provider.escort_profile
         profile.deposit_mode, profile.deposit_paid = 'CASH', profile.effective_deposit_required
         profile.save(update_fields=['deposit_mode', 'deposit_paid'])
@@ -2858,6 +2864,8 @@ class MaturedSettlementRealTest(APITestCase):
                 self.assertEqual(buyer.balance, 6200)
             result = self.ok(self.client.post('/api/orders/create/', payload, format='json'))
             return Order.objects.get(pk=result['id']), buyer, provider, shop
+        if compensation:
+            self._assert_compensation_rejected_as_principal(buyer, compensation, payload)
         quote = self.ok(self.client.post('/api/orders/quote/', payload, format='json'))
         self.assertEqual((quote['amount'], quote['coin_units_per_coin'], quote['balance_sufficient']), (3000, 100, True))
         payload.update(client_request_id='precise-selected-mixed-principal', expected_amount=3000)
@@ -2875,6 +2883,8 @@ class MaturedSettlementRealTest(APITestCase):
         allocations = [('PREPAID', 1), ('PREPAID', 2999)] if pure_principal else [
             ('PREPAID', 1), ('PREPAID', 2799), ('GIFT', 100), ('COMPENSATION', 100)]
         self.assertEqual(list(order.funding_allocations.order_by('pk').values_list('kind', 'amount')), allocations)
+        if compensation:
+            self.assertEqual(order.funding_allocations.get(kind='COMPENSATION').lot_id, compensation.pk)
         self.assertEqual(result['payment']['amount'], 3000)
         self.assertEqual(result['payment']['coin_units_per_coin'], 100)
         buyer.refresh_from_db()
@@ -2882,6 +2892,97 @@ class MaturedSettlementRealTest(APITestCase):
         repeated = self.client.post('/api/orders/create/', payload, format='json')
         self.assertEqual(repeated.data['fundResult']['data'], result)
         return order, buyer, provider, shop
+
+    def _post_checkout_funding(self, buyer, lots):
+        from django.urls import reverse
+        from console.models import AdminAuditLog
+        from engagement.models import PointFundingLot
+        from wallet.adjustment_receipts import SCOPE, adjustment_fingerprint
+        from wallet.models import IdempotencyKey
+
+        role = self.admin.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'wallet:adjust']
+        role.save(update_fields=['permissions'])
+        self.login(self.admin)
+        route_id = f'00{buyer.pk}'
+        url = reverse('admin-wallet-adjust', kwargs={'pk': route_id})
+        for source, kind, amount in lots:
+            request_id, remark = f'original-checkout-{source}', '隔离普通单原资金'
+            raw_request_id = f'  {request_id}  '
+            result = self.ok(self.client.post(url, {
+                'amount': amount, 'coin_units_per_coin': 100, 'balance_kind': kind,
+                'remark': remark, 'client_request_id': raw_request_id,
+            }, format='json'))
+            tx = Transaction.objects.get(pk=result['transaction_id'], wallet=buyer)
+            lot = PointFundingLot.objects.get(account_id=buyer.account_id, source_key=f'wallet-adjust:{tx.pk}')
+            self.assertEqual((tx.tx_type, tx.amount, tx.coin_units_per_coin, tx.status), ('ADJUST', amount, 100, 'SUCCESS'))
+            self.assertEqual((lot.kind, lot.remaining, lot.coin_units_per_coin), (kind, amount, 100))
+            receipt = IdempotencyKey.objects.get(scope=SCOPE, request_id=request_id, account=tx.operator_account)
+            self.assertEqual(receipt.request_fingerprint, adjustment_fingerprint(route_id, amount, kind, remark, 100))
+            self.assertEqual(receipt.response['transaction_id'], tx.pk)
+            self.assertTrue(AdminAuditLog.objects.filter(path=url, method='POST', status_code=200,
+                operator_account=tx.operator_account, request_body__client_request_id=raw_request_id).exists())
+            if kind == 'COMPENSATION':
+                compensation = lot
+        return compensation
+
+    def _assert_compensation_rejected_as_principal(self, buyer, lot, payload):
+        from console.models import AdminAuditLog
+        from engagement.models import PointFundingLot
+        from stores.db import transaction
+        from wallet.models import IdempotencyKey
+
+        quote_url, pay_url = '/api/orders/quote/', '/api/orders/create/'
+        with transaction.atomic():
+            self.service.price = 280
+            self.service.save(update_fields=['price'])
+            principal = {**payload, 'expected_amount': 2800, 'client_request_id': 'verified-original-principal',
+                         'gift_balance_amount': 0, 'compensation_balance_amount': 0}
+            with transaction.atomic():
+                duplicate = AdminAuditLog.objects.get(operator_account=self.accounts[self.admin.pk],
+                    resource='wallets', method='POST', status_code=200,
+                    request_body__client_request_id='  original-checkout-tail  ')
+                duplicate.pk = None
+                duplicate.request_body = {**duplicate.request_body, 'client_request_id': ' original-checkout-tail \t'}
+                duplicate.save(force_insert=True)
+                for url in (quote_url, pay_url):
+                    unavailable = self.client.post(url, principal, format='json')
+                    self.assertEqual(unavailable.status_code, 400, unavailable.data)
+                    self.assertIn('原调账无法核实为本金', str(unavailable.data))
+                self.assertFalse(Transaction.objects.filter(wallet=buyer, tx_type='PAY').exists())
+                self.assertEqual(Wallet.objects.get(pk=buyer.pk).balance, 3100)
+                transaction.set_rollback(True)
+            quote = self.ok(self.client.post(quote_url, principal, format='json'))
+            self.assertEqual((quote['balance_sufficient'], quote['prepaid_balance']), (True, 2800))
+            paid = self.ok(self.client.post(pay_url, principal, format='json'))
+            order = Order.objects.get(pk=paid['id'])
+            self.assertEqual(list(order.funding_allocations.order_by('pk').values_list('kind', 'amount')),
+                             [('PREPAID', 1), ('PREPAID', 2799)])
+            self.assertEqual(PointFundingLot.objects.get(pk=lot.pk).remaining, 100)
+            transaction.set_rollback(True)
+        for price, gift in ((290, 0), (300, 100)):
+            with self.subTest(gift=gift), transaction.atomic():
+                self.service.price = price
+                self.service.save(update_fields=['price'])
+                request = {**payload, 'expected_amount': price * 10, 'client_request_id': f'compensation-as-principal-{gift}',
+                           'gift_balance_amount': gift, 'compensation_balance_amount': 0}
+                quote = self.ok(self.client.post(quote_url, request, format='json'))
+                self.assertEqual((quote['balance_sufficient'], quote['prepaid_balance'], quote['compensation_balance']),
+                                 (False, 2800, 100))
+                PointFundingLot.objects.filter(pk=lot.pk).update(kind='PREPAID')
+                rejected_quote = self.client.post(quote_url, request, format='json')
+                rejected_pay = self.client.post(pay_url, request, format='json')
+                for rejected in (rejected_quote, rejected_pay):
+                    self.assertEqual(rejected.status_code, 400, rejected.data)
+                    self.assertIn('原调账无法核实为本金', str(rejected.data))
+                self.assertFalse(Order.objects.filter(customer_account_id=buyer.account_id).exists())
+                self.assertFalse(Transaction.objects.filter(wallet=buyer, tx_type='PAY').exists())
+                self.assertFalse(IdempotencyKey.objects.filter(account_id=buyer.account_id,
+                    request_id=request['client_request_id']).exists())
+                self.assertEqual(PointFundingLot.objects.get(pk=lot.pk).remaining, 100)
+                self.assertEqual(Wallet.objects.get(pk=buyer.pk).balance, 3100)
+                transaction.set_rollback(True)
+        self.service.refresh_from_db()
 
     @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
                        BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
@@ -3417,7 +3518,7 @@ class MaturedSettlementRealTest(APITestCase):
                        PLATFORM_IDENTITY_ENABLED=True, PLATFORM_PASS_REPAYMENT_ENABLED=True,
                        NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True)
     def test_precise_selected_mixed_payment_partial_refund_retains_original_nonprincipal_sources(self):
-        self.exercise_selected_principal_refund(mixed=True)
+        self.exercise_selected_principal_refund(mixed=True, verify_compensation_source=True)
 
     @override_settings(BOSS_FUNDING_SELECTION_ENABLED=True, ORDINARY_SERVICE_FUNDING_ENABLED=True,
                        ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
@@ -3787,7 +3888,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual((current.terms_hash, current.precise_basis, current.provider_terms),
                          (signed.terms_hash, signed.precise_basis, signed.provider_terms))
 
-    def exercise_selected_principal_refund(self, *, fixed_commission=None, mixed=False):
+    def exercise_selected_principal_refund(self, *, fixed_commission=None, mixed=False, verify_compensation_source=False):
         from console.payroll_refund_performance import verify_refund_wallet_event
         from console.roi_period import ordinary_negotiation_cost, period_revenue
         from engagement.license_points_review import _verify_award_sources
@@ -3800,7 +3901,8 @@ class MaturedSettlementRealTest(APITestCase):
         retained = 0 if full else 2290
         shop_income = fixed_commission * 10 if full else 10 if mixed else 210
         buyer_before = 100 if mixed else 1000
-        order, buyer, provider, shop = self._buy_precise_mixed_service(pure_principal=not mixed, fixed_commission=fixed_commission)
+        order, buyer, provider, shop = self._buy_precise_mixed_service(pure_principal=not mixed,
+            fixed_commission=fixed_commission, verify_compensation_source=verify_compensation_source)
         if full:
             Wallet.objects.filter(pk=provider.pk).update(balance=shop_income - 1, frozen_amount=500)
         prefix = f'/api/orders/orders/{order.pk}/'

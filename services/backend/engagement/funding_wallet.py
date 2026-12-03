@@ -9,6 +9,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from wallet.adjustment_receipts import has_unverified_principal_adjustment
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.models import RechargeRecord, Wallet
 from .funding_plan import (AvailablePart, FundingPlanError, RefundablePart,
@@ -33,7 +34,7 @@ def parse_funding_selection(data, *, units=LEGACY_COIN_UNITS):
 
 
 def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=False, precise_provider=None,
-                  store_funding_required=0, account_id=None):
+                  store_funding_required=0, account_id=None, check_adjustment_principal=False):
     """Quote against the wallet and its verified owner, including an unbound legacy wallet."""
     if gift + compensation > amount:
         raise ValidationError('赠送和赔付不能超过应付金额')
@@ -48,13 +49,16 @@ def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=Fa
         if not owner_id or wallet.account_id not in (None, owner_id):
             raise ValidationError('钱包余额与资金来源不一致，请联系门店核对')
         rows = list(PointFundingLot.objects.filter(account_id=owner_id, remaining__gt=0)
-                    .values('remaining', 'coin_units_per_coin', 'kind', 'gift_remaining'))
+                    .values('remaining', 'coin_units_per_coin', 'kind', 'gift_remaining', 'source_key'))
         if (any(row['coin_units_per_coin'] > units for row in rows)
                 or sum(convert_coin_units(row['remaining'], row['coin_units_per_coin'], units) for row in rows) != wallet.balance):
             raise ValidationError('钱包余额与资金来源不一致，请联系门店核对')
         if units != LEGACY_COIN_UNITS and any(row['kind'] == PointFundingLot.Kind.RECHARGE
                                              and row['gift_remaining'] is None for row in rows):
             raise ValidationError('充值资金来源缺少赠送快照，请先核对')
+        if check_adjustment_principal:
+            _check_adjustment_principal(wallet.pk, (row['source_key'] for row in rows
+                                                  if row['kind'] == PointFundingLot.Kind.PREPAID))
     balances = wallet_funding_parts(wallet, account_id=account_id) if wallet else {
         'prepaid_balance': 0, 'gift_balance': 0, 'compensation_balance': 0}
     gift, compensation = (gift, compensation) if enabled else (0, 0)
@@ -73,6 +77,11 @@ def funding_quote(wallet, amount, gift, compensation, *, default_wallet_units=Fa
 def _in_transaction():
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('资金来源变更必须与钱包及订单处于同一事务')
+
+
+def _check_adjustment_principal(wallet_id, source_keys):
+    if has_unverified_principal_adjustment(wallet_id, source_keys):
+        raise ValidationError('原调账无法核实为本金，请先核对')
 
 
 def _owned_wallet(order, wallet):
@@ -163,7 +172,8 @@ def snapshot_service_funding_terms(order, *, paid_at, precise_payment=None, stor
 
 
 def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, points_checkout=False,
-                                  precise_provider=None, precise_points_provider=None, store_funding_required=0):
+                                  precise_provider=None, precise_points_provider=None, store_funding_required=0,
+                                  check_adjustment_principal=False):
     """Record and deduct sources while the caller holds the enclosing txn.
 
     Wallet remains unchanged: the caller must debit it before committing.
@@ -207,6 +217,9 @@ def allocate_locked_order_funding(order, wallet, *, gift=0, compensation=0, poin
             raise ValidationError('订单资金来源已记录，请勿重复扣款')
         lots = list(PointFundingLot.objects.select_for_update().filter(
             account_id=order.customer_account_id, remaining__gt=0).order_by('id'))
+        if check_adjustment_principal:
+            _check_adjustment_principal(wallet.pk, (lot.source_key for lot in lots
+                                                  if lot.kind == PointFundingLot.Kind.PREPAID))
         if units != LEGACY_COIN_UNITS and any(row.kind == PointFundingLot.Kind.RECHARGE and row.gift_remaining is None
                                               for row in lots):
             raise ValidationError('充值资金来源缺少赠送快照，请先核对')

@@ -1265,10 +1265,13 @@ class CreateOrderView(APIView):
                 balance_before = wallet.balance
                 if funding_allocated:
                     from engagement.funding_wallet import allocate_locked_order_funding, snapshot_service_funding_terms
+                    check_adjustment_principal = (precise_provider is not None and not points_quote
+                        and len(provider_accounts) == 1 and amount == original_amount)
                     allocate_locked_order_funding(order, wallet, gift=gift_balance_amount, compensation=compensation_balance_amount,
                                                   points_checkout=bool(points_quote), precise_provider=precise_provider,
                                                   precise_points_provider=native_points_provider,
-                                                  store_funding_required=store_funding_required)
+                                                  store_funding_required=store_funding_required,
+                                                  check_adjustment_principal=check_adjustment_principal)
                 else:
                     from engagement.services import allocate_order_points
                     allocate_order_points(order, wallet, balance_before, units=units)
@@ -1731,9 +1734,13 @@ class OrderQuoteView(APIView):
                         missing = precise_provider - convert_coin_units(amount - gift - compensation, LEGACY_COIN_UNITS, units)
                         if supported_at_checkout(missing):
                             store_funding_required = missing
+                check_adjustment_principal = (precise_provider is not None and not preview_requested
+                    and not default_wallet_units and len(data['provider_accounts']) == 1
+                    and amount == data['original_amount'])
                 funding = funding_quote(wallet, amount, gift, compensation, default_wallet_units=default_wallet_units,
                     precise_provider=native_points_provider if formal_payable is not None else precise_provider,
-                    store_funding_required=store_funding_required, account_id=account_id)
+                    store_funding_required=store_funding_required, account_id=account_id,
+                    check_adjustment_principal=check_adjustment_principal)
         except (DatabaseError, ValueError, WalletAddressingError):
             if not book_enabled:
                 raise

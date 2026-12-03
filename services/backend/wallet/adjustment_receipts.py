@@ -1,6 +1,9 @@
 """Persist and recover an adjustment from the actual posted transaction."""
 import hashlib
 import json
+import re
+
+from django.urls import Resolver404, resolve
 
 from .models import IdempotencyKey, Transaction
 from .money import coin_amount_limit
@@ -17,6 +20,66 @@ class AdjustmentReceiptError(ValueError):
 def adjustment_fingerprint(wallet_id, amount, kind, remark, units):
     intent = [str(wallet_id), amount, kind, remark, units]
     return hashlib.sha256(json.dumps(intent, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def has_unverified_principal_adjustment(wallet_id, source_keys):
+    """A linked adjustment receipt must prove principal before the lot can fund it."""
+    transaction_ids = [int(key.removeprefix('wallet-adjust:')) for key in source_keys
+                       if re.fullmatch(r'wallet-adjust:[1-9][0-9]{0,18}', key)]
+    transaction_ids = [pk for pk in transaction_ids if pk <= (1 << 63) - 1]
+    if not transaction_ids:
+        return False
+    postings = Transaction.objects.filter(pk__in=transaction_ids, wallet_id=wallet_id,
+        tx_type=Transaction.TxType.ADJUST, status=Transaction.Status.SUCCESS, amount__gt=0,
+        operator_account_id__isnull=False, reversal_of__isnull=True)
+    evidence = {tx.pk: tx for tx in postings}
+    if not evidence:
+        return False
+    receipts = IdempotencyKey.objects.filter(scope=SCOPE, response__transaction_id__in=evidence.keys(),
+        account_id__in={tx.operator_account_id for tx in evidence.values()})
+    for receipt in receipts:
+        result = receipt.response
+        if not isinstance(result, dict) or type(result.get('transaction_id')) is not int:
+            continue
+        tx = evidence.get(result['transaction_id'])
+        if tx is None or tx.operator_account_id != receipt.account_id:
+            continue
+        if ((result.get('id'), result.get('balance'), result.get('coin_units_per_coin')) !=
+                (wallet_id, tx.balance_after, tx.coin_units_per_coin)
+                or tx.balance_before + tx.amount != tx.balance_after
+                or not _is_original_principal(tx, receipt)):
+            return True
+    return False
+
+
+def _is_original_principal(tx, receipt):
+    def matches(wallet_route):
+        return receipt.request_fingerprint == adjustment_fingerprint(
+            wallet_route, tx.amount, 'PREPAID', tx.remark, tx.coin_units_per_coin)
+
+    if matches(tx.wallet_id):
+        return True
+    # Adjustment fingerprints preserve the locator from the request URL.
+    from console.models import AdminAuditLog
+    audits = AdminAuditLog.objects.filter(operator_account_id=receipt.account_id, resource='wallets',
+        method='POST', status_code=200)
+    original_route = None
+    for path, body in audits.order_by().values_list('path', 'request_body').iterator():
+        if not isinstance(body, dict) or normalize_request_id(body.get('client_request_id')) != receipt.request_id:
+            continue
+        try:
+            route = resolve(path)
+            if route.url_name != 'admin-wallet-adjust':
+                continue
+            wallet_route = route.kwargs['pk']
+            if int(wallet_route) != tx.wallet_id:
+                continue
+        except (Resolver404, ValueError):
+            continue
+        if original_route is not None:
+            return False
+        original_route = wallet_route
+    return original_route is not None and matches(original_route)
 
 
 def find_adjustment_receipt(actor, key, fingerprint, wallet_id, amount, remark, units, *, lock=False):
