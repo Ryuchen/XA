@@ -1,4 +1,4 @@
-"""Verify the independently paid add-on retained alongside a team main refund."""
+"""Verify the independently paid add-ons retained alongside a team main refund."""
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 
@@ -41,15 +41,30 @@ def verify_staff_reservation(order, plan, *, cutoff, verify_usage):
     verify_original_allocations_for_read(order, rows, cutoff=cutoff, verify_usage=verify_usage)
 
 
+def retained_parts(terms):
+    """Keep reading the original single-payment signature."""
+    if not terms:
+        return ()
+    return tuple(terms) if isinstance(terms, list) else (terms,)
+
+
 def original_terms(order, plan, affected_account_id, *, before, lock, staff=False):
     payments = OrderAddonPayment.objects.filter(intent__order=order).order_by('pk')
     if lock:
         payments = payments.select_for_update()
-    payments = list(payments[:2])
+    payments = list(payments[:3 if staff else 2])
     verify_order_debit_links(order, table_exists=True, lock=lock)
-    if len(payments) != 1:
+    if not staff and len(payments) != 1:
         raise ValidationError('双陪主退须核对唯一保留的加购付款')
-    payment = payments[0]
+    if staff and (not 1 <= len(payments) <= 2
+                  or len({(row.intent.provider_id, row.intent.segment_id) for row in payments}) != 1):
+        raise ValidationError('双陪主退须核对同一原席位的保留加购付款')
+    terms = [_payment_terms(order, plan, payment, affected_account_id, before=before, staff=staff)
+             for payment in payments]
+    return terms[0] if len(terms) == 1 else terms
+
+
+def _payment_terms(order, plan, payment, affected_account_id, *, before, staff):
     intent, debit = payment.intent, payment.buyer_transaction
     if (intent.provider_id == affected_account_id
             or not (independent_staff_intent(intent) if staff else _principal_intent(intent))
@@ -77,12 +92,16 @@ def original_terms(order, plan, affected_account_id, *, before, lock, staff=Fals
 
 def matches_original_intent(order, intent):
     """Allow the original payment verifier to read the retained, unaffected receipt."""
-    return order.refund_records.filter(
-        negotiation_execution__proposal__precise_basis__team__version=1,
-        negotiation_execution__proposal__precise_basis__team__retained_addon__intent_id=intent.pk,
-        negotiation_execution__proposal__precise_basis__team__retained_addon__segment_id=intent.segment_id,
-        negotiation_execution__proposal__precise_basis__team__retained_addon__provider_id=intent.provider_id,
-    ).exclude(negotiation_execution__proposal__precise_basis__scope=intent.provider_id).exists()
+    proof = {'intent_id': intent.pk, 'segment_id': intent.segment_id, 'provider_id': intent.provider_id}
+    basis = 'negotiation_execution__proposal__precise_basis'
+    plan = getattr(order, 'precise_settlement', None)
+    retained = f'{basis}__team__retained_addon'
+    paths = (retained, f'{retained}__0', f'{retained}__1') if staff_order(order, plan) else (retained,)
+    matches = Q()
+    for path in paths:
+        matches |= Q(**{f'{path}__{key}': value for key, value in proof.items()})
+    return order.refund_records.filter(matches, **{f'{basis}__team__version': 1}).exclude(
+        **{f'{basis}__scope': intent.provider_id}).exists()
 
 
 def posting_line(order, terms):
@@ -96,10 +115,12 @@ def posting_line(order, terms):
 
 def verified_credit_ids(order, execution, terms):
     plan = order.precise_settlement
-    line = posting_line(order, terms)
-    original = plan.shares.select_related('assignment').get(provider_account_id=terms['provider_id'])
-    rows = list(OrderAddonSettlement.objects.filter(Q(precise_settlement=plan) | Q(payment=line.payment))
-                .select_related('report', 'income_transaction__wallet', 'shop_income_transaction__wallet__user')[:2])
+    parts = retained_parts(terms)
+    lines = {part['sources']['payment_id']: posting_line(order, part) for part in parts}
+    original = plan.shares.select_related('assignment').get(provider_account_id=parts[0]['provider_id'])
+    rows = list(OrderAddonSettlement.objects.filter(Q(precise_settlement=plan) | Q(payment_id__in=lines))
+                .select_related('report', 'income_transaction__wallet', 'shop_income_transaction__wallet__user')
+                [:len(parts) + 1])
     at = original.assignment.settled_at
     if not at and not rows:
         return set()
@@ -113,11 +134,12 @@ def verified_credit_ids(order, execution, terms):
                      .values_list('settled_report_id', flat=True).first())
     else:
         report_id = execution.unaffected_report_evidence.get(str(original.assignment_id), {}).get('report_id')
-    if (not at or len(rows) != 1 or rows[0].precise_settlement_id != plan.pk or rows[0].payment_id != line.payment.pk
-            or rows[0].report_id != report_id):
+    if (not at or len(rows) != len(parts) or {row.payment_id for row in rows} != lines.keys()
+            or any(row.precise_settlement_id != plan.pk or row.report_id != report_id for row in rows)):
         raise ValidationError('双陪保留加购缺少原席位收益回执')
     try:
-        return _verified_receipt_credits(order, line, rows[0], original, settled_at=at, multiple=False)
+        return {credit for row in rows for credit in _verified_receipt_credits(
+            order, lines[row.payment_id], row, original, settled_at=at, multiple=len(parts) > 1)}
     except SettlementError as exc:
         raise ValidationError(str(exc)) from exc
 

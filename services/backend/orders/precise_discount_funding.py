@@ -147,7 +147,7 @@ def permits_order_funding(order):
         if order.status not in (order.Status.GRABBED, order.Status.IN_SERVICE, order.Status.COMPLETED):
             return False
         from .precise_discount_addon_funding import funded_payment
-        from .precise_team_retained_addon import original_terms, staff_order
+        from .precise_team_retained_addon import original_terms, retained_parts, staff_order
 
         addon = funded_payment(order)
         plan = getattr(order, 'precise_settlement', None)
@@ -157,7 +157,10 @@ def permits_order_funding(order):
                 terms = original_terms(order, plan, None, before=timezone.now(), lock=False, staff=True)
             except ValidationError:
                 return False
-            allowed_addon_id = terms['sources']['payment_id']
+            ids = tuple(part['sources']['payment_id'] for part in retained_parts(terms))
+            if len(ids) == 2:
+                return matches_simple_ordinary_funding_order(order, allow_open_case=True, staff_team_addon_ids=ids)
+            allowed_addon_id = ids[0]
         return matches_simple_ordinary_funding_order(order, allow_open_case=True, paid_addon_id=allowed_addon_id)
     return _funded_team_execution(order) is not None or _funded_partial_execution(order) is not None
 

@@ -144,14 +144,17 @@ def settle_followup_internal(order, link, *, now=None, trace_id=None):
         share.settled_report = report; share.report_submitted_at = report.submitted_at
         share.save(update_fields=['settled_at', 'income_transaction', 'settled_report', 'report_submitted_at'])
         retained = (receipt.proposal.precise_basis or {}).get('team', {}).get('retained_addon')
-        if retained and receipt.pk == current.pk and retained['provider_id'] == account_id:
+        if retained and receipt.pk == current.pk:
             from .platform_service_fee import record_team_addon_fee
             from .precise_addon import post_addon
-            from .precise_team_retained_addon import posting_line
+            from .precise_team_retained_addon import posting_line, retained_parts
 
-            addon = post_addon(order, order.precise_settlement, posting_line(order, retained), report, trace_id,
-                               share=assignment, settled_at=now, multiple=False, posting_clock=clock)
-            record_team_addon_fee(order, addon)
+            parts = retained_parts(retained)
+            for terms in parts:
+                if terms['provider_id'] == account_id:
+                    addon = post_addon(order, order.precise_settlement, posting_line(order, terms), report, trace_id,
+                                       share=assignment, settled_at=now, multiple=len(parts) > 1, posting_clock=clock)
+                    record_team_addon_fee(order, addon)
         if not income:
             close_for_zero_negotiated(profile, share)
         settled_users.append(user_id); settled_accounts.append(account_id)

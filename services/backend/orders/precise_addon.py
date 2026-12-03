@@ -541,11 +541,13 @@ def verify_purchase(order, intent, wallet, *, lock):
     had_refunds = order.addon_refunds.exists()
     staff = staff_order(order, plan)
     team = staff or team_addons_supported(order, plan)
-    if staff and (existing or not independent_staff_intent(intent) or order.refund_records.exists()
+    if staff and (len(existing) > 1 or not independent_staff_intent(intent) or order.refund_records.exists()
+                  or any((row.intent.provider_id, row.intent.segment_id) != (intent.provider_id, intent.segment_id)
+                         for row in existing)
                   or order.payment_status != order.PaymentStatus.PAID
                   or order.work_stints.filter(Q(completed_at__isnull=False) | Q(released_at__isnull=False)).exists()
                   or order.providers.filter(settled_at__isnull=False).exists()):
-        raise ValidationError('客服双陪须核对唯一一笔本金恰能支付本人收益的加购')
+        raise ValidationError('客服双陪须核对同一履约段内至多两笔本金恰能支付本人收益的加购')
     terms = None
     try:
         if funding.additional_store_funding_units and supported_at_checkout(funding.additional_store_funding_units):
@@ -999,10 +1001,13 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None, team_period_end=
     from .precise_team_retained_addon import staff_order, verify_staff_reservation
 
     if staff_order(order, plan):
-        if len(payments) != 1 or refunds.exists():
-            raise SettlementError('客服双陪须核对唯一一笔原加购付款')
+        if (len(payments) > 2 or refunds.exists()
+                or len({(row.intent.provider_id, row.intent.segment_id) for row in payments}) != 1
+                or any(row.funding_required for row in payments)):
+            raise SettlementError('客服双陪须核对同一履约段内至多两笔自足原加购付款')
         try:
-            verify_staff_reservation(order, plan, cutoff=payments[0].paid_at, verify_usage=False)
+            for payment in payments:
+                verify_staff_reservation(order, plan, cutoff=payment.paid_at, verify_usage=False)
         except ValidationError as exc:
             raise SettlementError('客服双陪加购前的主单补资待核对') from exc
     funded = any(has_funding_terms(payment) for payment in payments)

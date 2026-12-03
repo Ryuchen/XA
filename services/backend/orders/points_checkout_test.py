@@ -159,7 +159,8 @@ def require_ordinary_funding_order(order):
         raise ValidationError('当前订单不在普通订单补资开放范围，请联系门店核对')
 
 
-def matches_simple_ordinary_funding_order(order, *, allow_open_case=False, negotiation=None, paid_addon_id=None):
+def matches_simple_ordinary_funding_order(order, *, allow_open_case=False, negotiation=None,
+                                          paid_addon_id=None, staff_team_addon_ids=()):
     """Check the order facts shared by the ordinary funding and historical read paths."""
     from .models import (NegotiationExecution, OrderOriginalShareTransfer,
                          OrderPlatformSubsidy, OrderPrestartHandoff, OrderStatusLog)
@@ -173,6 +174,14 @@ def matches_simple_ordinary_funding_order(order, *, allow_open_case=False, negot
         cases = cases.exclude(pk=negotiation.proposal.case_id, status__in=('RESOLVED', 'PARTIALLY_REFUNDED'))
         refunds = refunds.exclude(pk=negotiation.refund_id)
         executions = executions.exclude(pk=negotiation.pk)
+    paid_addons = order.addon_intents.filter(payment__isnull=False)
+    if staff_team_addon_ids:
+        if (paid_addon_id is not None or len(staff_team_addon_ids) != 2 or len(set(staff_team_addon_ids)) != 2
+                or paid_addons.filter(payment__pk__in=staff_team_addon_ids).count() != 2):
+            return False
+        unverified_addons = paid_addons.exclude(payment__pk__in=staff_team_addon_ids)
+    else:
+        unverified_addons = paid_addons.exclude(payment__pk=paid_addon_id)
     allowed_cases = ('RESOLVED', 'OPEN') if allow_open_case else ('RESOLVED',)
     return not (order.is_gift_snapshot
                 or order.source_order_id or not order.customer_account_id
@@ -182,7 +191,7 @@ def matches_simple_ordinary_funding_order(order, *, allow_open_case=False, negot
                 or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
                 or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
                 or OrderPrestartHandoff.objects.filter(order=order).exists()
-                or order.addon_intents.filter(payment__isnull=False).exclude(payment__pk=paid_addon_id).exists()
+                or unverified_addons.exists()
                 or OrderPlatformSubsidy.objects.filter(order=order).exists())
 
 

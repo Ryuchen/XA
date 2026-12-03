@@ -402,7 +402,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
     team = {'version': 1, 'seats': seats, 'customer_business_cycle': order.business_cycle,
             'provider_business_cycle': affected['cycle'], **staff_terms}
     if paid_addon:
-        from .precise_team_retained_addon import original_terms, staff_order
+        from .precise_team_retained_addon import original_terms, retained_parts, staff_order
 
         if staff and (not staff_order(order, plan) or returned >= affected['income'] or previous_paid
                       or before_round + returned >= paid or not 0 < promo_returned < shortfall):
@@ -410,7 +410,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
         excluded = previous.proposal.precise_basis['scope'] if previous else affected['account_id']
         retained = original_terms(order, plan, excluded, before=proposal_at or timezone.now(), lock=lock, staff=staff)
         if previous and (retained != previous.proposal.precise_basis['team'].get('retained_addon')
-                         or retained['provider_id'] != affected['account_id']):
+                         or any(part['provider_id'] != affected['account_id'] for part in retained_parts(retained))):
             raise ValidationError('第二轮须核对同一原加购及负责席位')
         team['retained_addon'] = retained
     if prior_paid:

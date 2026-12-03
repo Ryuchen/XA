@@ -2439,6 +2439,11 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     def test_staff_team_paid_addon_releases_each_main_refund_for_another_order(self):
         self._exercise_staff_grab_funding(seats=2, team_refund='paid-addon', team_promo=True)
 
+    @override_settings(GRAB_TEAM_WINDOW_ENABLED=True, NEGOTIATION_PROPOSAL_ENABLED=True,
+                       NEGOTIATION_REFUND_EXECUTION_ENABLED=True, NEGOTIATION_FOLLOWUP_ENABLED=True)
+    def test_staff_team_two_paid_addons_release_each_main_refund_for_another_order(self):
+        self._exercise_staff_grab_funding(seats=2, team_refund='two-paid-addons', team_promo=True)
+
     @override_settings(GRAB_TEAM_WINDOW_ENABLED=True)
     def test_staff_team_paid_addon_settles_without_main_refunds(self):
         self._exercise_staff_grab_funding(seats=2, team_refund='paid-addon-settlement', team_promo=True)
@@ -2516,7 +2521,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         reserve_target = reserved_amount if reserved_amount is not None else shortfall
         partial_allocation = reserve_target if team_promo else reserve_target // 2
         receipt_amount = 200 if team_promo else 30 if reserve_funding else 12
-        if team_refund in ('paid-addon', 'paid-addon-settlement'):
+        if team_refund in ('paid-addon', 'paid-addon-settlement', 'two-paid-addons'):
             receipt_amount = 150
         claim = self.ok(self.post('xinan', {**self.data, 'amount': receipt_amount}))['claim_id']
         self.ok(self.action(claim, 'verify', {'request_id': str(uuid4())}))
@@ -2537,7 +2542,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.service.billing_provider_count = 1
             self.service.save(update_fields=['price', 'commission_rate', 'commission_override',
                                              'fulfillment_provider_count', 'billing_provider_count'])
-            if team_refund in ('paid-addon', 'paid-addon-settlement'):
+            if team_refund in ('paid-addon', 'paid-addon-settlement', 'two-paid-addons'):
                 from orders.models import GameCategory
 
                 self.service.game_category = GameCategory.objects.create(name='原双陪加购')
@@ -2741,11 +2746,12 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 self._refund_staff_winners_before_work(order_id, paid_amount, gift, providers,
                     starting_player=player if first_seat_started else None)
                 return
-            if team_refund in ('paid-addon', 'paid-addon-settlement'):
+            if team_refund in ('paid-addon', 'paid-addon-settlement', 'two-paid-addons'):
                 from .staff_team_addon_funding import exercise
 
                 exercise(self, order, players, reviewer, allocation_url, allocation, auth,
-                         settle_without_refund=team_refund == 'paid-addon-settlement')
+                         settle_without_refund=team_refund == 'paid-addon-settlement',
+                         two_addons=team_refund == 'two-paid-addons')
                 return
             if team_refund:
                 self._refund_staff_team(order_id, path, players, [account.pk for _, account in providers], reviewer,

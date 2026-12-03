@@ -71,7 +71,7 @@ def verified_allocation(test, payload, response, claim_id=None):
     return operation, row
 
 
-def exercise(test, order, players, reviewer, allocation_url, allocation, auth, *, settle_without_refund):
+def exercise(test, order, players, reviewer, allocation_url, allocation, auth, *, settle_without_refund, two_addons=False):
     path = f'/api/orders/orders/{order.pk}/'
     for player in players:
         test.ok(player.post(path + 'start/', {'entry_image': screenshot()}, format='multipart'))
@@ -114,10 +114,42 @@ def exercise(test, order, players, reviewer, allocation_url, allocation, auth, *
     addon_sources = list(paid.allocations.order_by('pk').values_list('lot_id', 'kind', 'amount', 'refunded_amount'))
     test.assertEqual((paid.intent.principal, paid.intent.gift, paid.funding_required), (930, 70, 0))
 
-    extra = test.ok(test.boss.post(path + 'addons/intents/', {**selection, 'request_id': str(uuid4())}, format='json'))
+    payments = [(paid, addon_sources, pay, receipt)]
+    if two_addons:
+        second = test.ok(test.boss.post(path + 'addons/intents/', {
+            **selection, 'request_id': str(uuid4()),
+        }, format='json'))
+        second_pay = path + f'addons/intents/{second["id"]}/pay/'
+        before_second = Wallet.objects.get(pk=debit.wallet_id).balance
+        with observe_money_locks(test, order.pk, original.receipt_id, refund=True):
+            second_receipt = test.ok(test.boss.post(second_pay, {}, format='json'))
+        second_payment = OrderAddonPayment.objects.get(pk=second_receipt['payment_id'])
+        second_debit = second_payment.buyer_transaction
+        test.assertNotEqual(second_debit.pk, debit.pk)
+        test.assertEqual(Wallet.objects.get(pk=debit.wallet_id).balance, before_second - 10000)
+        test.assertEqual((second_payment.intent.principal, second_payment.intent.gift), (930, 70))
+        test.assertEqual((second_debit.amount, second_debit.coin_units_per_coin, second_debit.wallet_id,
+                          second_payment.intent.provider_id, second_payment.intent.segment_id,
+                          second_payment.funding_required),
+                         (-10000, 100, debit.wallet_id, accounts[1], paid.intent.segment_id, 0))
+        second_sources = list(second_payment.allocations.order_by('pk').values_list(
+            'lot_id', 'kind', 'amount', 'refunded_amount'))
+        payments.append((second_payment, second_sources, second_pay, second_receipt))
+        test.assertEqual(test.ok(test.client.post(allocation_url, allocation, format='json', **auth)), reserved)
+        with transaction.atomic():
+            Transaction.objects.filter(pk=second_debit.pk).update(coin_units_per_coin=10)
+            blocked = test.client.post(allocation_url, allocation, format='json', **auth)
+            test.assertEqual((blocked.status_code, blocked.data['errorCode']), (409, 'POINTS_FUNDING_REVIEW'))
+            transaction.set_rollback(True)
+
+    extra = test.ok(test.boss.post(path + 'addons/intents/', {
+        **selection, 'provider_account_id': accounts[1] if two_addons else accounts[0], 'request_id': str(uuid4()),
+    }, format='json'))
+    before_denied = Wallet.objects.get(pk=debit.wallet_id).balance
     denied = test.boss.post(path + f'addons/intents/{extra["id"]}/pay/', {}, format='json')
     test.assertEqual(denied.status_code, 400, denied.data)
-    test.assertEqual(OrderAddonPayment.objects.filter(intent__order=order).count(), 1)
+    test.assertEqual(OrderAddonPayment.objects.filter(intent__order=order).count(), len(payments))
+    test.assertEqual(Wallet.objects.get(pk=debit.wallet_id).balance, before_denied)
     if settle_without_refund:
         for player in players:
             test.ok(player.post(path + 'complete/', {'completion_image': screenshot()}, format='multipart'))
@@ -273,18 +305,26 @@ def exercise(test, order, players, reviewer, allocation_url, allocation, auth, *
     process_order(order.pk)
     order.refresh_from_db()
     test.assertIsNotNone(order.settled_at)
-    addon_credit = paid.settlements.get().income_transaction
-    test.assertEqual((addon_credit.wallet.account_id, addon_credit.amount, addon_credit.coin_units_per_coin),
-                     (accounts[1], 9300, 100))
-    test.assertEqual(list(paid.allocations.order_by('pk').values_list('lot_id', 'kind', 'amount', 'refunded_amount')),
-                     addon_sources)
+    for payment, sources, payment_url, original_payment in payments:
+        addon_credit = payment.settlements.get().income_transaction
+        test.assertEqual((addon_credit.wallet.account_id, addon_credit.amount, addon_credit.coin_units_per_coin),
+                         (accounts[1], 9300, 100))
+        test.assertEqual({kind: sum(row[2] for row in sources if row[1] == kind)
+                          for kind in ('PREPAID', 'GIFT')}, {'PREPAID': 9300, 'GIFT': 700})
+        test.assertEqual(list(payment.allocations.order_by('pk').values_list(
+            'lot_id', 'kind', 'amount', 'refunded_amount')), sources)
+        test.assertEqual(test.ok(test.boss.post(payment_url, {}, format='json')), original_payment)
+    process_order(order.pk)
+    credit_ids = [payment.settlements.get().income_transaction_id for payment, *_ in payments]
+    test.assertEqual(len(set(credit_ids)), len(payments))
+    test.assertEqual(Transaction.objects.filter(order=order, tx_type='INCOME', amount=9300).count(), len(payments))
     main_income = list(order.refund_records.order_by('pk').values_list(
         'negotiation_execution__shares__income_transaction__amount', flat=True))
     test.assertEqual(main_income, [49, 149])
     fees = {fee.payment_id: (fee.status, fee.net_original_coin_hundredths, fee.fee_coin_hundredths)
             for fee in order.platform_service_fees.all()}
     test.assertEqual(fees, {order.precise_settlement.payment_id: ('ACCRUED', 400, 4),
-                            debit.pk: ('ACCRUED', 10000, 100)})
+                            **{payment.buyer_transaction_id: ('ACCRUED', 10000, 100) for payment, *_ in payments}})
     allocations = OrderPointsFundingAllocation.objects.filter(receipt_id=original.receipt_id).order_by('pk')
     releases = list(OrderPreciseFundingRelease.objects.filter(allocation=original).order_by('pk')
                     .values_list('amount', flat=True))
@@ -294,10 +334,11 @@ def exercise(test, order, players, reviewer, allocation_url, allocation, auth, *
     test.assertEqual(available(), 2)
     test.assertEqual(test.ok(test.client.post(allocation_url, allocation, format='json', **auth)), reserved)
     test.assertEqual(test.ok(test.boss.post(pay, {}, format='json')), receipt)
-    with transaction.atomic():
-        Transaction.objects.filter(pk=addon_credit.pk).update(amount=9299)
-        test.assertIsNone(available())
-        transaction.set_rollback(True)
+    for credit_id in credit_ids:
+        with transaction.atomic():
+            Transaction.objects.filter(pk=credit_id).update(amount=9299)
+            test.assertIsNone(available())
+            transaction.set_rollback(True)
     with store_context(test.first):
         other_order.refresh_from_db()
         test.assertEqual((other_order.status, other_order.transactions.count(), OrderPointsFundingAllocation.objects.count()),
