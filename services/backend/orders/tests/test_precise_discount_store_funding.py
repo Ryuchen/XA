@@ -437,6 +437,12 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         self._exercise_two_mixed_addons(full=True, cross_pending='cash')
 
     def test_mixed_addon_funding_rejects_early_credit_for_the_payment_that_only_contributed_earnings(self):
+        self._exercise_cross_order_funding_reuse()
+
+    def test_recovered_cross_order_funding_settles_once(self):
+        self._exercise_cross_order_funding_reuse(settle=True)
+
+    def _exercise_cross_order_funding_reuse(self, *, settle=False):
         from orders.precise_addon_store_funding import group_share
         from orders.tests.factories import make_order, make_service, make_user
         from users.models import PassReceiptUsageEvent
@@ -494,11 +500,13 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 return receipt['allocated_coin_hundredths'], receipt['unallocated_coin_hundredths']
 
             self.assertEqual(receipt_usage(), (218, 382))
-            self.service = make_service(name='另单补资', price=550, commission_rate=17, commission_override=True)
+            # At 60.00 and 25% commission, 42.00 of principal needs exactly 3.00 of funding.
+            price, commission, coupon_amount = (600, 25, 50) if settle else (550, 17, 10)
+            self.service = make_service(name='另单补资', price=price, commission_rate=commission, commission_override=True)
             self.coupon = UserCoupon.objects.create(account=self.account, coupon=Coupon.objects.create(
-                name='另单满53减1', discount_type='THRESHOLD', threshold=530, amount=10))
+                name=f'另单满53减{coupon_amount // 10}', discount_type='THRESHOLD', threshold=530, amount=coupon_amount))
             self.promo = make_promotion(discount_rate=95)
-            next_order_id = self.create_discount_order(gift=700, funding_required=365)
+            next_order_id = self.create_discount_order(gift=700, funding_required=300 if settle else 365)
             self.assertNotEqual(next_order_id, order.pk)
             with store_context(self.first):
                 neighbor_order = make_order(make_user(), pk=next_order_id)
@@ -507,7 +515,10 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             request = {'request_id': str(uuid4()), 'order_id': next_order_id, 'amount': 300, 'coin_units_per_coin': 100}
             wrong_store = self.client.post(allocation_url.replace('/xinan/', '/shenglang/'), request, format='json', **auth)
             self.assertEqual((wrong_store.status_code, wrong_store.data.get('errorCode')), (404, 'REPAYMENT_NOT_FOUND'))
-            reused = self.allocate_same_request_concurrently(allocation_url, request, auth)
+            if settle:
+                reused = self._recover_cross_order_funding_and_settle(allocation_url, request, auth)
+            else:
+                reused = self.allocate_same_request_concurrently(allocation_url, request, auth)
             reused_operation = PlatformPointsFundingOperation.objects.get(request_id=request['request_id'])
             with control_transaction.atomic(using='default'):
                 self.assertEqual(PlatformRoleGrant.objects.filter(account_id=reused_operation.actor_id, role='FINANCE')
@@ -538,6 +549,81 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.assertFalse(OrderPointsFundingAllocation.objects.filter(service_order_id=next_order_id).exists())
             self.assertEqual(PassRefundRepaymentReceipt.objects.values().get(), neighbor_receipt)
             self.assertEqual(list(PassReceiptUsageEvent.objects.order_by('pk').values()), neighbor_events)
+
+    def _recover_cross_order_funding_and_settle(self, url, payload, auth):
+        from engagement.tasks import confirm_due_consumption, process_funded_order
+
+        order = Order.objects.get(pk=payload['order_id'])
+        player = APIClient(HTTP_HOST='xa.esports.club',
+                           HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.provider)[0])
+        media = self.enterContext(TemporaryDirectory())
+        self.enterContext(override_settings(MEDIA_ROOT=media))
+        self.complete_and_approve(f'/api/orders/orders/{order.pk}/', order.pk, player)
+        order.refresh_from_db()
+        self.assertIsNone(order.settled_at)
+        payment = order.transactions.filter(pk=order.precise_settlement.payment_id)
+        original_payment = payment.values().get()
+        self.assertEqual(original_payment['amount'], -5200)
+        provider_wallet = Wallet.objects.get(account=self.provider)
+        balance_before = provider_wallet.balance
+        create_audit = PlatformAuditEvent.objects.create
+
+        def fail_completion(**fields):
+            audit = create_audit(**fields)
+            if fields['action'] == 'points_funding.allocate_completed':
+                raise DatabaseError('控制库完成审计写入后、提交前失败')
+            return audit
+
+        with patch.object(process_funded_order, 'apply_async') as publish:
+            with patch.object(PlatformAuditEvent.objects, 'create', side_effect=fail_completion):
+                failed = self.client.post(url, payload, format='json', **auth)
+            self.assertEqual((failed.status_code, failed.data.get('errorCode')),
+                             (503, 'POINTS_FUNDING_UNCERTAIN'), failed.data)
+            publish.assert_not_called()
+            operation = PlatformPointsFundingOperation.objects.get(request_id=payload['request_id'])
+            self.assertIsNone(operation.completed_at)
+            self.assertIsNone(operation.tenant_action_id)
+            action = OrderPointsFundingAction.objects.select_related('allocation').get(
+                request_key=f'points:{operation.pk.hex}')
+            self.assertEqual((action.allocation.service_order_id, action.allocation.amount), (order.pk, 300))
+            result = self.ok(self.client.post(url, payload, format='json', **auth))
+            self.assertEqual(self.ok(self.client.post(url, payload, format='json', **auth)), result)
+            self.assertEqual((result['operation_id'], result['allocation_id']), (str(operation.pk), action.allocation_id))
+            operation.refresh_from_db()
+            self.assertEqual(operation.tenant_action_id, action.pk)
+            self.assertIsNotNone(operation.completed_at)
+            queued = [call.kwargs for call in publish.call_args_list]
+        headers = {'store_slug': self.second.slug}
+        self.assertEqual(queued, [dict(args=[order.pk], headers=headers, retry=False, ignore_result=True)] * 2)
+        self.assertFalse(order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME')).exists())
+
+        # Let the periodic scan settle before the delayed targeted jobs arrive.
+        with store_context(None):
+            confirm_due_consumption.apply(headers=headers, throw=True)
+        order.refresh_from_db()
+        self.assertIsNotNone(order.settled_at)
+        income = order.transactions.get(tx_type='INCOME')
+        self.assertEqual((income.wallet_id, income.amount, income.coin_units_per_coin, income.status),
+                         (provider_wallet.pk, 4500, 100, 'SUCCESS'))
+        self.assertEqual(order.precise_settlement.shares.get().income_transaction_id, income.pk)
+        self.assertFalse(order.transactions.filter(tx_type='SHOP_INCOME').exists())
+        self.assertEqual(payment.values().get(), original_payment)
+        provider_wallet.refresh_from_db()
+        self.assertEqual(provider_wallet.balance, balance_before + 4500)
+        settled_at = order.settled_at
+        original_ledger = list(order.transactions.order_by('pk').values())
+
+        with store_context(None):
+            for job in queued:
+                processed = process_funded_order.apply(args=job['args'], headers=job['headers'], throw=True)
+                self.assertFalse(processed.result)
+            confirm_due_consumption.apply(headers=headers, throw=True)
+        order.refresh_from_db()
+        provider_wallet.refresh_from_db()
+        self.assertEqual(order.settled_at, settled_at)
+        self.assertEqual(provider_wallet.balance, balance_before + 4500)
+        self.assertEqual(list(order.transactions.order_by('pk').values()), original_ledger)
+        return result
 
     def allocate_same_request_concurrently(self, url, payload, auth):
         from stores.models import Store, StoreRegistryLock
