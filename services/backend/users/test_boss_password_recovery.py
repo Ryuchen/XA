@@ -19,6 +19,7 @@ from club_accounts.otp import encrypt_secret, hotp, recovery_hash
 from club_accounts.tokens import issue_account_tokens
 from orders.consumers import current_socket_account
 from stores.context import store_context
+from stores.models import Store
 from users.sms_transport import SmsUnavailable
 from users.tasks import deliver_boss_recovery_sms
 from users.web_login_models import BossPasswordRecoveryChallenge as Challenge, WebLoginSession
@@ -41,16 +42,26 @@ def enroll(account):
 
 
 class RecoveryApi:
+    store_alias = 'store_a' if settings.ISOLATED_CONTROL_PLANE else 'default'
+    databases = {'default', store_alias}
+
     def setUp(self):
         super().setUp()
+        if settings.ISOLATED_CONTROL_PLANE:
+            store, _ = Store.objects.update_or_create(slug='shenglang', defaults={
+                'name': '声浪测试店', 'database_alias': self.store_alias,
+                'status': Store.Status.ACTIVE, 'initialized_at': timezone.now(),
+            })
+            self.enterContext(store_context(store))
         self.client = APIClient(HTTP_HOST='sl.esports.club')
         self.account = boss()
+        self.assertEqual(self.account._state.db, self.store_alias)
         self.sender = self.enterContext(patch('users.boss_password_recovery.send_verification_code'))
         self.queue = self.enterContext(patch.object(deliver_boss_recovery_sms, 'delay',
                                                     side_effect=deliver_boss_recovery_sms.run))
 
-    def start(self, phone=PHONE, *, client=None, using='default'):
-        with TestCase.captureOnCommitCallbacks(using=using, execute=True):
+    def start(self, phone=PHONE, *, client=None, using=None):
+        with TestCase.captureOnCommitCallbacks(using=using or self.store_alias, execute=True):
             response = (client or self.client).post(START, {'phone': phone}, format='json')
         self.assertEqual(response.status_code, 202, response.data)
         nonce = response.data['data']['smsChallenge']
@@ -327,7 +338,7 @@ class BossRecoveryTests(RecoveryApi, TestCase):
 @skipUnless('store_b' in settings.DATABASES, 'requires two isolated store databases')
 @override_settings(PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'])
 class BossRecoveryStoreTests(RecoveryApi, TestCase):
-    databases = {'default', 'store_b'}
+    databases = RecoveryApi.databases | ({'store_b'} & settings.DATABASES.keys())
 
     def test_delivery_task_uses_its_store_header(self):
         from stores.tests_hosts import xinan_store
@@ -344,7 +355,8 @@ class BossRecoveryStoreTests(RecoveryApi, TestCase):
         from stores.tests_hosts import xinan_store
         store = xinan_store()
         with store_context(store):
-            other_owner = boss()
+            other_owner = boss(pk=self.account.pk)
+        self.assertEqual(other_owner._state.db, 'store_b')
         self.assertEqual(self.account.pk, other_owner.pk)
         other = APIClient(HTTP_HOST='xa.esports.club')
         a_nonce, a_code = self.sms()

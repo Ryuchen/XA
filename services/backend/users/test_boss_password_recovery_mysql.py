@@ -6,7 +6,7 @@ from time import monotonic, sleep
 from unittest import skipUnless
 from unittest.mock import patch
 
-from django.db import close_old_connections, connection, connections, transaction
+from django.db import close_old_connections, connections, transaction
 from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -19,11 +19,11 @@ from users.test_boss_password_recovery import BACKUP, NEW, OLD, RESET, Challenge
 logger = logging.getLogger('xa.users.boss_password_recovery.lock_test')
 
 
-@skipUnless(connection.vendor == 'mysql', 'requires registered MySQL with real row locks')
+@skipUnless(connections[RecoveryApi.store_alias].vendor == 'mysql', 'requires registered MySQL with real row locks')
 @override_settings(PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'])
 class BossRecoveryLockTests(RecoveryApi, TransactionTestCase):
     def setUp(self):
-        require_disposable_mysql(connection)
+        require_disposable_mysql(connections[self.store_alias])
         super().setUp()
 
     def submit(self, nonce, code, password=NEW, otp=None):
@@ -39,7 +39,7 @@ class BossRecoveryLockTests(RecoveryApi, TransactionTestCase):
     def wait_on(self, model, number):
         deadline = monotonic() + 10
         while monotonic() < deadline:
-            sessions = mysql_locking_sessions(connection, model._meta.db_table)
+            sessions = mysql_locking_sessions(connections[self.store_alias], model._meta.db_table)
             if len(set(sessions)) == number:
                 logger.info('Observed MySQL lock wait: table=%s connections=%s',
                             model._meta.db_table, sorted(sessions))
@@ -52,7 +52,7 @@ class BossRecoveryLockTests(RecoveryApi, TransactionTestCase):
         nonce, code = self.sms()
         passwords = ('race-password-first', 'race-password-second')
         with ThreadPoolExecutor(max_workers=2) as pool:
-            with transaction.atomic():
+            with transaction.atomic(using=self.store_alias):
                 Challenge.objects.select_for_update().get(nonce=nonce)
                 pending = [pool.submit(self.submit, nonce, code, password, BACKUP) for password in passwords]
                 self.wait_on(Challenge, 2)
@@ -74,7 +74,7 @@ class BossRecoveryLockTests(RecoveryApi, TransactionTestCase):
                 Challenge.objects.update(requested_at=timezone.now()-timedelta(minutes=6))
                 nonce, code = self.sms()
                 with ThreadPoolExecutor(max_workers=1) as pool:
-                    with transaction.atomic():
+                    with transaction.atomic(using=self.store_alias):
                         owner = ClubAccount.objects.select_for_update().get(pk=self.account.pk)
                         pending = pool.submit(self.submit, nonce, code, NEW, BACKUP)
                         self.wait_on(ClubAccount, 1)
@@ -97,7 +97,7 @@ class BossRecoveryLockTests(RecoveryApi, TransactionTestCase):
         expired = Event()
         with patch('users.boss_password_recovery.timezone') as clock, ThreadPoolExecutor(max_workers=1) as pool:
             clock.now.side_effect = lambda: before_wait + (timedelta(minutes=5) if expired.is_set() else timedelta())
-            with transaction.atomic():
+            with transaction.atomic(using=self.store_alias):
                 ClubAccount.objects.select_for_update().get(pk=self.account.pk)
                 pending = pool.submit(self.submit, nonce, code)
                 self.wait_on(ClubAccount, 1)
