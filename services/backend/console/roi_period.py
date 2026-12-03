@@ -7,9 +7,14 @@ from django.core.exceptions import MultipleObjectsReturned, ObjectDoesNotExist
 from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
-from orders.models import Order, OrderAddonPayment, OrderAddonRefund, OrderPointsRedemption, OrderPointsRefund, OrderRefund
+from orders.models import (
+    Order, OrderAddonPayment, OrderAddonRefund, OrderPointsRedemption, OrderPointsRefund, OrderRefund, OrderStatusLog,
+)
 from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+
+
+CARD_PRINCIPAL_ORDER = Q(funding_confirmation__source='CARD_PRINCIPAL') | Q(store_card_payment__isnull=False)
 
 
 def points_refund_event_time(proof):
@@ -150,6 +155,53 @@ def _unlinked_native_addon_refund_orders(start, end, linked_ids):
             if uses_native_payment(order)}
 
 
+def _card_revenue(start, end):
+    from rest_framework.exceptions import ValidationError
+    from wallet.store_card_payment import verified_original_card_payment
+    from .payroll_refund_performance import card_buyer_checkout_log, verified_card_refund_posting
+
+    debit_in_period = Q(store_card_payment__created_at__gte=start, store_card_payment__created_at__lt=end)
+    posting_in_period = Q(refunded_at__gte=start, refunded_at__lt=end)
+    refund_in_period = Exists(OrderRefund.objects.filter(order_id=OuterRef('pk')).filter(
+        Q(created_at__gte=start, created_at__lt=end)
+        | Q(negotiation_execution__created_at__gte=start, negotiation_execution__created_at__lt=end)
+        | Q(negotiation_execution__termination_processed_at__gte=start,
+            negotiation_execution__termination_processed_at__lt=end)))
+    approval_in_period = Exists(OrderStatusLog.objects.filter(order_id=OuterRef('pk'),
+        action=OrderStatusLog.Action.REFUND, created_at__gte=start, created_at__lt=end))
+    checkout_in_period = Exists(card_buyer_checkout_log().filter(created_at__gte=start, created_at__lt=end))
+    missing_debit = Q(store_card_payment__isnull=True, payment_status__in=('PAID', 'PARTIALLY_REFUNDED', 'REFUNDED')) & (
+        Q(created_at__gte=start, created_at__lt=end) | Q(checkout_in_period))
+    orders = Order.objects.filter(direct_payment__isnull=True, is_gift_snapshot=False).filter(
+        CARD_PRINCIPAL_ORDER
+    ).annotate(refund_observed=refund_in_period | approval_in_period).filter(
+        debit_in_period | posting_in_period | Q(refund_observed=True) | missing_debit
+    )
+
+    paid, returned, invalid = {}, {}, set()
+    for order in orders:
+        try:
+            payment = verified_original_card_payment(order)
+            if start <= payment.created_at < end:
+                paid[order.pk] = convert_coin_units(payment.debited_hundredths, COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+
+            # Keep review anchored to the refund and execution even when the posting time is damaged.
+            refunded = order.payment_status in ('PARTIALLY_REFUNDED', 'REFUNDED')
+            posted_before_end = order.refunded_at < end if order.refunded_at else refunded
+            if not (order.refund_observed or posted_before_end):
+                continue
+            refund = order.refund_records.get()
+            if refund.amount <= 0:
+                raise ValueError('原卡退款缺少实退金额')
+            posted_at, receipt = verified_card_refund_posting(refund)
+            if start <= posted_at < end:
+                returned[order.pk] = convert_coin_units(receipt.returned_hundredths,
+                                                       COIN_HUNDREDTHS, LEGACY_COIN_UNITS)
+        except (ValidationError, ValueError, ObjectDoesNotExist, MultipleObjectsReturned):
+            invalid.add(order.pk)
+    return paid, returned, invalid
+
+
 def period_revenue(start, end):
     """Sum verified store-coin movements at their own event times.
 
@@ -168,8 +220,11 @@ def period_revenue(start, end):
     # The original record anchors the integrity check even if the points
     # ledger was removed or given an impossible timestamp outside this period.
     receipt_time_check = points_only | WAIVER_REFUND_QUERY
+    card_payments, card_returns, card_review = _card_revenue(start, end)
+    card_ids = set(card_payments) | set(card_returns) | card_review
     refund_candidates = list(refund_event_queryset(
-        OrderRefund.objects.filter(order__direct_payment__isnull=True), points_only=points_only).filter(
+        OrderRefund.objects.filter(order__direct_payment__isnull=True).exclude(order_id__in=card_ids),
+        points_only=points_only).filter(
             Q(payroll_refund_time__gte=start, payroll_refund_time__lt=end)
             | (receipt_time_check & Q(created_at__gte=start, created_at__lt=end))).select_related('order'))
     refunds = [row for row in refund_candidates if start <= row.payroll_refund_time < end]
@@ -469,13 +524,14 @@ def period_revenue(start, end):
                                      row.redemption.group_points_hundredths)
         else:
             points_value += row.equivalent_units - row.coin_units
-    paid = sum(row.order.amount for row in payments) + sum(row.intent.amount for row in addons)
-    refunded = sum(row.amount for row in refunds) + sum(row.amount for row in addon_refunds)
+    paid = sum(row.order.amount for row in payments) + sum(row.intent.amount for row in addons) + sum(card_payments.values())
+    refunded = sum(row.amount for row in refunds) + sum(row.amount for row in addon_refunds) + sum(card_returns.values())
+    invalid.update(card_review)
     return {'paid_units': None if invalid else paid, 'refunded_units': None if invalid else refunded,
-            'net_units': None if invalid else paid - refunded, 'order_ids': ids,
-            'payment_order_ids': {row.order_id for row in payments},
-            'refund_order_ids': {row.order_id for row in refunds if row.pk not in zero_cancellation_ids}
-                | {row.refund.order_id for row in points_refunds},
+            'net_units': None if invalid else paid - refunded, 'order_ids': ids | card_ids,
+            'payment_order_ids': {row.order_id for row in payments} | card_payments.keys(),
+            'refund_order_ids': ({row.order_id for row in refunds if row.pk not in zero_cancellation_ids}
+                                 | card_returns.keys() | {row.refund.order_id for row in points_refunds}),
             'addon_order_ids': {row.intent.order_id for row in addons} | {row.order_id for row in addon_refunds}
                 | unlinked_addons,
             'invalid_order_ids': sorted(invalid),

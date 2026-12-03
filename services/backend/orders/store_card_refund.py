@@ -15,7 +15,7 @@ from .models import NegotiationExecution, NegotiationExecutionShare, Negotiation
 from .settlement import SettlementError, compute_split
 
 
-def _basis(order, scope, amount, *, posting=False, historical=False):
+def _basis(order, scope, amount, *, posting=False, historical=False, lock=True):
     from .direct_payment_models import DirectPaymentIntent
     from .models import OrderOriginalShareTransfer, OrderPlatformSubsidy
     from .service_settlement import verify_legacy_service_reports
@@ -64,8 +64,13 @@ def _basis(order, scope, amount, *, posting=False, historical=False):
                     'PERCENT', order.commission_rate, order.provider_income)
                 or (order.provider_income, order.shop_income) != (split.provider_income, split.shop_income)):
             raise ValueError('店存卡原分账待核对')
-        rows = list(order.providers.select_for_update().order_by('pk')[:2])
-        reports = list(order.provider_reports.select_for_update().order_by('pk')[:2])
+        assignments = order.providers.order_by('pk')
+        provider_reports = order.provider_reports.order_by('pk')
+        if lock:
+            assignments = assignments.select_for_update()
+            provider_reports = provider_reports.select_for_update()
+        rows = list(assignments[:2])
+        reports = list(provider_reports[:2])
         if len(rows) != 1 or len(reports) != 1:
             raise ValueError('店存卡订单缺少唯一履约份额和报单')
         row, report = rows[0], reports[0]
@@ -148,7 +153,7 @@ def _verify_proposal(order, proposal, term):
         raise ValidationError('原卡退款方案与原履约记录不一致')
 
 
-def verify_execution(execution):
+def verify_execution(execution, *, lock=True):
     from .negotiation_execution import _allocation_hash, verify_execution_request
     from .negotiation_proposals import _decisions, _verified
 
@@ -156,9 +161,10 @@ def verify_execution(execution):
     proposal, refund, returned = execution.proposal, execution.refund, execution.store_card_return
     case = proposal.case
     order = case.order
-    _verified(case, proposal)
-    _decisions(case, proposal, lock=True)
-    payment, _, row, term, allocation = _basis(order, proposal.affected_accounts, refund.amount, historical=True)
+    _verified(case, proposal, allow_points=lock)
+    _decisions(case, proposal, lock=lock)
+    payment, _, row, term, allocation = _basis(order, proposal.affected_accounts, refund.amount,
+                                             historical=True, lock=lock)
     _verify_proposal(order, proposal, term)
     if (execution.customer_transaction_id or execution.zero_order_id or execution.zero_request_id
             or refund.customer_transaction_id or refund.recovered_amount or execution.rounding_to_store_units
@@ -171,7 +177,7 @@ def verify_execution(execution):
             or refund.negotiated_allocation != [allocation]
             or execution.allocation_hash != _allocation_hash([allocation])):
         raise ValidationError('协商执行与原卡返款凭证不一致')
-    shares = list(execution.shares.select_for_update())
+    shares = list(execution.shares.select_for_update() if lock else execution.shares.all())
     if len(shares) != 1:
         raise ValidationError('原卡退款缺少陪玩承担凭证')
     share = shares[0]

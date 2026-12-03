@@ -236,7 +236,7 @@ def _digest(case, version, scope, refund_units, terms, explanation, segments=Non
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def _verified(case, proposal):
+def _verified(case, proposal, *, allow_points=True):
     scope = proposal.affected_accounts
     if (not isinstance(scope, list) or not scope or any(type(item) is not int or item <= 0 for item in scope)
             or scope != sorted(set(scope)) or _snapshot_terms(proposal.provider_terms, scope) != proposal.provider_terms
@@ -248,6 +248,8 @@ def _verified(case, proposal):
         raise ValidationError('方案内容或所属售后已变化，请联系客户服务核对')
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(case.order):
+        if not allow_points:
+            raise ValidationError('店存卡退款的积分凭证待核对')
         if proposal.refund_units == 0:
             from .points_zero_followup import verify_proposal
             verify_proposal(case, proposal)

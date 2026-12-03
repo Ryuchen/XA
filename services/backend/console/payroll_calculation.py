@@ -718,9 +718,10 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                                                      if fee_cost is not None else None),
         }
     from .roi_period import (
-        main_order_waiver_cost, ordinary_negotiation_cost, period_revenue, points_negotiation_cost, service_payment_cost,
-        unverified_points_waiver_arrivals,
+        CARD_PRINCIPAL_ORDER, main_order_waiver_cost, ordinary_negotiation_cost, period_revenue,
+        points_negotiation_cost, service_payment_cost, unverified_points_waiver_arrivals,
     )
+    from .payroll_refund_performance import read_card_refunds_without_locks
     revenue = period_revenue(start, end)
     net_consumption = raw_to_fen(revenue['net_units']) if revenue['net_units'] is not None else None
     paid_consumption = raw_to_fen(revenue['paid_units']) if revenue['paid_units'] is not None else None
@@ -764,8 +765,11 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                    | set(pending_shop_credits.values()) | points_transfer_ids)
     for order in Order.objects.filter(pk__in=related_ids - set(candidates)).prefetch_related('providers'):
         candidates[order.pk] = order
+    # Original card revenue is verified separately. Its provider costs still need reconciliation.
+    card_cost_review = set(Order.objects.filter(pk__in=candidates).filter(CARD_PRINCIPAL_ORDER)
+                           .values_list('pk', flat=True))
     event_costs = {}
-    invalid_events = set(revenue['invalid_order_ids']) | set(revenue['invalid_points_order_ids'])
+    invalid_events = set(revenue['invalid_order_ids']) | set(revenue['invalid_points_order_ids']) | card_cost_review
     from orders.main_order_waiver import WAIVER_REFUND_QUERY
     waiver_refunds = defaultdict(list)
     for row in OrderRefund.objects.filter(
@@ -822,7 +826,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                 event_costs[order.pk] = result
             else:
                 unverified_service_costs.add(order.pk)
-    rows = [row for row in rows if row.pk not in event_costs]
+    rows = [row for row in rows if row.pk not in event_costs and row.pk not in card_cost_review]
     from orders.analytics import partial_share_rows
     partial = defaultdict(list)
     # Existing analytics deliberately refuses estimates when a partial refund
@@ -870,7 +874,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
     from orders.models import OrderOriginalShareTransfer, OrderPrestartHandoff
     cohort_ids = {row.pk for row in rows if row.amount > 0}
     cost_review = (set(revenue['invalid_order_ids']) | set(revenue['invalid_points_order_ids'])
-                   | unverified_service_costs | (cohort_ids ^ revenue['payment_order_ids']))
+                   | card_cost_review | unverified_service_costs | (cohort_ids ^ revenue['payment_order_ids']))
     cost_review.update(revenue['refund_order_ids'] - revenue['payment_order_ids'])
     cost_review.update(revenue['addon_order_ids'])
     cost_review.update(points_candidates)
@@ -947,12 +951,18 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                 })
         else:
             unconfirmed.append(month.strftime('%Y-%m'))
-            preview = calculate_payroll(month)
-            if preview['can_confirm']:
-                estimated_salary_cost = add_known(
-                    estimated_salary_cost, snapshot_salary(preview, month, first, last))
+            try:
+                with read_card_refunds_without_locks():
+                    preview = calculate_payroll(month)
+            except serializers.ValidationError as exc:
+                details = exc.detail if isinstance(exc.detail, list) else [exc.detail]
+                invalid_salary.append({'month': month.strftime('%Y-%m'), 'warnings': [str(item) for item in details]})
             else:
-                invalid_salary.append({'month': month.strftime('%Y-%m'), 'warnings': preview['warnings']})
+                if preview['can_confirm']:
+                    estimated_salary_cost = add_known(
+                        estimated_salary_cost, snapshot_salary(preview, month, first, last))
+                else:
+                    invalid_salary.append({'month': month.strftime('%Y-%m'), 'warnings': preview['warnings']})
         month = month + timedelta(days=calendar.monthrange(month.year, month.month)[1])
     verified_shop_ids = {row.get('gift_refund_rounding_credit_id') for row in event_costs.values()}
     invalid_rounding_income = bool(pending_shop_credits.keys() - verified_shop_ids)

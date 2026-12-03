@@ -1,5 +1,7 @@
 """Payment and refund events for period-correct payroll accounting."""
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import timedelta
 from django.db.models import Case, Exists, F, OuterRef, Q, When
 from django.db.models.functions import Coalesce
@@ -17,6 +19,25 @@ from .payroll_models import PayrollLock, PayrollRefundPerformanceAdjustment, Pay
 
 
 _CARD_ORDER = Q(order__funding_confirmation__source='CARD_PRINCIPAL') | Q(order__store_card_payment__isnull=False)
+_lock_card_refunds = ContextVar('lock_card_refunds', default=True)
+
+
+@contextmanager
+def read_card_refunds_without_locks():
+    """Keep the original-card reads within an operating payroll estimate unlocked."""
+    token = _lock_card_refunds.set(False)
+    try:
+        yield
+    finally:
+        _lock_card_refunds.reset(token)
+
+
+def card_buyer_checkout_log():
+    # Card orders record this buyer CREATE event after debiting the card in the same transaction.
+    return OrderStatusLog.objects.filter(
+        order_id=OuterRef('pk'), operator_account_id=OuterRef('customer_account_id'),
+        action=OrderStatusLog.Action.CREATE, reason='下单', from_status=Order.Status.PENDING,
+        to_status=Order.Status.PENDING, created_at__gte=OuterRef('created_at'))
 
 
 def refund_event_queryset(query, *, addon=False, points_only=None):
@@ -41,13 +62,17 @@ def card_payment_for_payroll(order):
     return payment
 
 
-def _card_refund_event(refund):
+def verified_card_refund_posting(refund, *, lock=False):
+    """Verify the original principal return and its persisted posting time."""
     order = refund.order
     execution = getattr(refund, 'negotiation_execution', None)
     if execution and execution.store_card_return_id:
         from orders.store_card_refund import verify_execution
-        with transaction.atomic():
-            verify_execution(execution)
+        if lock:
+            with transaction.atomic():
+                verify_execution(execution)
+        else:
+            verify_execution(execution, lock=False)
         if execution.operator_id != refund.operator_account_id:
             raise ValidationError('店存卡原退款经办待核对，不能计算月度业绩')
         returned = execution.store_card_return
@@ -55,7 +80,7 @@ def _card_refund_event(refund):
         if (not execution.created_at or timezone.is_naive(execution.created_at)
                 or not refund.created_at <= execution.created_at <= moment):
             raise ValidationError('店存卡原返款时点待核对，不能计算月度业绩')
-        return moment, raw_to_fen(returned.returned_hundredths, COIN_HUNDREDTHS)
+        return moment, returned
     try:
         returned = verify_order_card_return(refund, order)
     except ValueError as exc:
@@ -67,6 +92,11 @@ def _card_refund_event(refund):
     if not refund.operator_account_id or len(approval_times) != 1:
         raise ValidationError('店存卡原退款经办待核对，不能计算月度业绩')
     moment = _card_refund_time(refund, returned.payment.created_at, approval_times[0])
+    return moment, returned
+
+
+def _card_refund_event(refund):
+    moment, returned = verified_card_refund_posting(refund, lock=_lock_card_refunds.get())
     return moment, raw_to_fen(returned.returned_hundredths, COIN_HUNDREDTHS)
 
 
@@ -267,11 +297,7 @@ def monthly_payment_refund_events(month, *, cutoff=None, period_end=None):
         order__isnull=False, order__direct_payment__isnull=True, order__is_gift_snapshot=False,
         created_at__gte=start, created_at__lt=end).select_related('order', 'wallet')
     window = (start, journal_cutoff)
-    # Card orders record this buyer CREATE event after debiting the card in the same transaction.
-    paid_creation_during_period = Exists(OrderStatusLog.objects.filter(
-        order_id=OuterRef('pk'), operator_account_id=OuterRef('customer_account_id'),
-        action=OrderStatusLog.Action.CREATE, reason='下单', from_status=Order.Status.PENDING,
-        to_status=Order.Status.PENDING, created_at__gte=OuterRef('created_at'), created_at__range=window))
+    paid_creation_during_period = Exists(card_buyer_checkout_log().filter(created_at__range=window))
     card_order_ids = set(Order.objects.filter(direct_payment__isnull=True, is_gift_snapshot=False).filter(
         Q(store_card_payment__created_at__range=window)
         | (Q(funding_confirmation__source='CARD_PRINCIPAL', store_card_payment__isnull=True,
