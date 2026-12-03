@@ -19,6 +19,222 @@ from wallet.money import COIN_HUNDREDTHS
 from wallet.services import get_wallet
 
 
+@override_settings(
+    ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+    SEGMENT_STANDARD_TRANSFER_ENABLED=True, SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True,
+    PRESTART_SCOPE_SNAPSHOT_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=True,
+    SERVICE_POINTS_CHECKOUT_TESTING=True, SERVICE_POINTS_FUNDING_TESTING=True, SERVICE_POINTS_ASSIGN_TESTING=True,
+    SERVICE_POINTS_REPORT_TESTING=True, SERVICE_POINTS_SETTLEMENT_TESTING=True, SERVICE_ORDINARY_FUNDING_TESTING=True,
+    SERVICE_ORDINARY_TRANSFER_FUNDING_TESTING=True,
+    ORDINARY_TRANSFER_REFUND_PREVIEW_INTERNAL_TESTING=True, ORDINARY_TRANSFER_REFUND_AGREEMENT_INTERNAL_TESTING=True,
+    NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+    ADDON_PAYMENT_INTERNAL_TESTING=True, ADDON_HANDOVER_INTERNAL_TESTING=True,
+    LEGACY_FORCE_AUTH_COMPAT=False, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
+    REQUIRE_ORDER_EVIDENCE_IMAGES=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+)
+class RefundedSameSeatHandoverReadTest(TestCase):
+    def test_original_ticket_after_verified_main_refund(self):
+        self.exercise_refund()
+
+    def test_ticket_signed_after_the_other_seat_main_refund(self):
+        self.exercise_refund(versions_before_refund=0)
+
+    def test_older_ticket_survives_the_adoption_of_a_later_version(self):
+        self.exercise_refund(versions_before_refund=2)
+
+    def exercise_refund(self, *, versions_before_refund=1):
+        from unittest.mock import patch
+        from rest_framework.test import APIClient
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from orders.models import (GameCategory, OrderTransferNegotiationEvidence, ServiceAddonConfiguration,
+                                   ServiceAddonPriceOption)
+        from orders.negotiation_transfer_evidence import _digest as transfer_digest
+        from orders.negotiation_transfer_preview import preview_locked
+        from orders.tests.factories import make_service
+        from orders.tests.test_segment_financial_capture import SegmentStandardTeamTransferTest
+        from orders.tests.test_staff_team_dispatch import screenshot
+
+        flow = SegmentStandardTeamTransferTest(
+            methodName='test_fixed_team_transfer_preserves_other_seat_and_full_order_denominator')
+        flow.setUp()
+        flow.client = APIClient()
+        self.addCleanup(flow.doCleanups)
+        role = flow.staff.admin_membership.roles.first()
+        role.permissions = [*role.permissions, 'support:edit']
+        role.save(update_fields=['permissions'])
+        game = GameCategory.objects.create(name='同席回读隔离测试')
+        flow.service.game_category = game
+        flow.service.price = 5000
+        flow.service.save(update_fields=['game_category', 'price'])
+        addon = make_service(name='同席原加购', is_addon=True, game_category=game)
+        config = ServiceAddonConfiguration.objects.create(service=flow.service, addon=addon,
+                                                             enabled=True, condition_mode='NONE', version=1)
+        ServiceAddonPriceOption.objects.create(configuration=config, unit='HOUR', price=1000)
+        source, other, target = flow.providers
+        source_id, target_id = (flow.accounts[actor.pk].pk for actor in (source, target))
+        for actor in flow.providers:
+            actor.escort_profile.service_items.add(flow.service)
+        if versions_before_refund == 2:
+            later = make_provider(deposit_paid=40000)
+            later_account = get_or_create_account_for_legacy_user(later)
+            flow.accounts[later.pk] = later_account
+            later.escort_profile.account = later_account
+            later.escort_profile.save(update_fields=['account'])
+            later.escort_profile.service_items.add(flow.service)
+        PointFundingLot.objects.create(account=flow.accounts[flow.boss.pk], source_key='same-seat-principal',
+                                       kind='PREPAID', remaining=100000)
+
+        def post(actor, path, body, *, form='json'):
+            flow.auth(actor)
+            response = flow.client.post(path, body, format=form)
+            self.assertEqual(response.data['code'], 0, response.data)
+            return response.data['data']
+
+        created = post(flow.boss, '/api/orders/create/', {'service_id': flow.service.pk,
+            'provider_ids': [source_id, flow.accounts[other.pk].pk], 'client_request_id': 'same-seat-main'})
+        order = Order.objects.get(pk=created['id'])
+        base = f'/api/orders/orders/{order.pk}/'
+        admin = f'/api/admin/orders/{order.pk}/'
+        for actor in (source, other):
+            post(actor, base + 'start/', {'entry_image': screenshot()}, form='multipart')
+        intents = base + 'addons/intents/'
+        intent = post(flow.boss, intents, {'addon_id': addon.pk, 'unit': 'HOUR', 'quantity': 1,
+            'configuration_version': 1, 'provider_account_id': source_id, 'request_id': 'same-seat-addon',
+            'expected_amount': 1000, 'gift_balance_amount': 0, 'compensation_balance_amount': 0})
+        payment_id = post(flow.boss, intents + f"{intent['id']}/pay/", {})['payment_id']
+        suffix = f'addons/payments/{payment_id}/handovers/'
+
+        def move(outgoing, incoming, retained, transferred):
+            incoming_id = flow.accounts[incoming.pk].pk
+            post(flow.staff, admin + 'transfer/', {'reason': '隔离同席交接', 'transfers': [{
+                'old_provider_id': flow.accounts[outgoing.pk].pk, 'new_provider_id': incoming_id,
+                'original_share': {'retained': retained, 'transferred': transferred, 'agreement': '三方核实履约'}}]})
+            segment = OrderParticipationSegment.objects.get(attribution__order=order, provider_account_id=incoming_id)
+            post(incoming, base + 'participation-start/', {'segment_id': segment.pk, 'entry_image': screenshot()},
+                 form='multipart')
+            return segment
+
+        def sign(outgoing, incoming, retained, request_id):
+            ticket = post(flow.staff, admin + suffix, {'request_id': request_id,
+                'target_provider_account_id': flow.accounts[incoming.pk].pk, 'retained_basis_raw': retained,
+                'completed_work': '原段已完成', 'remaining_work': '剩余由同席接替'})
+            for actor in (flow.boss, outgoing, incoming):
+                post(actor, base + suffix + f"{ticket['id']}/decision/", {'accepted': True})
+            return ticket['id']
+
+        segment = move(source, target, 2000, 3000)
+        if versions_before_refund:
+            first = sign(source, target, 300, 'same-seat-handover')
+        if versions_before_refund == 2:
+            move(target, later, 1000, 2000)
+            second = sign(target, later, 200, 'same-seat-handover-second')
+
+        def read_only(execute, sql, params, many, context):
+            self.assertIn(sql.lstrip().split(maxsplit=1)[0].upper(), {'SELECT', 'SAVEPOINT', 'RELEASE'}, sql)
+            self.assertNotIn('FOR UPDATE', sql.upper())
+            return execute(sql, params, many, context)
+
+        def get(actor):
+            flow.auth(actor)
+            with connection.execute_wrapper(read_only):
+                return flow.client.get(base + suffix)
+
+        actors = (flow.boss, source, target, later) if versions_before_refund == 2 else (flow.boss, source, target)
+        original = [get(actor).data['data'] for actor in actors]
+        affected = (source, target) if versions_before_refund == 1 else (other,)
+        affected_ids = [flow.accounts[actor.pk].pk for actor in affected]
+        # The scoped case entry requires MySQL. Keep its ownership checks active on SQLite.
+        with patch('orders.ordinary_transfer_capability.enabled', return_value=True):
+            case = post(flow.staff, '/api/admin/aftersales/open-negotiation/', {
+                'order_id': order.pk, 'reason': '协商退还主单本金', 'affected_provider_account_ids': affected_ids,
+                'affected_segment_ids': list(OrderParticipationSegment.objects.filter(
+                    attribution__order=order, provider_account_id__in=affected_ids).values_list('pk', flat=True)),
+                'client_request_id': 'same-seat-main-case'})
+        with transaction.atomic():
+            terms = preview_locked(case['id'], 1000)['provider_terms']
+        case_url = f"/api/admin/aftersales/{case['id']}/"
+        proposal = post(flow.staff, case_url + 'negotiation-proposal/', {
+            'request_id': 'same-seat-main-plan', 'expected_version': 0, 'refund_units': 1000,
+            'provider_terms': [{'account_id': term['account_id'], 'retained_units': term['retained_units']}
+                               for term in terms], 'explanation': '同意原路退还主单本金'})
+        for actor in (flow.boss, *affected):
+            post(actor, base + 'negotiation-proposal/', {'proposal_id': proposal['id'], 'accepted': True})
+        post(flow.staff, case_url + 'negotiation-execution/', {
+            'proposal_id': proposal['id'], 'client_request_id': 'same-seat-main-refund'})
+        refund = order.refund_records.get()
+        payment = OrderAddonPayment.objects.get(pk=payment_id)
+        credit = refund.negotiation_execution.customer_transaction
+        self.assertEqual((refund.amount, credit.amount, payment.buyer_transaction.amount), (1000, 1000, -1000))
+        self.assertFalse(payment.refund_records.exists())
+        if not versions_before_refund:
+            first = sign(source, target, 300, 'same-seat-handover-postmain')
+            for actor in actors:
+                data = get(actor)
+                self.assertEqual(data.status_code, 200, data.data)
+                item, = data.data['data']
+                self.assertEqual(item['id'], first)
+                if actor != flow.boss:
+                    self.assertEqual([share['provider_account_id'] for share in item['shares']], [flow.accounts[actor.pk].pk])
+            self.assertEqual(get(other).data['data'], [])
+            return
+        self.assertEqual([get(actor).data['data'] for actor in actors], original)
+        self.assertEqual(get(other).data['data'], [])
+        if versions_before_refund == 2:
+            self.assertEqual([[item['id'] for item in rows] for rows in original],
+                             [[second, first], [first], [second, first], [second]])
+            return
+        self.assertEqual([[row['provider_account_id'] for row in items[0]['shares']]
+                          for items in original[1:]], [[source_id], [target_id]])
+        self.assertEqual([[row['account_id'] for row in items[0]['decisions']]
+                          for items in original[1:]], [[source_id], [target_id]])
+
+        execution = refund.negotiation_execution
+        main_payment = order.transactions.get(tx_type='PAY')
+        evidence = OrderTransferNegotiationEvidence.objects.get(order=order, execution=execution)
+        original_sources = evidence.snapshot['return_sources']
+        self.assertEqual(original_sources, {'PREPAID': refund.amount, 'GIFT': 0, 'COMPENSATION': 0})
+        wrong_sources = {'PREPAID': refund.amount - 10, 'GIFT': 10, 'COMPENSATION': 0}
+        self.assertEqual(sum(wrong_sources.values()), refund.amount)
+        wrong_snapshot = {**evidence.snapshot, 'return_sources': wrong_sources}
+        corruptions = (
+            ('main credit unit', Transaction.objects.filter(pk=credit.pk),
+             {'coin_units_per_coin': COIN_HUNDREDTHS}),
+            ('add-on debit unit', Transaction.objects.filter(pk=payment.buyer_transaction_id),
+             {'coin_units_per_coin': COIN_HUNDREDTHS}),
+            ('main returned source', order.funding_allocations.all(), {'refunded_amount': 0}),
+            ('refund time precedes handover', order.refund_records.all(), {'created_at': segment.accepted_at}),
+            ('main agreement evidence', OrderTransferNegotiationEvidence.objects.filter(order=order),
+             {'snapshot_hash': '0' * 64}),
+            ('original seat', OrderParticipationSegment.objects.filter(pk=segment.pk), {'slot': 2}),
+            ('main debit', order.transactions.filter(pk=main_payment.pk),
+             {'amount': main_payment.amount + 10, 'balance_after': main_payment.balance_after + 10}),
+            ('main debit unit', order.transactions.filter(pk=main_payment.pk),
+             {'coin_units_per_coin': COIN_HUNDREDTHS}),
+            ('main execution share', execution.shares.filter(account_id=source_id),
+             {'coin_units_per_coin': COIN_HUNDREDTHS}),
+            ('invalid precise basis', type(execution.proposal).objects.filter(pk=execution.proposal_id),
+             {'precise_basis': ['corrupt']}),
+            ('original returned category', OrderTransferNegotiationEvidence.objects.filter(pk=evidence.pk),
+             {'snapshot': wrong_snapshot, 'snapshot_hash': transfer_digest(wrong_snapshot)}),
+        )
+        for label, query, changes in corruptions:
+            with self.subTest(evidence=label), transaction.atomic():
+                query.update(**changes)
+                for actor in actors:
+                    response = get(actor)
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertIn('待核对', str(response.data))
+                    self.assertNotIn('data', response.data)
+                self.assertEqual(get(other).data['data'], [])
+                transaction.set_rollback(True)
+
+        for actor in actors:
+            account = flow.accounts[actor.pk]
+            type(account).objects.filter(pk=account.pk).update(business_cycle=account.business_cycle + 1)
+            account.refresh_from_db()
+            self.assertEqual(get(actor).data['data'], [])
+
+
 @override_settings(ADDON_PAYMENT_INTERNAL_TESTING=True, ADDON_REFUND_EXECUTION_INTERNAL_TESTING=True,
                    ADDON_HANDOVER_INTERNAL_TESTING=True,
                    LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'])

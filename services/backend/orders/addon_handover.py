@@ -1426,6 +1426,147 @@ class StaffAddonHandoverView(APIView):
         return Response({'code': 0, 'data': _data(proposal, account=request.account)})
 
 
+def _verify_same_seat_refund_distribution(order, execution, evidence, error):
+    from .ordinary_retained_segment_shares import verify_execution_plan
+    from .ordinary_refund_receipt_evidence import _verify_direct_deposit
+
+    proposal, refund = execution.proposal, execution.refund
+    try:
+        verify_execution_plan(execution)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(error) from exc
+    shares = list(execution.shares.select_related('assignment', 'wallet_transaction__wallet', 'deposit_deficit'))
+    terms = {item['account_id']: item for item in proposal.provider_terms}
+    if {share.account_id for share in shares} != set(terms):
+        raise ValidationError(error)
+    allocation = refund.negotiated_allocation
+    segments = evidence.snapshot.get('segments')
+    if not isinstance(segments, list) or any(
+            not isinstance(item, dict) or type(item.get('account_id')) is not int for item in segments):
+        raise ValidationError(error)
+    historical_accounts = {item['account_id'] for item in segments}
+    if (not set(terms) <= historical_accounts or len(allocation) != len(historical_accounts)
+            or {item['account_id'] for item in allocation
+                if isinstance(item, dict) and type(item.get('account_id')) is int} != historical_accounts):
+        raise ValidationError(error)
+    assignments = {item.pk: (item.provider_account_id, item.provider_id) for item in order.providers.all()}
+    by_account = {item['account_id']: item for item in allocation}
+    for account_id, item in by_account.items():
+        if (assignments.get(item.get('share_id')) != (account_id, item.get('user_id'))
+                or item.get('key') != f"provider:{item['share_id']}" or item.get('role') != 'PROVIDER'
+                or type(item.get('settled')) is not bool
+                or (account_id not in terms and (item.get('amount') != 0
+                    or item.get('retained') != item.get('entitlement')))):
+            raise ValidationError(error)
+    for share in shares:
+        term, item = terms[share.account_id], by_account[share.account_id]
+        if (share.coin_units_per_coin != LEGACY_COIN_UNITS or share.assignment_id != item['share_id']
+                or (share.original_income, share.burden, share.retained_income)
+                    != (term['original_income_units'], term['burden_units'], term['retained_units'])
+                or (item.get('entitlement'), item.get('amount'), item.get('retained'))
+                    != (share.original_income, share.burden, share.retained_income)):
+            raise ValidationError(error)
+        debit = share.wallet_transaction
+        if debit and (debit.order_id != order.pk or debit.wallet.account_id != share.account_id
+                or debit.wallet.user_id != share.assignment.provider_id or debit.tx_type != 'REFUND'
+                or debit.status != 'SUCCESS' or debit.coin_units_per_coin != LEGACY_COIN_UNITS
+                or debit.amount != -share.wallet_deduction or debit.balance_after != debit.balance_before + debit.amount
+                or debit.operator_account_id != execution.operator_id or debit.operator_id != refund.operator_id
+                or debit.reversal_of_id or debit.reversals.exists()):
+            raise ValidationError(error)
+        if share.deposit_deficit_id:
+            if share.deposit_deficit.coin_units_per_coin != LEGACY_COIN_UNITS:
+                raise ValidationError(error)
+            _verify_direct_deposit(share.deposit_deficit, refund=refund, account_id=share.account_id,
+                                   user_id=share.assignment.provider_id, amount=share.deposit_deduction, addon=False)
+    if (sum(share.burden for share in shares) != refund.amount + execution.rounding_to_store_units
+            or refund.recovered_coin_units_per_coin != LEGACY_COIN_UNITS
+            or sum(share.wallet_deduction + share.deposit_deduction for share in shares) != refund.recovered_amount):
+        raise ValidationError(error)
+
+
+def _verify_same_seat_main_refund(order, payment):
+    from console.deposit_clearance import _verified_refund_execution
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
+    from engagement.funding_wallet import validate_order_funding_sources
+    from .models import NegotiationExecution, OrderOriginalShareTransfer, OrderTransferNegotiationEvidence
+    from .negotiation_termination import verify_termination_evidence
+    from .negotiation_transfer_evidence import _digest as transfer_digest
+    from .ordinary_positive_pretransfer import verify as verify_pretransfer
+    from .ordinary_transfer_addon_agreement import display as read_agreement
+    from .ordinary_transfer_first_receipt import matches_return_sources
+
+    refunds = list(order.refund_records.order_by('pk')[:2])
+    refunded = order.payment_status in (Order.PaymentStatus.REFUNDED, Order.PaymentStatus.PARTIALLY_REFUNDED)
+    if not refunds and not refunded and not order.refunded_at:
+        return
+    error = '原加购接替对应的主单实退凭证待核对'
+    if len(refunds) != 1:
+        raise ValidationError(error)
+    refund, = refunds
+    expected_status = (Order.PaymentStatus.REFUNDED if refund.amount == order.amount
+                       else Order.PaymentStatus.PARTIALLY_REFUNDED)
+    if (not 0 < refund.amount <= order.amount or order.payment_status != expected_status
+            or not NegotiationExecution.objects.filter(refund=refund, proposal__precise_basis__isnull=True).exists()):
+        raise ValidationError(error)
+    execution = _verified_refund_execution(refund)
+    if not execution or execution.proposal.case.account_id != order.customer_account_id:
+        raise ValidationError(error)
+    credit = execution.customer_transaction
+    debit = list(order.transactions.filter(tx_type='PAY', status='SUCCESS').select_related('wallet')[:2])
+    if (credit.coin_units_per_coin != LEGACY_COIN_UNITS
+            or not execution.proposal.created_at <= execution.accepted_at <= refund.created_at
+                <= credit.created_at <= execution.created_at
+            or len(debit) != 1 or debit[0].wallet_id != credit.wallet_id
+            or debit[0].amount != -order.amount or debit[0].coin_units_per_coin != LEGACY_COIN_UNITS
+            or debit[0].balance_after != debit[0].balance_before + debit[0].amount
+            or debit[0].reversal_of_id or debit[0].reversals.exists()
+            or debit[0].created_at >= refund.created_at
+            or refund.customer_transaction_id not in (None, credit.pk)):
+        raise ValidationError(error)
+    verify_termination_evidence(execution)
+    sources = list(order.funding_allocations.select_related('lot').order_by('pk'))
+    try:
+        validate_order_funding_sources(order, sources)
+        planned_return = plan_refund([RefundablePart(row.pk, row.kind, row.amount) for row in sources], refund.amount)
+    except (FundingPlanError, ValidationError) as exc:
+        raise ValidationError(error) from exc
+    if (sum(row.amount for row in sources) != order.amount
+            or any(row.refunded_amount != planned_return[row.pk] for row in sources)):
+        raise ValidationError(error)
+    if refund.benefit_effects.get('ordinary_transfer_negotiation_version') == 1:
+        evidence = OrderTransferNegotiationEvidence.objects.filter(execution=execution, order=order).first()
+        if (not evidence or not isinstance(evidence.snapshot, dict)
+                or evidence.snapshot_hash != transfer_digest(evidence.snapshot)
+                or evidence.snapshot.get('provider_terms') != execution.proposal.provider_terms
+                or evidence.snapshot.get('paid_units') != order.amount):
+            raise ValidationError(error)
+        if not matches_return_sources(sources, planned_return, evidence.snapshot.get('return_sources'), refund.amount):
+            raise ValidationError('原协商退回资金类别待核对')
+        _verify_same_seat_refund_distribution(order, execution, evidence, error)
+        agreement = read_agreement(execution.proposal, staff=True)
+        if payment.paid_at < execution.proposal.created_at:
+            # The refund stores the version current when its proposal was signed.
+            adopted = payment.handovers.filter(status='ACCEPTED', accepted_at__lt=execution.proposal.created_at
+                ).order_by('-version').values_list('pk', flat=True).first()
+            if not isinstance(agreement, list) or not any(isinstance(item, dict)
+                    and (item.get('payment_id'), item.get('intent_id'), item.get('handover_id'))
+                        == (payment.pk, payment.intent_id, adopted) for item in agreement):
+                raise ValidationError('主单协商采用的原加购接替方案待核对')
+    else:
+        first_transfer = OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order
+            ).order_by('created_at', 'pk').first()
+        if not first_transfer or execution.termination_processed_at >= first_transfer.created_at:
+            raise ValidationError(error)
+        try:
+            if verify_pretransfer(order, before=first_transfer.created_at).pk != execution.pk:
+                raise ValidationError(error)
+        except DjangoValidationError as exc:
+            raise ValidationError(error) from exc
+    return execution
+
+
 class UserAddonHandoverListView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
@@ -1449,33 +1590,52 @@ class UserAddonHandoverListView(APIView):
             origin, payment_id=payment_id, payment__intent__order_id=order_id,
             decisions__account=account, decisions__role=account.account_type).order_by('-version')
         units = order_amount_units()
-        from .addon_payment import _verify_intent
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from .addon_payment import _verify_intent, verify_receipt
+        from .ordinary_transfer_pre_main_addon import verify_handover_at
         from .points_service_payment import needs_integrated_processing
 
         result = []
+        refunds_checked = False
+        main_refund = None
         for row in rows:
             own_segment_id, verified_shares = None, None
             source, target = row.source_segment, row.target_segment
             payment = row.payment
             order = payment.intent.order
-            # A missing transfer or damaged debit must not turn a same-seat ticket into a cross-seat read.
+            transfer = getattr(source, 'original_transfer_out', None)
+            # Use both the slot and the transfer so one damaged fact cannot bypass verification.
             if (row.status == 'ACCEPTED' and row.kind == OrderAddonHandover.Kind.STANDARD
-                    and source.slot == target.slot
-                    and not needs_integrated_processing(order)
-                    and not order.refund_records.filter(created_at__lte=row.accepted_at or row.created_at).exists()):
+                    and (source.slot == target.slot or (transfer and transfer.next_segment_id == target.pk))
+                    and not needs_integrated_processing(order)):
                 boundary = source.released_at
-                if (source.attribution.order_id != order.pk or source.attribution_id != target.attribution_id
+                if (source.slot != target.slot or source.attribution.order_id != order.pk
+                        or source.attribution_id != target.attribution_id
                         or not boundary or target.accepted_at != boundary
                         or not source.accepted_at < boundary < row.created_at):
                     raise ValidationError('加购接替对应的原履约段和交接时点待核对')
-                transfer = getattr(source, 'original_transfer_out', None)
                 if not transfer or transfer.next_segment_id != target.pk or transfer.created_at != boundary:
                     raise ValidationError('加购接替对应的原转单凭证待核对')
                 if (payment.coin_units_per_coin not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
                         or not payment.matches_buyer_debit_amount() or payment.paid_at > boundary):
                     raise ValidationError('加购接替对应的原实扣和付款单位待核对')
                 _verify_intent(payment.intent, order)
-                verified_shares = verify_handover(payment, row)
+                if not refunds_checked:
+                    main_refund = _verify_same_seat_main_refund(order, payment)
+                    refunds_checked = True
+                if main_refund:
+                    boundary = main_refund.proposal.created_at
+                    if row.accepted_at and row.accepted_at >= boundary:
+                        if row.created_at <= main_refund.termination_processed_at:
+                            raise ValidationError('加购接替与原主单实退先后关系待核对')
+                        boundary = timezone.now()
+                    verify_receipt(payment)
+                    try:
+                        verify_handover_at(payment, row, boundary)
+                    except (DjangoValidationError, ValidationError) as exc:
+                        raise ValidationError('原加购接替份额或签字凭证待核对') from exc
+                else:
+                    verified_shares = verify_handover(payment, row)
                 if account.account_type == 'PROVIDER':
                     own_segment_id = source.pk if source.provider_account_id == account.pk else target.pk
             result.append(_data(row, account=account, units=units, own_segment_id=own_segment_id,

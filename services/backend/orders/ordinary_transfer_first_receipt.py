@@ -5,6 +5,18 @@ from django.core.exceptions import ValidationError
 from rest_framework.exceptions import ValidationError as RestValidationError
 
 
+def matches_return_sources(sources, original_return, returned, refund_amount):
+    from engagement.funding_plan import KINDS
+
+    return (isinstance(returned, dict) and set(returned) == set(KINDS)
+            and all(type(returned[kind]) is int and 0 <= returned[kind] <= sum(
+                row.amount for row in sources if row.kind == kind)
+                and returned[kind] == sum(original_return[row.pk] for row in sources if row.kind == kind)
+                and returned[kind] <= sum(row.refunded_amount for row in sources if row.kind == kind)
+                for kind in KINDS)
+            and sum(returned.values()) == refund_amount)
+
+
 def verify(run, witness_receipt_id):
     from console.deposit_clearance import _verified_refund_execution
     from engagement.funding_wallet import validate_order_funding_sources
@@ -77,12 +89,8 @@ def verify(run, witness_receipt_id):
     original_return = plan_refund([RefundablePart(row.pk, row.kind, row.amount, 0)
                                    for row in sorted(sources, key=lambda row: row.pk)], refund.amount)
     payments = list(Transaction.objects.filter(order=order, tx_type='PAY', status='SUCCESS').select_related('wallet'))
-    if (sum(paid.values()) != order.amount or not isinstance(returned, dict) or set(returned) != set(kinds)
-            or any(type(returned[kind]) is not int or returned[kind] < 0 or returned[kind] > paid[kind] for kind in kinds)
-            or any(returned[kind] != sum(original_return[row.pk] for row in sources if row.kind == kind)
-                   for kind in kinds)
-            or any(returned[kind] > sum(row.refunded_amount for row in sources if row.kind == kind) for kind in kinds)
-            or sum(returned.values()) != refund.amount or len(payments) != 1
+    if (sum(paid.values()) != order.amount or not matches_return_sources(sources, original_return, returned, refund.amount)
+            or len(payments) != 1
             or payments[0].amount != -order.amount or payments[0].wallet.account_id != order.customer_account_id
             or payments[0].wallet.user_id != order.customer_id or payments[0].reversal_of_id or payments[0].reversals.exists()
             or payments[0].balance_after != payments[0].balance_before + payments[0].amount):
