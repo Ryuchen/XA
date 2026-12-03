@@ -1085,6 +1085,101 @@ class LicenseConsumptionPointsTests(TestCase):
             self.assertTrue(any(row['promotion_id'] == promo.pk for row in allowed.data['data']['options']))
             self.assertFalse(any(row['promotion_id'] == promo.pk for row in expired.data['data']['options']))
 
+    @override_settings(DISCOUNT_OPTIONS_PREVIEW_ENABLED=True, DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
+                       LICENSE_SNAPSHOT_CACHE_ENABLED=True)
+    @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
+                '沿既有普通选资结算验收环境核对旧券的实际扣款')
+    def test_signed_pending_renewal_keeps_owned_coupon_usable_during_control_query_failure(self):
+        from django.db import connections
+        from coupons.models import Coupon, UserCoupon
+        from promotions.models import Promotion
+        from stores.license_snapshot import business_status
+        from stores.models import StoreLicenseCode
+
+        with store_context(self.second):
+            now = timezone.now()
+            promo = Promotion.objects.create(title='缓存活动', discount_rate=80, scope='ALL',
+                start_at=now - timedelta(days=1), end_at=now + timedelta(days=90))
+            original = Coupon.objects.create(name='已领取券', discount_type='DIRECT', amount=100)
+            new = Coupon.objects.create(name='待发券', discount_type='DIRECT', amount=100)
+            claimed = self.boss.post(f'/api/coupons/{original.pk}/claim/', {}, format='json')
+            self.assertEqual(claimed.data['code'], 0, claimed.data)
+            owned = UserCoupon.objects.get(account=self.account, coupon=original)
+
+            deadline = self.license.ends_at + timedelta(days=business_status(self.second)['grace_days'])
+            starts_at = deadline + timedelta(minutes=1)
+            token = AccessToken(self.platform.defaults['HTTP_AUTHORIZATION'].split()[1])
+            renewal, code = issue(token, store_slug=self.second.slug, tier='PRO', kind='RENEW',
+                                  starts_at=starts_at, ends_at=starts_at + timedelta(days=30))
+            self.license.refresh_from_db(fields=['activated_by_id'])
+            with self.captureOnCommitCallbacks(using='default', execute=True), \
+                    self.captureOnCommitCallbacks(using='store_b', execute=True):
+                _activate_after_verified_store_auth(store=self.second, actor_id=self.license.activated_by_id, code=code)
+                online = business_status(self.second)
+                self.assertEqual((online['status'], online['license_source'], online['scheduled']['id']),
+                                 ('ACTIVE', 'ONLINE', str(renewal.pk)))
+
+            failed_reads = []
+
+            def unavailable_license_query(execute, sql, params, many, context):
+                if sql.lstrip().upper().startswith('SELECT') and StoreLicenseCode._meta.db_table in sql:
+                    failed_reads.append(context['connection'].alias)
+                    raise DatabaseError('isolated License SQL outage')
+                return execute(sql, params, many, context)
+
+            def options():
+                response = self.boss.post('/api/orders/discount-options-preview/',
+                                          {'service_id': self.service.pk}, format='json')
+                self.assertEqual(response.data['code'], 0, response.data)
+                return response.data['data']['options']
+
+            license_time = deadline
+            license_clock = SimpleNamespace(now=lambda: license_time, is_naive=timezone.is_naive)
+            self.enterContext(patch('stores.license_status.timezone', license_clock))
+            self.enterContext(patch('stores.license_snapshot.timezone', license_clock))
+            new_claim_path = f'/api/coupons/{new.pk}/claim/'
+            order_path = '/api/orders/create/'
+            with connections['default'].execute_wrapper(unavailable_license_query):
+                cached = business_status(self.second)
+                self.assertEqual((cached['status'], cached['license_source'], cached['scheduled']['id']),
+                                 ('EXPIRED', 'CACHE', str(renewal.pk)))
+                self.assertEqual(cached['verified_snapshot']['payload']['store_slug'], self.second.slug)
+                expired = options()
+                self.assertFalse(any(row['promotion_id'] == promo.pk for row in expired))
+                denied = self.boss.post(new_claim_path, {}, format='json')
+                self.assertEqual(denied.status_code, 400, denied.data)
+                self.assertIn('门店授权暂不允许领取新优惠券', str(denied.data))
+                self.assertFalse(UserCoupon.objects.filter(coupon=new).exists())
+                chosen = next(row for row in expired if row['coupon_id'] == owned.pk)
+                body = self.payload(client_request_id='cached-license-owned-coupon',
+                                    discount_selection_token=chosen['selection_token'], expected_amount=chosen['amount'])
+                result = self.boss.post(order_path, body, format='json')
+                self.assertEqual(result.data['code'], 0, result.data)
+
+                license_time = starts_at
+                effective = business_status(self.second)
+                self.assertEqual((effective['status'], effective['license_source'], effective['current']['id']),
+                                 ('ACTIVE', 'CACHE', str(renewal.pk)))
+                self.assertTrue(any(row['promotion_id'] == promo.pk for row in options()))
+
+            self.assertEqual(set(failed_reads), {'default'})
+            restored = business_status(self.second)
+            self.assertEqual((restored['status'], restored['license_source'], restored['current']['id']),
+                             ('ACTIVE', 'ONLINE', str(renewal.pk)))
+            fresh_claim = self.boss.post(new_claim_path, {}, format='json')
+            self.assertEqual(fresh_claim.data['code'], 0, fresh_claim.data)
+            self.assertEqual(fresh_claim.data['data']['id'], UserCoupon.objects.get(coupon=new, account=self.account).pk)
+            replay = self.boss.post(order_path, body, format='json')
+            self.assertEqual((replay.data['errorCode'], replay.data['fundResult']),
+                             ('FUND_ALREADY_PROCESSED', result.data))
+            order = Order.objects.get(pk=result.data['data']['id'])
+            owned.refresh_from_db()
+            self.wallet.refresh_from_db()
+            self.assertEqual((owned.status, owned.order_id, order.coupon_discount, self.wallet.balance),
+                             ('USED', order.pk, 100, 800))
+            self.assertEqual(list(order.transactions.filter(tx_type='PAY').values_list('wallet_id', 'amount')),
+                             [(self.wallet.pk, -900)])
+
     def test_expired_license_does_not_issue_additional_periodic_vip_coupons(self):
         from coupons.models import UserCoupon
         from engagement.models import VipTier

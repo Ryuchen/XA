@@ -5171,21 +5171,49 @@ class MaturedSettlementRealTest(APITestCase):
     def test_addon_refund_preserves_original_selected_main_fee(self):
         from stores.db import transaction
 
-        self.authorize_platform_service_fee_store()
+        grant = self.authorize_platform_service_fee_store()
         order, addon_payment = self._exercise_precise_addon_refund(300, selected_main=True)
         original = order.transactions.get(tx_type='PAY')
-        self.assertEqual((order.funding_terms['payment_id'], addon_payment.refund_records.get().buyer_transaction.amount),
-                         (original.pk, 300))
+        addon_debit = addon_payment.buyer_transaction
+        self.assertEqual(order.funding_terms['payment_id'], original.pk)
+        self.assertEqual(
+            [(debit.amount, debit.coin_units_per_coin, debit.status) for debit in (original, addon_debit)],
+            [(-1500, 100, Transaction.Status.SUCCESS), (-1000, 100, Transaction.Status.SUCCESS)],
+        )
+        refund = order.addon_refunds.get()
+        credit = refund.buyer_transaction
+        self.assertEqual(refund.payment_id, addon_payment.pk)
+        self.assertEqual((credit.amount, credit.coin_units_per_coin, credit.wallet_id, credit.status),
+                         (300, 100, addon_debit.wallet_id, Transaction.Status.SUCCESS))
+        self.assertFalse(order.refund_records.exists())
         fees = {row.payment_id: row for row in order.platform_service_fees.all()}
-        self.assertEqual(set(fees), {original.pk, addon_payment.buyer_transaction_id})
-        main, addon = fees[original.pk], fees[addon_payment.buyer_transaction_id]
-        self.assertEqual((main.net_original_coin_hundredths, main.fee_coin_hundredths), (1500, 15))
-        self.assertEqual((addon.original_coin_hundredths, addon.net_original_coin_hundredths, addon.fee_coin_hundredths),
-                         (1000, 700, 7))
+        self.assertEqual(set(fees), {original.pk, addon_debit.pk})
+        main, addon = fees[original.pk], fees[addon_debit.pk]
+        addon_settlement = addon_payment.settlements.get()
+        self.assertEqual((main.addon_settlement_id, main.settled_at), (None, order.settled_at))
+        self.assertEqual((addon.addon_settlement_id, addon.settled_at), (addon_settlement.pk, addon_settlement.settled_at))
+        self.assertLessEqual(credit.created_at, addon.settled_at)
+        for fee, gross, net, retained in ((main, 1500, 1500, 15), (addon, 1000, 700, 7)):
+            self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths,
+                              fee.fee_coin_hundredths, fee.rate_bps, fee.license_reference, fee.status),
+                             (gross, net, retained, 100, str(grant.pk), 'ACCRUED'))
+            self.assertFalse(fee.reversals.exists())
         self.assertEqual(self._platform_service_fee_detail(order)['fee_coin_hundredths'], 22)
+        charge_month = timezone.localdate(main.settled_at).replace(day=1)
+        self.assertEqual(timezone.localdate(addon.settled_at).replace(day=1), charge_month)
+        previous_month = charge_month - timedelta(days=1)
+        for month, accrued in ((previous_month, 0), (charge_month, 22)):
+            period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/',
+                                             {'month': month.strftime('%Y-%m')}))
+            self.assertEqual((period['status'], period['accrued_coin_hundredths'],
+                              period['reversed_coin_hundredths'], period['net_coin_hundredths']),
+                             ('VERIFIED', accrued, 0, accrued))
         with transaction.atomic():
-            Transaction.objects.filter(pk=addon_payment.refund_records.get().buyer_transaction_id).update(coin_units_per_coin=10)
+            Transaction.objects.filter(pk=credit.pk).update(coin_units_per_coin=10)
             self.assertEqual(self._platform_service_fee_detail(order)['status'], 'REVIEW')
+            period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/',
+                                             {'month': charge_month.strftime('%Y-%m')}))
+            self.assertEqual((period['status'], period['net_coin_hundredths']), ('REVIEW', None))
             transaction.set_rollback(True)
 
     def _platform_service_fee_detail(self, order):

@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -19,6 +19,7 @@ from orders.tests import test_gift_basket as gift_fixture
 from orders.tests.factories import make_boss_type, make_console_user, make_order, make_service, make_user
 from stores.db import transaction
 from wallet.models import Transaction, get_platform_wallet
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import get_wallet
 
 
@@ -144,7 +145,7 @@ class VipGiftRefundTermsTest(APITestCase):
 
         buyer = APIClient(HTTP_HOST='sl.esports.club',
                           HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
-        operator = make_console_user(['order:view', 'order:refund'])
+        operator = make_console_user(['order:view', 'order:refund', 'engagement:edit'])
         staff = get_or_create_account_for_legacy_user(operator)
         operator.admin_membership.account = staff
         operator.admin_membership.save(update_fields=['account'])
@@ -161,8 +162,10 @@ class VipGiftRefundTermsTest(APITestCase):
             source_key='cross-month-gift-voucher-principal', remaining=30000, coin_units_per_coin=100)
         config()
         regular = make_service(price=1000, commission_rate=60, commission_override=True)
+        regular_price = convert_coin_units(regular.price, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
         companion = make_service(price=300, commission_rate=60, commission_override=True,
             benefit_kind='COMPANION_HOUR', platform='PC', price_unit='小时')
+        revised_companion = make_service(price=300, benefit_kind='COMPANION_HOUR', platform='PC', price_unit='小时')
         tier = VipTier.objects.create(level=1, boss_type=make_boss_type(), recharge_threshold=1970,
             monthly_coupon_count=1, monthly_discount=70, companion_service_ids=[companion.pk],
             benefits={'issuance': {'companion_quantity': 1}})
@@ -223,6 +226,19 @@ class VipGiftRefundTermsTest(APITestCase):
             refund = OrderRefund.objects.select_related('customer_transaction').get(order_id=order_id)
             self.assertEqual((refund.customer_transaction.amount, self.wallet.balance), (500, 10430))
             self.assertIsNone(self.account.boss_type_id)
+
+            revised = ok(admin.patch(f'/api/admin/vip-tiers/{tier.pk}/', {
+                'monthly_discount': 90, 'monthly_coupon_count': 2,
+                'companion_service_ids': [revised_companion.pk],
+            }, format='json'))
+            self.assertEqual((revised['monthly_discount'], revised['monthly_coupon_count'],
+                              revised['companion_service_ids']), (90, 2, [revised_companion.pk]))
+            february_grant = VipMonthlyCouponGrant.objects.get(account=self.account, month=date(2027, 2, 1))
+            self.assertEqual((february_grant.issued_count, february_grant.issued_discount), (1, 70))
+            february.refresh_from_db()
+            self.assertTrue(february.vip_terms_locked_by_downgrade)
+            self.assertEqual(february.coupon.discount_rate, february_grant.issued_discount)
+            self.assertNotIn(upgrade.pk, {option['coupon_id'] for option in discount_options(revised_companion)})
             active = {row['id']: row['availability_status'] for row in ok(buyer.get('/api/coupons/mine/'))}
             self.assertEqual((active[january.pk], active[february.pk], active[upgrade.pk]),
                              ('EXPIRED', 'UNUSED', 'UNUSED'))
@@ -238,7 +254,8 @@ class VipGiftRefundTermsTest(APITestCase):
             upgrade_option = next(option for option in discount_options(companion, 2)
                                   if option['coupon_id'] == upgrade.pk)
             for voucher, service, option, quantity, amount, key in (
-                (february, regular, regular_options[february.pk], 1, 7000, 'use-original-monthly'),
+                (february, regular, regular_options[february.pk], 1,
+                 regular_price * february_grant.issued_discount // 100, 'use-original-monthly'),
                 (upgrade, companion, upgrade_option, 2, 3000, 'use-original-upgrade'),
             ):
                 with self.subTest(voucher=voucher.pk):
@@ -265,6 +282,35 @@ class VipGiftRefundTermsTest(APITestCase):
         self.assertEqual((january.status, january.order_id, january.used_at), ('UNUSED', None, None))
         self.assertEqual(Order.objects.filter(customer_account=self.account).count(), 3)
         self.assertEqual(monthly.count(), 2)
+
+        # A small new gift makes the same buyer eligible again in the next period.
+        next_gift = make_service(name='次月礼物', price=20, service_category=self.one.service_category)
+        next_month = datetime(2027, 3, 1, 0, 30, tzinfo=ZoneInfo('Asia/Shanghai')).astimezone(UTC)
+        with (patch('django.utils.timezone.now', return_value=next_month),
+              patch.object(confirmation_time, '_get_default', return_value=next_month)):
+            sent = ok(buyer.post('/api/orders/gifts/send/', {'gift_service_id': next_gift.pk,
+                'provider_id': self.recipient.pk, 'quantity': 1, 'expected_amount': 200,
+                'coin_units_per_coin': 100, 'client_request_id': 'next-rules-gift'}, format='json'))
+            self.account.refresh_from_db()
+            self.assertEqual(self.account.boss_type_id, tier.boss_type_id)
+            march_grant = VipMonthlyCouponGrant.objects.get(account=self.account, month=date(2027, 3, 1))
+            self.assertEqual((march_grant.issued_count, march_grant.issued_discount), (2, 90))
+            march = monthly.exclude(pk__in=[january.pk, february.pk]).select_related('coupon').order_by('pk')
+            self.assertEqual([row.coupon.discount_rate for row in march], [90, 90])
+            march_option = next(option for option in discount_options(regular) if option['coupon_id'] == march[0].pk)
+            march_amount = regular_price * march_grant.issued_discount // 100
+            quote = ok(buyer.post('/api/orders/quote/',
+                checkout(regular, march_option, 'quote-revised-monthly', march_amount), format='json'))
+            self.assertEqual((quote['amount'], quote['user_coupon_id']), (march_amount, march[0].pk))
+
+        original_gift = ConsumptionConfirmation.objects.get(order_id=order_id)
+        new_gift = ConsumptionConfirmation.objects.get(order_id=sent['id'])
+        self.assertEqual((original_gift.amount, original_gift.refunded_amount, new_gift.amount), (2007, 50, 20))
+        self.assertEqual(Transaction.objects.get(order_id=sent['id'], wallet=self.wallet, amount__lt=0).amount, -200)
+        retained = UserCoupon.objects.select_related('coupon').get(
+            account=self.account, coupon__grant_key__startswith='vip-upgrade:')
+        self.assertEqual((retained.pk, retained.status, retained.coupon.service_ids, retained.coupon.limit_units),
+                         (upgrade.pk, 'USED', [companion.pk], 1))
 
     def test_gift_payment_and_refund_keep_pre_downgrade_terms(self):
         low = VipTier.objects.create(level=2, boss_type=make_boss_type(), recharge_threshold=100,
