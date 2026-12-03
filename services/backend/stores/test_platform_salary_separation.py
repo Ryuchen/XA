@@ -95,3 +95,60 @@ class PlatformSalarySeparationTests(TestCase):
         self.assertEqual(result.status_code, 409)
         self.assertEqual(result.data['data']['other_outstanding_adjustments'][0]['remaining_fen'], 15000)
         self.assertFalse(PlatformSalaryAdjustmentWriteOff.objects.exists())
+
+    def test_paid_receipt_remains_readable_after_recorder_loses_finance_role(self):
+        self.salary(self.previous, 10000)
+        recorder = PlatformAccount.objects.create(
+            username='former-salary-recorder', phone='13800001113', is_phone_verified=True)
+        PlatformRoleGrant.objects.create(account=recorder, role='FINANCE', scope_slug='*')
+        token, _ = issue_tokens(recorder, 'SMS', recorder.phone)
+        former_client = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + token)
+
+        url = '/api/admin/platform/salary-payments'
+        payload = {'request_id': str(uuid4()), 'account_id': str(self.staff.pk),
+                   'month': self.previous.strftime('%Y-%m'), 'amount_fen': 10000,
+                   'reference': 'synthetic-original-salary-transfer',
+                   'paid_on': timezone.localdate().isoformat(), 'payment_confirmed': True}
+        paid = former_client.post(url, payload, format='json')
+        self.assertEqual(paid.status_code, 200, paid.data)
+        receipt = paid.data['data']
+        self.staff.is_active = False
+        self.staff.save(update_fields=['is_active'])
+        closed = self.separation(uuid4())
+        self.assertEqual(closed.status_code, 200, closed.data)
+
+        revoked = self.client.patch(f'/api/admin/platform/accounts/{recorder.pk}', {
+            'expected_updated_at': recorder.updated_at.isoformat(),
+            'grants': [{'role': 'ORDER_VIEWER', 'scope_slug': '*'}],
+        }, format='json')
+        self.assertEqual(revoked.status_code, 200, revoked.data)
+        self.assertEqual(former_client.post(url, payload, format='json').status_code, 401)
+        recorder.refresh_from_db()
+        token, _ = issue_tokens(recorder, 'SMS', recorder.phone)
+        former_client.credentials(HTTP_AUTHORIZATION='Bearer ' + token)
+        self.assertEqual(former_client.get(url).status_code, 403)
+        self.assertEqual(former_client.post(url, payload, format='json').status_code, 403)
+
+        history = self.client.get(url)
+        self.assertEqual(history.status_code, 200, history.data)
+        self.assertEqual(history['Cache-Control'], 'no-store')
+        self.assertEqual(history.data['data']['results'], [receipt])
+        replay = self.client.post(url, payload, format='json')
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data['data'], receipt)
+        different = self.client.post(url, {**payload, 'amount_fen': 9999}, format='json')
+        self.assertEqual(different.status_code, 409, different.data)
+        new = self.client.post(url, {**payload, 'request_id': str(uuid4()),
+                                    'reference': 'synthetic-unregistered-transfer'}, format='json')
+        self.assertEqual(new.status_code, 409, new.data)
+        self.assertIn('已离职结清', new.data['msg'])
+
+        row = PlatformSalaryPayment.objects.get()
+        self.assertEqual((str(row.pk), row.recorded_by_id, row.amount_fen), (receipt['id'], recorder.pk, 10000))
+        audit = PlatformAuditEvent.objects.get(action='platform_salary.payment_recorded')
+        self.assertEqual((audit.account_id, audit.target_type, audit.target_id),
+                         (recorder.pk, 'platform_salary_payment', receipt['id']))
+        self.assertEqual(audit.detail, {
+            'account_id': str(self.staff.pk), 'month': self.previous.isoformat(),
+            'amount_fen': 10000, 'reference': payload['reference'], 'paid_on': payload['paid_on'],
+        })
