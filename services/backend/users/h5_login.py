@@ -6,6 +6,7 @@ import secrets
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Mapping
 from datetime import timedelta
 from io import BytesIO
 
@@ -22,12 +23,13 @@ from club_accounts.license_quota import LicenseClosureRestricted, LicenseClosure
 from club_accounts.models import ClubAccount, LegacyAccountMap, WechatIdentity
 from club_accounts.tokens import issue_account_tokens
 from common.catalog_images import bounded_public_image_url
-from stores import platform_wechat
+from stores import platform_wechat, platform_wechat_login
 from stores.closure import closure_refusal_response
 from stores.conf import settings
 from stores.context import current_store, store_context
 from stores.db import transaction
 from stores.models import AdminLoginHandoff, Store
+from stores.platform_auth import PlatformAuthError
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 
 from .models import WebLoginSession
@@ -98,7 +100,8 @@ def make_state(ticket, audience, purpose, origin, *, state_data=None):
     state = {'ticket': str(ticket), 'audience': audience, 'purpose': purpose,
              'store_slug': store.slug if store else '', 'return_origin': origin}
     if state_data is not None:
-        state['platform_binding'] = state_data
+        key = 'platform_binding' if purpose == platform_wechat.BIND_PURPOSE else 'platform_login'
+        state[key] = state_data
     return signing.dumps(state, salt=STATE_SALT, compress=True)
 
 
@@ -162,6 +165,8 @@ class ConsoleH5StartView(APIView):
         from stores.admin_entry import _active_store
         from console.dual_auth import console_account
 
+        if not isinstance(request.data, Mapping):
+            return fail('微信登录请求格式不正确')
         purpose = request.data.get('purpose', 'login')
         if purpose == platform_wechat.BIND_PURPOSE:
             return platform_wechat.start_binding(request)
@@ -187,14 +192,26 @@ class ConsoleH5StartView(APIView):
             return fail('微信 H5 登录尚未配置，请使用账号密码和短信验证登录', 503, 'WECHAT_H5_NOT_CONFIGURED')
         try:
             origin = allowed_origin(request.data.get('return_origin') or request.META.get('HTTP_ORIGIN'), 'admin')
+            state_data = platform_wechat_login.start_state(request, origin) if purpose == 'login' else None
+            secret = secrets.token_urlsafe(32)
+            if state_data:
+                purpose = platform_wechat_login.LOGIN_PURPOSE
+                poll_hash = platform_wechat_login.browser_hash(request, secret, origin)
+            else:
+                poll_hash = hashlib.sha256(secret.encode()).hexdigest()
+            with store_context(store):
+                session = AdminLoginHandoff.objects.create(poll_token_hash=poll_hash, purpose=purpose,
+                    store_slug=store_slug, expected_account_id=account_id, expires_at=timezone.now() + timedelta(minutes=5))
+                payload = start_payload(session, secret, request, 'admin', purpose, origin, state_data=state_data)
+            response = Response({'code': 0, 'data': payload})
+            response['Cache-Control'] = 'no-store'
+            return response
+        except PlatformAuthError as error:
+            return fail(str(error), error.status, error.code)
         except ValueError as error:
             return fail(str(error))
-        secret = secrets.token_urlsafe(32)
-        with store_context(store):
-            session = AdminLoginHandoff.objects.create(poll_token_hash=hashlib.sha256(secret.encode()).hexdigest(),
-                purpose=purpose, store_slug=store_slug, expected_account_id=account_id,
-                expires_at=timezone.now() + timedelta(minutes=5))
-            return Response({'code': 0, 'data': start_payload(session, secret, request, 'admin', purpose, origin)})
+        except (DatabaseError, InterfaceError):
+            return fail('微信登录服务暂不可用，请稍后重试', 503)
 
 
 def exchange_code(code):
@@ -203,7 +220,7 @@ def exchange_code(code):
     query = urllib.parse.urlencode({'appid': settings.WECHAT_H5_APPID,
         'secret': settings.WECHAT_H5_SECRET, 'code': code.strip(), 'grant_type': 'authorization_code'})
     data = _wechat_http_get('https://api.weixin.qq.com/sns/oauth2/access_token?' + query)
-    if data.get('errcode') or not data.get('openid'):
+    if not isinstance(data, dict) or data.get('errcode') or not data.get('openid'):
         raise ValueError('微信授权已失效，请重新发起登录')
     return data
 
@@ -498,6 +515,30 @@ class H5LoginStatusView(APIView):
             return fail(str(error) or '登录请求无效，请重新授权')
 
 
+def _console_wechat_matches(appid, openid, *, management_login):
+    from console.dual_auth import console_account
+    from stores.dynamic_database import store_connection_ready
+
+    stores = Store.objects.filter(status__in=[Store.Status.ACTIVE, Store.Status.CONFIGURING],
+                                  initialized_at__isnull=False)
+    if not management_login:
+        stores = stores.filter(database_alias__in=settings.DATABASES)
+    matches = []
+    for store in stores:
+        if management_login and not store_connection_ready(store):
+            raise ValueError('门店登录服务暂不可用，请稍后重试')
+        with store_context(store):
+            identity = WechatIdentity.objects.filter(channel=H5_CHANNEL, appid=appid, openid=openid).first()
+        if not identity:
+            continue
+        if management_login and (identity.channel, identity.appid, identity.openid) != (H5_CHANNEL, appid, openid):
+            continue
+        account = console_account(store, identity.account_id)
+        if account:
+            matches.append((store, account))
+    return matches
+
+
 class ConsoleH5CallbackView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
@@ -507,22 +548,26 @@ class ConsoleH5CallbackView(APIView):
     def get(self, request):
         from stores.admin_entry import _active_store
         from console.dual_auth import console_account
-        from console.permissions import is_console_account
 
         origin = ''
         try:
             state = state_from(request)
             if state.get('purpose') == platform_wechat.BIND_PURPOSE:
                 return platform_wechat.confirm_binding(request, state)
-            origin = state['return_origin']
-            if state.get('audience') != 'admin' or state.get('purpose') not in ('login', 'bind_wechat'):
+            purpose = state.get('purpose')
+            management_login = purpose == platform_wechat_login.LOGIN_PURPOSE
+            if state.get('audience') != 'admin' or purpose not in (
+                    'login', 'bind_wechat', platform_wechat_login.LOGIN_PURPOSE):
                 raise ValueError('微信授权用途无效')
+            appid = (platform_wechat_login.validate_callback(request, state) if management_login
+                     else settings.WECHAT_H5_APPID)
+            origin = state['return_origin']
             session = AdminLoginHandoff.objects.select_for_update().get(ticket=state['ticket'])
-            if (session.purpose != state['purpose'] or session.expires_at <= timezone.now()
-                    or session.confirmed_account_id):
+            if (session.purpose != purpose or session.expires_at <= timezone.now()
+                    or session.confirmed_at or session.confirmed_account_id or session.platform_account_id):
                 raise ValueError('微信授权请求已失效，请重新发起')
             proof = exchange_code(request.GET.get('code'))
-            if state['purpose'] == 'bind_wechat':
+            if purpose == 'bind_wechat':
                 store = _active_store(session.store_slug)
                 with store_context(store), transaction.atomic():
                     account = ClubAccount.objects.select_for_update().get(pk=session.expected_account_id,
@@ -531,17 +576,13 @@ class ConsoleH5CallbackView(APIView):
                         raise ValueError('后台账号不可绑定微信')
                     identity_for(account, proof)
             else:
-                matches = []
-                stores = Store.objects.filter(status__in=[Store.Status.ACTIVE, Store.Status.CONFIGURING], initialized_at__isnull=False,
-                    database_alias__in=settings.DATABASES)
-                for candidate in stores:
-                    with store_context(candidate):
-                        identity = WechatIdentity.objects.select_related('account').filter(channel=H5_CHANNEL,
-                            appid=settings.WECHAT_H5_APPID, openid=proof['openid'],
-                            account__account_type=ClubAccount.AccountType.STAFF,
-                            account__is_active=True, account__can_login=True).first()
-                        if identity and console_account(candidate, identity.account_id):
-                            matches.append((candidate, identity.account))
+                openid = proof['openid']
+                platform_identity = platform_wechat_login.matching_identity(appid, openid) if management_login else None
+                matches = _console_wechat_matches(appid, openid, management_login=management_login)
+                if management_login:
+                    result = platform_wechat_login.finish_callback(session, platform_identity, len(matches), origin)
+                    if result is not None:
+                        return result
                 if not matches:
                     raise ValueError('当前微信尚未绑定后台账号，请使用账号密码和短信登录后完成初始化')
                 if len(matches) != 1:
@@ -558,13 +599,18 @@ class ConsoleH5CallbackView(APIView):
             return callback_page(origin, False, str(error))
         except (ValueError, TypeError, AdminLoginHandoff.DoesNotExist, ClubAccount.DoesNotExist, IntegrityError) as error:
             return callback_page(origin, False, str(error) or '微信授权暂不可用，请稍后重试')
-        except (OSError, DatabaseError):
+        except (OSError, DatabaseError, InterfaceError):
             return callback_page(origin, False, '微信授权暂不可用，请稍后重试')
 
 
 class ConsoleH5StatusView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response['Cache-Control'] = 'no-store'
+        return response
 
     def get(self, request):
         from stores.admin_entry import _active_store
@@ -576,9 +622,18 @@ class ConsoleH5StatusView(APIView):
             session = AdminLoginHandoff.objects.get(ticket=ticket)
             if session.purpose == platform_wechat.BIND_PURPOSE:
                 return platform_wechat.binding_status(request, session)
-            valid_poll(session, request)
+            if session.platform_account_id:
+                return platform_wechat_login.consume_login(request, ticket)
+            password_step = platform_wechat_login.PASSWORD_STEPS.get(session.purpose)
+            if session.purpose == platform_wechat_login.LOGIN_PURPOSE or password_step:
+                platform_wechat_login.check_poll(request, session)
+            else:
+                valid_poll(session, request)
             if session.expires_at <= timezone.now():
                 return Response({'code': 0, 'data': {'status': 'EXPIRED'}})
+            if password_step:
+                status, code, message = password_step
+                return fail(message, status, code)
             if not session.confirmed_account_id:
                 return Response({'code': 0, 'data': {'status': 'PENDING'}})
             store = _active_store(session.store_slug)
@@ -588,9 +643,15 @@ class ConsoleH5StatusView(APIView):
             with store_context(store):
                 identity = WechatIdentity.objects.get(account=account, channel=H5_CHANNEL,
                     appid=settings.WECHAT_H5_APPID, openid=session.wechat_openid)
+                expected_identity = (H5_CHANNEL, settings.WECHAT_H5_APPID, session.wechat_openid)
+                if (session.purpose == platform_wechat_login.LOGIN_PURPOSE
+                        and (identity.channel, identity.appid, identity.openid) != expected_identity):
+                    return fail('微信绑定已变化，请重新登录', 403)
                 token, refresh = issue_account_tokens(account, auth_method='wechat', wechat_identity=identity)
                 return Response({'code': 0, 'data': {'status': 'CONFIRMED', 'token': token,
                     'refresh': refresh, 'profile': _profile_payload(account), **_store_payload(store)}})
+        except PlatformAuthError as error:
+            return fail(str(error), error.status, error.code)
         except (ValueError, TypeError, AdminLoginHandoff.DoesNotExist, WechatIdentity.DoesNotExist) as error:
             return fail(str(error) or '登录请求无效，请重新授权')
         except (DatabaseError, InterfaceError):

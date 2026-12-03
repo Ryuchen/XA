@@ -101,17 +101,17 @@ class PlatformWechatH5BindingTests(TransactionTestCase):
             'ticket': flow['ticket'], 'poll_token': flow['poll_token'] if poll_token is None else poll_token,
         }, secure=True, **headers)
 
-    def store_login(self):
+    def confirmed_store_handoff(self):
         response = self.start_response(None, purpose='login')
         self.assertEqual(response.status_code, 200, response.data)
         flow = response.data['data']
         self.assertContains(self.callback(flow), '微信授权已完成')
-        status = self.status(flow, None)
-        self.assertEqual(status.status_code, 200, status.data)
-        return status.data['data']
+        return flow
 
     def test_platform_binding_preserves_store_identity_and_replays_original(self):
         self.assertEqual(self.first_staff.pk, self.second_staff.pk)
+        store_flow = self.confirmed_store_handoff()
+        self.exchange.reset_mock()
         header = {'HTTP_AUTHORIZATION': f"Bearer {self.authorization['token']}"}
         self.assertFalse(self.client.get(BINDING, secure=True, **header).data['data']['isWechatBound'])
         flow = self.start()
@@ -138,7 +138,9 @@ class PlatformWechatH5BindingTests(TransactionTestCase):
         audit = PlatformAuditEvent.objects.get(action='auth.wechat_bound')
         self.assertEqual((audit.account_id, audit.detail['handoff_id']), (self.actor.pk, flow['ticket']))
 
-        store_result = self.store_login()
+        status = self.status(store_flow, None)
+        self.assertEqual(status.status_code, 200, status.data)
+        store_result = status.data['data']
         self.assertEqual(store_result['store']['slug'], self.first.slug)
         self.assertNotEqual(store_result['profile'].get('identity_type'), 'platform')
         with store_context(self.first):
@@ -150,11 +152,12 @@ class PlatformWechatH5BindingTests(TransactionTestCase):
         self.assertEqual(PlatformWechatIdentity.objects.get(account=self.actor).version, binding.version)
 
     def test_status_is_bound_to_the_original_authenticated_session(self):
+        store_flow = self.confirmed_store_handoff()
         flow = self.start()
         self.assertContains(self.callback(flow), '微信授权已完成')
         same_account = self.login(self.actor, recovery=True)
         other_account = self.login(self.other)
-        store_session = self.store_login()
+        store_session = self.status(store_flow, None).data['data']
         for session, status in ((None, 401), (same_account, 403), (other_account, 403), (store_session, 401)):
             with self.subTest(expected_status=status):
                 blocked = self.status(flow, session)

@@ -165,9 +165,8 @@ def issue_tokens(account, method, proof_version):
         if not credential:
             raise PlatformAuthError('验证器绑定已变化，请重新登录')
     elif method == 'WECHAT':
-        credential = PlatformWechatIdentity.objects.filter(account=current, version=proof_version,
-            appid=settings.WECHAT_H5_APPID).first()
-        if not credential:
+        credential = PlatformWechatIdentity.objects.filter(account=current, version=proof_version).first()
+        if not credential or credential.appid != settings.WECHAT_H5_APPID:
             raise PlatformAuthError('微信绑定已变化，请重新登录')
     else:
         raise PlatformAuthError('平台登录方式无效')
@@ -204,8 +203,8 @@ def account_for_token(token):
         if not credential or str(credential.version) != token.get('otp_version'):
             raise TokenError('平台验证器绑定已变化')
     elif token.get('auth_method') == 'WECHAT':
-        identity = PlatformWechatIdentity.objects.filter(account=account, appid=settings.WECHAT_H5_APPID).first()
-        if not identity or str(identity.version) != token.get('wechat_version'):
+        identity = PlatformWechatIdentity.objects.filter(account=account).first()
+        if not identity or (identity.appid, str(identity.version)) != (settings.WECHAT_H5_APPID, token.get('wechat_version')):
             raise TokenError('平台微信绑定已变化')
     else:
         raise TokenError('平台登录方式无效')
