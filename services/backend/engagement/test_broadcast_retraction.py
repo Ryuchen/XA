@@ -184,3 +184,44 @@ class BroadcastRetractionTests(TransactionTestCase):
                 self.assertEqual([item['id'] for item in (await self.read_feed(right_boss))['items']], [right.pk])
 
         async_to_sync(verify)()
+
+    @override_settings(LICENSE_BENEFIT_ENFORCEMENT_ENABLED=False)
+    def test_staff_hides_pending_review_before_first_publication(self):
+        token, pending = self.seed_feed(self.first, 1)
+        with store_context(self.first):
+            Broadcast.objects.filter(pk=pending.pk).update(published_at=None)
+        boss = self.client_for(token, 'sl.esports.club')
+        editor = self.staff(['engagement:view', 'engagement:edit'])
+        url = f'/api/admin/broadcasts/{pending.pk}/'
+        headers = {'store_slug': self.first.slug}
+
+        with patch.object(get_channel_layer(), 'group_send') as send:
+            response = editor.patch(url, {'is_visible': False}, format='json')
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(drain_broadcast_outbox.apply(headers=headers, throw=True).get(), 0)
+            self.assertFalse(publish_broadcast.apply(args=[pending.pk], headers=headers, throw=True).get())
+            self.assertFalse(publish_broadcast.apply(args=[pending.pk], headers=headers, throw=True).get())
+            self.assertEqual(drain_broadcast_outbox.apply(headers=headers, throw=True).get(), 0)
+            send.assert_not_awaited()
+
+        record = editor.get(url).data['data']
+        self.assertFalse(record['is_visible'])
+        self.assertIsNone(record['published_at'])
+        self.assertEqual(boss.get('/api/club/feed/', {'page': 1}).data['data']['items'], [])
+        with store_context(self.first):
+            saved = Broadcast.objects.get(pk=pending.pk)
+            self.assertEqual((saved.event_key, saved.content, saved.expires_at),
+                             (pending.event_key, pending.content, pending.expires_at))
+            self.assertIsNone(saved.notified_at)
+
+        with patch('engagement.tasks.enqueue_broadcast') as enqueue:
+            restored = editor.patch(url, {'is_visible': True}, format='json')
+            self.assertEqual(restored.status_code, 200, restored.data)
+            self.assertIsNone(restored.data['data']['published_at'])
+            repeated = editor.patch(url, {'is_visible': True}, format='json')
+            self.assertEqual(repeated.status_code, 200, repeated.data)
+            enqueue.assert_called_once_with(pending.pk)
+        self.assertTrue(publish_broadcast.apply(args=[pending.pk], headers=headers, throw=True).get())
+        self.assertFalse(publish_broadcast.apply(args=[pending.pk], headers=headers, throw=True).get())
+        items = boss.get('/api/club/feed/', {'page': 1}).data['data']['items']
+        self.assertEqual([(item['id'], item['content']) for item in items], [(pending.pk, pending.content)])

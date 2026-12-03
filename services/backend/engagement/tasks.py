@@ -26,9 +26,10 @@ def publish_broadcast(pk):
         row = Broadcast.objects.select_for_update().filter(pk=pk).first()
         if not row or row.notified_at:
             return False
-        now = timezone.now()
         if not row.published_at:
-            row.published_at = now
+            if not row.is_visible:
+                return False
+            row.published_at = timezone.now()
             row.save(update_fields=['published_at'])
     # Make the feed readable before waking clients. A crash between delivery and
     # acknowledgement may repeat this harmless invalidation, never the event.
@@ -50,7 +51,11 @@ def publish_broadcast(pk):
 @shared_task
 def drain_broadcast_outbox():
     from .models import Broadcast
-    ids = list(Broadcast.objects.filter(notified_at__isnull=True).order_by('id').values_list('id', flat=True)[:200])
+    # Published records can still have an earlier delivery to finish after hiding.
+    pending = Broadcast.objects.filter(notified_at__isnull=True).filter(
+        Q(is_visible=True) | Q(published_at__isnull=False)
+    )
+    ids = list(pending.order_by('id').values_list('id', flat=True)[:200])
     for pk in ids:
         enqueue_broadcast(pk)
     return len(ids)

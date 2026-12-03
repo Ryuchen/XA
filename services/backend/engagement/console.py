@@ -351,6 +351,9 @@ class BroadcastViewSet(EnvelopeViewSetMixin, ListModelMixin, RetrieveModelMixin,
         if hiding and row.published_at is not None:
             from .notifier import notify_broadcast_hidden_after_commit
             notify_broadcast_hidden_after_commit()
+        if 'is_visible' in changed and row.is_visible and row.published_at is None and row.notified_at is None:
+            from .tasks import enqueue_broadcast
+            transaction.on_commit(lambda: enqueue_broadcast(row.pk))
 
     @transaction.atomic
     def update(self, request, *args, **kwargs):
