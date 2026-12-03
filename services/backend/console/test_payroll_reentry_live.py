@@ -9,6 +9,7 @@ from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import mysql_settlement_time, require_disposable_mysql
@@ -833,6 +834,72 @@ class PayrollReentryLiveTest(TransactionTestCase):
     @skipUnless(connection.vendor == 'sqlite', 'SQLite preview with historical employment fixtures')
     def test_preview_and_roi_with_prior_cycle_waiver(self):
         self.exercise(live=False)
+
+    @skipUnless(connection.vendor == 'sqlite', 'Read regression uses isolated payroll fixtures')
+    def test_reads_confirmed_reentry_payroll_after_permission_and_cycle_changes(self):
+        self.exercise(live=False)
+        with (override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True),
+              patch('console.payroll_event_barrier._acquire')):
+            run = self.record_run(self.current, self.preview(self.current), live=True)
+        employee_line = self.employee_line(run.snapshot)
+        self.assertEqual(self.performance(employee_line), (800, 400, 1400))
+        waiver, = employee_line['performance_refund_waivers']
+        self.assertEqual(waiver['amount_fen'], 200)
+        url = '/api/admin/payroll/runs/'
+        query = {'month': self.current.strftime('%Y-%m')}
+        reader, membership = self.staff(['salary:view'])
+        client = APIClient(HTTP_HOST='admin.esports.club',
+                           HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(reader)[0])
+        reader_url = f'/api/admin/admins/{membership.pk}/'
+        role = membership.roles.get()
+
+        def history(account_client, store):
+            with patch('console.payroll.calculate_payroll') as calculate:
+                response = account_client.get(url, query)
+            calculate.assert_not_called()
+            self.assertEqual(response['X-Store-Slug'], store)
+            row, = self.data(response)['list']
+            return row
+
+        original = history(client, 'shenglang')
+        self.assertEqual((original['id'], original['fingerprint'], original['snapshot'], original['confirmed_at']),
+                         (run.pk, run.fingerprint, run.snapshot, run.confirmed_at.isoformat()))
+        # Simulate another business cycle for the same payroll subject.
+        ClubAccount.objects.filter(pk=self.employee.pk).update(
+            business_cycle=self.employee.business_cycle + 1, nickname='另一周期姓名',
+        )
+        self.employee.refresh_from_db()
+        subject = APIClient(HTTP_HOST='admin.esports.club',
+                            HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.employee)[0])
+        self.data(self.membership_operator.patch(reader_url, {'roles': []}, format='json'))
+        for unauthorized in (client, subject):
+            denied = unauthorized.get(url, query)
+            self.assertEqual(denied.status_code, 403, denied.data)
+            self.assertIsNone(denied.data.get('data'))
+        self.data(self.membership_operator.patch(reader_url, {'roles': [role.pk]}, format='json'))
+        self.assertEqual(history(client, 'shenglang'), original)
+        self.data(self.membership_operator.patch(self.membership_url, {'roles': [role.pk]}, format='json'))
+        self.assertEqual(history(subject, 'shenglang'), original)
+
+        if self.other_store is not None:
+            wrong_host = client.get(url, query, HTTP_HOST='xa.esports.club')
+            self.assertEqual(wrong_host.status_code, 401, wrong_host.content)
+            self.assertIsNone(wrong_host.json().get('data'))
+            with store_context(self.other_store), override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True):
+                self.prepare_store('xa.esports.club')
+                self.assign(self.current)
+                other_snapshot = self.preview(self.current)
+                other = PayrollRun.objects.create(pk=run.pk, month=self.current, confirmed_by=self.operator,
+                                                  fingerprint=other_snapshot['fingerprint'], snapshot=other_snapshot)
+                local = history(self.payroll, 'xinan')
+                self.assertEqual((local['id'], local['fingerprint'], local['snapshot']),
+                                 (run.pk, other.fingerprint, other.snapshot))
+                self.assertNotEqual(local['fingerprint'], run.fingerprint)
+            self.assertEqual(history(client, 'shenglang'), original)
+
+        persisted = PayrollRun.objects.get(month=run.month)
+        self.assertEqual((persisted.pk, persisted.fingerprint, persisted.confirmed_at, persisted.snapshot),
+                         (run.pk, run.fingerprint, run.confirmed_at, run.snapshot))
 
     @skipUnless(connection.vendor == 'mysql', 'Real payroll confirmation and reemployment require MySQL')
     def test_live_reentry_preview_and_confirmation(self):
