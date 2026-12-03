@@ -45,7 +45,7 @@ def get_account_context(raw_token, expected_slug=None, require_console=False, al
     return account, legacy_user, {
         key: token[key]
         for key in ('account_id', 'account_type', 'business_cycle', 'token_kind', 'exp', 'otp_verified', 'otp_version', 'store_slug',
-                    'auth_method', 'sms_phone_proof', 'wechat_openid_hash', 'wechat_identity_id')
+                    'auth_method', 'sms_phone_proof', 'wechat_openid_hash', 'wechat_identity_id', 'boss_session_generation')
         if key in token
     }, store
 

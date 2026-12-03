@@ -1049,6 +1049,6 @@ from .recruitment_models import (  # noqa: E402,F401
     RecruitmentAdmission, RecruitmentPosition, RecruitmentPositionRule, RecruitmentResult,
 )
 from .boss_registration_models import BossRegistrationChallenge  # noqa: E402,F401
-from .web_login_models import WebLoginSession, PasswordLoginChallenge  # noqa: E402,F401
+from .web_login_models import BossPasswordRecoveryChallenge, WebLoginSession, PasswordLoginChallenge  # noqa: E402,F401
 from .voice_models import VoiceRecording  # noqa: E402,F401
 from .receipt_usage_models import PassReceiptUsageEvent, PassReceiptUsageState  # noqa: E402,F401

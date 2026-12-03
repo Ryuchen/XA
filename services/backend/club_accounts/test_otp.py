@@ -6,7 +6,7 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import AccessToken
 from club_accounts.models import OtpCredential,OtpLoginChallenge
-from club_accounts.otp import hotp,encrypt_secret
+from club_accounts.otp import hotp,encrypt_secret,otp_login_gate
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from orders.tests.factories import make_provider,make_console_user
@@ -120,7 +120,7 @@ class LoginOtpTest(APITestCase):
 
 
 from concurrent.futures import ThreadPoolExecutor
-import hashlib,threading
+import threading
 from django.db import close_old_connections,connections
 from django.test import TransactionTestCase,skipUnlessDBFeature
 from club_accounts.models import ClubAccount
@@ -131,19 +131,18 @@ class OtpReplayConcurrencyTest(TransactionTestCase):
         account=ClubAccount.objects.create_account(username='otp-race',password='test-password',account_type='PROVIDER')
         secret='JBSWY3DPEHPK3PXP'
         OtpCredential.objects.create(account=account,secret_ciphertext=encrypt_secret(secret))
-        rows=[OtpLoginChallenge.objects.create(account=account,scope='provider',password_fingerprint=hashlib.sha256(account.password.encode()).hexdigest(),expires_at=timezone.now()+timedelta(minutes=5)) for _ in range(2)]
+        challenges = [otp_login_gate(account, {}, 'provider').data['data']['otpChallenge'] for _ in range(2)]
         barrier=threading.Barrier(2)
         code=hotp(secret,int(timezone.now().timestamp())//30)
-        def verify(row):
+        def verify(challenge):
             close_old_connections()
             try:
-                from club_accounts.otp import otp_login_gate
                 barrier.wait(timeout=5)
-                result=otp_login_gate(account,{'otpChallenge':str(row.pk),'otpCode':code},'provider')
+                result=otp_login_gate(account,{'otpChallenge':challenge,'otpCode':code},'provider')
                 return isinstance(result,dict) and result.get('otp_verified') is True
             finally:connections.close_all()
         with ThreadPoolExecutor(max_workers=2) as pool:
-            result=list(pool.map(verify,rows))
+            result=list(pool.map(verify,challenges))
         self.assertEqual(sum(result),1)
 
 
