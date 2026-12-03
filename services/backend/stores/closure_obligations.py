@@ -280,11 +280,15 @@ def _payroll_separation_audits(alias, separations):
 
     audits = AdminAuditLog.objects.using(alias).filter(
         path='/api/admin/payroll/separation-settlements/', method='POST', status_code=200,
+        resource='payroll', object_id='',
         operator_account_id__in={actor_id for actor_id, _, _ in candidates},
     ).order_by('pk').values_list('pk', 'operator_account_id', 'request_body', 'created_at')
     verified, amounts_by_run = {}, {}
     for pk, actor_id, body, created_at in audits.iterator():
         if not isinstance(body, dict) or body.get('all_wages_settled') is not True:
+            continue
+        # These actions share the POST route but never record a separation payment.
+        if body.get('action') in ('reemploy', 'set_reemployment_plan'):
             continue
         account_id, amount = body.get('account_id'), body.get('settled_fen')
         reference, note = body.get('reference'), body.get('note', '')

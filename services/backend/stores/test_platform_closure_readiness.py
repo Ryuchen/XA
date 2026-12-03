@@ -692,6 +692,7 @@ class PlatformClosureReadinessTests(TransactionTestCase):
                 self.assertGreater(payload['settled_fen'], 0)
                 audit = AdminAuditLog.objects.get(path=path, method='POST', status_code=200)
                 self.assertEqual(audit.request_body, payload)
+                self.assertEqual((audit.resource, audit.object_id), ('payroll', ''))
                 return response.data['data']['id'], audit
 
         first_id, first_audit = settle(self.first)
@@ -720,6 +721,26 @@ class PlatformClosureReadinessTests(TransactionTestCase):
         second_before = snapshot(self.second)
         self.assertNotIn(blocker, first_before['obligations']['blockers'])
         self.assertNotIn(blocker, second_before['obligations']['blockers'])
+
+        for label, changes in (
+            ('reemploy', {'request_body': {**second_audit.request_body, 'action': 'reemploy',
+                                           'settlement_id': second_id, 'reason': '登记重入'}}),
+            ('set_reemployment_plan', {'request_body': {**second_audit.request_body,
+                'action': 'set_reemployment_plan', 'reemployment_id': 1, 'plan_id': 1, 'revision': 1}}),
+            ('wrong resource', {'resource': 'other'}),
+            ('wrong object', {'object_id': str(second_id)}),
+        ):
+            with self.subTest(audit=label):
+                with store_context(self.second):
+                    AdminAuditLog.objects.filter(pk=second_audit.pk).update(**changes)
+                second_review = snapshot(self.second)
+                with store_context(self.second):
+                    AdminAuditLog.objects.filter(pk=second_audit.pk).update(
+                        request_body=second_audit.request_body, resource=second_audit.resource,
+                        object_id=second_audit.object_id)
+                self.assertIn(blocker, second_review['obligations']['blockers'])
+                self.assertEqual(snapshot(self.first)['snapshot_sha256'], first_before['snapshot_sha256'])
+        self.assertEqual(snapshot(self.second)['snapshot_sha256'], second_before['snapshot_sha256'])
 
         with store_context(self.second):
             AdminAuditLog.objects.filter(pk=second_audit.pk).update(request_body={
