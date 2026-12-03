@@ -438,6 +438,107 @@ class InviteRewardTests(LookupFixture, TransactionTestCase):
             self.assertEqual(replay.receipt.refunded_coin_hundredths, 0)
             self.assertEqual(MemberProfile.objects.get(account=sample.inviter).points_balance, 250)
 
+    def test_reconciled_refund_keeps_original_award_after_inviter_reenters(self):
+        original = self.invite()
+        neighbor = self.invite('xinan', 'store_b', SECOND_HOST)
+        request_id = 'original-invitation-award'
+        records = []
+        for sample, minimum, state in ((original, 9000, 'AWARDED'), (neighbor, 11000, 'NOT_QUALIFIED')):
+            rule = self.configure(sample, minimum=minimum)
+            paid = self.pay(sample, 'same-local-payment')
+            due = self.complete(sample, paid)
+            with store_context(sample.store):
+                auditor, _, _ = _staff('report:view', 'report:audit')
+                report = ProviderReport.objects.get(order_id=paid.id)
+            self.result(paid.player.post(f'/api/wallet/reports/{report.pk}/images/',
+                                         {'kind': 'RESULT', 'image': screenshot()}, format='multipart'))
+            self.result(paid.player.post(f'/api/wallet/reports/{report.pk}/submit/', {}, format='json'))
+            self.result(auditor.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+            with store_context(sample.store):
+                order = Order.objects.get(pk=paid.id)
+                due = max(due, order.consumption_ready_at) + timedelta(seconds=1)
+                with settlement_time(due):
+                    process_order(order.pk)
+                    order.refresh_from_db()
+                    self.assertIsNotNone(order.settled_at)
+                    self.assertEqual(order.business_cycle, 1)
+                    self.assertFalse(order.refund_records.exists())
+                    decision = award_invite_reward(sample.reference_id, request_id)
+                self.assertEqual(decision.state, state)
+            records.append((paid, order, due, rule, decision.receipt))
+
+        paid, order, due, rule, receipt = records[0]
+        other_paid = records[1][0]
+        self.assertEqual((original.reference_id, paid.id, paid.payment.pk, original.inviter.pk),
+                         (neighbor.reference_id, other_paid.id, other_paid.payment.pk, neighbor.inviter.pk))
+        self.assertEqual((receipt.rule_id, receipt.payment_id, receipt.buyer_business_cycle,
+                          receipt.ledger.amount, receipt.refunded_coin_hundredths),
+                         (rule, paid.payment.pk, 1, 250, 0))
+
+        refund_at = due + timedelta(seconds=10)
+        preview_path = f'/api/admin/orders/{order.pk}/refund-preview/'
+        with patch('django.utils.timezone.now', return_value=refund_at):
+            self.assertFalse(self.result(original.finance.get(preview_path))['eligible'])
+
+        # Reconcile a timely original case that was absent at the earlier evaluation.
+        # The existing after-sale and refund endpoints create both business receipts.
+        case_time = aftersale_deadline(order) - timedelta(seconds=1)
+        with patch('django.utils.timezone.now', return_value=case_time):
+            case = self.result(original.buyer.post(f'/api/orders/orders/{order.pk}/aftersale/', {
+                'reason': '隔离对账补入期内售后', 'client_request_id': 'original-timely-case',
+            }, format='json'))
+        refund_key = 'original-awarded-order-refund'
+        with patch('django.utils.timezone.now', return_value=refund_at):
+            preview = self.result(original.finance.get(preview_path))
+            self.assertTrue(preview['eligible'])
+            self.assertTrue(preview['is_settled'])
+            refund_path = f"/api/admin/aftersales/{case['id']}/refund/"
+            payload = {'resolution': '隔离核对原售后退款', 'client_request_id': refund_key,
+                       'plan_token': preview['plan_token']}
+            for _ in range(2):
+                closed = self.result(original.finance.post(refund_path, payload, format='json'))
+                self.assertEqual(closed['status'], 'REFUNDED')
+        with store_context(original.store):
+            order.refresh_from_db()
+            self.assertEqual(order.payment_status, Order.PaymentStatus.REFUNDED)
+            refund = order.refund_records.get(client_request_id=refund_key)
+            credit = order.transactions.get(tx_type='REFUND', status='SUCCESS')
+            self.assertEqual((refund.amount, refund.customer_transaction_id, credit.wallet_id, credit.amount),
+                             (-paid.payment.amount, credit.pk, paid.payment.wallet_id, -paid.payment.amount))
+            self.assertGreater(credit.created_at, receipt.created_at)
+            self.assertEqual(order.aftersales.get(pk=case['id']).status, 'REFUNDED')
+            self.assertEqual(MemberProfile.objects.get(account=original.inviter).points_balance, 250)
+
+        with patch('django.utils.timezone.now', return_value=refund_at + timedelta(seconds=1)):
+            self.retire(original, original.inviter)
+            with store_context(original.store):
+                original.inviter.refresh_from_db()
+                self.assertEqual((original.inviter.business_cycle, original.inviter.license_membership_active), (2, False))
+                reentered = _client(original.inviter, original.host)
+                self.result(reentered.get(SHARE_URL))
+                original.inviter.refresh_from_db()
+                self.assertEqual((original.inviter.business_cycle, original.inviter.license_membership_active), (2, True))
+
+        with store_context(neighbor.store), patch('django.utils.timezone.now', return_value=refund_at + timedelta(seconds=2)):
+            self.assertEqual(award_invite_reward(neighbor.reference_id, request_id).state, 'NOT_QUALIFIED')
+            self.assertFalse(InviteRewardReceipt.objects.exists())
+            self.assertFalse(PointLedger.objects.filter(account=neighbor.inviter).exists())
+            self.assertFalse(Order.objects.get(pk=other_paid.id).refund_records.exists())
+
+        with store_context(original.store):
+            replay = award_invite_reward(original.reference_id, request_id)
+            self.assertEqual((replay.state, replay.order_id, replay.receipt.pk, replay.receipt.ledger_id),
+                             ('REPLAYED', paid.id, receipt.pk, receipt.ledger_id))
+            self.assertEqual((replay.receipt.refunded_coin_hundredths, replay.receipt.refund_ids), (0, []))
+            self.assertEqual(InviteRewardReceipt.objects.count(), 1)
+            self.assertEqual(order.refund_records.count(), 1)
+            # Retirement clears spendable membership points through its own event.
+            # The historical award remains tied to the original order and is never clawed back by this refund.
+            entries = PointLedger.objects.filter(account=original.inviter).order_by('pk')
+            self.assertEqual(list(entries.values_list('kind', 'amount', 'order_id')),
+                             [(POINT_KIND, 250, paid.id), ('RETIREMENT', -250, None)])
+            self.assertEqual(MemberProfile.objects.get(account=original.inviter).points_balance, 0)
+
     def test_rules_and_grants_are_tenant_scoped_with_equal_numeric_ids(self):
         first = self.invite()
         second = self.invite('xinan', 'store_b', SECOND_HOST)
