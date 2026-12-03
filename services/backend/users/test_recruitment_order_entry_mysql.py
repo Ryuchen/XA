@@ -38,7 +38,7 @@ from orders.tests.test_reservation_api import LIST_URL, slot
 from stores.context import store_context
 from stores.models import Store
 from stores.tests_hosts import xinan_store
-from users.models import EscortProfile, RecruitmentAdmission, RecruitmentResult
+from users.models import EscortProfile, ProviderRegistration, RecruitmentAdmission, RecruitmentResult
 from users.recruitment_eligibility import MISSING_CURRENT_ADMISSION
 from users.test_recruitment_readmission import ReentryFixtures
 from wallet.models import CashDepositTopup, SystemConfig
@@ -375,6 +375,64 @@ class ReadmittedOrderEntryTests(ReentryFixtures, APITransactionTestCase):
             self.assertTrue(RecruitmentResult.objects.filter(pk=old_exam['id'], position_rule=previous, passed=True).exists())
             self.assertTrue(RecruitmentAdmission.objects.filter(pk=self.first_receipt['admission_id'],
                 assessment_result_id=self.original_results[1]['id']).exists())
+
+        with store_context(self.b):
+            self.assertEqual(OrderGrabSingleAdmission.objects.filter(round=neighbour_round,
+                account=neighbour['provider'], receipt__request_key=key, status='ACTIVE').count(), 1)
+
+    def test_grab_waits_for_current_admission_application_link_to_be_restored(self):
+        key = 'xa42-grab-affiliation'
+        with store_context(self.b):
+            self.host = 'xa.esports.club'
+            self.client = APIClient(HTTP_HOST=self.host)
+            ReentryFixtures.setUp(self)
+            legacy = self.submit(deposit_mode='EARNINGS')
+            self.authenticate_admin()
+            self.success(self.client.post(f'/api/admin/provider-registrations/{legacy.pk}/approve/', {
+                'revision': legacy.revision, 'level_id': self.level.pk, 'identity_confirmed': True,
+                'deposit_confirmed': False, 'deposit_paid': 0,
+            }, format='json'))
+            legacy.refresh_from_db()
+            self.account = legacy.account
+            self.assertIsNone(legacy.recruitment_rule_id)
+            self.assertFalse(RecruitmentAdmission.objects.filter(account=self.account).exists())
+            self.owner = APIClient(HTTP_HOST=self.host,
+                                   HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
+            profile = EscortProfile.objects.get(account=self.account)
+            self.wechat_callback('bind_wechat', profile)
+            self.wechat_callback('sync_avatar', profile)
+            self.success(self.owner.post('/api/users/escorts/status/', {'status': 'AVAILABLE'}, format='json'))
+            neighbour = self.prepare_order_context(self.b, self.host)
+            neighbour_order, neighbour_round = self.offer(neighbour, 'legacy-affiliation-xa')
+            self.grab(neighbour, neighbour_order, neighbour_round, key)
+
+        with store_context(self.a):
+            local = self.prepare_store(self.a, 'sl.esports.club')
+            order, round_ = self.offer(local, 'recruited-affiliation-sl')
+            original = ProviderRegistration.objects.filter(pk=self.original.pk, account=self.account)
+            admissions = RecruitmentAdmission.objects.filter(account=self.account).order_by('business_cycle')
+            evidence = list(admissions.values_list('pk', 'business_cycle', 'assessment_result_id'))
+            self.assertEqual(len(evidence), 2)
+            self.assertEqual(evidence[-1][1], self.account.business_cycle)
+            self.assertTrue(RecruitmentResult.objects.filter(pk=evidence[0][2], passed=True).exists())
+            self.assertEqual(original.update(account=None), 1)
+
+            response = self.owner.post(f'/api/orders/orders/{order.pk}/grab/', {'client_request_id': key}, format='json')
+            self.assertEqual((response.status_code, response.data.get('msg')), (400, MISSING_CURRENT_ADMISSION))
+            self.assertFalse(OrderGrabReceiptProbe.objects.filter(round=round_).exists())
+            self.assertFalse(OrderGrabSingleAdmission.objects.filter(round=round_).exists())
+            order.refresh_from_db()
+            self.assertEqual((order.status, order.provider_account_id), ('PENDING', None))
+            emit('grab-affiliation-denied', store=self.a.slug, account=self.account.pk, cycle=self.account.business_cycle,
+                 order=order.pk, round=round_.pk, request=key, http=response.status_code, reason=response.data['msg'],
+                 receipts=0, candidates=0)
+
+            self.assertEqual(ProviderRegistration.objects.filter(pk=self.original.pk, account__isnull=True)
+                             .update(account=self.account), 1)
+            self.grab(local, order, round_, key)
+            self.assertEqual(OrderGrabReceiptProbe.objects.filter(round=round_).count(), 1)
+            self.assertEqual(OrderGrabSingleAdmission.objects.filter(round=round_).count(), 1)
+            self.assertEqual(list(admissions.values_list('pk', 'business_cycle', 'assessment_result_id')), evidence)
 
         with store_context(self.b):
             self.assertEqual(OrderGrabSingleAdmission.objects.filter(round=neighbour_round,
