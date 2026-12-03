@@ -68,6 +68,13 @@ class PayrollReentryLiveTest(TransactionTestCase):
             StoreDomain.objects.update_or_create(hostname='xa.esports.club',
                                                  defaults={'store': self.other_store, 'active': True})
         self.enterContext(store_context(store))
+        self.today = timezone.localdate()
+        self.current = self.today.replace(day=1)
+        self.prior = (self.current - timedelta(days=1)).replace(day=1)
+        self.earliest = (self.prior - timedelta(days=1)).replace(day=1)
+        self.prepare_store('sl.esports.club')
+
+    def prepare_store(self, buyer_host):
         if connection.vendor == 'mysql':
             PayrollEventBarrier.objects.get_or_create(pk=1)
 
@@ -80,14 +87,10 @@ class PayrollReentryLiveTest(TransactionTestCase):
         position = BusinessDictionaryItem.objects.create(type='SALARY_POSITION', code='REENTRY_LIVE', name='店长')
         self.plan = SalaryPlan.objects.create(position=position, name='重入门店绩效', target_scope='STORE',
                                              base_fen=1000, target_fen=1000, performance_fen=500)
-        self.today = timezone.localdate()
-        self.current = self.today.replace(day=1)
-        self.prior = (self.current - timedelta(days=1)).replace(day=1)
-        self.earliest = (self.prior - timedelta(days=1)).replace(day=1)
         self.orders = funding_fixture.ServiceFundingApiTest(
             methodName='test_real_quote_payment_and_full_refund_restore_sources')
         self.orders.setUp()
-        self.orders.boss.defaults['HTTP_HOST'] = 'sl.esports.club'
+        self.orders.boss.defaults['HTTP_HOST'] = buyer_host
         self.orders.admin.defaults['HTTP_HOST'] = 'admin.esports.club'
 
     @staticmethod
@@ -204,9 +207,10 @@ class PayrollReentryLiveTest(TransactionTestCase):
         quote = self.data(self.orders.admin.get(f'{path}-preview/'))
         payload = {'reason': '原任职周期订单退款', 'plan_token': quote['plan_token'],
                    'client_request_id': 'reentry-live-old-refund'}
-        for _ in range(2):
-            self.data(self.orders.admin.post(f'{path}/', payload, format='json'))
-        refund = old_order.refund_records.get()
+        self.orders.wallet.refresh_from_db()
+        balance_before = self.orders.wallet.balance
+        refund_response = self.data(self.orders.admin.post(f'{path}/', payload, format='json'))
+        refund = old_order.refund_records.get(client_request_id=payload['client_request_id'])
         credit = verify_refund_wallet_event(refund)
         self.assertEqual((credit.amount, credit.coin_units_per_coin), (200, 10))
         self.assertGreater(credit.created_at, old_closeout.confirmed_at)
@@ -250,14 +254,15 @@ class PayrollReentryLiveTest(TransactionTestCase):
                 self.assertEqual(self.performance(invalid), (600, 300, 1300))
                 self.assertNotIn('performance_refund_waivers', invalid)
                 transaction.set_rollback(True)
-        self.check_other_store(waiver)
+        if current_store().slug == 'shenglang':
+            self.check_other_store(waiver)
 
         if live:
             self.assertEqual(self.confirm(self.current, before).status_code, 409)
             self.assertEqual(self.confirm(self.current, without_waiver).status_code, 409)
             confirmed = self.data(self.confirm(self.current, revised))
             self.assertEqual(self.employee_line(confirmed), line)
-            self.assertEqual(self.data(self.confirm(self.current, revised))['run_id'], confirmed['run_id'])
+            self.assertEqual(confirmed['fingerprint'], revised['fingerprint'])
         else:
             self.assertEqual(self.confirm(self.current, revised).status_code, 409)
             # Only the MySQL event lock is substituted in the SQLite receipt check.
@@ -273,9 +278,26 @@ class PayrollReentryLiveTest(TransactionTestCase):
                              (previous.pk, previous.fingerprint, previous.snapshot['lines']))
             self.assertEqual(PayrollRun.objects.get(pk=previous.pk).snapshot, previous.snapshot)
 
-        roi = self.data(self.payroll.get('/api/admin/operating-roi/', {
+        replay = self.data(self.orders.admin.post(f'{path}/', payload, format='json'))
+        self.assertEqual((refund_response['id'], replay['id']), (old_order.pk, old_order.pk))
+        refund_after_retry = old_order.refund_records.get()
+        self.assertEqual((refund_after_retry.pk, verify_refund_wallet_event(refund_after_retry).pk),
+                         (refund.pk, credit.pk))
+        self.assertEqual(old_order.transactions.filter(tx_type=Transaction.TxType.REFUND).count(), 1)
+        self.orders.wallet.refresh_from_db()
+        self.assertEqual(self.orders.wallet.balance, balance_before + 200)
+        self.assertEqual(list(PayrollReemploymentRefundWaiver.objects.values_list('pk', flat=True)), [waiver.pk])
+        if live:
+            self.assertEqual(self.data(self.confirm(self.current, revised)), confirmed)
+            run = PayrollRun.objects.get(month=self.current)
+            self.assertEqual((run.pk, run.fingerprint, self.employee_line(run.snapshot)),
+                             (confirmed['run_id'], revised['fingerprint'], line))
+
+        roi_response = self.payroll.get('/api/admin/operating-roi/', {
             'start_date': self.current.isoformat(), 'end_date': self.today.isoformat(),
-        }))['operating']
+        })
+        self.assertEqual(roi_response['X-Store-Slug'], current_store().slug)
+        roi = self.data(roi_response)['operating']
         self.assertEqual((roi['paid_consumption_fen'], roi['refunded_consumption_fen'], roi['net_consumption_fen']),
                          (800, 200, 600))
         self.assertEqual(roi['revenue_review_order_ids'], [])
@@ -814,7 +836,12 @@ class PayrollReentryLiveTest(TransactionTestCase):
 
     @skipUnless(connection.vendor == 'mysql', 'Real payroll confirmation and reemployment require MySQL')
     def test_live_reentry_preview_and_confirmation(self):
-        self.exercise(live=True)
+        with self.subTest(store='shenglang'):
+            self.exercise(live=True)
+        if self.other_store is not None:
+            with self.subTest(store='xinan'), store_context(self.other_store):
+                self.prepare_store('xa.esports.club')
+                self.exercise(live=True)
 
     @skipUnless(connection.vendor == 'sqlite', 'SQLite preview with historical employment fixtures')
     def test_deferred_reentry_preview_with_prior_cycle_waiver(self):
