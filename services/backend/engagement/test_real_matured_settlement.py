@@ -447,8 +447,7 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(self.ok(finance.post(review_path, review_body, format='json'))['status'], 'PLATFORM_APPROVED')
         self.ok(withdraw(self.provider))
 
-    @override_settings(PLATFORM_IDENTITY_ENABLED=True, ALLOWED_HOSTS=['*'])
-    def test_aftersale_settled_income_adjustment_posts_only_after_scoped_finance_review(self):
+    def _prepare_settled_income_adjustment(self):
         from wallet.settlement_clocks import CONFIG_KEY
 
         SystemConfig.objects.update_or_create(key=WALLET_COIN_UNITS_KEY, defaults={'value': '100'})
@@ -492,6 +491,13 @@ class MaturedSettlementRealTest(APITestCase):
         self.assertEqual(wallet.balance, 1395)
         self.assertEqual(self.client.post(submit, {**body, 'amount': 206}, format='json').status_code, 409)
 
+        return order, wallet, original, before_count, case_path, submit, body, pending
+
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, ALLOWED_HOSTS=['*'])
+    def test_aftersale_settled_income_adjustment_posts_only_after_scoped_finance_review(self):
+        order, wallet, original, before_count, case_path, submit, body, pending = (
+            self._prepare_settled_income_adjustment()
+        )
         slug, finance_client, grant = self._aftersale_finance_client(scope_slug='xinan')
         queue = f'/api/admin/platform/aftersale-adjustments/{slug}'
         review = f'{queue}/{pending["id"]}/review'
