@@ -10,6 +10,8 @@ from rest_framework.test import APIClient, APITestCase
 from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
+from console.models import AdminAuditLog
+from console.recruitment_admission import PERMISSIONS, SCOPE
 from console.reservation_deadlines import save_deadlines
 from orders.models import Order, Reservation, ReservationClockReceipt, ReservationStatusLog
 from orders.tests.factories import make_service, make_user, make_wallet
@@ -23,6 +25,7 @@ from users.models import EscortProfile, ProviderRegistration, RecruitmentAdmissi
 from users.recruitment_eligibility import (
     MISSING_CURRENT_ADMISSION, recruitment_acceptance_error, roster_recruitment_errors,
 )
+from wallet.models import CashDepositTopup, IdempotencyKey, Transaction, Wallet
 
 
 @skipUnless(settings.ISOLATED_CONTROL_PLANE and 'store_a' in settings.DATABASES and 'store_b' in settings.DATABASES
@@ -49,6 +52,57 @@ class RecruitmentAffiliationTests(recruitment.ReentryFixtures, APITestCase):
         self.host = 'sl.esports.club'
         self.client = APIClient(HTTP_HOST=self.host)
         super().setUp()
+
+    def test_readmission_replay_owner_progress_and_worker_require_same_identity(self):
+        self.seed_retired()
+        current = self.submit_reentry()
+        _, assessment = self.record_pair('current-identity', reentry=current)
+        body = self.admission_body(current, assessment['id'])
+        actor = self.authenticate_admin(PERMISSIONS)
+        receipt = self.accepted(self.client.post(self.admit, body, format='json'))
+        self.assertEqual((receipt['account_id'], receipt['business_cycle'], receipt['assessment_result_id']),
+                         (self.account.pk, self.account.business_cycle, assessment['id']))
+
+        profile = EscortProfile.objects.get(account=self.account)
+        self.wechat_callback('bind_wechat', profile)
+        self.wechat_callback('sync_avatar', profile)
+        self.success(self.owner.post('/api/users/escorts/status/', {'status': 'AVAILABLE'}, format='json'))
+        profile.refresh_from_db()
+        self.assertEqual(profile.order_acceptance_error(require_current_schedule=False), '')
+        me = '/api/users/escorts/me/'
+        owner_profile = self.success(self.owner.get(me))
+        self.assertEqual(owner_profile['display_name'], profile.display_name)
+        self.assertEqual(owner_profile['status'], 'AVAILABLE')
+        progress = self.success(self.owner.get(recruitment.INTAKE_URL))
+        self.assertEqual((progress['id'], progress['status'], progress['assessment']['passed']),
+                         (current['id'], 'APPROVED', True))
+
+        result = RecruitmentResult.objects.filter(pk=assessment['id'])
+        result.update(identity_hash='f' * 64)
+        self.assertEqual(self.client.post(self.admit, body, format='json').status_code, 409)
+        self.assertEqual(self.owner.get(recruitment.INTAKE_URL).status_code, 409)
+        self.assertEqual(profile.order_acceptance_error(require_current_schedule=False), MISSING_CURRENT_ADMISSION)
+        self.assertEqual(roster_recruitment_errors([self.account]), {self.account.pk: MISSING_CURRENT_ADMISSION})
+
+        result.update(identity_hash=self.original.id_number_hash)
+        self.assertEqual(self.accepted(self.client.post(self.admit, body, format='json')), receipt)
+        self.assertEqual(self.success(self.owner.get(recruitment.INTAKE_URL)), progress)
+        self.assertEqual(self.success(self.owner.get(me)), owner_profile)
+        self.assertEqual(profile.order_acceptance_error(require_current_schedule=False), '')
+        self.assertEqual(roster_recruitment_errors([self.account]), {self.account.pk: ''})
+        with store_context(xinan_store()):
+            neighbour = ClubAccount.objects.create(pk=self.account.pk, username='foreign-reentry',
+                                                   account_type='PROVIDER', business_cycle=self.account.business_cycle)
+            self.assertEqual(recruitment_acceptance_error(neighbour), '')
+        self.assertIn(self.owner.get(me, HTTP_HOST='xa.esports.club').status_code, (401, 403))
+        self.assertIn(self.client.post(self.admit, body, format='json', HTTP_HOST='xa.esports.club').status_code,
+                      (401, 403))
+        self.assertEqual(RecruitmentAdmission.objects.filter(account=self.account).count(), 2)
+        self.assertEqual(AdminAuditLog.objects.filter(resource='recruitment-admission').count(), 2)
+        self.assertEqual(IdempotencyKey.objects.filter(account=actor, scope=SCOPE).count(), 1)
+        self.assertEqual(Wallet.objects.filter(account=self.account).count(), 1)
+        self.assertFalse(CashDepositTopup.objects.exists())
+        self.assertFalse(Transaction.objects.exists())
 
     def test_detached_application_blocks_new_decision_but_keeps_confirmed_reservation(self):
         self.seed_retired()

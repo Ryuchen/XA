@@ -26,6 +26,7 @@ from wallet.models import IdempotencyKey
 from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize_request_id
 
 from .models import ProviderRegistration, RecruitmentAdmission, RecruitmentPosition, RecruitmentResult
+from .recruitment_eligibility import current_readmission_evidence
 from .recruitment_models import POSITION_CODE_PATTERN, RecruitmentReentryApplication
 
 
@@ -135,7 +136,11 @@ def _application_data(application):
 def _progress(application, *, staff=False):
     if application is None:
         return None
-    data = {**_application_data(application), 'status': application.status}
+    status = application.status
+    if status == ProviderRegistration.Status.APPROVED and not current_readmission_evidence(
+            [application.account_id]).filter(reentry_application=application).exists():
+        raise AdmissionConflict('本期录取凭证待核对')
+    data = {**_application_data(application), 'status': status}
     results = RecruitmentResult.for_current_application(application)
     for stage in RecruitmentResult.Stage:
         result = results.filter(stage=stage).first()
