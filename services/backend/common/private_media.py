@@ -1,8 +1,7 @@
 """Short-lived media capabilities, issued only to the resource's current reader.
 
-Media elements cannot attach the API's Bearer header. A signed URL delegates
-read access for 15 minutes; every read rechecks the issuing account and record.
-It is not a login token and is never valid for a different file or API action.
+Signed URLs expire after 15 minutes and every read rechecks the record.
+SA05 audition recordings also require the original buyer's current Bearer login.
 """
 import hashlib
 from io import BytesIO
@@ -17,9 +16,11 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_safe
 from django.views.static import serve
 from PIL import Image, UnidentifiedImageError
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from club_accounts.authentication import ClubAccountAuthentication, ClubAccountAuthenticationUnavailable
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import get_account_permissions, is_console_account
@@ -239,10 +240,17 @@ def private_media(request, ticket):
         label, field_name = grant['model'], grant['field']
         if field_name not in PRIVATE_FIELDS.get(label, ()):
             raise Http404
-        account = ClubAccount.objects.filter(pk=grant['account']).first()
+        audition_candidate = grant.get('audition_candidate')
+        if 'audition_candidate' in grant:
+            if type(audition_candidate) is not int or audition_candidate <= 0:
+                raise Http404
+            authenticated = ClubAccountAuthentication().authenticate(request)
+            account = request.account if authenticated is not None else None
+        else:
+            account = ClubAccount.objects.filter(pk=grant['account']).first()
         obj = apps.get_model(label).objects.filter(pk=grant['pk']).first()
         if (obj is None or not _ticket_matches_account(grant, account)
-                or not _may_read_grant(account, obj, grant.get('audition_candidate'))):
+                or not _may_read_grant(account, obj, audition_candidate)):
             raise Http404
         field = getattr(obj, field_name)
         if not field or _fingerprint(field) != grant['file']:
@@ -282,8 +290,10 @@ def private_media(request, ticket):
         except Exception:
             handle.close()
             raise
+    except ClubAccountAuthenticationUnavailable:
+        response = HttpResponse(status=503)
     except (signing.BadSignature, KeyError, TypeError, ValueError, OSError,
-            UnidentifiedImageError, Image.DecompressionBombError, Http404):
+            UnidentifiedImageError, Image.DecompressionBombError, Http404, AuthenticationFailed):
         response = HttpResponse(status=404)
     response['Cache-Control'] = 'private, no-store, max-age=0'
     response['Referrer-Policy'] = 'no-referrer'

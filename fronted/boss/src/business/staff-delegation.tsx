@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react"
 import { Link, useNavigate } from "react-router"
-import { ApiError, coinUnit, getSession, PrivateAudio, useCurrentStore } from "@xa/shared"
+import { ApiError, coinUnit, getSession, useCurrentStore } from "@xa/shared"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { accountFieldLabels, requiredAccountFields, validateAccountFields, type AccountField } from "./account-fields"
 import { formatProviderName } from "./provider-name"
+import { StaffDelegationAudio } from "./staff-delegation-audio"
 import {
   api, BackLink, Choice, date, Field, Info, money, Panel, readIntent,
   requestId, State, StatusBadge, storeIntent, Title, useAction,
@@ -316,7 +317,7 @@ function DelegationDetails({ id, sessionId }: { id: number; sessionId: number })
             </div>
             {candidate.members.map(member => member.recording && <div key={member.account_id} className="boss-order-audition-audio">
               <span>{formatProviderName(member.nickname, store.provider_name_prefix)} · {member.recording.title}</span>
-              <PrivateAudio role="boss" src={member.recording.audio_url} className="max-w-full"
+              <StaffDelegationAudio key={member.recording.audio_url} src={member.recording.audio_url}
                 label={`试听${formatProviderName(member.nickname, store.provider_name_prefix)}的报名录音`} />
             </div>)}
             {active && candidate.ready && !candidate.withdrawn && !pending && <div className="boss-actions">

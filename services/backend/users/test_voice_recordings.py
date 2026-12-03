@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from threading import Barrier
 from unittest import skipUnless
 
@@ -13,11 +14,14 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.test import TransactionTestCase
 from django.db import close_old_connections, connection
+from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
 
+from chat.models import ChatSession
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
-from orders.tests.factories import make_provider, make_user
+from orders.models import StaffAudition, StaffAuditionCandidate, StaffAuditionGroup
+from orders.tests.factories import make_provider, make_service, make_user
 from users.models import VoiceRecording
 
 
@@ -146,6 +150,50 @@ class VoiceRecordingApiTests(APITestCase):
         head = self.client.head(url, HTTP_RANGE='bytes=0-1')
         self.assertEqual((head.status_code, head['Content-Length']), (200, str(size)))
         self.assertEqual(head.content, b'')
+
+    def test_staff_audition_bytes_require_the_original_boss_login(self):
+        self.auth(self.provider)
+        upload = self.client.post('/api/users/recordings/', {
+            'audio': audio_file(), 'client_request_id': uuid4().hex,
+        }, format='multipart')
+        self.assertEqual(upload.status_code, 200)
+        ordinary = urlsplit(upload.data['data']['audio_url']).path
+        group = StaffAuditionGroup.objects.create(name='试听验证组')
+        now = timezone.now()
+        audition = StaffAudition.objects.create(
+            session=ChatSession.objects.create(account=self.boss), boss=self.boss, boss_cycle=self.boss.business_cycle,
+            service=make_service(), terms={}, details={}, client_request_id=uuid4().hex,
+            group=group, active_group=group, status=StaffAudition.Status.OPEN, created_at=now,
+            expires_at=now + timedelta(minutes=5),
+        )
+        StaffAuditionCandidate.objects.create(
+            audition=audition, lead=self.provider, lead_cycle=self.provider.business_cycle,
+            lead_recording_id=upload.data['data']['id'], created_at=now,
+        )
+        self.auth(self.boss)
+        detail = self.client.get(f'/api/orders/staff-auditions/{audition.pk}/')
+        self.assertEqual(detail.status_code, 200)
+        recording = detail.data['data']['candidates'][0]['members'][0]['recording']
+        path = urlsplit(recording['audio_url']).path
+        part = self.client.get(path, HTTP_RANGE='bytes=0-3')
+        self.assertEqual((part.status_code, b''.join(part.streaming_content)), (206, b'RIFF'))
+        self.assertIn('no-store', part['Cache-Control'])
+        self.assertEqual(self.client.head(path).status_code, 200)
+
+        other_boss = get_or_create_account_for_legacy_user(make_user())
+        for account in (None, other_boss, self.provider):
+            with self.subTest(account=account):
+                self.client.credentials()
+                if account:
+                    self.auth(account)
+                for response in (self.client.get(path), self.client.get(path, HTTP_RANGE='bytes=0-3'),
+                                 self.client.head(path)):
+                    self.assertEqual(response.status_code, 404)
+                    self.assertEqual(response.content, b'')
+                    self.assertNotIn('Content-Range', response)
+        self.client.credentials()
+        ordinary_response = self.client.get(ordinary, HTTP_RANGE='bytes=0-3')
+        self.assertEqual((ordinary_response.status_code, b''.join(ordinary_response.streaming_content)), (206, b'RIFF'))
 
     def test_upload_replay_and_lookup_are_owned_and_detect_conflicts(self):
         self.auth(self.provider)
