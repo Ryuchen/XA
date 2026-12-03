@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { Link } from "react-router"
 import { toast } from "sonner"
 import {
+  ApiError,
   coinUnit,
   fundRequest,
   getSession,
@@ -11,7 +12,7 @@ import {
   type PendingFundRequest,
 } from "@xa/shared"
 import { errorMessage, request } from "@/api/request"
-import { DataTable, Details, Feedback, FormSection, Status, useLoad } from "@/components/business"
+import { DataTable, Details, Feedback, FormSection, Status, useLiveReload, useLoad } from "@/components/business"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -37,6 +38,7 @@ import {
 type Group = { id: number; name: string }
 type Session = { id: number; user_name: string; can_read: boolean; claimed_by: number | null; claimed_by_name: string }
 const groupsPath = `${staffAuditionsPath}groups/`
+const deskEvents = ["site_message_update", "chat_session_update", "order_status_update"]
 
 const statusNames: Record<StaffAuditionStatus, string> = {
   REQUESTED: "待开放试音",
@@ -49,6 +51,18 @@ const statusNames: Record<StaffAuditionStatus, string> = {
 
 function AuditionStatus({ value }: { value: StaffAuditionStatus }) {
   return <Status value={value} label={statusNames[value]} tone={value === "EXECUTED" ? "success" : undefined} />
+}
+
+function useAuditionRead<T>(read: () => Promise<T>, dependencies: unknown[] = []) {
+  const { data, error, loading, reload } = useLoad(async () => {
+    try {
+      return { snapshot: await read() }
+    } catch (cause) {
+      if (!(cause instanceof ApiError) || ![401, 403, 404].includes(cause.status)) throw cause
+      return { denied: errorMessage(cause) }
+    }
+  }, dependencies)
+  return { data: data?.snapshot ?? null, error: error || data?.denied || "", loading, reload }
 }
 
 export default function StaffAuditionDesk({ staffId }: { staffId: number | string }) {
@@ -69,8 +83,9 @@ export default function StaffAuditionDesk({ staffId }: { staffId: number | strin
 
 function AuditionBoard({ staffId, close }: { staffId: number | string; close: () => void }) {
   const auth = useAdminAuth()
-  const list = useLoad(async () => (await request<StaffAuditionRow[]>({ url: staffAuditionsPath })).data)
-  const groups = useLoad(async () => (await request<Group[]>({ url: groupsPath })).data)
+  const list = useAuditionRead(async () => (await request<StaffAuditionRow[]>({ url: staffAuditionsPath })).data)
+  const groups = useAuditionRead(async () => (await request<Group[]>({ url: groupsPath })).data)
+  useLiveReload(() => Promise.all([list.reload(), groups.reload()]), true, deskEvents)
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const selected = list.data?.find(row => row.id === selectedId)
   const auditions = (
@@ -218,7 +233,8 @@ function AuditionDetail({ row, staffId, groups, close, refreshList }: {
     }
     return { item: item.data, chat: chat.data }
   }
-  const detail = useLoad(loadDetail, [row.session_id])
+  const detail = useAuditionRead(loadDetail, [row.session_id])
+  useLiveReload(detail.reload, true, deskEvents)
   const pending = useLoad(() => listCoordinatedPendingFundRequests("admin", candidate => candidate === executionPath))
   const [groupId, setGroupId] = useState("")
   const [reviewed, setReviewed] = useState<StaffAuditionReview | null>(null)
