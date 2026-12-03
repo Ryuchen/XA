@@ -5,6 +5,7 @@ from time import monotonic, sleep
 from unittest import skipUnless
 from unittest.mock import patch
 
+from django.conf import settings
 from django.db import connection, connections
 from django.test import TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -16,16 +17,24 @@ from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import mysql_settlement_time
 from console import test_payroll_late_dispatch_precision as payroll_fixture
 from console.capacity_config import save_capacity
+from console.dictionary_models import BusinessDictionaryItem
 from console.grab_config import save_grab_window
-from console.payroll_models import PayrollRefundApplication, PayrollRefundDeduction, PayrollRun, SalaryActivity
+from console.payroll_calculation import plan_snapshot
+from console.payroll_models import (
+    PayrollRefundApplication, PayrollRefundDeduction, PayrollRun, SalaryActivity, SalaryAssignment, SalaryPlan,
+)
 from console.payroll_refund_performance import verify_refund_wallet_event
 from orders.grab_clock_contract import TOLERANCE_NS, sample as sample_grab_clock
 from orders.grab_round_opening import cutoff_bounds, opening_bounds
 from orders.grab_single_flow import resolve
 from orders.models import Order, OrderRefund
 from orders.tasks import open_committed_grab_order
-from orders.tests.factories import make_provider
+from orders.tests.factories import make_console_user, make_provider
+from orders.tests.test_addon_configuration import staff_client
 from orders.tests.test_release_flow import screenshot
+from stores.context import store_context
+from stores.models import PlatformAccount, PlatformAuditEvent, PlatformRoleGrant, Store, StoreDomain
+from stores.platform_auth import issue_tokens
 from wallet.models import DEFAULT_PASS_DELAY_SECONDS, PASS_DELAY_SECONDS_KEY_PREFIX, PASS_TIER_NONE, SystemConfig
 from wallet.services import get_wallet
 
@@ -38,7 +47,7 @@ from wallet.services import get_wallet
     PRESTART_SCOPE_SNAPSHOT_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True,
 )
 class LateDispatchRefundTest(TransactionTestCase):
-    databases = payroll_fixture.LateDispatchPrecisionTest.databases
+    databases = payroll_fixture.LateDispatchPrecisionTest.databases | ({'store_b'} & settings.DATABASES.keys())
     setUp = payroll_fixture.LateDispatchPrecisionTest.setUp
     activity_url = payroll_fixture.LateDispatchPrecisionTest.activity_url
     data = payroll_fixture.LateDispatchPrecisionTest.data
@@ -90,24 +99,99 @@ class LateDispatchRefundTest(TransactionTestCase):
         self.assertEqual((adjustment.get('payment_tx_id'), adjustment.get('paid_at')),
                          (payment.pk, payment.created_at.isoformat()))
 
-    def assert_confirmed_history(self, run):
+    def assert_history_row(self, row, run):
+        self.assertEqual((row['id'], row['month'], row['fingerprint'], row['snapshot']),
+                         (run.pk, run.month.strftime('%Y-%m'), run.fingerprint, run.snapshot))
+        self.assertEqual(datetime.fromisoformat(row['confirmed_at']), run.confirmed_at)
+
+    def assert_confirmed_history(self, run, client=None, *, slug='shenglang'):
         month = run.month.strftime('%Y-%m')
+        client = self.client if client is None else client
         with ExitStack() as stack:
             captured = {alias: stack.enter_context(CaptureQueriesContext(connections[alias]))
                         for alias in sorted(self.databases)}
-            response = self.client.get('/api/admin/payroll/runs/', {'month': month})
+            response = client.get('/api/admin/payroll/runs/', {'month': month})
         saved, = self.data(response)['list']
-        self.assertEqual(response['X-Store-Slug'], 'shenglang')
-        self.assertEqual((saved['id'], saved['fingerprint'], saved['snapshot']),
-                         (run.pk, run.fingerprint, run.snapshot))
-        self.assertEqual(datetime.fromisoformat(saved['confirmed_at']), run.confirmed_at)
+        self.assertEqual(response['X-Store-Slug'], slug)
+        self.assert_history_row(saved, run)
         self.assertTrue(any(PayrollRun._meta.db_table in row['sql'] for row in captured[run._state.db]))
         allowed = {'SELECT', 'SHOW', 'SET', 'BEGIN', 'START', 'SAVEPOINT', 'RELEASE', 'COMMIT', 'ROLLBACK'}
         for alias, queries in captured.items():
             commands = {row['sql'].split(maxsplit=1)[0].upper() for row in queries}
             self.assertEqual(commands - allowed, set(), alias)
 
+    def other_store_history(self, month):
+        store, _ = Store.objects.update_or_create(slug='xinan', defaults={
+            'name': '兴安', 'entity_prefix': 'XA', 'status': Store.Status.ACTIVE,
+            'database_alias': 'store_b', 'initialized_at': timezone.now(),
+        })
+        StoreDomain.objects.update_or_create(hostname='xa.esports.club', defaults={'store': store, 'active': True})
+        with store_context(store):
+            user = make_console_user(['salary:view', 'salary:edit', 'salary:confirm'])
+            account = get_or_create_account_for_legacy_user(user)
+            user.admin_membership.account = account
+            user.admin_membership.save(update_fields=['account'])
+            client = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
+            position = BusinessDictionaryItem.objects.create(type='SALARY_POSITION', code='D68_HISTORY', name='兴安工资夹具')
+            plan = SalaryPlan.objects.create(position=position, name='兴安原工资', base_fen=1700,
+                                             created_by=account, created_by_system=False)
+            SalaryAssignment.objects.create(month=month, account=account, plan=plan,
+                                            plan_snapshot=plan_snapshot(plan), created_by=account)
+            snapshot = self.data(client.get('/api/admin/payroll/preview/', {'month': month.strftime('%Y-%m')}))
+            self.assertEqual(snapshot['totals']['total_fen'], 1700)
+            run = PayrollRun.objects.create(month=month, confirmed_by=account,
+                                           fingerprint=snapshot['fingerprint'], snapshot=snapshot)
+        return run, client
+
+    @staticmethod
+    def platform_reader(username, phone, scopes):
+        account = PlatformAccount.objects.create(username=username, phone=phone, is_phone_verified=True)
+        for slug in scopes:
+            PlatformRoleGrant.objects.create(account=account, role=PlatformRoleGrant.Role.FINANCE, scope_slug=slug)
+        token, _ = issue_tokens(account, 'SMS', phone)
+        return account, APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + token)
+
+    def assert_readback_roles(self, run):
+        month = run.month.strftime('%Y-%m')
+        query = {'month': month}
+        store_url = '/api/admin/payroll/runs/'
+        platform_url = '/api/admin/platform/store-payroll'
+        reader = staff_client(['salary:view'])
+        self.assert_confirmed_history(run)
+        self.assert_confirmed_history(run, reader)
+        denied = staff_client([]).get(store_url, query)
+        self.assertEqual(denied.status_code, 403, denied.data)
+        self.assertIsNone(denied.data.get('data'))
+
+        runs = {'shenglang': run}
+        if 'store_b' in self.databases:
+            other, other_reader = self.other_store_history(run.month)
+            self.assertNotEqual(other.fingerprint, run.fingerprint)
+            runs['xinan'] = other
+            self.assert_confirmed_history(other, other_reader, slug='xinan')
+            wrong_host = reader.get(store_url, query, HTTP_HOST='xa.esports.club')
+            self.assertEqual(wrong_host.status_code, 401, wrong_host.content)
+            self.assertIsNone(wrong_host.json().get('data'))
+            scoped_account, scoped = self.platform_reader('d68-history-xinan', '13800003334', ('xinan',))
+            forbidden = scoped.get(f'{platform_url}/shenglang/runs', query)
+            self.assertEqual(forbidden.status_code, 404, forbidden.data)
+            self.assertIsNone(forbidden.data.get('data'))
+            self.assertFalse(PlatformAuditEvent.objects.filter(account=scoped_account, action='store_payroll.view').exists())
+
+        actor, platform = self.platform_reader('d68-history-finance', '13800003333', runs)
+        for slug, expected in runs.items():
+            with self.subTest(store=slug):
+                read = platform.get(f'{platform_url}/{slug}/runs', query)
+                self.assert_history_row(self.data(read), expected)
+                audit = PlatformAuditEvent.objects.get(account=actor, action='store_payroll.view', target_store_slug=slug)
+                self.assertEqual((audit.target_type, audit.target_id, audit.detail),
+                                 ('store_payroll', 'runs', {'resource': 'runs', 'month': month}))
+                persisted = PayrollRun.objects.using(expected._state.db).get(pk=expected.pk)
+                self.assertEqual((persisted.fingerprint, persisted.confirmed_at, persisted.snapshot),
+                                 (expected.fingerprint, expected.confirmed_at, expected.snapshot))
+
     @skipUnless(connection.vendor == 'sqlite', 'SQLite verifies the original debit in the live registration and preview')
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True)
     def test_supplement_snapshot_identifies_exact_debit(self):
         recognition = timezone.localdate().replace(day=1)
         original = (recognition - timedelta(days=1)).replace(day=1)
@@ -118,7 +202,7 @@ class LateDispatchRefundTest(TransactionTestCase):
         _, activity, preview = self.record_late(order, first, recognition)
         self.assert_debit(activity['source_snapshot']['late_compensation'], payment)
         self.assert_debit(preview['lines'][0]['late_adjustments'][0], payment)
-        self.assert_confirmed_history(first)
+        self.assert_readback_roles(first)
 
     @skipUnless(connection.vendor == 'mysql', 'Precise staff-service refunds and payroll confirmation require MySQL')
     @override_settings(
@@ -197,6 +281,9 @@ class LateDispatchRefundTest(TransactionTestCase):
             plan = self.preview(next_month.strftime('%Y-%m'))['lines'][0]['refund_deduction_plan']
         self.assertEqual((plan['net_fen'], plan['entries']), (1200, []))
         self.assert_debit(late_run.snapshot['lines'][0]['late_adjustments'][0], payment)
+        refund_run = PayrollRun.objects.get(pk=final['run_id'])
+        self.assertEqual(refund_run.snapshot['totals']['total_fen'], 950)
+        self.assert_readback_roles(refund_run)
 
     def start_staff_order(self):
         role = self.dispatch.staff.admin_membership.roles.get()
