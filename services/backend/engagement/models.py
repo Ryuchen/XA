@@ -999,6 +999,22 @@ class ProviderFeedPublication(models.Model):
     published_at = models.DateTimeField(auto_now_add=True)
 
 
+class ProviderFeedFavorite(models.Model):
+    """A buyer's bookmark for one publication in their current store membership."""
+
+    account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.CASCADE, related_name='+')
+    business_cycle = models.PositiveIntegerField()
+    publication = models.ForeignKey(ProviderFeedPublication, on_delete=models.CASCADE, related_name='+')
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['account', 'business_cycle', 'publication'],
+                                    name='provider_feed_favorite_cycle'),
+            models.CheckConstraint(condition=models.Q(business_cycle__gt=0), name='provider_feed_favorite_cycle_positive'),
+        ]
+        indexes = [models.Index(fields=['account', 'business_cycle', '-id'], name='feed_favorite_owner_recent')]
+
+
 class H5Page(models.Model):
     """One stable public link per page kind in this store database."""
 

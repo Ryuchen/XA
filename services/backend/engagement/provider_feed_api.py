@@ -8,9 +8,11 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from club_accounts.permissions import IsClubAccountAuthenticated
+from wallet.services import DERIVED_KEY_PREFIX
 
 from .db_conflict import api_lock_conflict
 from .provider_feed import _validated_text, get_draft, get_draft_review, request_draft_review, submit_draft, withdraw_draft
+from .provider_feed_favorites import set_favorite, visible_favorites
 from .provider_feed_moderation import (
     GRANT_ACTIONS, Kind, ModerationUnavailable, moderate, publication_data, published_feed, read_grant, review_outcome,
     staff_publications, staff_reviews,
@@ -199,6 +201,30 @@ class ProviderFeedPublicationView(APIView):
         data = publication_data(publication) if publication else None
         if data is None:
             raise NotFound('本店动态不可见')
+        return Response({'code': 0, 'data': data})
+
+
+@method_decorator(never_cache, name='dispatch')
+class ProviderFeedFavoritesView(APIView):
+    permission_classes = [IsBoss]
+
+    def get(self, request):
+        return _page(request, visible_favorites(request.account), lambda row: publication_data(row.publication))
+
+
+@method_decorator(never_cache, name='dispatch')
+class ProviderFeedFavoriteView(APIView):
+    permission_classes = [IsBoss]
+    parser_classes = [JSONParser]
+
+    def put(self, request, publication_id):
+        body = request.data
+        if not isinstance(body, dict) or set(body) != {'favorited', 'client_request_id'} or type(body['favorited']) is not bool:
+            raise ValidationError('请提交收藏状态和请求编号')
+        request_id = _validated_text(body['client_request_id'], field='client_request_id', max_length=64)
+        if request_id.startswith(DERIVED_KEY_PREFIX):
+            raise ValidationError('请求编号不可使用服务端保留前缀')
+        data = set_favorite(request.account, publication_id, favorited=body['favorited'], client_request_id=request_id)
         return Response({'code': 0, 'data': data})
 
 

@@ -348,12 +348,13 @@ def review_outcome(review):
     return {'status': 'PENDING_REVIEW'}
 
 
-def published_feed(account):
+def published_feed(account, *, lock_account=False):
     _account_store(account, ClubAccount.AccountType.BOSS)
-    if not ClubAccount.objects.filter(
+    buyers = ClubAccount.objects.filter(
         pk=account.pk, account_type=ClubAccount.AccountType.BOSS, business_cycle=account.business_cycle,
         is_active=True, can_login=True, can_view=True, license_membership_active=True,
-    ).exists():
+    )
+    if not (buyers.select_for_update() if lock_account else buyers).exists():
         raise PermissionDenied('本店老板账号不可用')
     return _current_publications().select_related(
         'approval__review__author', 'approval__compliance_receipt',
