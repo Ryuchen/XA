@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from django.conf import settings
 from django.db import IntegrityError, OperationalError, connections
 from django.test import TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient
 
 from club_accounts.services import get_or_create_account_for_legacy_user
@@ -180,6 +181,8 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
         with patch.object(self, "store", self.make_store("xinan", "store_b")):
             self.prepare_card_order_owner()
             second_run = self.assert_card_partial_return()
+            self.assertEqual(self.boss_http(store=first_store).get(
+                f'/api/wallet/store-cards/{self.card.pk}/').status_code, 401)
         self.assertEqual(first_run, second_run)
         with store_context(first_store):
             self.assertEqual(NegotiationExecution.objects.count(), 1)
@@ -358,7 +361,66 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
                   f"net_sale={confirmation.amount - confirmation.refunded_amount} license={decision.outcome}")
         with override_settings(NEGOTIATION_REFUND_EXECUTION_ENABLED=False):
             self.assertEqual(staff.get(execution_url, request).data["data"], posted.data["data"])
+            self.assert_owner_card_history(order, neighbor)
         return order.pk, case_id, proposal_id, returned.payment.card_id
+
+    def assert_owner_card_history(self, order, neighbor):
+        boss = self.boss_http()
+        list_url = '/api/wallet/store-cards/'
+        detail_url = f'{list_url}{self.card.pk}/'
+        with store_context(self.store):
+            ClubOperationConfig.objects.filter(pk=1).update(points_enabled=False)
+        same_card_order = self.pay(client_request_id='card37-same-card-second-payment')
+        self.assertEqual((same_card_order.status_code, same_card_order.data['code']), (200, 0), same_card_order.data)
+        other_card_order = self.pay(card_id=neighbor.pk, client_request_id='card37-neighbor-payment')
+        self.assertEqual((other_card_order.status_code, other_card_order.data['code']), (200, 0), other_card_order.data)
+        ordinary_payload = self.payload(client_request_id='card37-ordinary-payment')
+        del ordinary_payload['card_id']
+        ordinary = boss.post(ORDER_PATH, ordinary_payload, format='json')
+        self.assertEqual((ordinary.status_code, ordinary.data['code']), (200, 0), ordinary.data)
+
+        def amounts(data):
+            return data['consumed_amount'], data['refunded_amount']
+
+        with (CaptureQueriesContext(connections[self.store.database_alias]) as queries,
+              CaptureQueriesContext(connections['default']) as control_queries):
+            detail = boss.get(detail_url)
+            cards = boss.get(list_url)
+        self.assertEqual((detail.status_code, cards.status_code), (200, 200))
+        self.assertEqual((detail.data['data']['coin_units_per_coin'], detail.data['data']['balance'],
+                          amounts(detail.data['data'])), (100, OPENING_FEN * 10 - 18_000, (20_000, 2_000)))
+        self.assertEqual({row['card_id']: amounts(row) for row in cards.data['data']},
+                         {self.card.pk: (20_000, 2_000), neighbor.pk: (10_000, None)})
+        statements = [query['sql'].lstrip().upper() for query in (*queries, *control_queries)]
+        self.assertFalse(any(sql.startswith(('INSERT ', 'UPDATE ', 'DELETE ', 'REPLACE '))
+                             or 'FOR UPDATE' in sql or 'LOCK IN SHARE MODE' in sql for sql in statements))
+
+        with store_context(self.store):
+            refund = order.refund_records.get()
+            request = order.store_card_payment.request
+        self.assert_bad_card_history(boss, detail_url, OrderRefund, refund.pk, 'amount',
+                                     refund.amount, refund.amount + 10, (20_000, None))
+        original = request.response
+        result = original['data']
+        for damaged in ({}, original | {'code': False}, original | {'data': result | {
+                'payment': result['payment'] | {'card_id': True}}}, original | {'data': result | {
+                'id': float(result['id'])}}, original | {'data': result | {
+                'amount': result['amount'] + 1}}, original | {'data': result | {
+                'amount': float(result['amount'])}}):
+            self.assert_bad_card_history(boss, detail_url, IdempotencyKey, request.pk, 'response',
+                                         original, damaged, (None, None))
+
+    def assert_bad_card_history(self, boss, url, model, pk, field, original, damaged, expected):
+        with store_context(self.store):
+            model.objects.filter(pk=pk).update(**{field: damaged})
+        try:
+            response = boss.get(url)
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual((response.data['data']['consumed_amount'], response.data['data']['refunded_amount']),
+                             expected)
+        finally:
+            with store_context(self.store):
+                model.objects.filter(pk=pk).update(**{field: original})
 
     @contextmanager
     def paused_card_wallet_book(self):
@@ -677,6 +739,8 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
         self.assertEqual(replay.data.get('fundResult'), receipt_before['response'], replay.data)
 
     def test_staff_prestart_full_refund_restores_only_the_paid_card_once(self):
+        from orders.models import OrderStatusLog
+
         order = self.card_paid_order()
         neighbor = self.open_neighbor_card()
         staff = self.staff_http(['order:view', 'order:refund'])
@@ -704,6 +768,23 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
             self.assertEqual(self.sale.proof.status, 'REVERSED')
         replay = staff.post(url, data, format='json')
         self.assertEqual((replay.status_code, replay.data['code']), (200, 0), replay.data)
+        def pre_negotiation_schema(execute, sql, params, many, context):
+            self.assertNotIn('STORE_CARD_RETURN_ID', sql.upper())
+            return execute(sql, params, many, context)
+
+        history_url = f'/api/wallet/store-cards/{self.card.pk}/'
+        with connections[self.store.database_alias].execute_wrapper(pre_negotiation_schema):
+            history = boss.get(history_url)
+            self.assertEqual(history.status_code, 200, history.data)
+            self.assertEqual((history.data['data']['consumed_amount'], history.data['data']['refunded_amount']),
+                             (10_000, 10_000))
+            with store_context(self.store):
+                order.refresh_from_db()
+                log = order.status_logs.get(action=OrderStatusLog.Action.REFUND)
+            self.assert_bad_card_history(boss, history_url, Order, order.pk, 'refunded_at',
+                                         order.refunded_at, None, (10_000, None))
+            self.assert_bad_card_history(boss, history_url, OrderStatusLog, log.pk, 'reason',
+                                         log.reason, '不匹配的退款经办日志', (10_000, None))
         changed = staff.post(url, data | {'reason': '同号改了退款意图'}, format='json')
         self.assertEqual(changed.data['errorCode'], 'REFUND_REQUEST_CONFLICT', changed.data)
         with store_context(self.store):
@@ -722,6 +803,39 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
                               returned.principal_after_hundredths), (OPENING_FEN * 10 - 10_000, 10_000, OPENING_FEN * 10))
             self.assertFalse(order.transactions.exists())
             self.assert_wallet_unchanged()
+
+    @skipUnless(connections['default'].vendor == 'mysql', 'requires independent MySQL reader and writer')
+    def test_owner_card_history_snapshot_survives_adjacent_refund_commit(self):
+        from wallet.store_card_owner_read import _card_snapshot
+
+        order = self.card_paid_order()
+        staff = self.staff_http(['order:view', 'order:refund'])
+        refund_url = f'/api/admin/orders/{order.pk}/refund/'
+        quote = staff.get(f'/api/admin/orders/{order.pk}/refund-preview/')
+        self.assertEqual(quote.data['code'], 0, quote.data)
+        fields = {'reason': '读取卡历史期间并发全退', 'client_request_id': 'card-history-adjacent-return',
+                  'plan_token': quote.data['data']['plan_token']}
+        detail_url = f'/api/wallet/store-cards/{self.card.pk}/'
+        boss = self.boss_http()
+
+        def post_refund():
+            return self.on_bank_connection(lambda: staff.post(refund_url, fields, format='json'))
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def refund_after_card_selected(card):
+                result = pool.submit(post_refund).result(timeout=8)
+                self.assertEqual((result.status_code, result.data['code']), (200, 0), result.data)
+                return _card_snapshot(card)
+
+            with patch('wallet.store_card_owner_read._card_snapshot', side_effect=refund_after_card_selected) as read:
+                before = boss.get(detail_url)
+            read.assert_called_once()
+        after = boss.get(detail_url)
+        self.assertEqual((before.status_code, after.status_code), (200, 200))
+        observed = [(item.data['data']['balance'], item.data['data']['consumed_amount'],
+                     item.data['data']['refunded_amount']) for item in (before, after)]
+        self.assertEqual(observed, [(OPENING_FEN * 10 - 10_000, 10_000, None),
+                                    (OPENING_FEN * 10, 10_000, 10_000)])
 
     def test_new_refund_with_reversed_opening_waits_for_finance_and_keeps_history(self):
         order = self.card_paid_order()

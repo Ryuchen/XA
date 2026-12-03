@@ -1,6 +1,7 @@
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from unittest import skipUnless
+from unittest.mock import patch
 
 from django.conf import settings
 from django.db import connections
@@ -12,6 +13,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import require_disposable_mysql
 from stores.context import store_context
+from stores.db import transaction
 from stores.license_status import status_for_store
 from stores.models import PlatformAccount, Store, StoreLicenseCode, StoreLicenseContract
 from wallet.models import BossCard, PrepaidCardProduct, StoreCardReceipt, Wallet
@@ -33,6 +35,9 @@ class StoreCardOwnerApiTest(APITestCase):
         if connections['default'].vendor == 'mysql':
             for alias in self.databases:
                 require_disposable_mysql(connections[alias])
+            # Keep these fixtures within their rollback transaction. The separate
+            # card-order concurrency test uses the real MySQL snapshot.
+            self.enterContext(patch('wallet.store_card_owner_read.read_wallet_book', side_effect=transaction.atomic))
         self.store, _ = Store.objects.update_or_create(slug='shenglang', defaults={
             'name': '声浪', 'status': Store.Status.ACTIVE, 'initialized_at': timezone.now(),
             'database_alias': 'store_a' if settings.ISOLATED_CONTROL_PLANE else 'default',
@@ -123,6 +128,22 @@ class StoreCardOwnerApiTest(APITestCase):
             self.assertEqual(BossCard.objects.values().get(pk=self.card.pk), before_card)
             self.assertEqual(list(self.card.receipts.order_by('pk').values()), before_receipts)
             self.assertFalse(Wallet.objects.filter(account=self.boss).exists())
+
+    def test_revocation_committed_after_snapshot_refuses_history(self):
+        from wallet.store_card_owner_read import _owner_snapshot
+
+        @contextmanager
+        def revoke_on_snapshot_close():
+            with _owner_snapshot():
+                yield
+            ClubAccount.objects.filter(pk=self.boss.pk).update(can_login=False)
+
+        with patch('wallet.store_card_owner_read._owner_snapshot', side_effect=revoke_on_snapshot_close) as read:
+            response = self.owner.get(DETAIL_URL)
+        read.assert_called_once()
+        self.assertEqual(response.status_code, 403, response.data)
+        self.assertNotIn('data', response.data)
+        self.assertEqual(self.owner.get(DETAIL_URL).status_code, 401)
 
     def test_zero_balance_and_no_receipts_preserve_unknown_cash(self):
         with store_context(self.store):

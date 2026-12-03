@@ -1,5 +1,6 @@
 from datetime import timedelta
 from unittest import skipUnless
+from unittest.mock import patch
 
 from django.conf import settings
 from django.core.exceptions import PermissionDenied
@@ -13,6 +14,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import require_disposable_mysql
 from stores.context import store_context
+from stores.db import transaction
 from stores.license_status import status_for_store
 from stores.models import PlatformAccount, Store, StoreLicenseCode, StoreLicenseContract
 from wallet.models import BossCard, PrepaidCardProduct, StoreCardReceipt
@@ -27,6 +29,7 @@ class StoreCardOwnerReadTest(TestCase):
         if connections['default'].vendor == 'mysql':
             for alias in self.databases:
                 require_disposable_mysql(connections[alias])
+            self.enterContext(patch('wallet.store_card_owner_read.read_wallet_book', side_effect=transaction.atomic))
         self.store, _ = Store.objects.update_or_create(slug='shenglang', defaults={
             'name': '声浪', 'status': Store.Status.ACTIVE, 'initialized_at': timezone.now(),
             'database_alias': 'store_a' if settings.ISOLATED_CONTROL_PLANE else 'default',
@@ -67,7 +70,8 @@ class StoreCardOwnerReadTest(TestCase):
                     {key: value for key, value in detail.items() if key != 'receipts'},
                 ])
             self.assertTrue(queries.captured_queries)
-            self.assertTrue(all(query['sql'].lstrip().upper().startswith('SELECT')
+            self.assertTrue(all(query['sql'].lstrip().upper().startswith((
+                                    'SELECT ', 'SAVEPOINT ', 'RELEASE SAVEPOINT '))
                                 for query in queries.captured_queries))
             self.assertEqual((detail['store_slug'], detail['principal_hundredths'], detail['principal_coins']),
                              ('shenglang', 15_019, 150))
