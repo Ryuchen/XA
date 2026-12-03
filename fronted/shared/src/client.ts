@@ -327,6 +327,7 @@ export async function listCoordinatedPendingFundRequests(role: Role, matchesPath
 type FundRequestOptions<T> = RequestOptions & {
   keepOriginalOnFailure?: boolean;
   coordinateAcrossTabs?: boolean;
+  rejectExistingRequest?: boolean;
   acceptsResult?: (data: T) => boolean;
 };
 
@@ -342,7 +343,7 @@ export function fundRequest<T = any>(
   options: FundRequestOptions<T> = {},
   recovery?: PendingFundRequest,
 ): Promise<T> {
-  const { keepOriginalOnFailure, coordinateAcrossTabs, acceptsResult, ...requestOptions } = options;
+  const { keepOriginalOnFailure, coordinateAcrossTabs, rejectExistingRequest, acceptsResult, ...requestOptions } = options;
   const session = getSession(role);
   if (!session.user) return Promise.reject(new ApiError("请先登录", 401));
   const store = getStoreSlug();
@@ -365,6 +366,9 @@ export function fundRequest<T = any>(
     const mirror = localStorage.getItem(key);
     if (canonical && mirror && canonical !== mirror) throw changed();
     const previous = canonical || mirror;
+    if (previous && rejectExistingRequest) {
+      throw new ApiError("原操作结果待核对，请按原请求号查回。", 409, { errorCode: "FUND_REQUEST_PENDING" });
+    }
     if (recovery && (key !== recovery.key || previous !== recovery.requestId)) throw changed();
     const explicit = recovery?.requestId || String(payload.client_request_id || "");
     if (coordinateAcrossTabs && explicit && previous && previous !== explicit) throw changed();

@@ -18,22 +18,16 @@ from stores.context import store_context
 from stores.models import Store
 from users.models import ProviderPassPointRedemption, ProviderPassPurchase, ProviderPassRefund
 from users.pass_history import pass_purchase_data
-from wallet.models import Transaction
+from wallet.models import IdempotencyKey, Transaction, get_platform_wallet
 from wallet.services import get_wallet
 
 
 ALIASES = {'default', 'store_a', 'store_b'}
 
 
-@skipUnless(settings.ISOLATED_CONTROL_PLANE and ALIASES <= settings.DATABASES.keys(), '需要独立控制库和两个店库')
-@override_settings(ALLOWED_HOSTS=['*'], LOGIN_OTP_REQUIRED=False, LEGACY_FORCE_AUTH_COMPAT=False,
-                   STORE_HOST_BINDINGS={'sl.pass.test': 'shenglang', 'xa.pass.test': 'xinan'})
-class ProviderPassHistoryTests(TestCase):
-    databases = ALIASES & settings.DATABASES.keys()
-    url = '/api/users/provider-pass/purchases/'
-
+class PassHistoryFixtures:
     @classmethod
-    def setUpTestData(cls):
+    def seed_history(cls):
         cls.now = timezone.now()
         cls.old = cls.now - timedelta(days=31)
         cls.first = cls.store('shenglang', 'store_a', 'SL')
@@ -51,8 +45,8 @@ class ProviderPassHistoryTests(TestCase):
             sibling_wallet, cls.sibling_token = cls.provider()
             cls.sibling = cls.purchase(sibling_wallet, cls.now - timedelta(days=1), paid=300)
         with store_context(cls.second):
-            wallet, cls.neighbor_token = cls.provider(8010)
-            cls.neighbor = cls.purchase(wallet, cls.old, pk=8020, tx_id=8030, paid=400)
+            cls.neighbor_wallet, cls.neighbor_token = cls.provider(8010)
+            cls.neighbor = cls.purchase(cls.neighbor_wallet, cls.old, pk=8020, tx_id=8030, paid=400)
 
     @classmethod
     def store(cls, slug, alias, prefix):
@@ -122,6 +116,18 @@ class ProviderPassHistoryTests(TestCase):
         )
         ProviderPassRefund.objects.filter(pk=refund.pk).update(created_at=purchase.created_at + timedelta(hours=1))
 
+
+@skipUnless(settings.ISOLATED_CONTROL_PLANE and ALIASES <= settings.DATABASES.keys(), '需要独立控制库和两个店库')
+@override_settings(ALLOWED_HOSTS=['*'], LOGIN_OTP_REQUIRED=False, LEGACY_FORCE_AUTH_COMPAT=False,
+                   STORE_HOST_BINDINGS={'sl.pass.test': 'shenglang', 'xa.pass.test': 'xinan'})
+class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
+    databases = ALIASES & settings.DATABASES.keys()
+    url = '/api/users/provider-pass/purchases/'
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.seed_history()
+
     def get(self, *, token=None, host='sl.pass.test', **params):
         return self.client.get(self.url, params, HTTP_HOST=host,
                                HTTP_AUTHORIZATION='Bearer ' + (self.token if token is None else token))
@@ -131,6 +137,68 @@ class ProviderPassHistoryTests(TestCase):
         self.assertIn('no-store', response['Cache-Control'])
         self.assertEqual(response.data['code'], 0)
         return response.json()['data']
+
+    def resolve(self, payload, *, token=None, host='sl.pass.test', operation='purchase', **fields):
+        return APIClient().post('/api/users/provider-pass/resolve/', {
+            'client_request_id': payload['client_request_id'], 'payload': payload, 'operation': operation, **fields,
+        }, format='json', HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + (token or self.token))
+
+    def test_exact_purchase_receipt_is_read_only_scoped_and_never_restores_the_old_wallet_snapshot(self):
+        payload = {'client_request_id': 'pass-recover-original', 'tier': 'BRONZE', 'days': 1,
+                   'expected_daily_price': 2000, 'coin_units_per_coin': 100}
+        with store_context(self.first):
+            shop = get_platform_wallet()
+            shop.coin_units_per_coin = 100
+            shop.save(update_fields=['coin_units_per_coin'])
+        bought = APIClient().post('/api/users/provider-pass/', payload, format='json',
+                                  HTTP_HOST='sl.pass.test', HTTP_AUTHORIZATION='Bearer ' + self.token)
+        self.assertEqual(bought.data['code'], 0, bought.data)
+        purchase_id = bought.data['data']['history'][0]['id']
+        with ExitStack() as stack:
+            reads = {alias: stack.enter_context(CaptureQueriesContext(connections[alias])) for alias in ALIASES}
+            result = self.data(self.resolve(payload))
+            self.assertEqual(result, {'operation': 'purchase', 'client_request_id': payload['client_request_id'],
+                                      'status': 'COMMITTED', 'purchase_id': purchase_id})
+            self.assertEqual(self.data(self.resolve(payload)), result)
+            self.assertEqual(self.data(self.resolve({**payload, 'client_request_id': payload['client_request_id'].upper()}))['status'],
+                             'UNKNOWN')
+            for changed in ({'expected_daily_price': 200}, {'coin_units_per_coin': 10}, {'points_quote_token': 'other'}):
+                self.assertEqual(self.resolve({**payload, **changed}).status_code, 409)
+            self.assertEqual(self.resolve(payload, operation='refund', purchase_id=purchase_id).status_code, 409)
+            for other in (self.resolve(payload, token=self.sibling_token),
+                          self.resolve(payload, token=self.neighbor_token, host='xa.pass.test')):
+                self.assertEqual(self.data(other)['status'], 'UNKNOWN')
+            self.assertEqual(self.resolve(payload, host='xa.pass.test').status_code, 401)
+            self.assertEqual(self.data(self.resolve({**payload, 'client_request_id': 'never-sent'}))['status'], 'UNKNOWN')
+        for alias, captured in reads.items():
+            self.assertLessEqual({q['sql'].split()[0].upper() for q in captured},
+                                 {'SELECT', 'BEGIN', 'COMMIT', 'SAVEPOINT', 'RELEASE', 'ROLLBACK'}, alias)
+        with store_context(self.first):
+            self.wallet.refresh_from_db()
+            self.assertEqual(self.wallet.balance, 18_000)
+            self.assertEqual(IdempotencyKey.objects.filter(account=self.wallet.account).count(), 1)
+            account = self.wallet.account
+            ClubAccount.objects.filter(pk=account.pk).update(business_cycle=2)
+            account.refresh_from_db()
+            next_login = issue_account_tokens(account)[0]
+        self.assertEqual(self.resolve(payload).status_code, 401)
+        self.assertEqual(self.data(self.resolve(payload, token=next_login))['status'], 'UNKNOWN')
+
+    def test_incomplete_legacy_receipt_and_malformed_lookups_do_not_claim_a_key(self):
+        payload = {'client_request_id': 'original-without-response', 'tier': 'BRONZE'}
+        with store_context(self.first):
+            IdempotencyKey.objects.create(scope='provider.pass', account=self.wallet.account, request_id=payload['client_request_id'])
+        self.assertEqual(self.data(self.resolve(payload))['status'], 'UNKNOWN')
+        for request_id in ('', ' ', 'auto:test', 'x' * 65):
+            self.assertEqual(self.resolve({**payload, 'client_request_id': request_id}).status_code, 400)
+        malformed = APIClient().post('/api/users/provider-pass/resolve/', {
+            'client_request_id': 'different', 'operation': 'purchase', 'payload': payload,
+        }, format='json', HTTP_HOST='sl.pass.test', HTTP_AUTHORIZATION='Bearer ' + self.token)
+        self.assertEqual(malformed.status_code, 400)
+        self.assertEqual(self.resolve(payload, operation='refund', purchase_id=True).status_code, 400)
+        self.assertEqual(self.resolve(payload, operation='withdraw').status_code, 400)
+        with store_context(self.first):
+            self.assertEqual(IdempotencyKey.objects.filter(account=self.wallet.account).count(), 1)
 
     def test_reads_21_purchases_in_order_with_original_units_and_no_writes(self):
         # History reads need no writable wallet book.
