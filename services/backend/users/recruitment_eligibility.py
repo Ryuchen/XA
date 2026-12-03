@@ -29,10 +29,13 @@ def _acceptance_error(account, application):
     return ''
 
 
+def _current_admissions(account_ids):
+    return RecruitmentAdmission.objects.filter(account_id__in=account_ids, business_cycle=F('account__business_cycle'))
+
+
 def _readmission_cycles(account_ids):
-    return RecruitmentAdmission.objects.filter(account_id__in=account_ids, reentry_application__isnull=False,
+    return _current_admissions(account_ids).filter(reentry_application__isnull=False,
         account_id=F('reentry_application__account_id'), business_cycle=F('reentry_application__business_cycle'),
-        business_cycle__exact=F('account__business_cycle'),
         reentry_application__original_application__account_id=F('account_id'),
         reentry_application__original_application__status=ProviderRegistration.Status.APPROVED,
         reentry_application__original_application__revision=F('reentry_application__original_revision'),
@@ -48,7 +51,10 @@ def recruitment_acceptance_error(account):
         return ''
     if account._state.db != current_database():
         return MISSING_CURRENT_ADMISSION
-    error = _acceptance_error(account, _applications().filter(account_id=account.pk).first())
+    application = _applications().filter(account_id=account.pk).first()
+    if application is None and _current_admissions([account.pk]).filter(business_cycle=account.business_cycle).exists():
+        return MISSING_CURRENT_ADMISSION
+    error = _acceptance_error(account, application)
     if error and _readmission_cycles([account.pk]).filter(business_cycle=account.business_cycle).exists():
         return ''
     return error
@@ -66,4 +72,10 @@ def roster_recruitment_errors(accounts):
         for account_id, cycle in _readmission_cycles(pending):
             if pending[account_id] == cycle:
                 errors[account_id] = ''
+    # A recorded admission still identifies a recruited account if its application link is missing.
+    missing = {account.pk: account.business_cycle for account in accounts
+               if account._state.db == database and account.pk not in by_account}
+    for account_id, cycle in _current_admissions(missing).values_list('account_id', 'business_cycle'):
+        if missing[account_id] == cycle:
+            errors[account_id] = MISSING_CURRENT_ADMISSION
     return errors
