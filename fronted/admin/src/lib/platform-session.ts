@@ -47,7 +47,7 @@ const PROFILE_KEYS = new Set<string>([...PROFILE_REQUIRED_KEYS, "nickname"])
 const GRANT_KEYS = ["role", "scope_slug"] as const
 const STORE_KEYS = [
   "id", "slug", "name", "currency_name", "entity_prefix", "provider_name_prefix",
-  "logo_url", "background_url", "introduction", "status", "is_active",
+  "logo_url", "background_url", "introduction", "content_compliance_enabled", "status", "is_active",
   "boss_url", "provider_url", "admin_url",
 ] as const
 const ROLES = new Set<string>(["SUPER_ADMIN", "FINANCE", "ORDER_VIEWER", "ORDER_OPERATOR"])
@@ -154,6 +154,7 @@ export function parsePlatformStores(value: unknown): PlatformStoreDirectory {
         !(typeof store.provider_name_prefix === "string" && (!store.provider_name_prefix || PROVIDER_PREFIX.test(store.provider_name_prefix))) ||
         !boundedString(store.logo_url, 1000, true) || !boundedString(store.background_url, 1000, true) ||
         typeof store.introduction !== "string" || store.introduction.length > 2000 ||
+        typeof store.content_compliance_enabled !== "boolean" ||
         typeof store.status !== "string" || !STORE_STATUSES.has(store.status) ||
         typeof store.is_active !== "boolean" || store.is_active !== (store.status === "ACTIVE") ||
         !publicUrl(store.boss_url) || !publicUrl(store.provider_url) || !publicUrl(store.admin_url)) {

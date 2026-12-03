@@ -1,0 +1,243 @@
+import { useRef, useState } from "react"
+import { useSearchParams } from "react-router"
+import { ApiError, getSession, getStoreSlug, requestId } from "@xa/shared"
+import { adminClient, errorMessage, request } from "@/api/request"
+import { DataTable, Feedback, MutationDialog, PageHeader, Pagination, useList, useLoad } from "@/components/business"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { useAdminAuth } from "@/lib/auth"
+
+type Group = { id: number; name: string }
+type Buyer = { account_id: number; account_no: string; business_cycle: number }
+type Activity = { id: number; title: string }
+type CampaignIntent = { activity_id: number; client_request_id: string }
+const groupsPath = "/user-groups"
+
+export default function UserGroupsPage() {
+  const { sessionId } = useAdminAuth()
+  const scope = `${getStoreSlug()}:${sessionId}`
+  return <GroupsWorkspace key={scope} scope={scope} />
+}
+
+function GroupsWorkspace({ scope }: { scope: string }) {
+  const [params, setParams] = useSearchParams()
+  const groups = useList("user-groups")
+  const [creating, setCreating] = useState(false)
+  const [name, setName] = useState("")
+  const createRequest = useRef<{ name: string; client_request_id: string } | null>(null)
+  const ready = !!groups.data && !groups.loading && !groups.error
+  const group = ready ? groups.rows.find(row => String(row.id) === params.get("group")) as Group | undefined : undefined
+
+  return <div className="space-y-4">
+    <PageHeader title="用户群" description="管理本店群成员与活动通知。">
+      <Button disabled={!ready} onClick={() => {
+        setName("")
+        createRequest.current = null
+        setCreating(true)
+      }}>新建群</Button>
+    </PageHeader>
+    <DataTable title="本店用户群" rows={groups.rows} loading={groups.loading} error={groups.error} retry={groups.reload}
+      empty="本店暂无用户群" emptyDescription="新建群后可添加本店老板。"
+      columns={[
+        { key: "name", label: "群名称" },
+        { key: "actions", label: "操作", render: row => <Button actionTone="read" size="sm" variant="outline"
+          disabled={!ready} onClick={() => setParams({ group: String(row.id) })} aria-pressed={group?.id === row.id}>
+          管理群
+        </Button> },
+      ]} />
+    <Pagination page={groups.page} total={groups.total} pageSize={groups.pageSize} loading={groups.loading}
+      onChange={groups.setPage} onPageSizeChange={groups.setPageSize} snapshotAvailable={!!groups.data} />
+    {group && <GroupDetails key={group.id} group={group} scope={scope} />}
+    {creating && <MutationDialog title="新建用户群" description="在本店创建用户群。"
+      disabled={!name.trim() || !!groups.error} onClose={() => setCreating(false)} onSubmit={async () => {
+        const payload = createRequest.current ?? { name: name.trim(), client_request_id: requestId("group-create") }
+        createRequest.current = payload
+        const { data } = await request<{ group_id: number }>({ url: groupsPath + "/", method: "POST", data: payload })
+        if (!Number.isSafeInteger(data?.group_id)) throw new Error("群编号待核，请重试原请求")
+        groups.setPage(1)
+        setParams({ group: String(data.group_id) })
+        void groups.reload()
+      }}>
+      <div className="space-y-2">
+        <Label htmlFor="create-user-group-name">群名称</Label>
+        <Input id="create-user-group-name" maxLength={80} readOnly={!!createRequest.current}
+          value={name} onChange={event => setName(event.target.value)} />
+      </div>
+    </MutationDialog>}
+  </div>
+}
+
+function GroupDetails({ group, scope }: { group: Group; scope: string }) {
+  const base = `${groupsPath}/${group.id}`
+  const members = useList(`user-groups/${group.id}/members`)
+  const [adding, setAdding] = useState(false)
+  const ready = !!members.data && !members.loading && !members.error
+
+  return <section className="space-y-4" aria-label={group.name}>
+    <h2 className="text-xl font-semibold">{group.name}</h2>
+    <DataTable title="当前成员" rows={members.rows} rowKey="member_id" loading={members.loading}
+      error={members.error} retry={members.reload} empty="此群暂无成员" emptyDescription="可按老板账号编号添加本店成员。"
+      toolbar={<Button variant="outline" disabled={!ready} onClick={() => setAdding(true)}>添加成员</Button>}
+      columns={[
+        { key: "account_no", label: "老板账号编号" },
+        { key: "business_cycle", label: "账号周期" },
+      ]} />
+    <Pagination page={members.page} total={members.total} pageSize={members.pageSize} loading={members.loading}
+      onChange={members.setPage} onPageSizeChange={members.setPageSize} snapshotAvailable={!!members.data} />
+    {adding && <AddMemberDialog base={base} onClose={() => setAdding(false)} onSaved={members.reload} />}
+    {!members.error && members.data && <GroupCampaignForm base={base} scope={scope} />}
+  </section>
+}
+
+function AddMemberDialog({ base, onClose, onSaved }: { base: string; onClose: () => void; onSaved: () => void }) {
+  const [number, setNumber] = useState("")
+  const [buyer, setBuyer] = useState<Buyer | null>(null)
+  const [checking, setChecking] = useState(false)
+  const [error, setError] = useState("")
+  const addRequest = useRef("")
+  async function lookup() {
+    setBuyer(null)
+    setChecking(true)
+    setError("")
+    try {
+      const accountNo = number.trim()
+      const { data } = await request<Buyer>({ url: base + "/members/", params: { account_no: accountNo } })
+      if (data?.account_no !== accountNo || !Number.isSafeInteger(data.account_id) || data.account_id < 1 ||
+          !Number.isSafeInteger(data.business_cycle) || data.business_cycle < 1) {
+        throw new Error("暂未核到有效的本店老板身份")
+      }
+      setBuyer(data)
+      addRequest.current = requestId("group-add")
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setChecking(false)
+    }
+  }
+  return <MutationDialog title="添加成员" description="输入本店老板的完整账号编号，核对后再加入。"
+    disabled={!buyer || checking} submitText="加入群" onClose={onClose} onSubmit={async () => {
+      if (!buyer) return
+      await request({ url: base + "/members/", method: "POST", data: { ...buyer, client_request_id: addRequest.current } })
+      onSaved()
+    }}>
+    <div className="space-y-2">
+      <Label htmlFor="group-buyer-number">老板账号编号</Label>
+      <div className="flex items-center gap-2">
+        <Input id="group-buyer-number" maxLength={32} disabled={checking} autoComplete="off" value={number}
+          onChange={event => { setNumber(event.target.value); setBuyer(null); setError("") }} />
+        <Button type="button" variant="outline" disabled={checking || !number.trim()} onClick={() => void lookup()}>
+          {checking ? "核对中…" : "核对老板"}
+        </Button>
+      </div>
+    </div>
+    <Feedback message={error} />
+    {buyer && <p role="status" className="text-sm">已核对 {buyer.account_no} · 当前周期 {buyer.business_cycle}</p>}
+  </MutationDialog>
+}
+
+function restoreCampaign(key: string): CampaignIntent | null {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key) || "null")
+    if (Number.isSafeInteger(saved?.activity_id) && saved.activity_id > 0 &&
+        typeof saved.client_request_id === "string" && /^[A-Za-z0-9-]{1,64}$/.test(saved.client_request_id)) {
+      return { activity_id: saved.activity_id, client_request_id: saved.client_request_id }
+    }
+  } catch { /* The same open form also keeps the original request in memory. */ }
+  return null
+}
+
+function GroupCampaignForm({ base, scope }: { base: string; scope: string }) {
+  const auth = useAdminAuth()
+  const key = `xa:admin:group-activity:${scope}:${base}`
+  const [pending, setPending] = useState<CampaignIntent | null>(() => restoreCampaign(key))
+  const [activityPage, setActivityPage] = useState(1)
+  const [selection, setSelection] = useState("")
+  const [accepted, setAccepted] = useState<number | null>(null)
+  const [withdrawing, setWithdrawing] = useState<Activity | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const inFlight = useRef(false)
+  const activities = useLoad(() => adminClient.get<Activity[]>("/club/content/", {
+    kind: "HOT", archive: 1, page: activityPage,
+  }), [activityPage])
+  const selected = !activities.error && !activities.loading
+    ? activities.data?.find(activity => String(activity.id) === selection) : undefined
+
+  async function send() {
+    if (inFlight.current || scope !== `${getStoreSlug()}:${getSession("admin").sessionId}`) return
+    const intent = pending ?? (selected && { activity_id: selected.id, client_request_id: requestId("group-activity") })
+    if (!intent) return
+    inFlight.current = true
+    setBusy(true)
+    setError("")
+    setAccepted(null)
+    setPending(intent)
+    try { sessionStorage.setItem(key, JSON.stringify(intent)) } catch { /* Retry remains available while this form is open. */ }
+    let complete = false
+    try {
+      const { data } = await request<{ campaign_id: number }>({ url: base + "/campaigns/", method: "POST", data: intent })
+      if (!Number.isSafeInteger(data?.campaign_id) || data.campaign_id < 1) throw new Error("批次尚待核对")
+      setAccepted(data.campaign_id)
+      complete = true
+    } catch (cause) {
+      // A refused replay can follow a committed first attempt. Keep the original in that case.
+      complete = !pending && cause instanceof ApiError && [400, 401, 403, 404, 409].includes(cause.status)
+      setError(errorMessage(cause))
+    } finally {
+      if (complete) {
+        setPending(null)
+        try { sessionStorage.removeItem(key) } catch { /* A retained request can safely replay its receipt. */ }
+      }
+      inFlight.current = false
+      setBusy(false)
+    }
+  }
+
+  return <section aria-labelledby="group-campaign-heading" className="space-y-4 rounded-lg border bg-card p-4">
+    <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <h3 id="group-campaign-heading" className="font-semibold">群活动</h3>
+      {pending && !busy && <p role="status" className="text-sm">活动 #{pending.activity_id} 的发送结果待核，请重试原发送。</p>}
+      {accepted !== null && <p role="status" className="text-sm">已受理 · 批次 #{accepted}</p>}
+    </div>
+    <div className="flex flex-wrap items-end gap-3">
+      <div className="min-w-64 space-y-2">
+        <Label htmlFor="group-activity-choice">已发布活动</Label>
+        <Select disabled={busy || !!pending || activities.loading || !!activities.error} value={selection}
+          onValueChange={setSelection}>
+          <SelectTrigger id="group-activity-choice" className="w-full">
+            <SelectValue placeholder={activities.loading ? "正在读取活动…" : "选择活动"} />
+          </SelectTrigger>
+          <SelectContent>
+            {activities.data?.map(activity => <SelectItem value={String(activity.id)} key={activity.id}>
+              {activity.title}
+            </SelectItem>)}
+          </SelectContent>
+        </Select>
+      </div>
+      {(activityPage > 1 || activities.data?.length === 30) && <>
+        <Button variant="outline" disabled={activityPage <= 1 || activities.loading || busy || !!pending}
+          onClick={() => { setSelection(""); setActivityPage(page => page - 1) }}>上一页活动</Button>
+        <Button variant="outline" disabled={activities.data?.length !== 30 || activities.loading || busy || !!pending}
+          onClick={() => { setSelection(""); setActivityPage(page => page + 1) }}>下一页活动</Button>
+      </>}
+      <Button disabled={busy || (!pending && !selected)} onClick={() => void send()}>
+        {busy ? "正在提交…" : pending ? "重试原发送" : "发送活动"}
+      </Button>
+      {auth.hasPerm("engagement:edit") && <Button variant="outline" actionTone="reject"
+        disabled={!selected || busy || !!pending} onClick={() => { if (selected) setWithdrawing(selected) }}>
+        下架活动
+      </Button>}
+    </div>
+    <Feedback message={activities.error} retry={activities.reload} />
+    {!activities.loading && !activities.error && activities.data?.length === 0 && <p className="text-sm text-muted-foreground">暂无已发布活动。</p>}
+    <Feedback message={error} />
+    {withdrawing && <MutationDialog title="下架活动" description={`下架「${withdrawing.title}」后，未送通知停止，已收通知仍可查看。`}
+      submitText="确认下架" submitVariant="destructive" onClose={() => setWithdrawing(null)} onSubmit={async () => {
+        await request({ url: `/club-content/${withdrawing.id}/`, method: "PATCH", data: { is_active: false } })
+        setSelection("")
+        await activities.reload()
+      }} />}
+  </section>
+}

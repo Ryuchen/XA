@@ -226,6 +226,7 @@ export const navigationDomains: DomainDefinition[] = [
         icon: "ChatDotRound",
         features: [
           { path: "messages", title: "站内消息", keywords: ["消息推送", "通知", "收件人"] },
+          { path: "user-groups", title: "用户群", keywords: ["群成员", "建群", "群活动"] },
         ],
       },
       {

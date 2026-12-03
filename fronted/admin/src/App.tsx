@@ -46,6 +46,7 @@ import { operationPages } from "@/lib/operation-navigation"
 import LoginPage from "@/pages/DualLogin"
 import PlatformHome from "@/pages/PlatformConsole"
 import WorkspacePage from "@/pages/Workspace"
+import UserGroupsPage from "@/pages/UserGroups"
 import StoreModulesPage from "@/pages/ModuleCenter"
 import { platformSession } from "@/lib/platform-session"
 import DashboardPage, { PlayerDashboardPage } from "@/pages/Dashboard"
@@ -134,6 +135,7 @@ const pages: Record<string, ComponentType> = {
   evaluations: EvaluationsPage,
   chat: ChatPage,
   messages: MessagesPage,
+  "user-groups": UserGroupsPage,
   "audition-links": () => <AuditionsPage />,
   "audition-signups": () => <AuditionsPage signups />,
   "club-operations": ClubOperationsPage,
@@ -273,6 +275,17 @@ function AdminApplication() {
     updateProfile("admin", value)
     return value
   }, [auth.token ? auth.revision : "signed-out"])
+  const groupAccess = useLoad(async () => {
+    if (!auth.token || !profile.data || store.status !== "ACTIVE") return false
+    const result = await request<{ list: unknown[] }>({ url: "/user-groups/", params: { page_size: 1 } })
+    return Array.isArray(result.data?.list)
+  }, [store.slug, store.status, Boolean(profile.data), auth.sessionId])
+  const reloadGroupAccess = groupAccess.reload
+  useEffect(() => {
+    if (!auth.token || !profile.data) return
+    window.addEventListener("focus", reloadGroupAccess)
+    return () => window.removeEventListener("focus", reloadGroupAccess)
+  }, [auth.token, profile.data, reloadGroupAccess])
   useRealtime(
     "admin",
     (event) => {
@@ -321,7 +334,8 @@ function AdminApplication() {
         .map((center) => ({
           ...center,
           features: center.features.filter(
-            (feature) => pages[feature.path] && canAccess(feature.path)
+            (feature) => pages[feature.path] && canAccess(feature.path) &&
+              (feature.path !== "user-groups" || (groupAccess.data === true && !groupAccess.error))
           ),
         }))
         .filter((center) => center.features.length),

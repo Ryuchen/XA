@@ -45,9 +45,12 @@ import {
   type Row,
 } from "@/components/business"
 import { request } from "@/api/request"
+import { GroupAccessDialog } from "@/components/GroupAccessDialog"
 import { useAdminAuth } from "@/lib/auth"
 import { DataRegion, DataValue, PageDataContext, ReadErrorNotice } from "@/components/page-data-state"
 import { amountToCoinNumber, amountToXaCoin, formatDateTime, parseDepositTarget, parseRuleCoinAmount } from "@/lib/format"
+
+type StaffGroupAccess = { account_id: number; account_no: string; business_cycle: number; enabled: boolean }
 
 export function MembersPage() {
   const auth = useAdminAuth()
@@ -55,6 +58,7 @@ export function MembersPage() {
   const list = useList("admins", { keyword })
   const [editing, setEditing] = useState<Row | null>(null)
   const [remove, setRemove] = useState<Row | null>(null)
+  const [groupStaff, setGroupStaff] = useState<Row | null>(null)
   return (
     <DataPageState
       loading={list.loading}
@@ -148,9 +152,14 @@ export function MembersPage() {
               {
                 key: "actions",
                 label: "操作",
-                render: (row) =>
-                  auth.hasPerm("admin:edit") && (
-                    <div className="flex gap-1">
+                render: (row) => (
+                  <div className="flex flex-wrap justify-end gap-1">
+                    {auth.profile?.is_superuser && Number.isSafeInteger(row.user) && row.user > 0 && (
+                      <Button actionTone="read" variant="outline" size="sm" onClick={() => setGroupStaff(row)}>
+                        群授权
+                      </Button>
+                    )}
+                    {auth.hasPerm("admin:edit") && <>
                       <Button
                         actionTone="edit"
                         variant="outline"
@@ -174,8 +183,9 @@ export function MembersPage() {
                       >
                         删除
                       </Button>
-                    </div>
-                  ),
+                    </>}
+                  </div>
+                ),
               },
             ]}
           /></div>
@@ -187,6 +197,25 @@ export function MembersPage() {
             pageSize={list.pageSize}
             onPageSizeChange={list.setPageSize}
           />
+          {groupStaff && auth.profile?.is_superuser && (
+            <GroupAccessDialog<StaffGroupAccess> key={`${auth.sessionId}:${groupStaff.user}`}
+              title="员工群授权" subject={groupStaff.nickname || groupStaff.username}
+              enabledLabel="已授权" disabledLabel="未授权" enableAction="授予群权限" disableAction="撤销群权限"
+              read={async () => (await request<StaffGroupAccess>({
+                url: `/user-groups/staff-grants/${groupStaff.user}/`,
+              })).data}
+              change={async (state, enabled, key) => {
+                await request({
+                  url: `/user-groups/staff-grants/${groupStaff.user}/`, method: "POST",
+                  data: { account_no: state.account_no, business_cycle: state.business_cycle, enabled, client_request_id: key },
+                })
+              }}
+              details={state => <p className="text-sm text-muted-foreground">
+                员工编号 {state.account_no} · 当前周期 {state.business_cycle}
+              </p>}
+              onClose={() => setGroupStaff(null)}
+            />
+          )}
           {editing && (
             <MemberEditor
               row={editing}

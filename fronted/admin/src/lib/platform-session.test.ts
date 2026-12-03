@@ -50,6 +50,7 @@ function store(overrides: Record<string, unknown> = {}) {
     logo_url: "",
     background_url: "",
     introduction: "门店介绍",
+    content_compliance_enabled: true,
     status: "ACTIVE",
     is_active: true,
     boss_url: "https://shenglang.esports.club/",
@@ -224,6 +225,9 @@ test("stores 请求严格校验结果、门店字段和唯一性", async () => {
     { results: [store(), store()] },
     { results: [store(), store({ id: 3 })] },
     { results: [{ ...store(), currency_name: undefined }] },
+    { results: [store({ content_compliance_enabled: undefined })] },
+    { results: [store({ content_compliance_enabled: "false" })] },
+    { results: [store({ unexpected: true })] },
     { results: [store()], unexpected: true },
   ]
   for (const value of malformed) {
