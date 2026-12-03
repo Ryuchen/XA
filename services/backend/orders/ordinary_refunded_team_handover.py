@@ -31,9 +31,10 @@ def is_posting_refund(refund):
 
 def legacy_return_pair(order, payment, refund_at, *, allow_pending=False):
     from wallet.money import LEGACY_COIN_UNITS
+    from .models import OrderAddonPayment
 
     if (not refund_at or payment.intent.order_id != order.pk or payment.coin_units_per_coin != LEGACY_COIN_UNITS
-            or order.addon_refunds.exists() or order.addon_intents.filter(payment__isnull=False).count() != 1):
+            or order.addon_refunds.exists()):
         return ()
     pair = tuple(payment.handovers.order_by('version')[:3])
     if len(pair) != 2:
@@ -49,12 +50,26 @@ def legacy_return_pair(order, payment, refund_at, *, allow_pending=False):
             or first.source_segment_id != last.target_segment_id or first.target_segment_id != last.source_segment_id
             or not (last_accepted or last_pending)):
         return ()
+    siblings = list(OrderAddonPayment.objects.filter(intent__order=order).exclude(pk=payment.pk)
+                    .select_related('intent', 'buyer_transaction')[:2])
+    if siblings:
+        sibling = siblings[0]
+        debit = sibling.buyer_transaction
+        if (len(siblings) != 1 or sibling.intent.segment_id != first.source_segment_id
+                or sibling.intent.provider_id != payment.intent.provider_id
+                or sibling.intent.buyer_id != payment.intent.buyer_id
+                or {sibling.coin_units_per_coin, debit.coin_units_per_coin} != {LEGACY_COIN_UNITS}
+                or debit.wallet_id != payment.buyer_transaction.wallet_id
+                or not (sibling.paid_at == debit.created_at < first.created_at)
+                or sibling.handovers.exists()):
+            return ()
     return pair
 
 
 def verify_legacy_vote(order, payment, handover, refund_id, *, verify_completion=False):
     """Verify an accepted ordinary handover against its original refund and funding."""
     from wallet.money import LEGACY_COIN_UNITS
+    from .addon_payment import _verify_intent, verify_receipt
     from .models import NegotiationExecution, OrderAddonFundingReleaseRun, OrderAddonHandover, OrderAddonPayment
     from .negotiation_execution import verify_execution
     from .ordinary_refund_receipt_evidence import verify_legacy_addon_refund_origin
@@ -73,6 +88,11 @@ def verify_legacy_vote(order, payment, handover, refund_id, *, verify_completion
 
         first, last = pair
         allocations = verify_legacy_addon_refund_origin(order, payment, execution, before=last.created_at)
+        sibling = (OrderAddonPayment.objects.filter(intent__order=order).exclude(pk=payment.pk)
+                   .select_related('intent', 'buyer_transaction').first())
+        if sibling:
+            _verify_intent(sibling.intent, order)
+            verify_receipt(sibling)
         verify_execution(execution)
         verify_pre_main(first)
         _verify_legacy_release(first, allocations, refund_at=execution.refund.created_at)
@@ -92,8 +112,6 @@ def verify_legacy_vote(order, payment, handover, refund_id, *, verify_completion
     others = list(OrderAddonPayment.objects.filter(intent__order=order).exclude(pk=payment.pk)
                   .select_related('intent', 'buyer_transaction')[:2])
     if others:
-        from .addon_payment import _verify_intent, verify_receipt
-
         sibling = others[0]
         debit = sibling.buyer_transaction
         sibling_handovers = list(sibling.handovers.filter(status__in=('PENDING', 'ACCEPTED'))[:2])

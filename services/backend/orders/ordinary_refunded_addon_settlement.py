@@ -131,8 +131,8 @@ def _handovers_for_cutover(order, execution):
     from .ordinary_refunded_team_handover import legacy_return_pair
 
     payments = _legacy_payments_for_cutover(order, execution, limit=2)
-    if len(payments) == 1:
-        pair = legacy_return_pair(order, payments[0], execution.refund.created_at)
+    for payment in payments:
+        pair = legacy_return_pair(order, payment, execution.refund.created_at)
         if pair:
             return pair
     accepted = list(OrderAddonHandover.objects.filter(payment__in=payments, status='ACCEPTED')
