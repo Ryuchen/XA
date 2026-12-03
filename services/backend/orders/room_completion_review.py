@@ -56,6 +56,9 @@ def _participants(order):
 
 def _payment_eligible(order, participants):
     if order.payment_status == Order.PaymentStatus.PAID:
+        if order.coupon_discount and order.required_provider_count == 2:
+            from .early_completion_hours import waits_for_dual_hourly_refund
+            return not waits_for_dual_hourly_refund(order)
         return True
     # A verified scoped termination can leave one original team member to
     # finish even if the accounting status is partially or fully refunded.
@@ -65,6 +68,18 @@ def _payment_eligible(order, participants):
         return order.payment_status in (Order.PaymentStatus.PARTIALLY_REFUNDED, Order.PaymentStatus.REFUNDED)
     if len(participants) != 2 or order.payment_status != Order.PaymentStatus.PARTIALLY_REFUNDED:
         return False
+    if order.coupon_discount:
+        from .early_completion_hours import applied_dual_hourly_refund, verify_dual_hourly_refund
+        from .settlement import SettlementError
+        from .team_fulfillment import dual_hourly_other_completion_matches
+        refund = applied_dual_hourly_refund(order)
+        if refund:
+            try:
+                split = verify_dual_hourly_refund(order, refund).settlement
+            except SettlementError:
+                return False
+            return (set(participants) == {split.affected_provider_account_id, split.other_provider_account_id}
+                    and dual_hourly_other_completion_matches(order, split.other_provider_account_id))
     # A past segment can be ended by negotiation while that same person has
     # subsequently returned on a different, still-running segment.
     from rest_framework.exceptions import ValidationError

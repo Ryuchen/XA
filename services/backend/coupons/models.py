@@ -194,6 +194,15 @@ class UserCoupon(models.Model):
         return self.Status.UNUSED
 
 
+class SharedHourlyCouponPayment(models.Model):
+    """The redeemed threshold coupon and both seat allocations at reservation payment."""
+
+    payment = models.OneToOneField('wallet.Transaction', primary_key=True, on_delete=models.PROTECT,
+                                   related_name='shared_hourly_coupon')
+    coupon = models.ForeignKey(UserCoupon, on_delete=models.PROTECT, related_name='+')
+    signed_terms = models.TextField(editable=False)
+
+
 class VipMonthlyCutover(models.Model):
     """Store-local one-time boundary; there is deliberately no edit API."""
     id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)

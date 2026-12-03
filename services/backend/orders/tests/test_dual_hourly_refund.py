@@ -59,7 +59,7 @@ class DualHourlyRefundTest(APITransactionTestCase):
                                     fulfillment_provider_count=2, price_unit='小时')
         RechargePackage.objects.create(amount=100000, gift_amount=0, active=True)
 
-    def paid_order(self):
+    def paid_order(self, *, booked_hours=2, coupon=None):
         start = slot(hour=10)
         self.login(self.admin)
         self.ok(self.client.post('/api/admin/wallets/recharge/', {
@@ -68,19 +68,26 @@ class DualHourlyRefundTest(APITransactionTestCase):
             'client_request_id': 'dual-hourly-topup',
         }, format='multipart'))
         self.login(self.boss)
+        if coupon:
+            owned = self.ok(self.client.post(f'/api/coupons/{coupon.pk}/claim/', {}, format='json'))['id']
         booking = self.ok(self.client.post('/api/orders/reservations/', {
             'service_id': self.service.pk,
             'provider_account_ids': [self.affected_account.pk, self.other_account.pk],
-            'start_time': start.isoformat(), 'end_time': (start + timedelta(hours=2)).isoformat(),
+            'start_time': start.isoformat(), 'end_time': (start + timedelta(hours=booked_hours)).isoformat(),
         }, format='json'))
         booking_url = f"/api/orders/reservations/{booking['id']}/"
         for user in (self.provider, self.other):
             self.login(user)
             self.ok(self.client.post(booking_url + 'confirm/', {}, format='json'))
         self.login(self.boss)
-        order_id = self.ok(self.client.post(booking_url + 'convert/', {
-            'expected_amount': 40000, 'client_request_id': 'dual-hourly-payment',
-        }, format='json'))['order']['id']
+        data = {'expected_amount': self.service.price * 2 * booked_hours, 'client_request_id': 'dual-hourly-payment'}
+        if coupon:
+            quote = self.ok(self.client.get(booking_url + 'quote/'))
+            self.assertEqual((quote['original_amount'], quote['amount'], quote['discount_option_key']),
+                             (2000, 2000 - coupon.amount, f'none|coupon:{owned}'))
+            data.update(expected_amount=quote['amount'], expected_service=quote['service'],
+                        discount_selection_token=quote['discount_selection_token'])
+        order_id = self.ok(self.client.post(booking_url + 'convert/', data, format='json'))['order']['id']
         for user in (self.provider, self.other):
             self.login(user)
             self.ok(self.client.post(f'/api/orders/orders/{order_id}/start/',
@@ -108,6 +115,230 @@ class DualHourlyRefundTest(APITransactionTestCase):
         return self.client.post(self.early_url(order, seat) + 'refund/', {
             'client_request_id': key,
         }, format='json', **headers)
+
+    def shared_coupon_order(self, *, threshold=2000, face=400, room=False, attribution=True):
+        from coupons.models import Coupon
+        from engagement.models import ClubOperationConfig
+
+        self.enterContext(override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True,
+                                            BOSS_FUNDING_SELECTION_ENABLED=False, ORIGINAL_ATTRIBUTION_ENABLED=attribution))
+        ClubOperationConfig.objects.get_or_create(pk=1)
+        self.service.price, self.service.room_enabled = 1000, room
+        self.service.save(update_fields=['price', 'room_enabled'])
+        coupon = Coupon.objects.create(name='双席小时满减', discount_type='THRESHOLD', threshold=threshold,
+                                       amount=face, service_ids=[self.service.pk])
+        return self.paid_order(booked_hours=1, coupon=coupon), coupon
+
+    def confirm_coupon_seat(self, order, *, seconds=2100, seat=1):
+        provider = self.provider if seat == 1 else self.other
+        with flow.settlement_time(order.in_service_at + timedelta(seconds=seconds + 1)):
+            boss = self.confirm_by_http(order, self.boss, 'coupon-boss', seconds=seconds, seat=seat)
+            self.assertEqual(boss.status_code, 201, boss.data)
+            confirmed = self.confirm_by_http(order, provider, 'coupon-provider', seconds=seconds, seat=seat)
+            self.assertEqual(confirmed.status_code, 201, confirmed.data)
+            self.assertEqual(confirmed.data['data']['state'], 'READY')
+            self.assertEqual(self.confirm_by_http(order, self.boss, 'coupon-boss', seconds=seconds, seat=seat).data,
+                             boss.data)
+            return confirmed.data['data']['ready_refund_amount']
+
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True)
+    def test_shared_threshold_coupon_refunds_only_confirmed_seat(self):
+        from engagement.confirmation import aftersale_deadline, process_order
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+
+        self.store = resolve_store()
+        PlatformServiceFeeTests.authorize_store(self)
+        order, coupon = self.shared_coupon_order()
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual((payment.amount, payment.coin_units_per_coin), (-1600, 10))
+        # The changed template would qualify at the retained gross of 150 coins.
+        coupon.threshold = 1500
+        coupon.save(update_fields=['threshold'])
+        self.assertEqual(self.confirm_coupon_seat(order), 300)
+        finished_at = order.in_service_at + timedelta(minutes=35, seconds=2)
+        self.submit_completion(order, self.provider, finished_at)
+        with flow.settlement_time(finished_at + timedelta(seconds=1)):
+            response = self.ok(self.refund_by_http(order, self.provider))
+            self.assertEqual(self.ok(self.refund_by_http(order, self.provider)), response)
+            self.assertEqual(self.refund_by_http(order, self.provider, 'another-refund').status_code, 409)
+            self.assertEqual(self.ok(self.client.get(self.early_url(order)))['refund_amount'], 300)
+            self.assertEqual(self.confirm_by_http(order, self.boss, 'coupon-boss', seconds=2099).status_code, 409)
+        order.refresh_from_db()
+        refund = order.refund_records.get()
+        self.assertEqual((refund.pk, refund.amount, refund.customer_transaction.wallet_id),
+                         (response['refund_id'], 300, payment.wallet_id))
+        self.assertEqual((order.status, order.payment_status, order.amount), ('IN_SERVICE', 'PARTIALLY_REFUNDED', 1600))
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount')),
+                         [('PAY', -1600), ('REFUND', 300)])
+        self.assertEqual(payment.wallet.balance, 98700)
+        source = DefaultPaymentSource.objects.get(snapshot__order=order)
+        self.assertEqual((source.refunded_amount, source.allocation.refunded_amount, source.allocation.lot.remaining),
+                         (300, 300, 98700))
+        self.assertEqual(order.used_coupons.get().status, 'USED')
+        self.assertEqual(refund.benefit_effects['order_coupon_results'][0]['outcome'], 'NOT_RETURNED')
+        self.assertIsNone(order.work_stints.get(account=self.other_account).completed_at)
+        other = order.providers.get(provider_account=self.other_account)
+        self.assertEqual((other.settlement_base, other.provider_income, other.settled_at), (800, 640, None))
+        self.assertEqual(order.provider_reports.get(provider=self.other).amount, 800)
+        self.assertFalse(order.platform_service_fees.exists())
+
+        self.submit_completion(order, self.other, order.in_service_at + timedelta(hours=1))
+        order.refresh_from_db()
+        self.assertEqual(order.status, 'COMPLETED')
+        for user in (self.provider, self.other):
+            report = order.provider_reports.get(provider=user)
+            self.approve_original_report(report, user, order.completed_at + timedelta(minutes=1))
+        due = max(aftersale_deadline(order), report.submitted_at + timedelta(hours=order.service_freeze_hours))
+        with store_context(self.store), flow.settlement_time(due):
+            process_order(order.pk)
+        self.assertEqual(dict(order.transactions.filter(tx_type='INCOME').values_list('wallet__account_id', 'amount')),
+                         {self.affected_account.pk: 400, self.other_account.pk: 640})
+        self.assertEqual(order.transactions.get(tx_type='SHOP_INCOME').amount, 260)
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.status, fee.payment_id, fee.original_coin_hundredths,
+                          fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
+                         ('ACCRUED', payment.pk, 20000, 17000, 170), fee.review_reason)
+
+    def test_shared_coupon_rechecks_inclusive_threshold_and_duration_on_seat_two(self):
+        order, _ = self.shared_coupon_order(threshold=1500, attribution=False)
+        self.assertFalse(hasattr(order, 'original_attribution'))
+        with flow.settlement_time(order.in_service_at + timedelta(minutes=46)):
+            denied = self.confirm_by_http(order, self.boss, 'full-hour', seconds=2700, seat=2)
+            self.assertEqual(denied.status_code, 409, denied.data)
+            self.assertFalse(order.dual_hourly_agreements.exists())
+        self.assertEqual(self.confirm_coupon_seat(order, seconds=2699, seat=2), 500)
+
+    @override_settings(ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True)
+    def test_shared_coupon_room_keeps_prorated_discount_and_waits_for_refund_if_both_finished(self):
+        order, _ = self.shared_coupon_order(face=1200, room=True)
+        self.assertEqual(self.confirm_coupon_seat(order), 200)
+        at = order.in_service_at + timedelta(hours=1)
+        self.submit_completion(order, self.other, at)
+        self.submit_completion(order, self.provider, at + timedelta(seconds=1))
+        room = f'/api/orders/orders/{order.pk}/room/'
+        with flow.settlement_time(at + timedelta(seconds=2)):
+            before_refund = self.client.post(room + 'completion-requests/', {
+                'description': '两席已结单', 'client_request_id': 'before-refund',
+            }, format='json')
+            self.assertEqual(before_refund.status_code, 409, before_refund.data)
+            self.assertEqual(self.ok(self.refund_by_http(order, self.provider))['refund_amount'], 200)
+            self.assertEqual(self.ok(self.client.get(room))['order_status'], 'IN_SERVICE')
+        self.assertFalse(order.status_logs.filter(action='COMPLETE').exists())
+
+    def test_shared_coupon_missing_or_inconsistent_payment_evidence_stays_pending(self):
+        from coupons.models import SharedHourlyCouponPayment
+
+        order, _ = self.shared_coupon_order()
+        saved = SharedHourlyCouponPayment.objects.get(payment__order=order)
+        at = order.in_service_at + timedelta(minutes=36)
+        with flow.settlement_time(at), transaction.atomic():
+            saved.delete()
+            self.login(self.boss)
+            self.assertEqual(self.client.get(self.early_url(order)).status_code, 409)
+            denied = self.confirm_by_http(order, self.boss, 'missing-original-coupon', seconds=2100)
+            self.assertEqual(denied.status_code, 409, denied.data)
+            self.assertFalse(order.dual_hourly_agreements.exists())
+            self.assertFalse(IdempotencyKey.objects.filter(request_id='missing-original-coupon').exists())
+            transaction.set_rollback(True)
+        self.assertEqual(self.confirm_coupon_seat(order), 300)
+        self.submit_completion(order, self.provider, at)
+        with flow.settlement_time(at + timedelta(seconds=1)), transaction.atomic():
+            order.providers.filter(provider=self.provider).update(settlement_base=790, provider_income=632)
+            order.providers.filter(provider=self.other).update(settlement_base=810, provider_income=648)
+            self.assertEqual(self.refund_by_http(order, self.provider).status_code, 409)
+            self.assertFalse(order.refund_records.exists())
+            self.assertFalse(IdempotencyKey.objects.filter(request_id='dual-seat-refund').exists())
+            self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 98400)
+            transaction.set_rollback(True)
+
+    @override_settings(ROOM_COMPLETION_REVIEW_ENABLED=True, ROOM_BOSS_CONFIRMATION_ENABLED=True)
+    def test_shared_coupon_room_waits_for_other_seat_and_original_refund(self):
+        from orders.tests.factories import make_console_user
+
+        order, _ = self.shared_coupon_order(room=True)
+        room = f'/api/orders/orders/{order.pk}/room/'
+        requests = room + 'completion-requests/'
+        data = {'description': '两席均已提交结单截图', 'client_request_id': 'room-complete'}
+        self.assertEqual(self.confirm_coupon_seat(order), 300)
+        at = order.in_service_at + timedelta(minutes=36)
+        self.submit_completion(order, self.provider, at)
+        with flow.settlement_time(at + timedelta(seconds=1)):
+            self.ok(self.refund_by_http(order, self.provider))
+            self.assertEqual(self.client.post(requests, data, format='json').status_code, 409)
+            detail = f'/api/orders/orders/{order.pk}/'
+            self.assertNotIn('COMPLETE', self.ok(self.client.get(detail))['allowed_actions'])
+            self.login(self.other)
+            self.assertEqual(self.ok(self.client.get(room))['order_status'], 'IN_SERVICE')
+            continuing = self.ok(self.client.get(detail))
+            self.assertEqual(continuing['status'], 'IN_SERVICE')
+            self.assertIn('COMPLETE', continuing['allowed_actions'])
+        later = order.in_service_at + timedelta(hours=1)
+        self.submit_completion(order, self.other, later)
+        with flow.settlement_time(later + timedelta(seconds=2)):
+            self.assertEqual(self.ok(self.client.get(room))['order_status'], 'IN_SERVICE')
+            self.assertNotIn('COMPLETE', self.ok(self.client.get(detail))['allowed_actions'])
+            replaced = self.client.post(detail + 'complete/', {'completion_image': flow.screenshot(),
+                                        'client_request_id': 'replace-after-completion'}, format='multipart')
+            self.assertNotEqual(replaced.data['code'], 0, replaced.data)
+            request_id = self.ok(self.client.post(requests, data, format='json'))['id']
+            reviewer = make_console_user(['order:view', 'support:edit'])
+            self.accounts[reviewer.pk] = get_or_create_account_for_legacy_user(reviewer)
+            reviewer.admin_membership.account = self.accounts[reviewer.pk]
+            reviewer.admin_membership.save(update_fields=['account'])
+            self.login(reviewer)
+            self.ok(self.client.post(f'/api/admin/room-completion-requests/{request_id}/review/', {
+                'decision': 'VERIFIED', 'note': '两席凭证已核对', 'client_request_id': 'room-reviewed',
+            }, format='json'))
+            self.login(self.boss)
+            self.ok(self.client.post(f'{requests}{request_id}/confirm/', {'client_request_id': 'boss-room'},
+                                     format='json'))
+            self.assertEqual(self.ok(self.client.get(room))['order_status'], 'COMPLETED')
+            self.assertEqual(self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))['status'], 'COMPLETED')
+        self.assertEqual(order.status_logs.filter(action='COMPLETE').count(), 1)
+        self.assertEqual(order.refund_records.count(), 1)
+
+    @skipUnless(settings.DATABASES['default']['ENGINE'] == 'django.db.backends.mysql', '需要 MySQL 核对退款行锁')
+    def test_shared_coupon_concurrent_original_refund_request_recovers_one_credit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from time import monotonic, sleep
+
+        from django.db import connections
+        from club_accounts.tokens import issue_account_tokens
+        from common.mysql_test_support import mysql_locking_sessions, require_disposable_mysql
+
+        observer = transaction.get_connection()
+        require_disposable_mysql(observer)
+        order, _ = self.shared_coupon_order()
+        self.assertEqual(self.confirm_coupon_seat(order), 300)
+        at = order.in_service_at + timedelta(minutes=36)
+        self.submit_completion(order, self.provider, at)
+        endpoint = self.early_url(order) + 'refund/'
+
+        def replay(token):
+            try:
+                client = APIClient(**self.client.defaults)
+                client.credentials(HTTP_AUTHORIZATION='Bearer ' + token)
+                return client.post(endpoint, {'client_request_id': 'dual-seat-refund'}, format='json')
+            finally:
+                connections.close_all()
+
+        with flow.settlement_time(at + timedelta(seconds=1)), ThreadPoolExecutor(max_workers=1) as pool:
+            token = issue_account_tokens(self.affected_account)[0]
+            with transaction.atomic():
+                Order.objects.select_for_update().get(pk=order.pk)
+                concurrent = pool.submit(replay, token)
+                deadline = monotonic() + 8
+                while monotonic() < deadline and not concurrent.done():
+                    if mysql_locking_sessions(observer, Order._meta.db_table, row_id=order.pk):
+                        break
+                    sleep(0.02)
+                else:
+                    self.fail('第二个退款请求没有等待同一笔订单的行锁')
+                first = self.ok(self.refund_by_http(order, self.provider))
+            self.assertEqual(self.ok(concurrent.result(timeout=15)), first)
+        self.assertEqual((first['refund_amount'], order.refund_records.count()), (300, 1))
+        self.assertEqual(list(order.transactions.filter(tx_type='REFUND').values_list('amount', flat=True)), [300])
+        self.assertEqual(IdempotencyKey.objects.filter(account=self.affected_account, request_id='dual-seat-refund').count(), 1)
 
     def ready_order(self, *, other_first=False, public=False):
         order = self.paid_order()

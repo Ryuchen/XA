@@ -164,6 +164,24 @@ class DualHourlySeatBasis:
     coin_units_per_coin: int
     assignment_id: int
     provider_id: int
+    shared_coupon: dict | None = None
+
+    def amounts(self, billable, *, units=None):
+        scale = convert_coin_units(1, self.coin_units_per_coin, units or self.coin_units_per_coin)
+        paid = self.paid_amount * scale
+        prorated = hourly_seat_amounts(paid, purchased_seconds=self.purchased_seconds,
+                                       billable_seconds=billable, commission_rate=self.commission_rate)
+        if self.shared_coupon is None:
+            return prorated
+        original = self.original_amount * scale
+        unused = original * (self.purchased_seconds - billable) // self.purchased_seconds
+        retained = original - unused
+        if self.shared_coupon['original'] * scale - unused >= self.shared_coupon['threshold'] * scale:
+            retained = max(0, retained - (original - paid))
+        if retained > paid:
+            return prorated
+        income = compute_provider_income(retained, commission_rate=self.commission_rate)
+        return HourlySeatAmounts(paid - retained, income, retained - income)
 
 
 def read_dual_hourly_seat_basis(order, seat_number):
@@ -175,14 +193,14 @@ def read_dual_hourly_seat_basis(order, seat_number):
     return _dual_hourly_bases(order)[seat_number]
 
 
-def _dual_hourly_bases(order):
+def _dual_hourly_bases(order, *, lock=False):
     from .models import ReservationSeat
 
     if (order.required_provider_count != 2 or order.escort_mode != Order.EscortMode.DOUBLE
             or order.price_unit_snapshot not in HOURLY_UNITS
-            or not 0 < order.amount == order.original_amount or order.is_gift_snapshot
+            or not 0 < order.amount == order.original_amount - order.coupon_discount or order.is_gift_snapshot
             or order.source_order_id or order.inviter_commission or order.boss_discount
-            or order.promo_discount or order.coupon_discount or order.funding_terms is not None
+            or order.promo_discount or order.funding_terms is not None
             or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()):
         raise SettlementError('原双陪小时单付款或优惠范围待核对')
     reservation = Reservation.objects.filter(order=order, status=Reservation.Status.CONVERTED).first()
@@ -209,6 +227,10 @@ def _dual_hourly_bases(order):
             or set(assignments) != {seat.provider_account_id for seat in seats}
             or sum(row.settlement_base for row in assignments.values()) != order.amount):
         raise SettlementError('原双陪席位付款份额待核对')
+    coupon = None
+    if order.coupon_discount:
+        from .dual_hourly_coupon import verified
+        coupon = verified(order, payment, reservation, seats, assignments, lock=lock)
     bases = {}
     for seat in seats:
         row = assignments[seat.provider_account_id]
@@ -219,8 +241,9 @@ def _dual_hourly_bases(order):
                 or row.provider_income != compute_provider_income(row.settlement_base, commission_rate=row.commission_rate)):
             raise SettlementError('原双陪席位、陪玩或原抽成待核对')
         bases[seat.number] = DualHourlySeatBasis(seat.number, seat.provider_account_id, seat.provider_business_cycle,
-            payment.pk, reservation.duration_minutes * 60, row.settlement_base, row.settlement_base,
-            row.commission_rate, payment.coin_units_per_coin, row.pk, row.provider_id)
+            payment.pk, reservation.duration_minutes * 60,
+            coupon['seats'][seat.number - 1]['original'] if coupon else row.settlement_base, row.settlement_base,
+            row.commission_rate, payment.coin_units_per_coin, row.pk, row.provider_id, coupon)
     return bases
 
 
@@ -257,8 +280,7 @@ def preview_dual_hourly_seat(order_id, seat_number, *, actor, actual_seconds):
         raise ValidationError('试算时长超出可核对的服务时长')
     billable = early_completion_seconds(basis.purchased_seconds, actual_seconds,
                                         threshold_seconds=current_rules()['threshold_seconds'])
-    return hourly_seat_amounts(basis.paid_amount, purchased_seconds=basis.purchased_seconds,
-                               billable_seconds=billable, commission_rate=basis.commission_rate)
+    return basis.amounts(billable)
 
 
 def _confirmation_data(row):
@@ -789,8 +811,7 @@ def _dual_hourly_principal(order, basis, *, refund=None, lock=False):
     payment, source = _dual_hourly_original_source(order, basis, refund=refund, lock=lock)
     billable = early_completion_seconds(basis.purchased_seconds, agreement.actual_seconds,
                                         threshold_seconds=agreement.threshold_seconds)
-    quote = hourly_seat_amounts(basis.paid_amount, purchased_seconds=basis.purchased_seconds,
-                                billable_seconds=billable, commission_rate=basis.commission_rate)
+    quote = basis.amounts(billable)
     if not 0 < quote.refund_amount <= basis.paid_amount <= source.amount:
         raise SettlementError('该席没有可核的退款额度')
     return (DualHourlyPrincipalPlan(payment.pk, source.pk, source.allocation.lot_id, basis.seat_number,
@@ -861,8 +882,7 @@ def _dual_hourly_settlement(order, principal, agreement, bases):
     other = bases[3 - principal.seat_number]
     billable = early_completion_seconds(affected.purchased_seconds, agreement.actual_seconds,
                                         threshold_seconds=agreement.threshold_seconds)
-    first = hourly_seat_amounts(affected.paid_amount, purchased_seconds=affected.purchased_seconds,
-                               billable_seconds=billable, commission_rate=affected.commission_rate)
+    first = affected.amounts(billable)
     untouched_income = compute_provider_income(other.paid_amount, commission_rate=other.commission_rate)
     untouched_shop = other.paid_amount - untouched_income
     original_shop = (affected.paid_amount - compute_provider_income(affected.paid_amount,
@@ -893,15 +913,20 @@ def _require_dual_hourly_cash_order(order, bases):
     if (order.settlement_mode != Order.SettlementMode.REPORT_APPROVAL or order.service_clock_version is None
             or order.service_aftersale_hours is None or order.service_freeze_hours is None
             or order.service_deposit_percent is None or not 0 <= order.service_deposit_percent <= 100
-            or order.room_required_snapshot or order.experience_kind or not order.requires_boss_selection
+            or (order.room_required_snapshot and not order.coupon_discount)
+            or order.experience_kind or not order.requires_boss_selection
             or order.inviter_id or order.inviter_account_id or order.commission_allocation_pending or order.promotion_id
-            or order.used_coupons.exists() or hasattr(order, 'points_redemption') or hasattr(order, 'precise_settlement')
+            or (not order.coupon_discount and order.used_coupons.exists())
+            or hasattr(order, 'points_redemption') or hasattr(order, 'precise_settlement')
             or OrderTransferSeatEvent.objects.filter(seat__order=order).exists()
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
             or OrderPrestartHandoff.objects.filter(order=order).exists()):
         raise SettlementError('该订单不在可执行的双陪小时提前完成范围')
 
-    if [bases[number].original_amount for number in (1, 2)] != split_settlement_bases(order.original_amount, 2):
+    if order.coupon_discount and order.room_required_snapshot != hasattr(order, 'room'):
+        raise SettlementError('原订单的房间归属待核对')
+    if (not order.coupon_discount and [bases[number].original_amount for number in (1, 2)]
+            != split_settlement_bases(order.original_amount, 2)):
         raise SettlementError('原双陪席位原价份额待核对')
     original_income = sum(compute_provider_income(basis.paid_amount, commission_rate=basis.commission_rate)
                           for basis in bases.values())
@@ -910,6 +935,10 @@ def _require_dual_hourly_cash_order(order, bases):
 
 
 def _require_unsettled_dual_hourly_order(order):
+    if order.room_required_snapshot and (not hasattr(order, 'room') or order.room.objections.filter(status='OPEN').exists()
+            or order.room.completion_requests.filter(status__in=['PENDING', 'VERIFIED']).exclude(
+                confirmation__status='INVALIDATED').exists()):
+        raise SettlementError('房间正在处理异议或结单申请，须先核对')
     if (order.completed_at or order.refunded_at or order.platform_service_fees.exists()
             or order.providers.filter(settled_at__isnull=False).exists()
             or order.aftersales.filter(status='OPEN').exists() or order.transactions.filter(
@@ -918,9 +947,7 @@ def _require_unsettled_dual_hourly_order(order):
 
 
 def _require_exact_dual_hourly_amounts(affected, billable_seconds, quote):
-    exact = hourly_seat_amounts(convert_coin_units(affected.paid_amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS),
-        purchased_seconds=affected.purchased_seconds, billable_seconds=billable_seconds,
-        commission_rate=affected.commission_rate)
+    exact = affected.amounts(billable_seconds, units=COIN_HUNDREDTHS)
     if (exact.refund_amount, exact.provider_income, exact.shop_income) != tuple(
             convert_coin_units(amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) for amount in (
                 quote.refund_amount, quote.provider_income, quote.shop_income)):
@@ -956,7 +983,7 @@ def _dual_hourly_original_fee_basis(order, units):
     from .platform_service_fee import _original_order_basis
 
     original = _original_order_basis(order)
-    if original != convert_coin_units(order.amount, units, COIN_HUNDREDTHS):
+    if original != convert_coin_units(order.original_amount, units, COIN_HUNDREDTHS):
         raise SettlementError('平台服务费的优惠前原价待核对')
     return original
 
@@ -1003,8 +1030,7 @@ def verify_dual_hourly_confirmation_scope(order, bases, seat_number, *, at, actu
         'threshold_seconds': agreement.threshold_seconds, 'version': agreement.threshold_version,
     }
     billable = early_completion_seconds(affected.purchased_seconds, actual, threshold_seconds=rules['threshold_seconds'])
-    quote = hourly_seat_amounts(affected.paid_amount, purchased_seconds=affected.purchased_seconds,
-                                billable_seconds=billable, commission_rate=affected.commission_rate)
+    quote = affected.amounts(billable)
     if not 0 < quote.refund_amount <= affected.paid_amount <= source.amount:
         raise SettlementError('该席没有可核的退款额度')
     _require_exact_dual_hourly_amounts(affected, billable, quote)
@@ -1062,6 +1088,15 @@ def _dual_hourly_refund_evidence(order, bases, seat_number, *, refund=None, lock
         'original_coin_hundredths': original, 'net_original_coin_hundredths': net,
         'fee_rate_bps': RATE_BPS, 'fee_coin_hundredths': fee,
     }}
+    if affected.shared_coupon:
+        from .precise_discount import coupon_outcome
+        other = bases[3 - seat_number]
+        proof[DUAL_REFUND_PROOF]['shared_coupon'] = {
+            'threshold': affected.shared_coupon['threshold'],
+            'affected_original': affected.original_amount, 'affected_paid': affected.paid_amount,
+            'other_original': other.original_amount, 'other_paid': other.paid_amount,
+        }
+        proof['order_coupon_results'] = coupon_outcome(affected.shared_coupon['coupon'], full=False)
     return DualHourlyRefundEvidence(settlement, original, net, fee), agreement, fact, proof
 
 
@@ -1225,6 +1260,8 @@ def apply_dual_hourly_seat_refund(order_id, seat_number, *, actor, client_reques
         if (not wallet or not wallet.is_active or accounts != {actor.pk: cycle, order.customer_account_id: order.business_cycle}
                 or not LegacyAccountMap.objects.filter(account=actor, legacy_user_id=affected.provider_id).exists()):
             raise SettlementError('原钱包或退款双方账号待核对')
+        if affected.shared_coupon:
+            bases = _dual_hourly_bases(order, lock=True)
         evidence, agreement, fact, proof = _dual_hourly_refund_evidence(order, bases, seat_number, lock=True)
         clock = sample(fresh=True)
         principal = evidence.settlement.principal
@@ -1256,8 +1293,10 @@ def apply_dual_hourly_seat_refund(order_id, seat_number, *, actor, client_reques
             request_fingerprint=fingerprint, response={'refund_id': refund.pk})
         if saved != 1:
             raise SettlementError('原单席退款回执待核对')
-        if dual_hourly_other_completion_matches(order, evidence.settlement.other_provider_account_id):
+        if (not order.room_required_snapshot
+                and dual_hourly_other_completion_matches(order, evidence.settlement.other_provider_account_id)):
             order = complete_team_fulfillment(order, operator=refund.operator, operator_account=actor)
+        if affected.shared_coupon or order.status == Order.Status.COMPLETED:
             transaction.on_commit(lambda: notify_order_update(order), robust=True)
         transaction.on_commit(lambda: notify_wallet_update(credit.wallet), robust=True)
         refund_coins = refund.amount // LEGACY_COIN_UNITS

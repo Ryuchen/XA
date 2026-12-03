@@ -47,7 +47,9 @@ def team_evidence_submitted(order, account, field):
         # 兼容此前从报单草稿上传导致两人截图齐全但状态未流转的订单；
         # 重新开放履约入口，让任一成员提交后通过正常状态机恢复。
         if progress['submitted_count'] == progress['total_count']:
-            from .early_completion_hours import waits_for_dual_hourly_refund
+            from .early_completion_hours import applied_dual_hourly_refund, waits_for_dual_hourly_refund
+            if field == 'completion_image' and order.room_required_snapshot and applied_dual_hourly_refund(order):
+                return True
             return field == 'completion_image' and waits_for_dual_hourly_refund(order)
         member = next((row for row in progress['members'] if row['id'] == account.pk), None)
         if member is not None:
@@ -148,6 +150,9 @@ def submit_team_evidence(request, order_id, field, image):
                     dual_hourly = verify_dual_hourly_refund(order, refund).settlement
                     if request.account.pk != dual_hourly.other_provider_account_id:
                         raise IllegalTransitionError('该席已办理提前完成，请查看原结单凭证')
+                    if order.room_required_snapshot and order.provider_completion_facts.filter(
+                            provider_account=request.account).exists():
+                        raise IllegalTransitionError('本席结单截图已提交，请继续办理房间结单')
                     if assignment.provider_business_cycle != request.account.business_cycle:
                         return Response({'code':409,'msg':'订单陪玩所属周期待核对，请联系客服'}, status=409)
             if (field == 'completion_image' and order.status == expected and not dual_hourly

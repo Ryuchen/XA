@@ -181,6 +181,9 @@ class DualHourlyConfirmationView(APIView):
             if not wallet or not wallet.is_active:
                 raise SettlementError('原付款钱包待核对')
             _participant_cycle(order, basis, actor, lock=True)
+            if basis.shared_coupon:
+                bases = hours._dual_hourly_bases(order, lock=True)
+                basis = bases[seat_number]
             confirmed_at = sample(fresh=True).at
             rules = hours.verify_dual_hourly_confirmation_scope(
                 order, bases, seat_number, at=confirmed_at, actual_seconds=actual, agreement=agreement, lock=True)
