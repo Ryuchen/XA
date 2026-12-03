@@ -30,9 +30,18 @@ class OrdinaryAddonReturnCutoverMySQLTest(TransactionTestCase):
     databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
 
     def test_returned_and_untouched_addons_settle_once_after_cutover(self):
-        from orders.tests.test_ordinary_addon_production_refund import OrdinaryAddonProductionRefundMySQLRaceTest
-        from orders.tests.test_ordinary_refund_without_addon_funding import OrdinaryRefundWithoutAddonFundingTest
         from stores.test_platform_pass_repayment import PlatformPassRepaymentTests
+
+        stores = self._scenario()
+        finance = PlatformPassRepaymentTests(methodName='test_scoped_registration_and_cross_store_duplicate')
+        with patch('stores.test_platform_pass_repayment.xinan_store', return_value=stores[1]):
+            finance.setUp()
+        self.addCleanup(finance.doCleanups)
+        with store_context(stores[0]):
+            self._exercise(self._release_fixture(), finance)
+
+    def _scenario(self, **overrides):
+        from orders.tests.test_ordinary_refund_without_addon_funding import OrdinaryRefundWithoutAddonFundingTest
         from wallet.test_wallet_precision_audit import WalletPrecisionAuditTests
 
         for alias in self.databases:
@@ -55,21 +64,246 @@ class OrdinaryAddonReturnCutoverMySQLTest(TransactionTestCase):
             'STORE_DOMAIN_INDEX_DIR': self.enterContext(TemporaryDirectory()),
             'ALLOWED_HOSTS': ['sl.esports.club', 'xa.esports.club', 'admin.esports.club'],
             'WALLET_HUNDREDTHS_API_ENABLED': True, 'WALLET_BOOK_WRITE_GATE_ENABLED': False}
-        self.enterContext(override_settings(**scenario))
+        self.enterContext(override_settings(**(scenario | overrides)))
         stores = WalletPrecisionAuditTests.make_stores(self)
         for store, host in zip(stores, ('sl.esports.club', 'xa.esports.club'), strict=True):
             StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
-        finance = PlatformPassRepaymentTests(methodName='test_scoped_registration_and_cross_store_duplicate')
-        with patch('stores.test_platform_pass_repayment.xinan_store', return_value=stores[1]):
-            finance.setUp()
-        self.addCleanup(finance.doCleanups)
+        return stores
+
+    def _release_fixture(self):
+        from orders.tests.test_ordinary_addon_production_refund import OrdinaryAddonProductionRefundMySQLRaceTest
+
+        fixture = OrdinaryAddonProductionRefundMySQLRaceTest(
+            methodName='test_concurrent_single_addon_completion_confirmation')
+        fixture.client = APIClient(HTTP_HOST='sl.esports.club')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        return fixture
+
+    def test_post_refund_transfer_receipts_are_bound_to_the_original_facts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier, local
+
+        from club_accounts.tokens import issue_account_tokens
+        from console.grab_config import save_grab_window
+        from orders import ordinary_transfer_receipt
+        from orders.models import (NegotiationExecutionShare, OrderOriginalShareTransfer,
+                                   OrderParticipationSegment, OrderTransferSeat, OrdinaryPostRefundTransferRevision)
+        from wallet.models import IdempotencyKey, Transaction
+
+        stores = self._scenario(ORDINARY_TRANSFER_REFUND_MYSQL_ENABLED=True, SEGMENT_REPORT_ENABLED=True,
+            SEGMENT_SETTLEMENT_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True)
         with store_context(stores[0]):
-            fixture = OrdinaryAddonProductionRefundMySQLRaceTest(
-                methodName='test_concurrent_single_addon_completion_confirmation')
-            fixture.client = APIClient(HTTP_HOST='sl.esports.club')
-            fixture.setUp()
-            self.addCleanup(fixture.doCleanups)
-            self._exercise(fixture, finance)
+            save_grab_window(30, 0, lambda *args: None)
+            fixture = self._release_fixture()
+            client, login = fixture.client, fixture.login
+            staff, closed = (fixture.accounts[user.pk] for user in (fixture.admin, fixture.provider))
+            role = fixture.admin.admin_membership.roles.first()
+            role.permissions = [*role.permissions, 'support:edit']
+            role.save(update_fields=['permissions'])
+            game = GameCategory.objects.create(name='主退后转单凭证')
+            service = fixture.service
+            service.game_category, service.commission_policy = game, 'FUN'
+            service.billing_provider_count = service.fulfillment_provider_count = 2
+            service.save()
+            fixture.provider.escort_profile.service_items.add(service)
+
+            def provider():
+                user = make_provider(deposit_paid=40000, wechat_avatar_legacy_exempt=True)
+                account = get_or_create_account_for_legacy_user(user)
+                fixture.accounts[user.pk] = account
+                profile = user.escort_profile
+                profile.account, profile.deposit_business_cycle = account, account.business_cycle
+                profile.level = make_escort_level(commission_rate=40)
+                profile.save(update_fields=['account', 'deposit_business_cycle', 'level'])
+                profile.service_items.add(service)
+                return user, account
+
+            def post(path, body, actor=None):
+                if actor is not None:
+                    login(actor)
+                return fixture.ok(client.post(path, body, format='json'))
+
+            outgoing_user, outgoing = provider()
+            incoming_user, incoming = provider()
+            addon = make_service(name='转单前已付款加购', game_category=game, is_addon=True)
+            config = ServiceAddonConfiguration.objects.create(service=service, addon=addon, enabled=True,
+                condition_mode='NONE', conditions='', version=1)
+            ServiceAddonPriceOption.objects.create(configuration=config, unit='HOUR', price=1000)
+            fixture.ok(fixture.recharge())
+            fixture.ok(fixture.recharge(trade_no='transfer-proof-recharge-2', request_id='transfer-proof-recharge-2'))
+
+            def start_order(number):
+                order_id = post('/api/orders/create/', {'service_id': service.pk,
+                    'provider_ids': [closed.pk, outgoing.pk], 'gift_balance_amount': 1000,
+                    'support_contact_id': fixture.card.pk, 'client_request_id': number}, fixture.boss)['id']
+                url = f'/api/orders/orders/{order_id}/'
+                for user in (fixture.provider, outgoing_user):
+                    login(user)
+                    fixture.ok(client.post(url + 'start/', {'entry_image': flow.screenshot()}, format='multipart'))
+                return Order.objects.get(pk=order_id), url
+
+            order, order_url = start_order('transfer-proof-order')
+            intents = order_url + 'addons/intents/'
+            intent = post(intents, {'addon_id': addon.pk, 'unit': 'HOUR', 'quantity': 1, 'configuration_version': 1,
+                'provider_account_id': outgoing.pk, 'request_id': 'transfer-proof-addon', 'expected_amount': 1000,
+                'gift_balance_amount': 0, 'compensation_balance_amount': 0}, fixture.boss)
+            payment = OrderAddonPayment.objects.get(pk=post(f"{intents}{intent['id']}/pay/", {})['payment_id'])
+            ticket = post(f'/api/admin/orders/{order.pk}/addons/payments/{payment.pk}/handovers/', {
+                'request_id': 'transfer-proof-handover', 'target_provider_account_id': closed.pk, 'retained_basis_raw': 100,
+                'completed_work': '原陪玩已完成部分', 'remaining_work': '另一席继续'}, fixture.admin)
+            for user in (fixture.boss, outgoing_user, fixture.provider):
+                post(f"{order_url}addons/payments/{payment.pk}/handovers/{ticket['id']}/decision/", {'accepted': True}, user)
+            case = post('/api/admin/aftersales/open-negotiation/', {'order_id': order.pk,
+                'affected_provider_account_ids': [closed.pk], 'reason': '仅终止另一席主单',
+                'client_request_id': 'transfer-proof-case'}, fixture.admin)
+            case_url = f"/api/admin/aftersales/{case['id']}/"
+            income = order.providers.get(provider_account=closed).provider_income
+            proposal = post(case_url + 'negotiation-proposal/', {'request_id': 'transfer-proof-proposal', 'expected_version': 0,
+                'refund_units': 1000, 'provider_terms': [{'account_id': closed.pk, 'retained_units': income - 1000}],
+                'explanation': '按原主单实退并保留一笔加购'}, fixture.admin)
+            for user in (fixture.boss, fixture.provider):
+                post(order_url + 'negotiation-proposal/', {'proposal_id': proposal['id'], 'accepted': True}, user)
+            refund_url = case_url + 'negotiation-execution/'
+            refund_body = {'proposal_id': proposal['id'], 'client_request_id': 'transfer-proof-refund'}
+            original_refund = post(refund_url, refund_body, fixture.admin)
+
+            segments = OrderParticipationSegment.objects.filter(attribution__order=order)
+            first_segment = segments.get(provider_account=outgoing)
+            closed_segment = segments.get(provider_account=closed)
+            changes = OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order)
+            keys = IdempotencyKey.objects.filter(account=staff, scope=ordinary_transfer_receipt.SCOPE)
+            seats = OrderTransferSeat.objects.filter(order=order)
+            revisions = OrdinaryPostRefundTransferRevision.objects.filter(order=order)
+
+            def original_money():
+                ledger = Transaction.objects.filter(order=order) | Transaction.objects.filter(pk=payment.buyer_transaction_id)
+                return (list(ledger.order_by('pk').values_list('pk', 'amount', 'coin_units_per_coin', 'balance_after')),
+                    list(order.funding_allocations.order_by('pk').values_list('pk', 'amount', 'refunded_amount')),
+                    list(order.refund_records.values_list('pk', 'amount', 'client_request_id')),
+                    list(NegotiationExecutionShare.objects.filter(execution__refund__order=order).values_list(
+                        'pk', 'assignment_id', 'original_income', 'burden', 'retained_income', 'income_transaction_id')))
+
+            def state():
+                return (original_money(), Transaction.objects.count(), list(keys.order_by('pk').values()),
+                    list(seats.order_by('pk').values()), list(changes.order_by('pk').values()),
+                    list(revisions.order_by('pk').values()), list(order.status_logs.order_by('pk').values()))
+
+            def move(old, new, share, number=None):
+                body = {'reason': '正常服务交接', 'transfers': [{'old_provider_id': old.pk, 'new_provider_id': new.pk,
+                    'original_share': {'retained': share // 2, 'transferred': share // 2, 'agreement': '双方确认服务份额'}}]}
+                if number is not None:
+                    body['client_request_id'] = number
+                return body
+
+            original = original_money()
+            url = f'/api/admin/orders/{order.pk}/transfer/'
+            first_body = move(outgoing, incoming, first_segment.original_share, 'transfer-proof-first')
+            barrier, visited = Barrier(2), local()
+            real_replay = ordinary_transfer_receipt.replay_transfer
+            token, _ = issue_account_tokens(staff)
+
+            def await_first_lookup(locked_order, request):
+                result = real_replay(locked_order, request)
+                if not getattr(visited, 'first_lookup', False):
+                    visited.first_lookup = True
+                    self.assertIsNone(result)
+                    barrier.wait(timeout=10)
+                return result
+
+            def send(_):
+                try:
+                    browser = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + token)
+                    return browser.post(url, first_body, format='json')
+                finally:
+                    connections.close_all()
+
+            with patch.object(ordinary_transfer_receipt, 'replay_transfer', await_first_lookup):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first, duplicate = list(pool.map(send, range(2), timeout=30))
+            fixture.ok(first)
+            self.assertEqual((duplicate.status_code, duplicate.data), (200, first.data))
+            self.assertEqual((keys.count(), changes.count(), revisions.count()), (1, 1, 1))
+            second_segment = changes.get(previous_segment=first_segment).next_segment
+            login(incoming_user)
+            fixture.ok(client.post(order_url + 'participation-start/', {
+                'segment_id': second_segment.pk, 'entry_image': flow.screenshot()}, format='multipart'))
+            login(fixture.admin)
+            second_body = move(incoming, outgoing, second_segment.original_share, 'transfer-proof-second')
+            before = state()
+            conflict = client.post(url, {**second_body, 'client_request_id': first_body['client_request_id']}, format='json')
+            self.assertEqual((conflict.status_code, conflict.data['errorCode']), (409, 'REQUEST_ID_CONFLICT'))
+            self.assertEqual(state(), before)
+            second = client.post(url, second_body, format='json')
+            fixture.ok(second)
+            self.assertEqual((keys.count(), changes.count(), revisions.count()), (2, 2, 2))
+            self.assertEqual((seats.get(slot=first_segment.slot).transfer_count,
+                              seats.get(slot=closed_segment.slot).transfer_count), (2, 0))
+            self.assertEqual(original_money(), original)
+            before = state()
+            self.assertEqual(client.post(url, first_body, format='json').data, first.data)
+            self.assertEqual(fixture.ok(client.get(refund_url, refund_body)), original_refund)
+            self.assertEqual(post(refund_url, refund_body), original_refund)
+            self.assertEqual(state(), before)
+
+            original_key = keys.get(request_id=first_body['client_request_id'])
+            bad = {**original_key.response, 'data': {**original_key.response['data'], 'ordinary_transfer_receipt': {
+                **first.data['data']['ordinary_transfer_receipt'],
+                'transfer_log_id': second.data['data']['ordinary_transfer_receipt']['transfer_log_id'],
+            }}}
+            keys.filter(pk=original_key.pk).update(response=bad)
+            try:
+                with self.subTest(damage='转单日志误指同经办同理由的第二次转单'):
+                    corrupt = state()
+                    replay = client.post(url, first_body, format='json')
+                    self.assertEqual((replay.status_code, replay.data.get('errorCode')),
+                                     (409, 'SERVICE_TRANSFER_RECEIPT_REVIEW'))
+                    self.assertEqual(state(), corrupt)
+            finally:
+                keys.filter(pk=original_key.pk).update(response=original_key.response)
+
+            credit = Transaction.objects.get(order=order, tx_type='REFUND')
+            prepaid = order.funding_allocations.get(refunded_amount=1000)
+            gift = order.funding_allocations.get(kind='GIFT')
+            for corrections in (
+                    [(Transaction.objects.filter(pk=credit.pk), 'coin_units_per_coin', 100, credit.coin_units_per_coin)],
+                    [(order.funding_allocations.filter(pk=prepaid.pk), 'refunded_amount', 0, 1000)],
+                    [(order.funding_allocations.filter(pk=prepaid.pk), 'refunded_amount', 0, 1000),
+                     (order.funding_allocations.filter(pk=gift.pk), 'refunded_amount', 1000, 0)]):
+                with self.subTest(damage=[(field, value) for _, field, value, _ in corrections]):
+                    for rows, field, value, _ in corrections:
+                        rows.update(**{field: value})
+                    try:
+                        corrupt = state()
+                        status_read = client.get(refund_url, refund_body)
+                        status_post = client.post(refund_url, refund_body, format='json')
+                        self.assertEqual((status_read.status_code, status_post.status_code), (400, 400))
+                        self.assertEqual(state(), corrupt)
+                    finally:
+                        for rows, field, _, value in corrections:
+                            rows.update(**{field: value})
+            self.assertEqual(state(), before)
+
+            with store_context(stores[1]):
+                other_boss = make_user()
+                other = Order.objects.create(pk=order.pk, service=make_service(), customer=other_boss,
+                    customer_account=get_or_create_account_for_legacy_user(other_boss), amount=1230,
+                    original_amount=1230, status=Order.Status.PENDING, payment_status=Order.PaymentStatus.UNPAID)
+            other_state = Order.objects.using('store_b').filter(pk=other.pk).values().get()
+            other_ledger = Transaction.objects.using('store_b').count()
+            self.assertEqual(client.post(url, first_body, format='json', HTTP_HOST='xa.esports.club').status_code, 401)
+            self.assertEqual(Order.objects.using('store_b').filter(pk=other.pk).values().get(), other_state)
+            self.assertEqual(Transaction.objects.using('store_b').count(), other_ledger)
+            self.assertEqual(state(), before)
+
+            with override_settings(SEGMENT_STANDARD_TRANSFER_ENABLED=True):
+                legacy, _ = start_order('transfer-proof-existing-order')
+                login(fixture.admin)
+                ordinary = client.post(f'/api/admin/orders/{legacy.pk}/transfer/',
+                    move(outgoing, incoming, first_segment.original_share), format='json')
+                fixture.ok(ordinary)
+                self.assertNotIn('ordinary_transfer_receipt', ordinary.data['data'])
+                self.assertEqual(keys.count(), 2)
 
     def _exercise(self, fixture, finance):
         client, login = fixture.client, fixture.login

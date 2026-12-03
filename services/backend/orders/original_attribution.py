@@ -171,7 +171,7 @@ def prestart_reassigned(order, old_account_id, new_account_id, *, at, commission
     capture_reassigned(row, previous, incoming, order, commission_plan or {})
 
 
-def service_transferred(order, commands, *, operator, at):
+def service_transferred(order, commands, *, operator, at, terminated_segment=None):
     """Save an authorized, explicit original-price agreement with a transfer."""
     row = _attribution(order)
     if not row or row.status == 'REVIEW':
@@ -214,4 +214,4 @@ def service_transferred(order, commands, *, operator, at):
             operator=operator, agreement=agreement.strip(), created_at=at)
         from .segment_financial_capture import service_transferred as capture_transfer
         capture_transfer(row, order, event, game_plan=cmd.get('_segment_game_plan'),
-                         commission_plan=cmd.get('_segment_commission_plan'))
+                         commission_plan=cmd.get('_segment_commission_plan'), terminated_segment=terminated_segment)

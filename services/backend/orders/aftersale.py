@@ -1356,6 +1356,17 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     else:
                         receipt = verify_termination_locked(receipt, allow_verified_later_final=True)
             return points_execution_response(receipt)
+        if enabled and not points_order:
+            from .ordinary_transfer_receipt import replay_main_refund
+            from .settlement import SettlementError
+            try:
+                original = replay_main_refund(initial, proposal_id, operator=request.account,
+                                              legacy_operator=request.legacy_user, request_id=request_id)
+            except (SettlementError, ValueError) as exc:
+                raise serializers.ValidationError('协商退款凭证待核对') from exc
+            if original is not None:
+                request._request._business_audit_recorded = True
+                return execution_response(original)
         if request.method == 'POST':
             from .negotiation_termination import execute_and_terminate
             from .settlement import SettlementError

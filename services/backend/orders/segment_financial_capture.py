@@ -377,7 +377,7 @@ def prestart_reassigned(attribution, previous, incoming, order, plan):
              commission_source=plan.get('commission_source', ''))
 
 
-def _basis_before_transfer(attribution, current_event, expected_total):
+def _basis_before_transfer(attribution, current_event, expected_total, *, terminated_segment=None):
     """Reconcile every previous segment; never invent a missed transfer."""
     segments = list(attribution.segments.exclude(pk=current_event.next_segment_id).order_by('pk'))
     snapshots = {item.segment_id: item for item in OrderSegmentFinancialSnapshot.objects.select_for_update()
@@ -394,6 +394,16 @@ def _basis_before_transfer(attribution, current_event, expected_total):
         initial = snap.incoming_basis if snap else entered.transferred_basis if entered else None
         if initial is None:
             raise ValueError('缺少此前履约段的成交基数')
+        if terminated_segment and segment.pk == terminated_segment.pk:
+            if (not snap or snap.retained_basis is not None or entered or left
+                    or terminated_segment.attribution_id != attribution.pk
+                    or segment.provider_account_id != terminated_segment.provider_account_id
+                    or segment.slot == current_event.previous_segment.slot
+                    or segment.released_at != terminated_segment.released_at
+                    or not segment.released_at or segment.released_at >= current_event.created_at):
+                raise ValueError('协商终止席位的成交基数待核对')
+            total += snap.incoming_basis
+            continue
         if left:
             if left.basis_before != initial or (snap and snap.retained_basis != left.retained_basis):
                 raise ValueError('历史成交基数分配不一致')
@@ -414,7 +424,7 @@ def _basis_before_transfer(attribution, current_event, expected_total):
     return current, snapshots.get(current_event.previous_segment_id)
 
 
-def service_transferred(attribution, order, event, *, game_plan=None, commission_plan=None):
+def service_transferred(attribution, order, event, *, game_plan=None, commission_plan=None, terminated_segment=None):
     """Persist agreed deal allocation while keeping settlement explicitly pending."""
     if not enabled():
         from .principal_segments import enabled_for_order
@@ -474,7 +484,8 @@ def service_transferred(attribution, order, event, *, game_plan=None, commission
         raise IllegalTransitionError('订单转入抽成快照尚未接通')
     from .transfer_economics import allocate_transfer_basis
     try:
-        before, snapshot = _basis_before_transfer(attribution, event, coverage.deal_amount)
+        before, snapshot = _basis_before_transfer(attribution, event, coverage.deal_amount,
+            terminated_segment=terminated_segment if ordinary_after_refund else None)
         plan = allocate_transfer_basis(before, event.original_share_before,
                                        event.retained_share, event.transferred_share)
     except ValueError as exc:

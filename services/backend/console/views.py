@@ -1834,6 +1834,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         整笔转单失败并回滚。旧打手状态恢复可接单，新打手置忙碌。
         """
         order = self.get_object()
+        from orders.ordinary_transfer_receipt import SCOPE as ordinary_transfer_scope, replay_transfer as replay_ordinary
         from orders.precise_prestart_handoff import HandoffReceiptReview, HandoffRequestConflict
         from orders.transfer_penalties import (NATIVE_TRANSFER_SCOPE, SCOPE as penalty_scope, TransferPenaltyConflict, TransferPenaltyUnitChanged,
             current_staff as current_transfer_staff, participant_id, post_penalty, replay as replay_penalty, request_key)
@@ -1843,9 +1844,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         requested_handoff = request.data.get('prestart_handoff') is True
         requested_native = request.data.get('native_wallet_transfer') is True
         original_id = request.data.get('client_request_id')
-        original_penalty = replay_penalty(order, request)
-        if original_penalty is not None:
-            return original_penalty
+        original_transfer = replay_ordinary(order, request) or replay_penalty(order, request)
+        if original_transfer is not None:
+            return original_transfer
         if isinstance(original_id, str) and original_id and order.prestart_handoffs.filter(client_request_id=original_id).exists():
             from orders.prestart_handoff import _commands
             from orders.precise_prestart_handoff import replay
@@ -2039,9 +2040,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 lifecycle_cycles = ({account.pk: account.business_cycle for account in lifecycle[0]}
                                     if lifecycle is not None else None)
                 locked_order = Order.objects.select_for_update().get(pk=order.pk)
-                original_penalty = replay_penalty(locked_order, request)
-                if original_penalty is not None:
-                    return original_penalty
+                original_transfer = replay_ordinary(locked_order, request) or replay_penalty(locked_order, request)
+                if original_transfer is not None:
+                    return original_transfer
                 if locked_order.status != Order.Status.IN_SERVICE:
                     raise IllegalTransitionError('订单状态已变更，无法转单')
                 from orders.precise_settlement_models import OrderPreciseSettlement
@@ -2062,10 +2063,12 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 in_flight_principal = enabled_for_order(locked_order)
                 from orders.ordinary_transfer_capability import permits as refunded_transfer_permits
                 in_flight_refund = refunded_transfer_permits(locked_order)
+                positive_execution = None
                 if positive_before_first_hint and not in_flight_refund:
                     from orders.ordinary_positive_pretransfer import verify as verify_positive_pretransfer
                     try:
-                        in_flight_refund = bool(verify_positive_pretransfer(locked_order, before=timezone.now()))
+                        positive_execution = verify_positive_pretransfer(locked_order, before=timezone.now())
+                        in_flight_refund = bool(positive_execution)
                     except DjangoValidationError as exc:
                         raise IllegalTransitionError('转单前退款原协商待核对') from exc
                 if positive_before_first_hint and in_flight_refund:
@@ -2073,10 +2076,10 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     attribution = OrderOriginalAttribution.objects.select_for_update().filter(order=locked_order).first()
                     coverage = (OrderSegmentFinancialCoverage.objects.select_for_update().filter(attribution=attribution).first()
                                 if attribution else None)
-                    reason = '协商退款后原价份额待核对'
+                    review_reason = '协商退款后原价份额待核对'
                     if (not attribution or not coverage or attribution.status != 'REVIEW'
-                            or attribution.review_reason != reason or coverage.status != 'REVIEW'
-                            or coverage.review_reason != reason or coverage.source != 'WALLET_NO_POINTS'
+                            or attribution.review_reason != review_reason or coverage.status != 'REVIEW'
+                            or coverage.review_reason != review_reason or coverage.source != 'WALLET_NO_POINTS'
                             or coverage.deal_amount != locked_order.amount
                             or attribution.original_amount != locked_order.original_amount
                             or sum(attribution.segments.values_list('original_share', flat=True))
@@ -2199,6 +2202,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     raise IllegalTransitionError('转单陪玩原席位来源周期待核对')
 
                 from orders.team_rules import required_team_size
+                terminated_segment = None
                 if required_team_size(locked_order) == 2:
                     active_ids = {row.provider_account_id for row in rows.values() if not row.released_at}
                     from orders.ordinary_zero_post_addon import terminated_before_transfer
@@ -2208,10 +2212,12 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         earlier_transfer = OrderOriginalShareTransfer.objects.filter(
                             previous_segment__attribution__order=locked_order).order_by('created_at', 'pk').first()
                         try:
-                            prior_execution = verify_positive_pretransfer(locked_order,
+                            prior_execution = positive_execution or verify_positive_pretransfer(locked_order,
                                 before=earlier_transfer.created_at if earlier_transfer else timezone.now())
                             if len(prior_execution.proposal.affected_accounts) == 1:
                                 closed_account = prior_execution.proposal.affected_accounts[0]
+                                from orders.transfer_limit import verified_terminated_segment
+                                terminated_segment = verified_terminated_segment(locked_order, prior_execution)
                         except DjangoValidationError:
                             # Other supported transferred-order agreements use
                             # their existing team-size rules.
@@ -2329,13 +2335,19 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         outgoing_wallets[account_id] = get_wallet(user_id=assignment.provider_id,
                             account_id=account_id, for_update=True)
                 receipt_scope = NATIVE_TRANSFER_SCOPE if native_transfer else penalty_scope
-                if native_transfer or precise_penalty:
+                ordinary_request = terminated_segment is not None and not (native_transfer or precise_penalty)
+                ordinary_revision = None
+                if ordinary_request:
+                    if not request_key(original_id):
+                        raise IllegalTransitionError('普通主退后转单须提供原操作编号')
+                    receipt_scope = ordinary_transfer_scope
+                if native_transfer or precise_penalty or ordinary_request:
                     penalty_operator = current_transfer_staff(request.account)
                     allowed, duplicate = claim_fund_write(account=request.account, request_id=original_id, scope=receipt_scope)
                     if not allowed:
                         raise TransferPenaltyConflict(duplicate)
                 seat_events = record_locked(locked_order, [(cmd['old_provider_account_id'], cmd['new_provider_account'].pk)
-                                                           for cmd in parsed])
+                                                           for cmd in parsed], terminated_segment=terminated_segment)
                 last_new_provider = None
                 last_new_provider_account = None
                 transfer_at = timezone.now()
@@ -2525,7 +2537,8 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 except ValueError as exc:
                     raise IllegalTransitionError(str(exc)) from exc
                 from orders.original_attribution import service_transferred
-                service_transferred(locked_order, parsed, operator=request.account, at=transfer_at)
+                service_transferred(locked_order, parsed, operator=request.account, at=transfer_at,
+                                    terminated_segment=terminated_segment)
                 zero_followup_transfer = False
                 if not needs_integrated_processing(locked_order):
                     from orders.negotiation_zero import marked_execution_id
@@ -2586,6 +2599,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                                 revision = record_locked(locked_order, event)
                                 from orders.ordinary_post_refund_release import record_locked as release_post_refund
                                 release_post_refund(revision)
+                                ordinary_revision = revision
                         except (rest_serializers.ValidationError, ValueError) as exc:
                             raise IllegalTransitionError('退款后转单资金版本待核对') from exc
                 if subsidy_segment:
@@ -2642,6 +2656,15 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                                    transferred_at=transfer_at, subsidy_segment=subsidy_segment)
                 order = locked_order
                 transaction.on_commit(lambda: notify_order_update(order))
+                if ordinary_request:
+                    if not ordinary_revision or len(seat_events) != 1:
+                        raise IllegalTransitionError('原转单及资金凭证待核对')
+                    data = {**self.get_serializer(order).data, 'ordinary_transfer_receipt': {
+                        'client_request_id': original_id, 'operator_cycle': request.account.business_cycle,
+                        'revision_id': ordinary_revision.pk, 'seat_event_id': seat_events[0].pk,
+                        'transfer_log_id': transfer_log.pk,
+                    }}
+                    return fund_success(request, receipt_scope, data=data, msg='转单成功')
                 if native_transfer or precise_penalty:
                     data = dict(self.get_serializer(order).data)
                     if native_transfer:
@@ -2658,14 +2681,14 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         except TransferPenaltyUnitChanged as exc:
             return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED', 'msg': str(exc)}, status=409)
         except TransferPenaltyConflict as exc:
-            original_penalty = replay_penalty(order, request)
-            if original_penalty is not None:
-                return original_penalty
+            original_transfer = replay_ordinary(order, request) or replay_penalty(order, request)
+            if original_transfer is not None:
+                return original_transfer
             return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': str(exc)}, status=409)
         except WalletBookWritePaused:
-            original_penalty = replay_penalty(order, request)
-            if original_penalty is not None:
-                return original_penalty
+            original_transfer = replay_ordinary(order, request) or replay_penalty(order, request)
+            if original_transfer is not None:
+                return original_transfer
             raise
         except WalletAddressingError:
             if not precise_penalty:
