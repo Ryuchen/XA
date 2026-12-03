@@ -382,8 +382,18 @@ class H5LoginCallbackView(APIView):
             if purpose == 'sync_avatar' and not settings.WECHAT_H5_AVATAR_SYNC_ENABLED:
                 raise ValueError('当前环境未开放真实微信头像获取')
             sessions = WebLoginSession.objects.filter(ticket=state['ticket'], audience=audience)
-            _pending_h5_session(sessions, purpose)
+            original_session = _pending_h5_session(sessions, purpose)
             proof = exchange_code(request.GET.get('code'))
+            if purpose == 'sync_avatar':
+                if audience != 'provider' or not original_session.expected_account_id:
+                    raise ValueError('微信授权用途无效')
+                avatar_identity = WechatIdentity.objects.filter(account_id=original_session.expected_account_id,
+                    channel=H5_CHANNEL, appid=settings.WECHAT_H5_APPID, openid=proof['openid'])
+                if not avatar_identity.exists():
+                    raise ValueError('请使用已绑定的本人微信获取头像')
+                avatar = verified_avatar_url(proof)
+                from orders.services import ensure_provider_dispatch_locks, lock_provider_dispatch
+                ensure_provider_dispatch_locks([original_session.expected_account_id], include_capacity=False)
             with transaction.atomic():
                 identities = WechatIdentity.objects.filter(channel=H5_CHANNEL, appid=settings.WECHAT_H5_APPID, openid=proof['openid'])
                 can_open = audience == 'boss' and purpose == 'login' and not identities.exists()
@@ -395,21 +405,21 @@ class H5LoginCallbackView(APIView):
                         gate_error = error
                 session = _pending_h5_session(sessions.select_for_update(), purpose)
                 if purpose == 'sync_avatar':
-                    if audience != 'provider':
-                        raise ValueError('微信授权用途无效')
+                    if (session.expected_account_id != original_session.expected_account_id
+                            or session.expected_business_cycle != original_session.expected_business_cycle):
+                        raise ValueError('微信授权账号已变化，请重新发起')
+                    lock_provider_dispatch([session.expected_account_id], include_capacity=False)
+                    from .models import EscortProfile
+                    profile = EscortProfile.objects.select_for_update().filter(account_id=session.expected_account_id).first()
+                    if not profile:
+                        raise ValueError('陪玩资料尚未创建，请联系门店客服')
                     account = ClubAccount.objects.select_for_update().get(pk=session.expected_account_id,
                         account_type=ClubAccount.AccountType.PROVIDER, is_active=True, can_login=True, is_openid_bound=True)
                     if (session.expected_business_cycle != account.business_cycle
                             or not account.license_membership_active):
                         raise ValueError('账号业务周期已变化，请重新发起微信授权')
-                    if not WechatIdentity.objects.filter(account=account, channel=H5_CHANNEL,
-                            appid=settings.WECHAT_H5_APPID, openid=proof['openid']).exists():
+                    if not avatar_identity.select_for_update().exists():
                         raise ValueError('请使用已绑定的本人微信获取头像')
-                    avatar = verified_avatar_url(proof)
-                    from .models import EscortProfile
-                    profile = EscortProfile.objects.select_for_update().filter(account=account).first()
-                    if not profile:
-                        raise ValueError('陪玩资料尚未创建，请联系门店客服')
                     account.avatar_url = avatar
                     account.save(update_fields=['avatar_url', 'updated_at'])
                     profile.avatar = ''

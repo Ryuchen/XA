@@ -14,14 +14,14 @@ def lock_incoming_cycles(account_ids):
 
 
 def capture(commands):
-    if not getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
-        return None
     old_ids = {old for old, _ in commands}
     new_ids = {new for _, new in commands}
     ids = old_ids | new_ids
     accounts = list(ClubAccount.objects.filter(pk__in=ids, account_type=ClubAccount.AccountType.PROVIDER))
     if {account.pk for account in accounts} != ids:
         raise IllegalTransitionError('转单陪玩账号不存在，请刷新后重试')
+    if not getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
+        return None
     try:
         for account in accounts:
             ensure_provider_lifecycle(account)

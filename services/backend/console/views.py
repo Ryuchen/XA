@@ -887,6 +887,10 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
     def update(self, request, *args, **kwargs):
         if not isinstance(request.data, Mapping) or not {'price_per_hour', 'qualifications'}.intersection(request.data):
             return super().update(request, *args, **kwargs)
+        if 'avatar' in request.data:
+            # First-use inserts reference the account and must precede the wallet book gate.
+            self.avatar_account_id = self.get_object().account_id
+            ensure_provider_dispatch_locks([self.avatar_account_id], include_capacity=False)
         with transaction.atomic():
             from wallet.book_write_gate import admit_wallet_write
 
@@ -2015,8 +2019,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         precise_penalty = penalty_units == COIN_HUNDREDTHS and any(cmd['penalty'] for cmd in parsed)
         if precise_penalty and not request_key(original_id):
             return Response({'code': 400, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': '罚款须提供原操作编号'}, status=400)
-        ensure_provider_dispatch_locks(cmd['new_provider_account'].pk for cmd in parsed)
-
+        incoming_ids = {cmd['new_provider_account'].pk for cmd in parsed}
+        penalty_ids = {cmd['old_provider_account_id'] for cmd in parsed if precise_penalty and cmd['penalty']}
+        participant_ids = incoming_ids | {cmd['old_provider_account_id'] for cmd in parsed}
         try:
             from orders.points_transfer_revision_scope import revision_scope, active as funding_revision_active
             from orders.transfer_lifecycle import capture as capture_transfer_lifecycle, lock as lock_transfer_lifecycle
@@ -2024,6 +2029,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             lifecycle = capture_transfer_lifecycle([
                 (cmd['old_provider_account_id'], cmd['new_provider_account'].pk) for cmd in parsed
             ])
+            ensure_provider_dispatch_locks(participant_ids)
             with transaction.atomic(), ExitStack() as scopes:
                 admit_wallet_write()
                 # The formal points scope already locks the order and store funds.
@@ -2051,11 +2057,6 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if precise_plan is None and not native_points and locked_order.transactions.filter(
                         tx_type=Transaction.TxType.PAY, coin_units_per_coin=COIN_HUNDREDTHS).exists():
                     raise IllegalTransitionError('百分位转单的原付款分账待核对')
-                incoming_ids = {cmd['new_provider_account'].pk for cmd in parsed}
-                penalty_ids = {cmd['old_provider_account_id'] for cmd in parsed if precise_penalty and cmd['penalty']}
-                provider_cycles = lifecycle_cycles if lifecycle_cycles is not None else lock_incoming_cycles(incoming_ids | penalty_ids)
-                if any(type(provider_cycles.get(pk)) is not int or provider_cycles[pk] <= 0 for pk in incoming_ids | penalty_ids):
-                    raise IllegalTransitionError('转入陪玩业务周期待核对')
                 from orders.points_addon_receipt_usage import prelock as prelock_order_receipts
                 prelock_order_receipts(locked_order)
                 in_flight_principal = enabled_for_order(locked_order)
@@ -2171,7 +2172,10 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         raise IllegalTransitionError('游戏订单的分段资金记录不完整，请先核对')
                     game_catalog = ServiceItem.objects.select_for_update().get(pk=locked_order.service_id)
                     locked_order._state.fields_cache['service'] = game_catalog
-                lock_provider_dispatch(cmd['new_provider_account'].pk for cmd in parsed)
+                lock_provider_dispatch(participant_ids)
+                provider_cycles = lifecycle_cycles if lifecycle_cycles is not None else lock_incoming_cycles(incoming_ids | penalty_ids)
+                if any(type(provider_cycles.get(pk)) is not int or provider_cycles[pk] <= 0 for pk in incoming_ids | penalty_ids):
+                    raise IllegalTransitionError('转入陪玩业务周期待核对')
                 if not locked_order.providers.exists() and locked_order.provider_id:
                     OrderProvider.objects.create(
                         order=locked_order, provider_id=locked_order.provider_id,

@@ -1288,6 +1288,9 @@ class EscortMeView(APIView):
                 return Response({'code': 400, 'msg': '请选择有效的服务项目'})
             item_ids = {int(v) for v in raw}
 
+        from orders.services import ensure_provider_dispatch_locks, lock_provider_dispatch
+        if 'avatar' in changes:
+            ensure_provider_dispatch_locks([request.account.pk], include_capacity=False)
         # 全部校验通过后一次写入；头像同步账号，保证老板端立即显示最新头像。
         with transaction.atomic():
             # Checkout and transfer lock service before provider; keep skill
@@ -1296,13 +1299,17 @@ class EscortMeView(APIView):
             items = (list(ServiceItem.objects.select_for_update().filter(
                 skill_service_q(), id__in=item_ids).order_by('id')) if item_ids is not None else None)
             if 'avatar' in changes:
+                lock_provider_dispatch([request.account.pk], include_capacity=False)
+            # The profile precedes its account, as in deposit and gift writes.
+            profile = EscortProfile.objects.select_for_update().get(pk=profile.pk)
+            if 'avatar' in changes:
+                if profile.account_id != request.account.pk:
+                    return Response({'code': 409, 'msg': '陪玩资料已变化，请刷新后重试'}, status=409)
                 account = ClubAccount.objects.select_for_update().get(pk=request.account.pk)
                 if (account.account_type != ClubAccount.AccountType.PROVIDER or not account.is_active
-                        or not account.can_login or account.business_cycle != request.account.business_cycle):
+                        or not account.can_login or not account.license_membership_active
+                        or account.business_cycle != request.account.business_cycle):
                     return Response({'code': 409, 'msg': '账号状态已变化，请重新登录后修改头像'}, status=409)
-            profile = EscortProfile.objects.select_for_update().get(pk=profile.pk)
-            if 'avatar' in changes and profile.account_id != request.account.pk:
-                return Response({'code': 409, 'msg': '陪玩资料已变化，请刷新后重试'}, status=409)
             display_name_result = None
             if ('display_name' in changes
                     and changes['display_name'] != profile.display_name):

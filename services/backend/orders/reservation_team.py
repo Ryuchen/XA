@@ -284,6 +284,9 @@ def decide(booking_id, actor, *, accept, reason='', decision_key=None):
     from .reservation_clock import fingerprint_request
     request_hash = fingerprint_request({'reason': '' if accept else reason})
     members = _snapshot_members(booking_id)
+    from .services import ensure_provider_dispatch_locks, lock_provider_dispatch
+    member_ids = {member.pk for member in members} | {actor.pk}
+    ensure_provider_dispatch_locks(member_ids, include_capacity=False)
     with transaction.atomic():
         if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
             from club_accounts.provider_lifecycle import (ProviderLifecycleError, lock_provider_operations,
@@ -294,6 +297,7 @@ def decide(booking_id, actor, *, accept, reason='', decision_key=None):
                     raise ReservationError('陪玩门店身份已变化，请重新确认')
             except ProviderLifecycleError as exc:
                 raise ReservationError('陪玩状态暂不可核验，请稍后重试') from exc
+        lock_provider_dispatch(member_ids, include_capacity=False)
         from club_accounts.provider_lifecycle import lock_provider_accounts_for_read
         current_actor = lock_provider_accounts_for_read([actor.pk]).get(actor.pk)
         if (not current_actor or not current_actor.is_active or not current_actor.can_login

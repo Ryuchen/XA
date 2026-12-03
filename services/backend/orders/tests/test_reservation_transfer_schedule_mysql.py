@@ -18,7 +18,8 @@ from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import mysql_locking_statements, require_disposable_mysql
 from console.points_redemption_config import save_points_terms
 from engagement.models import MemberProfile, PointLedger, RetirementAudit
-from orders.models import Order, Reservation
+from orders.models import Order, ProviderDispatchLock, Reservation
+from orders.services import ensure_provider_dispatch_locks
 from orders.reservation_services import find_conflicting_reservations
 from orders.tests import test_assigned_order_reservation_guard as booking_flow
 from orders.tests import test_release_flow as release_flow
@@ -243,6 +244,40 @@ class ReservationTransferScheduleMySQLTest(TransactionTestCase):
             result = transfer.result(timeout=10)
         self.ok(result)
         self.report_wait(waiting, result)
+        self.assert_occupancy(self.replacement, self.original, 1)
+
+    def test_incoming_avatar_and_in_service_transfer_use_one_provider_mutex(self):
+        self.run_in_stores(self.exercise_avatar_transfer)
+
+    def exercise_avatar_transfer(self):
+        from users.models import EscortProfile
+        account_id = self.replacement.pk
+        ensure_provider_dispatch_locks([account_id], include_capacity=False)
+        table = ProviderDispatchLock._meta.db_table
+        attempts = Queue()
+        staff, escort = self.api(self.staff), self.api(self.replacement)
+        pending = None
+
+        def after_avatar_mutex(execute, sql, params, many, context):
+            nonlocal pending
+            result = execute(sql, params, many, context)
+            if pending is None and table in sql and 'for update' in sql.lower() and account_id in (params or ()):
+                pending = pool.submit(self.independent_request,
+                    lambda: staff.post(self.transfer_path, self.transfer_payload, format='json'),
+                    self.observe_lock_attempt(attempts, table, 'for update', account_id=account_id))
+                self.wait_for_lock(pending, attempts, table=table)
+            return result
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with connections[self.store.database_alias].execute_wrapper(after_avatar_mutex):
+                upload = escort.patch('/api/users/escorts/me/', {'avatar': release_flow.screenshot()}, format='multipart')
+            self.ok(upload)
+            self.assertIsNotNone(pending)
+            self.ok(pending.result(timeout=10))
+        profile = EscortProfile.objects.get(account_id=account_id)
+        self.assertTrue(profile.avatar.storage.exists(profile.avatar.name))
+        self.assertEqual(profile.account.avatar_url, upload.data['data']['avatar_url'])
+        self.assertEqual(profile.user.avatar_url, profile.account.avatar_url)
         self.assert_occupancy(self.replacement, self.original, 1)
 
     @override_settings(PROVIDER_PASS_POINTS_PAYMENT_ENABLED=True, POINTS_USAGE_SWITCHES_ENABLED=True)

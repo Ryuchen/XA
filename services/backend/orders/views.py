@@ -1815,10 +1815,11 @@ class GiftContextView(APIView):
 
 
 class TipOrderView(APIView):
-    """直接赠礼与已完成订单赠礼共用一次扣款、结算及结果恢复。"""
+    """直接赠礼、订单赠礼和动态赠礼共用扣款和结算。"""
 
     permission_classes = [IsClubAccountAuthenticated]
     throttle_scope = 'order_write'
+    receipt_scope = 'order.tip'
 
     @staticmethod
     def _admission_refusal():
@@ -1833,6 +1834,9 @@ class TipOrderView(APIView):
 
     @recover_fund_result('order.tip')
     def post(self, request, order_id=None):
+        return self.send_gift(request, order_id)
+
+    def send_gift(self, request, order_id=None, *, feed_publication=None):
         denied = self._admission_refusal()
         if denied is not None:
             return denied
@@ -1845,9 +1849,9 @@ class TipOrderView(APIView):
         if 'items' in request.data:
             from .gift_basket import send_basket
             return send_basket(self, request, order_id=order_id)
-        return self.create_one(request, order_id)
+        return self.create_one(request, order_id, feed_publication=feed_publication)
 
-    def create_one(self, request, order_id=None, *, book_admitted=False):
+    def create_one(self, request, order_id=None, *, book_admitted=False, feed_publication=None):
         if request.account.account_type != ClubAccount.AccountType.BOSS:
             return Response({'code': 403, 'msg': '仅老板可以赠送礼物'})
         from .gifts import gift_context, gift_commission_rate, positive_id, MAX_GIFT_QUANTITY, MAX_LEDGER_AMOUNT
@@ -1876,10 +1880,14 @@ class TipOrderView(APIView):
             )
             return Response({'code': 409, 'msg': replay_reason})
 
+        selected_id = (feed_publication.approval.review.author_id if feed_publication is not None
+                       else request.data.get('provider_id'))
         lifecycle_participants = None
         if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
             from .gift_basket import LineRequest
-            if isinstance(request, LineRequest):
+            if feed_publication is not None:
+                lifecycle_participants = (feed_publication.approval.review.author, None)
+            elif isinstance(request, LineRequest):
                 lifecycle_participants = request.lifecycle_participants
                 if lifecycle_participants is None:
                     return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请联系客服'}, status=503)
@@ -1890,6 +1898,8 @@ class TipOrderView(APIView):
                 except rest_serializers.ValidationError as exc:
                     return Response({'code': 400, 'msg': str(exc.detail[0])})
 
+        if feed_publication is not None:
+            ensure_provider_dispatch_locks([selected_id], include_capacity=False)
         with transaction.atomic():
             if not book_admitted:
                 from wallet.book_write_gate import admit_wallet_write
@@ -1906,19 +1916,33 @@ class TipOrderView(APIView):
             if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):
                 from console.payroll_event_barrier import lock_payment_refund_events
                 lock_payment_refund_events()
+            from .financial_lock import lock_order_money
+            if feed_publication is not None:
+                lock_order_money()
             try:
                 # A source-order refund uses order -> money mutex -> wallets.
                 # Gifting follows that direction so neither can hold the
                 # buyer wallet while waiting for the other's source order.
                 source_order, recipients = gift_context(request, order_id=order_id,
-                    provider_id=request.data.get('provider_id'), lock=True)
-                from .financial_lock import lock_order_money
-                lock_order_money()
-                customer_wallet = get_wallet(user=request.legacy_user, account=request.account, for_update=True)
-                gift_service = ServiceItem.objects.select_for_update().select_related('service_category').get(
-                    id=gift_service_id, is_active=True, service_category__is_active=True,
-                    service_category__is_gift=True, purchase_mode='DIRECT', is_addon=False, gameplay__isnull=True,
+                    provider_id=selected_id, lock=True)
+                gift_catalog = ServiceItem.objects.select_for_update().select_related('service_category').filter(
+                    is_active=True, service_category__is_active=True, service_category__is_gift=True,
+                    purchase_mode='DIRECT', is_addon=False, gameplay__isnull=True,
                 )
+                if feed_publication is None:
+                    lock_order_money()
+                else:
+                    # Skill edits and transfers lock catalog rows before the provider mutex.
+                    gift_service = gift_catalog.get(pk=gift_service_id)
+                    lock_provider_dispatch([selected_id], include_capacity=False)
+                # Retirement and recharge lock this wallet before the buyer account.
+                # A missing wallet or legacy binding must not write an account FK before rechecking the publication.
+                customer_wallet = get_wallet(
+                    user=request.legacy_user, account=request.account, for_update=True,
+                    create=feed_publication is None, bind_missing=feed_publication is None,
+                )
+                if feed_publication is None:
+                    gift_service = gift_catalog.get(pk=gift_service_id)
             except rest_serializers.ValidationError as exc:
                 return Response({'code': 400, 'msg': str(exc.detail[0])})
             except ServiceItem.DoesNotExist:
@@ -1930,7 +1954,6 @@ class TipOrderView(APIView):
                 title = naming_title(request.data.get('naming_title', ''), required=gift_service.gift_naming_days > 0)
             except rest_serializers.ValidationError as exc:
                 return Response({'code': 400, 'msg': str(exc.detail[0])})
-            selected_id = request.data.get('provider_id')
             if selected_id is None and len(recipients) > 1:
                 return Response({'code': 400, 'msg': '请选择本次服务的收礼陪玩'})
             profile = next((item for item in recipients if item.account_id == int(selected_id)), recipients[0]) if selected_id is not None else recipients[0]
@@ -1938,7 +1961,28 @@ class TipOrderView(APIView):
                 return Response({'code': 409, 'msg': '收礼陪玩已变化，请重新选择'}, status=409)
             from wallet.refund_deposit import protection_enabled as deficit_protected
             if deficit_protected():
+                # Deposit-refund applications lock the profile before its provider account.
                 profile = EscortProfile.objects.select_for_update().get(pk=profile.pk)
+            if feed_publication is not None:
+                from engagement.provider_feed_favorites import _lock_visible_publication
+                feed_publication = _lock_visible_publication(request.account, feed_publication.pk)
+                review = feed_publication.approval.review
+                if request.data['published_version'] != review.draft_version:
+                    return Response({'code': 409, 'errorCode': 'PROVIDER_FEED_VERSION_CHANGED',
+                                     'msg': '动态发布版本已变化，请刷新后重试'}, status=409)
+                try:
+                    _, current_recipients = gift_context(request, provider_id=review.author_id)
+                except rest_serializers.ValidationError as exc:
+                    return Response({'code': 400, 'msg': str(exc.detail[0])})
+                current_profile = current_recipients[0]
+                if profile.pk != current_profile.pk or selected_id != current_profile.account_id:
+                    return Response({'code': 409, 'msg': '收礼陪玩已变化，请重新选择'}, status=409)
+                profile = current_profile
+                if customer_wallet is None:
+                    return Response({'code': 400, 'msg': f'{current_currency_name()}不足，请联系企业微信客服充值'})
+                if customer_wallet.account_id is None or customer_wallet.user_id is None:
+                    customer_wallet = get_wallet(user=request.legacy_user, account=request.account,
+                                                 for_update=True, create=False)
             provider, provider_account = profile.user, profile.account
             amount = gift_service.price * quantity
             if not 0 < amount <= MAX_LEDGER_AMOUNT:
@@ -2008,7 +2052,7 @@ class TipOrderView(APIView):
             allowed, reason = claim_fund_write(
                 account=request.account,
                 request_id=request.data.get('client_request_id'),
-                scope='order.tip',
+                scope=self.receipt_scope,
                 fingerprint=fingerprint,
             )
             if not allowed:
@@ -2150,9 +2194,16 @@ class TipOrderView(APIView):
             if gift_notice_enabled():
                 record_gift_notice(gift_order, gift_payment, gift_income, preview=gift_preview)
             data = OrderSerializer(gift_order, context={'request': request}).data
-            if units != LEGACY_COIN_UNITS:
+            if feed_publication is not None:
+                from engagement.models import ProviderFeedGift
+                ProviderFeedGift.objects.create(order=gift_order, publication=feed_publication)
+                data['source_publication'] = {
+                    'id': feed_publication.pk,
+                    'published_version': feed_publication.approval.review.draft_version,
+                }
+            if units != LEGACY_COIN_UNITS or feed_publication is not None:
                 data['gift_payment'] = {'amount': wallet_amount, 'coin_units_per_coin': units}
-            result = fund_success(request, 'order.tip', msg='礼物已送达', data=data)
+            result = fund_success(request, self.receipt_scope, msg='礼物已送达', data=data)
 
         if not gift_notice_enabled():
             guarded = getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False)

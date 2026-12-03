@@ -999,6 +999,13 @@ class ProviderFeedPublication(models.Model):
     published_at = models.DateTimeField(auto_now_add=True)
 
 
+class ProviderFeedGift(models.Model):
+    """The original published version of a paid gift order."""
+
+    order = models.OneToOneField('orders.Order', on_delete=models.PROTECT, related_name='+')
+    publication = models.ForeignKey(ProviderFeedPublication, on_delete=models.PROTECT, related_name='+')
+
+
 class ProviderFeedFavorite(models.Model):
     """A buyer's bookmark for one publication in their current store membership."""
 

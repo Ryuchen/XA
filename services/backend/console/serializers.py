@@ -386,8 +386,19 @@ class AdminEscortSerializer(EscortProfilePricesInputMixin, EscortRelationsInputM
     def get_pass_tier_display(self, obj):
         return dict(EscortProfile.PassTier.choices).get(obj.active_pass_tier, '无通行证')
 
-    @transaction.atomic
     def update(self, instance, validated_data):
+        if 'avatar' in validated_data:
+            from orders.services import ensure_provider_dispatch_locks
+            view = self.context.get('view')
+            if hasattr(view, 'avatar_account_id'):
+                if instance.account_id != view.avatar_account_id:
+                    raise serializers.ValidationError('陪玩账号已变化，请刷新后重试')
+            else:
+                ensure_provider_dispatch_locks([instance.account_id], include_capacity=False)
+        return self._update_locked(instance, validated_data)
+
+    @transaction.atomic
+    def _update_locked(self, instance, validated_data):
         # Skill edits must take catalog locks before the provider lock, the
         # same order as checkout and the provider's own skill editor.
         if 'service_items' in validated_data:
@@ -397,11 +408,14 @@ class AdminEscortSerializer(EscortProfilePricesInputMixin, EscortRelationsInputM
         avatar_changed = 'avatar' in validated_data
         account_id = instance.account_id
         if avatar_changed and account_id:
-            from club_accounts.models import ClubAccount
-            ClubAccount.objects.select_for_update().get(pk=account_id)
+            from orders.services import lock_provider_dispatch
+            lock_provider_dispatch([account_id], include_capacity=False)
         instance = EscortProfile.objects.select_for_update().get(pk=instance.pk)
         if avatar_changed and instance.account_id != account_id:
             raise serializers.ValidationError('陪玩账号已变化，请刷新后重试')
+        if avatar_changed and account_id:
+            from club_accounts.models import ClubAccount
+            ClubAccount.objects.select_for_update().get(pk=account_id)
         if validated_data.get('deposit_mode', instance.deposit_mode) != instance.deposit_mode and instance.deposit_paid_hundredths:
             raise serializers.ValidationError({'deposit_mode': '已有押金时请先走退还流程，再切换缴纳模式'})
         avatar = validated_data.get('avatar')

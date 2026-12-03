@@ -530,6 +530,8 @@ class _ReservationTransitionView(APIView):
             and getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False))
         if self.target_status == Reservation.Status.CONFIRMED:
             update_fields.extend(['payment_deadline', 'payment_timeout_minutes', 'payment_config_version'])
+            from .services import ensure_provider_dispatch_locks, lock_provider_dispatch
+            ensure_provider_dispatch_locks([account.pk], include_capacity=False)
 
         try:
             with transaction.atomic():
@@ -544,6 +546,8 @@ class _ReservationTransitionView(APIView):
                             raise ReservationError('陪玩门店身份已变化，请重新确认')
                     except ProviderLifecycleError as exc:
                         raise ReservationError('陪玩状态暂不可核验，请稍后重试') from exc
+                if self.target_status == Reservation.Status.CONFIRMED:
+                    lock_provider_dispatch([account.pk], include_capacity=False)
                 if account.account_type == ClubAccount.AccountType.PROVIDER:
                     from club_accounts.provider_lifecycle import lock_provider_accounts_for_read
                     # Updating a reservation's status index takes a shared

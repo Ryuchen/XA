@@ -8,6 +8,7 @@ from .provider_feed_api import (
     ProviderFeedEvaluationView, ProviderFeedFavoritesView, ProviderFeedFavoriteView,
     ProviderFeedPublicationView, ProviderFeedReviewRequestCreateView, ProviderFeedReviewRequestDetailView,
 )
+from .provider_feed_gift import ProviderFeedGiftReceiptView, ProviderFeedGiftView
 from .invite_codes import BossInviteCodeView
 from .store_follow import BossStoreFollowView
 
@@ -25,6 +26,8 @@ urlpatterns = [
     path('provider-feed/publications/', ProviderFeedPublicationView.as_view()),
     path('provider-feed/publications/<int:publication_id>/', ProviderFeedPublicationView.as_view()),
     path('provider-feed/publications/<int:publication_id>/evaluations/', ProviderFeedEvaluationView.as_view()),
+    path('provider-feed/publications/<int:publication_id>/gifts/', ProviderFeedGiftView.as_view()),
+    path('provider-feed/publications/<int:publication_id>/gifts/receipt/', ProviderFeedGiftReceiptView.as_view()),
     path('provider-feed/favorites/', ProviderFeedFavoritesView.as_view()),
     path('provider-feed/favorites/<int:publication_id>/', ProviderFeedFavoriteView.as_view()),
     path('content/', ContentView.as_view()),

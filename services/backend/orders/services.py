@@ -53,7 +53,7 @@ PENDING_TIMEOUT_MINUTES = 30
 ACTIVE_ORDER_STATUSES = (Order.Status.GRABBED, Order.Status.IN_SERVICE)
 
 
-def ensure_provider_dispatch_locks(account_ids):
+def ensure_provider_dispatch_locks(account_ids, *, include_capacity=True):
     """在业务事务和行锁之前初始化名额互斥行。
 
     首次 INSERT 会取得 ClubAccount 外键共享锁。如果把它留在业务事务中，
@@ -61,20 +61,21 @@ def ensure_provider_dispatch_locks(account_ids):
     形成死锁。入口应先在 autocommit 下完成初始化，再开始订单/资金事务。
     """
     ids = sorted({int(pk) for pk in account_ids if pk})
-    if ids:
+    if ids and include_capacity:
         from .capacity import ensure_capacity_rule
         ensure_capacity_rule()
     for account_id in ids:
         ProviderDispatchLock.objects.get_or_create(account_id=account_id)
 
 
-def lock_provider_dispatch(account_ids):
+def lock_provider_dispatch(account_ids, *, include_capacity=True):
     """事务内锁住本次占用的打手名额，直到订单写入提交。
 
     各入口必须在计数和扣款前调用。多打手按账号 ID 排序，防止双陪交叉派单
     反向等待。使用独立互斥行，避免与结算中钱包/资料行的锁顺序形成环。
     入口先调用 ensure_provider_dispatch_locks，再开启事务；此处只锁已有行，
-    不在持有业务锁时创建外键行。已有订单先锁订单再调用；新建订单在建单前
+    不在持有业务锁时创建外键行。只需串行同一陪玩资料的入口跳过名额规则。
+    已有订单先锁订单再调用；新建订单在建单前
     调用。释放名额无需取此锁。
     """
     if not transaction.get_connection().in_atomic_block:
@@ -82,7 +83,7 @@ def lock_provider_dispatch(account_ids):
     ids = sorted({int(pk) for pk in account_ids if pk})
     for account_id in ids:
         ProviderDispatchLock.objects.select_for_update().get(account_id=account_id)
-    if ids:
+    if ids and include_capacity:
         from .capacity import lock_capacity_rule_for_admission
         lock_capacity_rule_for_admission()
 

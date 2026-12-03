@@ -223,9 +223,13 @@ def reassign(order_id, data, *, operator, operator_user=None):
     commands, reason = _commands(data)
     request_id = data.get('client_request_id')
     new_ids = [new for _, new in commands]
+    participant_ids = {old for old, _ in commands} | set(new_ids)
+    # The profile query also locks an unchanged teammate and its joined account.
+    participant_ids.update(OrderProvider.objects.filter(order_id=order_id, released_at__isnull=True,
+        provider_account_id__isnull=False).values_list('provider_account_id', flat=True))
     from .transfer_lifecycle import capture as capture_transfer_lifecycle, lock as lock_transfer_lifecycle
     lifecycle = capture_transfer_lifecycle(commands)
-    ensure_provider_dispatch_locks(new_ids)
+    ensure_provider_dispatch_locks(participant_ids)
     with transaction.atomic(), ExitStack() as scopes:
         lock_transfer_lifecycle(lifecycle)
         lifecycle_cycles = ({account.pk: account.business_cycle for account in lifecycle[0]}
@@ -290,9 +294,11 @@ def reassign(order_id, data, *, operator, operator_user=None):
         # service row held by a simultaneous checkout for the same provider.
         from .models import ServiceItem
         catalog_service = ServiceItem.objects.select_for_update().get(pk=order.service_id)
-        lock_provider_dispatch(new_ids)
+        lock_provider_dispatch(participant_ids)
         assignments = list(order.providers.select_for_update().order_by('pk'))
         if not assignments and required_team_size(order) == 1 and order.provider_id and order.provider_account_id:
+            if order.provider_account_id not in participant_ids:
+                raise IllegalTransitionError('订单陪玩已变化，请刷新后核对')
             # Older single-provider and some reservation orders have only the
             # order-level snapshot. Materialize it under the same order lock.
             assignments = [OrderProvider.objects.create(order=order, provider_id=order.provider_id,
@@ -306,6 +312,8 @@ def reassign(order_id, data, *, operator, operator_user=None):
                 and row.provider_business_cycle != lifecycle_cycles[row.provider_account_id]
                 for row in assignments):
             raise IllegalTransitionError('改派陪玩原席位来源周期待核对')
+        if not active.keys() <= participant_ids:
+            raise IllegalTransitionError('订单陪玩已变化，请刷新后核对')
         if (not active or len(active) != required_team_size(order) or
                 any(not row.provider_account_id or row.settled_at for row in assignments)):
             raise IllegalTransitionError('订单陪玩记录不完整或存在历史结算，请先核对')
