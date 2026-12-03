@@ -27,6 +27,7 @@ from wallet.store_card_bank import (
 )
 from wallet.store_card_cash_proof import MAX_PAID_FEN, StoreCardCashProof, _permitted, read_store_card_cash_proof
 from wallet.store_card_funding import StoreCardCredit, credit_store_card_cash
+from wallet.store_card_history import read_store_card_history
 from wallet.store_card_issuance import StoreCardIssuancePolicy
 from wallet.store_card_models import BossCard, PrepaidCardProduct
 
@@ -47,6 +48,10 @@ class _Input(serializers.Serializer):
 
 class _OrderLookup(_Input):
     order_no = serializers.CharField(max_length=64)
+
+
+class _CardHistoryLookup(_Input):
+    card_id = serializers.IntegerField(min_value=1, max_value=_MAX_ID)
 
 
 class _PrepareOrder(_OrderLookup):
@@ -181,6 +186,17 @@ class _StaffBankView(APIView):
         return response
 
 
+class StoreCardHistoryView(_StaffBankView):
+    def get(self, request):
+        self.require_role(request)
+        params = _fields(_CardHistoryLookup, request.query_params)
+        try:
+            history = read_store_card_history(params['card_id'])
+        except BossCard.DoesNotExist as exc:
+            raise NotFound('未找到本店店存卡') from exc
+        return _response(request, history)
+
+
 class StoreCardPurchaseOrderView(_StaffBankView):
     def get(self, request):
         self.require_role(request)
@@ -268,6 +284,7 @@ class StoreCardPostCreditView(_StaffBankView):
 
 urlpatterns = [
     path('orders/', StoreCardPurchaseOrderView.as_view(), name='store-card-funding-orders'),
+    path('history/', StoreCardHistoryView.as_view(), name='store-card-funding-history'),
     path('bank-entries/', StoreCardBankEntryView.as_view(), name='store-card-bank-entries'),
     path('bank-entries/verify/', StoreCardBankVerifyView.as_view(), name='store-card-bank-verify'),
     path('bank-entries/verify-reversal/', StoreCardBankReversalVerifyView.as_view(), name='store-card-bank-verify-reversal'),
