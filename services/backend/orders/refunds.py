@@ -6,7 +6,7 @@ from fractions import Fraction
 from django.conf import settings
 from django.core import signing
 from stores.db import transaction
-from stores.context import current_currency_name
+from stores.context import current_currency_name, current_store
 from django.db.models import Sum,OuterRef,Subquery,F,Value,BigIntegerField,Q
 from django.db.models.functions import Coalesce
 from django.utils import timezone
@@ -173,6 +173,15 @@ def replay_refund(order,request_id,amount,reason,allocation=None,*,operator_acco
         intended = parse_refund_amount(amount,order.amount) if amount is not None else existing.amount
         if existing.request_fingerprint != request_fingerprint(intended,reason,allocation):
             raise RefundError('同一操作凭证不能用于不同退款意图',code='REFUND_REQUEST_CONFLICT')
+        from wallet.store_card_payment import is_card_principal_order, verify_order_card_return
+        if is_card_principal_order(order):
+            if case_id is not None or not operator_account or existing.operator_account_id != operator_account.pk:
+                raise RefundError('请使用原经办账号核对店存卡退款', code='REFUND_REQUEST_CONFLICT')
+            try:
+                verify_order_card_return(existing, order)
+            except ValueError as exc:
+                raise RefundError(str(exc), code='REFUND_RECEIPT_REVIEW') from exc
+            return existing
         effects = existing.benefit_effects
         from wallet.models import IdempotencyKey
         from .customer_wallet_cancellation import ORIGINAL_SOURCES, SCOPE as customer_cancel_scope
@@ -342,9 +351,58 @@ def reject_additional_negotiation_refund(order):
                           code='NEGOTIATION_ADDITIONAL_REFUND_UNAVAILABLE')
 
 
+def _card_prestart_refund_basis(order, refund_amount, *, lock):
+    from wallet.store_card_bank import require_no_bank_reversal_on_card
+    from wallet.store_card_models import BossCard
+    from wallet.store_card_payment import lock_existing_order_card, verified_original_card_payment
+
+    if (order.status != Order.Status.GRABBED or order.payment_status != Order.PaymentStatus.PAID
+            or order.in_service_at or order.completed_at or order.consumption_confirmed_at
+            or order.refund_records.exists() or order.aftersales.exists() or posted_settlement(order)):
+        raise RefundError('仅已付款且待开始的店存卡订单可在此办理全额原卡退款')
+    if parse_refund_amount(refund_amount, order.amount) != order.amount:
+        raise RefundError('待开始的店存卡订单须退回原卡实付全额', code='REFUND_PARTIAL_UNSETTLED')
+    try:
+        if lock:
+            payment, card = lock_existing_order_card(order)
+        else:
+            payment = verified_original_card_payment(order)
+            card = payment.card
+            try:
+                require_no_bank_reversal_on_card(card.pk)
+            except ValueError as exc:
+                raise ValueError('本卡有银行冲正待财务核对') from exc
+        if card.status != BossCard.Status.ACTIVE:
+            raise ValueError('原卡状态待核对')
+    except ValueError as exc:
+        raise RefundError(str(exc), code='REFUND_RECEIPT_REVIEW') from exc
+    return payment, card
+
+
+def _card_refund_plan(order, payment):
+    store = current_store()
+    return {
+        'store': store.slug, 'store_id': str(store.pk), 'order_id': order.pk, 'order_no': order.order_no,
+        'card_id': payment.card_id, 'card_payment_id': payment.pk,
+        'payment_request': payment.request.request_id, 'debit_hundredths': payment.debited_hundredths,
+        'refund_amount': order.amount,
+    }
+
+
 def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=None,negotiated=None,
                       funded_recovery=None, gift_case_id=None):
     """GET stays read-only; confirmation recalculates with ordered locks."""
+    from wallet.store_card_payment import is_card_principal_order
+    if is_card_principal_order(order):
+        if lock or exclude_refund_id or negotiated or funded_recovery or gift_case_id is not None:
+            raise RefundError('店存卡订单须沿原卡退款入口办理', code='REFUND_RECEIPT_REVIEW')
+        payment, _ = _card_prestart_refund_basis(order, refund_amount, lock=False)
+        plan = _card_refund_plan(order, payment)
+        return ({'order_id': order.pk, 'refund_amount': order.amount, 'is_settled': False, 'eligible': True,
+                 'original_amount': order.amount,
+                 'refunded_amount': 0, 'remaining_amount': order.amount, 'remaining_after_refund': 0,
+                 'full_refund': True, 'recovery_total': 0, 'recoveries': [], 'shortfalls': [],
+                 'plan_token': signing.dumps(plan, salt=PLAN_SALT, compress=True)}, {})
     from .gift_wallet_evidence import gift_refund_uses_hundredths
     if order.is_gift_snapshot and gift_refund_uses_hundredths(order):
         if negotiated is not None or funded_recovery is not None:
@@ -717,7 +775,7 @@ def recover_settlement(order,refund,*,plan_token,operator,operator_account,negot
         preview.get('coin_units_per_coin', LEGACY_COIN_UNITS), LEGACY_COIN_UNITS)
     return list(state['wallets'].values())
 
-def schedule_refund_notices(order, amount, *, partial):
+def schedule_refund_notices(order, amount, *, partial, original_card=False):
     """Tell offline parties about a committed balance refund once per operation."""
     from .services import push_message_safe
 
@@ -725,8 +783,9 @@ def schedule_refund_notices(order, amount, *, partial):
     title = '订单部分退款' if partial else '订单已退款'
     terminated = partial and order.status == Order.Status.CANCELLED
     customer_prefix = '已终止，' if terminated else ''
+    destination = '至原店存卡，可查看原订单。' if original_card else '至余额，可查看订单和钱包流水。'
     recipients = [(order.customer_id, order.customer_account_id,
-                   f'订单「{order.order_no}」{customer_prefix}已退还 {amount_text} {current_currency_name()}至余额，可查看订单和钱包流水。', True)]
+                   f'订单「{order.order_no}」{customer_prefix}已退还 {amount_text} {current_currency_name()}{destination}', True)]
     shares = list(order.providers.filter(
         Q(released_at__isnull=True) | Q(settlement_base__gt=0) | Q(provider_income__gt=0)
     ).values_list('provider_id', 'provider_account_id'))
@@ -763,7 +822,7 @@ def schedule_refund_notices(order, amount, *, partial):
     from .main_order_waiver import waiver_evidence
     exact_notice = latest and (is_completion_refund(latest) or waiver_evidence(latest)
                                or requires_staff_prestart_proof(latest, order))
-    recovery = ((refund_notice_enabled() or exact_notice) and not needs_integrated_processing(order)
+    recovery = (not original_card and (refund_notice_enabled() or exact_notice) and not needs_integrated_processing(order)
                 and not DirectPaymentIntent.objects.filter(order=order).exists())
     source = prepare_refund_notice(order, latest, amount) if recovery else None
     seen_users, seen_accounts = set(), set()
@@ -847,6 +906,8 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
         from console.payroll_event_barrier import lock_payment_refund_events
         lock_payment_refund_events()
     order = Order.objects.select_for_update().get(pk=order_id)
+    from wallet.store_card_payment import is_card_principal_order, return_locked_order_principal
+    card_order = is_card_principal_order(order)
     verify_wallet_book = settings.WALLET_BOOK_WRITE_GATE_ENABLED
     if verify_wallet_book:
         operator_account = ClubAccount.objects.filter(pk=operator_account.pk, business_cycle=operator_account.business_cycle,
@@ -871,6 +932,10 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
     replayed = replay_refund(order,client_request_id,refund_amount,reason,operator_account=operator_account,
                             verify_legacy_prestart=verify_wallet_book, case_id=gift_case_id)
     if replayed:
+        if card_order:
+            current_refund_staff(operator_account)
+            order._refund_replayed = True
+            return order
         if zero_subsidy:
             from .subsidy_wallet import requires_native_subsidy
             if requires_native_subsidy(order):
@@ -900,6 +965,45 @@ def _apply_admin_refund(order_id,*,reason,operator,operator_account,refund_amoun
     if order.payment_status not in PAID_STATES or order.status == 'CANCELLED':
         raise RefundError('订单当前没有可退余额')
     reject_pending_waiver_refund(order)
+    if card_order:
+        if gift_case_id is not None or not isinstance(client_request_id, str) or not client_request_id.strip():
+            raise RefundError('原卡退款须提供原单和退款操作凭证', code='REFUND_INVALID_REQUEST')
+        if verify_wallet_book and not points_book_admitted:
+            from wallet.book_write_gate import WalletBookGateUnavailable
+            raise WalletBookGateUnavailable()
+        from .financial_lock import lock_order_money
+        lock_order_money()
+        payment, card = _card_prestart_refund_basis(order, refund_amount, lock=True)
+        if plan_token:
+            try:
+                plan = signing.loads(plan_token, salt=PLAN_SALT, max_age=600) if isinstance(plan_token, str) else None
+            except signing.BadSignature:
+                plan = None
+            if plan != _card_refund_plan(order, payment):
+                raise RefundError('原卡退款方案已变化，请刷新后核对', code='REFUND_PLAN_CHANGED')
+        actor = current_refund_staff(operator_account)
+
+        def return_principal(locked):
+            refund = OrderRefund.objects.create(order=locked, amount=locked.amount, reason=reason,
+                operator=operator, operator_account=actor, client_request_id=client_request_id,
+                request_fingerprint=request_fingerprint(locked.amount, reason))
+            try:
+                return_locked_order_principal(refund, payment, card)
+            except ValueError as exc:
+                raise RefundError(str(exc), code='REFUND_RECEIPT_REVIEW') from exc
+            locked.cancel_reason = reason
+            locked.payment_status = Order.PaymentStatus.REFUNDED
+            locked.refunded_at = timezone.now()
+
+        order = transition(order.pk, Order.Status.CANCELLED, operator=operator, operator_account=actor,
+            action='REFUND', reason=reason, side_effect=return_principal,
+            update_fields=['cancel_reason', 'payment_status', 'refunded_at'])
+        refresh_escort_status(provider_ids=[order.provider_id], account_ids=[order.provider_account_id],
+                              exclude_order_ids=[order.pk])
+        schedule_refund_notices(order, order.amount, partial=False, original_card=True)
+        if notify:
+            transaction.on_commit(lambda: notify_order_update(order))
+        return order
     if order.status == Order.Status.PENDING:
         from .grab_customer_review import PendingGrabCancellationReview, require_no_pending_review
         from .grab_round_facts import GrabRoundReviewRequired, latest_round_state

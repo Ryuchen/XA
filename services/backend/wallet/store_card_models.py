@@ -119,10 +119,11 @@ def _platform_store(token, store_slug):
             yield actor
 
 
-def _locked_tier(tier_id, expected_version):
+def _locked_tier(tier_id, expected_version, *, lock=True):
     if any(type(value) is not int or value <= 0 for value in (tier_id, expected_version)):
         raise ValueError('请选择有效的档位和版本')
-    tier = PrepaidCardProduct.objects.select_for_update().filter(pk=tier_id).first()
+    rows = PrepaidCardProduct.objects.filter(pk=tier_id)
+    tier = (rows.select_for_update() if lock else rows).first()
     if tier is None or tier.version != expected_version:
         raise ValueError('卡档版本已变化，请重新读取')
     return tier

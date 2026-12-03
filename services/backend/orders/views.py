@@ -604,6 +604,11 @@ class CreateOrderView(APIView):
     @recover_fund_result('order.create')
     @h5_order_entitlement_response
     def post(self, request):
+        if isinstance(request.data, Mapping) and 'card_id' in request.data:
+            return Response({'code': 400, 'msg': '店存卡订单付款尚未开放'}, status=400)
+        return self._post_order(request)
+
+    def _post_order(self, request, *, card_id=None):
         from club_accounts.provider_lifecycle import ProviderLifecycleError
         from stores.closure import closure_refusal_response
         from stores.context import current_store
@@ -613,11 +618,15 @@ class CreateOrderView(APIView):
             denied = closure_refusal_response(current_store())
             if denied is not None:
                 return denied
+        has_points_token = isinstance(request.data, Mapping) and 'points_checkout_test_token' in request.data
+        if card_id is not None and has_points_token:
+            from wallet.store_card_payment import StoreCardOrderConflict
+            raise StoreCardOrderConflict('店存卡付款暂不支持积分抵扣')
         # The ordinary route remains unchanged. A formal points attempt binds
         # this buyer and service across quote verification and the existing
         # atomic debit/receipt writer; downstream lifecycle gates still apply.
         if (getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is True
-                and isinstance(request.data, Mapping) and request.data.get('points_checkout_test_token')):
+                and has_points_token and request.data['points_checkout_test_token']):
             from .points_business_access import checkout
             try:
                 service_id = rest_serializers.IntegerField(min_value=1).run_validation(request.data.get('service_id'))
@@ -665,16 +674,17 @@ class CreateOrderView(APIView):
                     admit_wallet_write()
                     lock(snapshot)
                     request._ordinary_referral_lifecycle = snapshot
-                    return self._post_impl(request, book_admitted=True)
+                    return self._post_impl(request, book_admitted=True, card_id=card_id)
             except (ProviderLifecycleError, ValueError) as exc:
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
-        return self._post_impl(request)
+        return self._post_impl(request, card_id=card_id)
 
-    def _post_impl(self, request, *, book_admitted=False):
+    def _post_impl(self, request, *, book_admitted=False, card_id=None):
         if isinstance(request.data, Mapping) and 'preview_points_hundredths' in request.data:
             return Response({'code': 400, 'errorCode': 'POINTS_PAYMENT_UNAVAILABLE',
                              'msg': '积分支付尚未开放，请移除积分试算后重新确认'}, status=400)
-        serializer = CreateOrderSerializer(data=request.data, context={'request': request})
+        serializer = CreateOrderSerializer(data=request.data,
+                                           context={'request': request, 'card_principal': card_id is not None})
         if not serializer.is_valid():
             errors = serializer.errors
             if any(getattr(error, 'code', None) == 'GRAB_WINDOW_UNAVAILABLE'
@@ -684,6 +694,20 @@ class CreateOrderView(APIView):
             return Response({'code': 400, 'msg': _format_serializer_errors(errors)})
 
         data = serializer.validated_data
+        if card_id is not None:
+            from site_messages.order_assignment_notice import enabled as assignment_notice_enabled
+            from wallet.store_card_payment import StoreCardOrderConflict
+            from .segment_financial_capture import enforcement_enabled
+            if (data['dispatch_mode'] != 'BOSS_SELECT' or len(data['provider_accounts']) != 1
+                    or data['amount'] <= 0 or data['amount'] != data['original_amount']
+                    or data.get('expected_amount') is None
+                    or data['commission_spec'].get('commission_type', 'PERCENT') != 'PERCENT'
+                    or any(data.get(field) for field in ('promotion', 'user_coupon', 'discount_selection_token',
+                           'points_checkout_test_token', 'gift_balance_amount', 'compensation_balance_amount',
+                           'inviter_commission_rate'))):
+                raise StoreCardOrderConflict('店存卡当前只支持确认原价并指定一名陪玩的本店服务')
+            if assignment_notice_enabled() or enforcement_enabled() or settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
+                raise StoreCardOrderConflict('本店订单通知、分账或平台费用尚未接通店存卡付款')
         # Do not take payment for an order that must enter an automatic pool
         # when that pool cannot safely register and order requests.
         if (not data['provider_accounts'] and
@@ -847,7 +871,7 @@ class CreateOrderView(APIView):
             current_owner = Q(account_id=request.account.pk)
             if request.legacy_user:
                 current_owner |= Q(user_id=request.legacy_user.pk)
-            if native_subsidy_checkout or (len(provider_accounts) == 1
+            if card_id is not None or native_subsidy_checkout or (len(provider_accounts) == 1
                     and (data.get('coin_units_per_coin') == COIN_HUNDREDTHS
                          or Wallet.objects.filter(current_owner, coin_units_per_coin=COIN_HUNDREDTHS).exists())):
                 from .financial_lock import lock_order_money
@@ -955,15 +979,18 @@ class CreateOrderView(APIView):
             native_subsidy_profile = None
             if native_subsidy_checkout:
                 native_subsidy_profile = EscortProfile.objects.select_for_update().filter(account=provider_account).first()
-            wallet = get_wallet(
-                account=request.account, user=request.legacy_user, for_update=True,
-            )
-            if not wallet.is_active:
-                return Response({'code': 403, 'msg': '钱包不可用'})
+            wallet = card_funding = None
+            if card_id is None:
+                wallet = get_wallet(account=request.account, user=request.legacy_user, for_update=True)
+                if not wallet.is_active:
+                    return Response({'code': 403, 'msg': '钱包不可用'})
+            else:
+                from wallet.store_card_payment import lock_card_for_order
+                card_funding = lock_card_for_order(request.account, card_id, locked_service, amount)
             from engagement.service_funding_route import use_order_funding_allocation
-            funding_allocated = use_order_funding_allocation(amount=amount,
+            funding_allocated = wallet is not None and use_order_funding_allocation(amount=amount,
                     funding_selection_enabled=getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False))
-            units = wallet.coin_units_per_coin
+            units = wallet.coin_units_per_coin if wallet is not None else LEGACY_COIN_UNITS
             expected_amount = data.get('expected_amount')
             expected_quote = data.get('expected_quote')
             submitted_units = data.get('coin_units_per_coin')
@@ -1071,7 +1098,7 @@ class CreateOrderView(APIView):
                     points_quote or funding_allocated and precise_provider is None):
                 return Response({'code': 409, 'msg': '该付款方式的钱包记账单位待核对'}, status=409)
             wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
-            if wallet.balance < wallet_amount:
+            if wallet is not None and wallet.balance < wallet_amount:
                 return Response({'code': 400, 'msg': f'{current_currency_name()}不足，请联系企业微信客服充值'})
 
             from .timeout import current_timeout_config
@@ -1125,7 +1152,8 @@ class CreateOrderView(APIView):
                     f'|discount={serializer.validated_data.get("discount_option_key", "legacy")}'
                     + (f'|points={points_quote["calculation"]["points_hundredths"]}'
                        f'|points_discount={points_quote["calculation"]["discount_units"]}' if points_quote else '')
-                    + ('|dispatch_route=STAFF' if serializer.validated_data['dispatch_route'] == Order.DispatchRoute.STAFF else '')),
+                    + ('|dispatch_route=STAFF' if serializer.validated_data['dispatch_route'] == Order.DispatchRoute.STAFF else '')
+                    + (f'|card={card_id}' if card_id is not None else '')),
             )
             if not allowed:
                 log_money_event(
@@ -1143,8 +1171,6 @@ class CreateOrderView(APIView):
                 expected_staff_id=support_contact.staff_account_id) if support_contact else None
             from coupons.pricing_terms import persist_checkout_coupon
             persist_checkout_coupon(locked_coupon)
-            balance_before = wallet.balance
-
             order = Order.objects.create(
                 customer=request.legacy_user,
                 customer_account=request.account,
@@ -1211,57 +1237,63 @@ class CreateOrderView(APIView):
                     subsidy = OrderPlatformSubsidy.objects.create(order=order, coupon_id_snapshot=locked_coupon.pk, basis=basis)
                     from .segment_financial_capture import register_subsidy
                     register_subsidy(order, subsidy)
-            if funding_allocated:
-                from engagement.funding_wallet import allocate_locked_order_funding, snapshot_service_funding_terms
-                allocate_locked_order_funding(order, wallet, gift=gift_balance_amount, compensation=compensation_balance_amount,
-                                              points_checkout=bool(points_quote), precise_provider=precise_provider,
-                                              precise_points_provider=native_points_provider,
-                                              store_funding_required=store_funding_required)
+            card_payment = payment = None
+            if card_funding is not None:
+                from wallet.store_card_payment import debit_locked_order_card
+                card_payment = debit_locked_order_card(order, *card_funding, request.data.get('client_request_id'))
             else:
-                from engagement.services import allocate_order_points
-                allocate_order_points(order, wallet, balance_before, units=units)
-            wallet.balance -= wallet_amount
-            wallet.save(update_fields=['balance'])
-            payment = Transaction.objects.create(
-                wallet=wallet,
-                order=order,
-                amount=-wallet_amount,
-                coin_units_per_coin=units,
-                tx_type=Transaction.TxType.PAY,
-                balance_before=balance_before,
-                balance_after=wallet.balance,
-                remark=f'订单支付：{order.order_no}',
-            )
-            if funding_allocated:
-                snapshot_service_funding_terms(order, paid_at=payment.created_at,
-                    precise_payment=payment if precise_provider is not None else None,
-                    store_funding_required=store_funding_required)
-            if points_quote:
-                from .points_service_payment import record_locked
-                record_locked(order_id=order.pk, payment_id=payment.pk, token=points_receipt_token)
-                order.refresh_from_db()
-                payment_created(order)
-            if amount == 0:
-                # Opening verifies the consumed benefits and zero-payment
-                # ledger in the same transaction.
-                record_paid_benefits(order, locked_coupon)
-            from .grab_opening_intent import capture_isolated_payment
-            capture_isolated_payment(order, payment, grab_pool)
-            from wallet.notifier import notify_wallet_update
-            transaction.on_commit(lambda wallet=wallet: notify_wallet_update(wallet))
-            log_money_event(
-                'order.create',
-                account_id=request.account.pk,
-                user_id=getattr(request.legacy_user, 'pk', None),
-                order_no=order.order_no,
-                order_id=order.pk,
-                tx_type=Transaction.TxType.PAY,
-                amount=-wallet_amount,
-                coin_units_per_coin=units,
-                balance_before=balance_before,
-                balance_after=wallet.balance,
-                trace_id=trace_id,
-            )
+                balance_before = wallet.balance
+                if funding_allocated:
+                    from engagement.funding_wallet import allocate_locked_order_funding, snapshot_service_funding_terms
+                    allocate_locked_order_funding(order, wallet, gift=gift_balance_amount, compensation=compensation_balance_amount,
+                                                  points_checkout=bool(points_quote), precise_provider=precise_provider,
+                                                  precise_points_provider=native_points_provider,
+                                                  store_funding_required=store_funding_required)
+                else:
+                    from engagement.services import allocate_order_points
+                    allocate_order_points(order, wallet, balance_before, units=units)
+                wallet.balance -= wallet_amount
+                wallet.save(update_fields=['balance'])
+                payment = Transaction.objects.create(
+                    wallet=wallet,
+                    order=order,
+                    amount=-wallet_amount,
+                    coin_units_per_coin=units,
+                    tx_type=Transaction.TxType.PAY,
+                    balance_before=balance_before,
+                    balance_after=wallet.balance,
+                    remark=f'订单支付：{order.order_no}',
+                )
+                if funding_allocated:
+                    snapshot_service_funding_terms(order, paid_at=payment.created_at,
+                        precise_payment=payment if precise_provider is not None else None,
+                        store_funding_required=store_funding_required)
+                if points_quote:
+                    from .points_service_payment import record_locked
+                    record_locked(order_id=order.pk, payment_id=payment.pk, token=points_receipt_token)
+                    order.refresh_from_db()
+                    payment_created(order)
+                if amount == 0:
+                    # Opening verifies the consumed benefits and zero-payment
+                    # ledger in the same transaction.
+                    record_paid_benefits(order, locked_coupon)
+                from .grab_opening_intent import capture_isolated_payment
+                capture_isolated_payment(order, payment, grab_pool)
+                from wallet.notifier import notify_wallet_update
+                transaction.on_commit(lambda wallet=wallet: notify_wallet_update(wallet))
+                log_money_event(
+                    'order.create',
+                    account_id=request.account.pk,
+                    user_id=getattr(request.legacy_user, 'pk', None),
+                    order_no=order.order_no,
+                    order_id=order.pk,
+                    tx_type=Transaction.TxType.PAY,
+                    amount=-wallet_amount,
+                    coin_units_per_coin=units,
+                    balance_before=balance_before,
+                    balance_after=wallet.balance,
+                    trace_id=trace_id,
+                )
 
             if amount != 0:
                 record_paid_benefits(order, locked_coupon)
@@ -1359,10 +1391,23 @@ class CreateOrderView(APIView):
                 if (precise_provider is not None or fixed_precise or vip_discount or precise_discount) and plan is None:
                     raise rest_serializers.ValidationError('百分位分账原席位或付款凭证待核对')
             result_data = OrderSerializer(order, context={'request': request}).data
-            if units != LEGACY_COIN_UNITS:
+            if card_payment is not None:
+                result_data['card_benefits'] = order.funding_confirmation['benefits']
+                result_data['payment'] = {
+                    'source': 'CARD_PRINCIPAL', 'card_id': card_payment.card_id,
+                    'amount': card_payment.debited_hundredths, 'coin_units_per_coin': COIN_HUNDREDTHS,
+                    'receipt_id': card_payment.pk,
+                }
+            elif units != LEGACY_COIN_UNITS:
                 result_data['payment'] = {'amount': -payment.amount, 'coin_units_per_coin': units,
                                           'transaction_id': payment.pk}
             result = fund_success(request, 'order.create', msg='下单成功', data=result_data)
+            if card_payment is not None:
+                from wallet.store_card_payment import StoreCardOrderConflict, verified_original_card_payment
+                try:
+                    verified_original_card_payment(order)
+                except ValueError as exc:
+                    raise StoreCardOrderConflict(str(exc)) from exc
 
         if provider is None:
             _schedule_auto_cancel(order)
@@ -1372,6 +1417,83 @@ class CreateOrderView(APIView):
         notify_order_update(order)
 
         return result
+
+
+class StoreCardOrderCreateView(CreateOrderView):
+    """Create one original-price service order against its selected owned card."""
+
+    parser_classes = [JSONParser]
+    request_fields = frozenset({
+        'card_id', 'client_request_id', 'service_id', 'provider_id', 'dispatch_mode', 'game_rounds',
+        'expected_amount', 'coin_units_per_coin', 'expected_quote', 'expected_timeout_minutes', 'expected_service',
+        'support_contact_id', 'provider_gender', 'game_region', 'game_nickname', 'game_uid', 'remark',
+    })
+
+    def post(self, request):
+        from wallet.services import DERIVED_KEY_PREFIX, MAX_REQUEST_ID_LENGTH
+        from wallet.store_card_payment import verify_card_order_replay
+
+        if request.account.account_type != ClubAccount.AccountType.BOSS:
+            return Response({'code': 403, 'msg': '仅店存卡所属老板可以付款或核对原订单'}, status=403)
+        if not isinstance(request.data, Mapping):
+            return Response({'code': 400, 'msg': '请提供店存卡付款资料'}, status=400)
+        request_id = request.data.get('client_request_id')
+        if (not isinstance(request_id, str) or not 1 <= len(request_id) <= MAX_REQUEST_ID_LENGTH
+                or request_id != request_id.strip() or request_id.startswith(DERIVED_KEY_PREFIX)):
+            return Response({'code': 400, 'msg': '请提供有效的原交易编号'}, status=400)
+        result = self._post_selected_card(request)
+        if result.data.get('errorCode') == 'FUND_ALREADY_PROCESSED':
+            try:
+                verify_card_order_replay(request.account, request_id, request.data.get('card_id'), result.data['fundResult'])
+            except ValueError:
+                return Response({'code': 409, 'errorCode': 'FUND_RESULT_UNAVAILABLE',
+                                 'msg': '原订单和店存卡扣款待核对，请保留原交易编号'}, status=409)
+        return result
+
+    @recover_fund_result('order.create')
+    @h5_order_entitlement_response
+    def _post_selected_card(self, request):
+        from stores.context import current_store, store_context
+        from wallet.store_card_bank import lock_store_card_directory
+        from wallet.store_card_payment import StoreCardOrderConflict
+
+        if getattr(settings, 'PREPAID_CARD_ENABLED', False) is not True:
+            return Response({'code': 403, 'msg': '店存卡付款尚未开放'}, status=403)
+        data = request.data
+        if 'points_checkout_test_token' in data or 'preview_points_hundredths' in data:
+            raise StoreCardOrderConflict('店存卡付款暂不支持积分抵扣')
+        if data.keys() - self.request_fields:
+            raise StoreCardOrderConflict('店存卡当前只支持指定一名陪玩并按原价付款，请核对付款资料')
+        if any(type(data.get(field)) is not int or not 0 < data[field] < 2 ** 63
+               for field in ('card_id', 'service_id', 'provider_id')):
+            return Response({'code': 400, 'msg': '请选择本店店存卡、服务和一名陪玩'}, status=400)
+        if (data.get('dispatch_mode') != 'BOSS_SELECT'
+                or type(data.get('expected_amount')) is not int or data['expected_amount'] <= 0):
+            return Response({'code': 400, 'msg': '请指定一名陪玩并确认服务原价'}, status=400)
+        if type(data.get('coin_units_per_coin')) is not int or data['coin_units_per_coin'] != LEGACY_COIN_UNITS:
+            return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
+                             'msg': '请按当前店存卡订单记账单位确认价格'}, status=409)
+        store = current_store()
+        if (not settings.ISOLATED_CONTROL_PLANE or store is None or store.database_alias == 'default'
+                or transaction.get_connection().in_atomic_block):
+            raise StoreCardOrderConflict('本店付款事务暂不可用，请稍后重试')
+        card_id = data['card_id']
+        with ExitStack() as stack:
+            try:
+                locked = stack.enter_context(lock_store_card_directory())
+            except ValueError as exc:
+                raise StoreCardOrderConflict(str(exc)) from exc
+            with store_context(locked):
+                return self._post_after_directory_lock(request, locked, card_id=card_id)
+
+    @recover_fund_result('order.create')
+    def _post_after_directory_lock(self, request, store, *, card_id):
+        # A previous attempt can commit in this store while this request waits.
+        from wallet.store_card_payment import StoreCardOrderConflict
+
+        if store.status != store.Status.ACTIVE:
+            raise StoreCardOrderConflict('本店当前不可发起新付款')
+        return self._post_order(request, card_id=card_id)
 
 
 class ResolveOrderRequestView(APIView):

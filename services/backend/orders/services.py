@@ -593,6 +593,12 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
     if (order.commission_allocation_pending or order.commission_rate is None
             or order.provider_income is None or order.shop_income is None):
         raise SettlementError('订单陪玩抽成和收益仍待分配，暂不能结算')
+    from wallet.store_card_payment import is_card_principal_order
+    if is_card_principal_order(order):
+        from .service_settlement import settle_due_service_shares
+        if order.service_clock_version is None:
+            raise SettlementError('店存卡订单原履约时限待核对')
+        return settle_due_service_shares(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
     # A service without its payment-time timing evidence cannot safely enter
     # any settlement branch, including otherwise specialized funding paths.
     if not order.is_gift_snapshot and (order.service_clock_version is None
@@ -1388,6 +1394,9 @@ def refund_to_customer(order, reason='订单退款', *, trace_id=None, operator=
                           reject_pending_waiver_refund, reject_precise_settlement_refund)
     from .models import OrderRefund
     from .points_service_payment import needs_integrated_processing
+    from wallet.store_card_payment import is_card_principal_order
+    if is_card_principal_order(order):
+        raise RefundError('本单须按原扣款退回原卡，请从后台核对原卡退款', code='REFUND_LEDGER_INCOMPLETE')
     if needs_integrated_processing(order):
         raise RefundError('积分订单退款处理尚未开放，请联系客服核对', code='POINTS_REFUND_UNAVAILABLE')
     reject_zero_negotiation_refund(order)

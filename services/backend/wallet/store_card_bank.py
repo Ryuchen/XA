@@ -133,17 +133,25 @@ def _require_role(account, role, *, lock=False):
 
 
 @contextmanager
-def _bank_action(account, role):
-    _require_role(account, role)
+def lock_store_card_directory():
+    """Keep the original store's directory lock through the tenant commit."""
     store = current_store()
+    if store is None:
+        raise ValueError('请从所属门店操作店存卡')
     with directory_transaction.atomic(using='default'):
         locked = Store.objects.select_for_update().filter(pk=store.pk, slug=store.slug,
                                                          database_alias=store.database_alias).first()
         if locked is None:
             raise ValueError('门店已变化，请重新核对')
-        with store_context(locked), transaction.atomic():
-            _require_role(account, role, lock=True)
-            yield locked
+        yield locked
+
+
+@contextmanager
+def _bank_action(account, role):
+    _require_role(account, role)
+    with lock_store_card_directory() as locked, store_context(locked), transaction.atomic():
+        _require_role(account, role, lock=True)
+        yield locked
 
 
 def _local(row, model):
@@ -294,11 +302,11 @@ def _audit_bank(account, entry, action, *, before, proof=None):
                   'purchase_order_id': proof.purchase_order_id if proof else None})
 
 
-def _check_pair(entry, verifier):
+def _check_pair(entry, verifier, *, lock=True):
     if entry.recorded_by_id == verifier.pk:
         raise PermissionDenied('银行登记和核证须由两名不同经办办理')
     registrar = ClubAccount.objects.filter(pk=entry.recorded_by_id, business_cycle=entry.recorded_cycle).first()
-    _require_role(registrar, CARD_BANK_REGISTRAR, lock=True)
+    _require_role(registrar, CARD_BANK_REGISTRAR, lock=lock)
 
 
 def _confirm_bank_evidence(entry, account, *, expected_version, content_sha256, paid_fen, recipient_ref, settled_at):
@@ -384,11 +392,11 @@ def verify_store_card_bank_reversal(account, *, trade_no, expected_version, cont
         return entry
 
 
-def require_verified_bank_source(proof, *, posting_actor=None):
+def require_verified_bank_source(proof, *, posting_actor=None, lock=True):
     """Check the bank entry and original order under the same store lock as posting."""
     if not proof.bank_entry_id or not proof.purchase_order_id:
         raise ValueError('实收回执尚未关联独立银行到账与本店原单')
-    entry = _bank_entry(proof.trade_no, lock=True)
+    entry = _bank_entry(proof.trade_no, lock=lock)
     order = StoreCardPurchaseOrder.objects.filter(pk=proof.purchase_order_id, store_slug=entry.store_slug).first()
     if (entry.pk != proof.bank_entry_id or entry.settlement != StoreCardBankEntry.Settlement.RECEIVED
             or entry.currency != 'CNY' or not order
@@ -401,7 +409,7 @@ def require_verified_bank_source(proof, *, posting_actor=None):
     if posting_actor is not None:
         if (proof.verified_by_id, proof.verified_cycle) != (posting_actor.pk, posting_actor.business_cycle):
             raise PermissionDenied('须由本笔原款的授权核证经办入账')
-        _require_role(posting_actor, CARD_BANK_VERIFIER, lock=True)
-        _check_pair(entry, posting_actor)
+        _require_role(posting_actor, CARD_BANK_VERIFIER, lock=lock)
+        _check_pair(entry, posting_actor, lock=lock)
     _check_original_image(entry)
     return entry

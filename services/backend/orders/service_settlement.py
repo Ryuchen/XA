@@ -7,6 +7,7 @@ inviter and shop portions are posted once in the same final transaction.
 from contextlib import nullcontext
 from datetime import timedelta
 
+from django.conf import settings
 from django.db.models import F, Q
 
 from club_accounts.models import LegacyAccountMap
@@ -18,7 +19,7 @@ from wallet.settlement_clocks import (
     ClockConflict, clock_scope, receipt as clock_receipt, record as record_clock, require_clock,
     sample, validate_receipt,
 )
-from .settlement import SettlementError, assert_order_conserved
+from .settlement import SettlementError, assert_order_conserved, compute_split
 
 
 def supports_partial_service_settlement(order):
@@ -26,7 +27,6 @@ def supports_partial_service_settlement(order):
         return False
     # Existing zero-payment safety-box subsidy accounting uses a separate
     # funding protocol and must not be bypassed by the ordinary paid path.
-    from django.conf import settings
     if getattr(settings, 'VIP_SAFE_BOX_SUBSIDY_ENABLED', False):
         from .models import OrderPlatformSubsidy
         if OrderPlatformSubsidy.objects.filter(order=order).exists():
@@ -185,6 +185,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
     from .financial_lock import lock_order_money
     from .services import _credit_wallet, missing_report_evidence, refresh_escort_status
     from common.logging_utils import new_trace_id, log_money_event
+    from wallet.store_card_payment import is_card_principal_order, lock_existing_order_card
 
     if order.settled_at:
         return []
@@ -232,14 +233,30 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             store_funding = verified_capacity_locked(order, cutoff=clock.at)
         except (PointsFundingPlanError, ValidationError) as exc:
             raise SettlementError('百分位订单的补资手续待核对') from exc
-    customer_wallet = get_wallet(account_id=order.customer_account_id, user_id=order.customer_id, for_update=True)
-    payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
-                                               reversal_of__isnull=True).order_by('pk'))
-    if (len(payments) != 1 or payments[0].wallet_id != customer_wallet.pk
-            or payments[0].amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, payments[0].coin_units_per_coin)
-            or payments[0].balance_after != payments[0].balance_before + payments[0].amount
-            or payments[0].reversals.exists()):
-        raise SettlementError('订单付款流水不完整，请先核对')
+    card_order = is_card_principal_order(order)
+    if card_order:
+        from .addon_settlement import has_paid_addons
+        from .models import OrderOriginalShareTransfer
+        if (order.source_order_id or order.is_gift_snapshot or order.funding_terms is not None
+                or order.consumption_confirmed_at or order.refund_records.exists() or has_paid_addons(order)
+                or settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED or order.funding_allocations.exists()
+                or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
+            raise SettlementError('店存卡订单的收益与原扣款须另行核对')
+        try:
+            lock_existing_order_card(order)
+        except ValueError as exc:
+            raise SettlementError(str(exc)) from exc
+        units = LEGACY_COIN_UNITS
+    else:
+        customer_wallet = get_wallet(account_id=order.customer_account_id, user_id=order.customer_id, for_update=True)
+        payments = list(order.transactions.filter(tx_type=Transaction.TxType.PAY, status=Transaction.Status.SUCCESS,
+                                                   reversal_of__isnull=True).order_by('pk'))
+        if (len(payments) != 1 or payments[0].wallet_id != customer_wallet.pk
+                or payments[0].amount != -convert_coin_units(order.amount, LEGACY_COIN_UNITS, payments[0].coin_units_per_coin)
+                or payments[0].balance_after != payments[0].balance_before + payments[0].amount
+                or payments[0].reversals.exists()):
+            raise SettlementError('订单付款流水不完整，请先核对')
+        units = payments[0].coin_units_per_coin
     if not (completion_return or dual_refund or waiver) and order.refund_records.exists():
         raise SettlementError('退款后的服务收益须先核对，暂不能自动结算')
     dual_evidence = verify_dual_hourly_refund(order, dual_refund) if dual_refund else None
@@ -250,6 +267,14 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
                            split.other_provider_account_id: split.other_provider_income}
 
     rows = list(order.providers.select_for_update().order_by('pk'))
+    if card_order:
+        split = compute_split(order.original_amount, order.commission_rate)
+        if (len(rows) != 1 or rows[0].released_at or order.commission_type != 'PERCENT'
+                or rows[0].commission_type != 'PERCENT' or rows[0].commission_rate != order.commission_rate
+                or (rows[0].provider_id, rows[0].provider_account_id) != (order.provider_id, order.provider_account_id)
+                or (order.provider_income, order.shop_income) != (split.provider_income, split.shop_income)
+                or order.inviter_commission):
+            raise SettlementError('店存卡原价和单陪分账快照待核对')
     if rows:
         relevant = [row for row in rows if row.settlement_base > 0 or not row.released_at]
         if not relevant or any(not row.provider_id for row in relevant):
@@ -264,7 +289,8 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
 
     from .precise_settlement_models import OrderPreciseSettlement
     precision = OrderPreciseSettlement.objects.select_for_update().filter(order=order).first()
-    units = payments[0].coin_units_per_coin
+    if card_order and precision:
+        raise SettlementError('店存卡原付款与百分位钱包分账冲突，请先核对')
     precise_shares = {}
     addon = None
     legacy_wallet_conversion = False
@@ -292,7 +318,7 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
             return []
         from .precise_addon import amounts_for_order
         addon = amounts_for_order(order, precision)
-    elif not dual_evidence:
+    elif not dual_evidence and not card_order:
         from .precise_settlement import legacy_wallet_conversion_supported
         legacy_wallet_conversion = legacy_wallet_conversion_supported(order, rows)
 
@@ -497,12 +523,13 @@ def settle_due_service_shares(order, *, operator=None, operator_account=None, tr
         order.save(update_fields=['settled_at'])
         if precision and (posting_clock or any(share.commission_type == 'FIXED' for share in precise_shares.values())):
             verify_plan(order, precision, rows, clock=clock)
-        from .platform_service_fee import record_at_settlement
-        with clock_scope(clock) if dual_evidence else nullcontext():
-            if dual_evidence:
-                dual_hourly_fee_basis(payments[0], now, dual_evidence.original_coin_hundredths, dual_refund)
-            record_at_settlement(order, payments[0], clock.at, addon_settlements=addon_settlements,
-                                 prior_refunds=waiver.refunds if waiver else ((completion_refund,) if completion_refund else ()))
+        if not card_order:
+            from .platform_service_fee import record_at_settlement
+            with clock_scope(clock) if dual_evidence else nullcontext():
+                if dual_evidence:
+                    dual_hourly_fee_basis(payments[0], now, dual_evidence.original_coin_hundredths, dual_refund)
+                record_at_settlement(order, payments[0], clock.at, addon_settlements=addon_settlements,
+                                     prior_refunds=waiver.refunds if waiver else ((completion_refund,) if completion_refund else ()))
         from engagement.services import award_order_points
         award_order_points(order)
         log_values = dict(account_id=getattr(operator_account, 'pk', None),

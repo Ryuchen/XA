@@ -129,6 +129,11 @@ def _verify_original_denial(order, decision):
               .aggregate(value=Sum('amount'))['value'] or 0)
     if before != decision.refunded_units:
         raise ValidationError('实销时退款基线与原记录不一致')
+    from wallet.store_card_payment import is_card_principal_order
+    if is_card_principal_order(order):
+        from .store_card_confirmation import verify_card_vip_decision
+        verify_card_vip_decision(order, decision, grant=False)
+        return
     payment_units = LEGACY_COIN_UNITS
     if order.funding_terms is not None:
         if (not isinstance(order.funding_terms, dict)
@@ -209,7 +214,11 @@ def _resolve_locked(decision_id, *, request_id, actor_id, outcome, reason, _batc
     else:
         row = TransferRefundPointsConsumptionEvidence.objects.filter(manifest__order=order).first()
         from .transfer_refunded_points_confirmation import verify_evidence_locked
-    if row:
+    from wallet.store_card_payment import is_card_principal_order
+    if is_card_principal_order(order):
+        from .store_card_confirmation import verify_card_vip_decision
+        verify_card_vip_decision(order, decision, grant=True)
+    elif row:
         verify_evidence_locked(row)
         if existing:
             # The original points-refund evidence proves its own snapshot,

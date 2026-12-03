@@ -193,7 +193,7 @@ def _verify_receipt_source(proof, read_source):
 
 @contextmanager
 def _locked_card_purchase(account, *, boss, product, product_version, policy_version, trade_no,
-                          receipt_version, card=None, posting=False):
+                          receipt_version, card=None, posting_request_id=None):
     """Lock the control store first, then the current store's purchase records."""
     store = current_store()
     if (store is None or not store.pk or not isinstance(boss, ClubAccount) or not isinstance(product, PrepaidCardProduct)
@@ -206,6 +206,7 @@ def _locked_card_purchase(account, *, boss, product, product_version, policy_ver
     if any(type(version) is not int or version <= 0 for version in (product_version, policy_version, receipt_version)):
         raise ValueError('请选择本店卡档、许可和实收回执版本')
     _require_verifier(account)
+    posting = posting_request_id is not None
     with directory_transaction.atomic(using='default', durable=posting):
         locked_store = Store.objects.select_for_update().filter(
             pk=store.pk, slug=store.slug, database_alias=store.database_alias, status=Store.Status.ACTIVE,
@@ -214,20 +215,30 @@ def _locked_card_purchase(account, *, boss, product, product_version, policy_ver
             raise ValueError('本店当前无法发卡')
         assert_new_activity_allowed(locked_store)
         with store_context(locked_store), transaction.atomic(durable=posting and current_database() != 'default'):
+            request_key = None
             if posting:
+                from orders.financial_lock import lock_order_money
                 from wallet.book_write_gate import admit_wallet_write
+                from wallet.models import IdempotencyKey
 
                 admit_wallet_write()
-            _require_verifier(account, lock=True)
-            proof = _read_by_number(trade_no, lock=True)
+                # The directory lock outlives the store commit. A waiting duplicate
+                # sees the committed key here and needs no locks on the original funds.
+                request_key = IdempotencyKey.objects.filter(account=account, request_id=posting_request_id).first()
+                if request_key is None:
+                    lock_order_money()
+            lock = request_key is None
+            _require_verifier(account, lock=lock)
+            proof = _read_by_number(trade_no, lock=lock)
             if proof.status != StoreCardCashProof.Status.VERIFIED or proof.version != receipt_version or not proof.source_ref:
                 raise ValueError('本店实收回执未核实、已冲正或版本已变化')
-            if not ClubAccount.objects.select_for_update().filter(
+            buyers = ClubAccount.objects.filter(
                 pk=boss.pk, account_type=ClubAccount.AccountType.BOSS, business_cycle=boss.business_cycle,
                 is_active=True, can_login=True, license_membership_active=True,
-            ).exists():
+            )
+            if not (buyers.select_for_update() if lock else buyers).exists():
                 raise ValueError('老板在店周期已变化')
-            tier = _locked_tier(product.pk, product_version)
+            tier = _locked_tier(product.pk, product_version, lock=lock)
             if not tier.enabled or tier.review != PrepaidCardProduct.Review.APPROVED:
                 raise ValueError('店存卡档位未开放')
             kind = StoreCardReceipt.Kind.OPENING if card is None else StoreCardReceipt.Kind.RENEWAL
@@ -236,13 +247,14 @@ def _locked_card_purchase(account, *, boss, product, product_version, policy_ver
                     != (kind, card_id, boss.pk, boss.business_cycle, tier.pk, tier.version)
                     or (card is None and proof.paid_fen != tier.opening_fen)):
                 raise ValueError('实收回执的老板、用途、卡档版本或金额不符')
-            policy = StoreCardIssuancePolicy.objects.select_for_update().filter(store_slug=locked_store.slug).first()
+            policies = StoreCardIssuancePolicy.objects.filter(store_slug=locked_store.slug)
+            policy = (policies.select_for_update() if lock else policies).first()
             if policy is None:
                 raise ValueError('本店尚未登记高额发卡门槛')
             if policy.version != policy_version:
                 raise ValueError('本店发卡许可配置版本已变化')
             _reject_wallet_reference(proof.trade_no, proof.receipt_key)
-            yield locked_store, tier, policy, proof
+            yield locked_store, tier, policy, proof, request_key
 
 
 @contextmanager
@@ -251,7 +263,7 @@ def lock_store_card_opening(account, *, boss, product, product_version, policy_v
     """Validate a new opening while the control and tenant records are locked."""
     with _locked_card_purchase(account, boss=boss, product=product, product_version=product_version,
                                policy_version=policy_version, trade_no=trade_no,
-                               receipt_version=receipt_version) as (store, tier, policy, proof):
+                               receipt_version=receipt_version) as (store, tier, policy, proof, _):
         _require_unposted_receipt(proof)
         if proof.bank_entry_id:
             from wallet.store_card_bank import require_verified_bank_source

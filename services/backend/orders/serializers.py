@@ -1582,7 +1582,7 @@ class CreateOrderSerializer(serializers.Serializer):
             raise serializers.ValidationError('优惠组合付款暂未开放')
         if token and attrs.get('user_coupon_id'):
             raise serializers.ValidationError('请通过优惠组合选择优惠券')
-        if discount_enabled and not is_experience(service) and not token:
+        if discount_enabled and not is_experience(service) and not token and not self.context.get('card_principal'):
             raise serializers.ValidationError('请先读取并确认优惠组合')
         if token:
             from .discount_selection import preview_selected_discount

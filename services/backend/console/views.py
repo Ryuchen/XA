@@ -3684,8 +3684,10 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         except RefundError as exc:
             if exc.code in ('GRAB_ROUND_REVIEW', 'GRAB_CANCEL_REVIEW_PENDING', 'REFUND_RECEIPT_REVIEW'):
                 return Response({'code': 409, 'errorCode': exc.code, 'msg': str(exc)}, status=409)
-            return Response({'code':409 if exc.code in ('REFUND_PLAN_CHANGED','REFUND_REQUEST_CONFLICT') else 400,
-                             'errorCode':exc.code,'msg':str(exc),'data':exc.data})
+            from wallet.store_card_payment import is_card_principal_order
+            conflict = exc.code in ('REFUND_PLAN_CHANGED', 'REFUND_REQUEST_CONFLICT')
+            return Response({'code': 409 if conflict else 400, 'errorCode': exc.code, 'msg': str(exc), 'data': exc.data},
+                            status=409 if conflict and is_card_principal_order(order) else 200)
         except (IllegalTransitionError, SettlementError, WalletAddressingError) as exc:
             return Response({'code': 400, 'msg': str(exc) or '当前状态不允许退款'})
         return Response({'code': 0, 'data': self.get_serializer(order).data, 'msg': '已退款'})

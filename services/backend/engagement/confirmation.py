@@ -422,7 +422,34 @@ def _process_order(order_id, *, lifecycle=None):
                 return False
         from orders.addon_consumption import confirm_addon_consumption
         confirm_addon_consumption(order)
-    if order.funding_terms is not None:
+    from wallet.store_card_payment import is_card_principal_order
+    if is_card_principal_order(order):
+        if order.funding_benefits_resolved_at:
+            notify_changed_order()
+            return False
+        from .achievement_metrics import record_achievement_event
+        from .license_refund_vip_review import record_locked
+        from .models import ClubOperationConfig
+        from .store_card_confirmation import settled_card_payment
+
+        payment = settled_card_payment(order, new_benefit=True)
+        terms = payment.request.response['data'].get('card_benefits')
+        if terms is None:
+            # Earlier private debits have no payment-time entitlement evidence.
+            return False
+        operation = ClubOperationConfig.objects.select_for_update().get(pk=1)
+        now = confirmation_now()
+        decision = None
+        if terms['vip_enabled'] and operation.vip_enabled:
+            decision = record_locked(order, paid_units=order.amount, refunded_units=0,
+                                     payment_vip=True, confirmation_vip=True, decided_at=now)
+        order.funding_benefits_resolved_at = now
+        order.save(update_fields=['funding_benefits_resolved_at'])
+        record_achievement_event(order)
+        if not decision or decision.outcome != 'ALLOW':
+            notify_changed_order()
+            return False
+    elif order.funding_terms is not None:
         from .selected_funding_precision import uses_precise_funding
         from orders.segment_native_wallet import has_transfer
         selected_transfer = segment_manifest_verified and has_transfer(order)

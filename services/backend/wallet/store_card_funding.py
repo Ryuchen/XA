@@ -2,6 +2,7 @@
 from django.core.exceptions import ValidationError
 from django.db import models
 
+from stores.context import current_store
 from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN, coin_amount_limit
 from wallet.store_card_bank import require_no_bank_reversal_on_card, require_verified_bank_source
 from wallet.store_card_issuance import (
@@ -85,10 +86,7 @@ def _matches_original_credit(credit, proof):
     )
 
 
-def _previous_credit(account, request_id, fingerprint, proof):
-    from wallet.models import IdempotencyKey
-
-    request = IdempotencyKey.objects.select_for_update().filter(account=account, request_id=request_id).first()
+def _previous_credit(account, request, request_id, fingerprint, proof):
     if request is None:
         return None
     if (request.scope, request.request_id, request.request_fingerprint) != (_SCOPE, request_id, fingerprint):
@@ -101,27 +99,34 @@ def _previous_credit(account, request_id, fingerprint, proof):
     return credit
 
 
-def _lock_renewal_card(card_id, proof, *, new_credit):
+def require_locked_card_opening_credit(card, *, boss_cycle, lock=True):
     from wallet.store_card_cash_proof import StoreCardCashProof
 
-    card = BossCard.objects.select_for_update().filter(
-        pk=card_id, boss_id=proof.boss_id, product_id=proof.product_id, status=BossCard.Status.ACTIVE,
-    ).first()
-    if card is None:
-        raise ValueError('只可为本店同一老板的原档正常卡续充')
-    if new_credit:
-        require_no_bank_reversal_on_card(card.pk)
     openings = list(StoreCardCredit.objects.filter(receipt__card=card, receipt__kind=StoreCardReceipt.Kind.OPENING)
                     .select_related('receipt__card')[:2])
     if len(openings) != 1:
         raise ValueError('原开卡入账依据待核对')
     original = openings[0]
-    opening_proof = StoreCardCashProof.objects.select_for_update().get(pk=original.cash_proof_id)
+    proofs = StoreCardCashProof.objects
+    opening_proof = (proofs.select_for_update() if lock else proofs).get(pk=original.cash_proof_id)
     if (opening_proof.status != StoreCardCashProof.Status.VERIFIED or opening_proof.card_id is not None
-            or (opening_proof.store_slug, opening_proof.boss_cycle) != (proof.store_slug, proof.boss_cycle)
+            or (opening_proof.store_slug, opening_proof.boss_cycle) != (current_store().slug, boss_cycle)
             or not _matches_original_credit(original, opening_proof)):
         raise ValueError('原开卡入账依据或老板在店周期待核对')
-    require_verified_bank_source(opening_proof)
+    require_verified_bank_source(opening_proof, lock=lock)
+    return original
+
+
+def _lock_renewal_card(card_id, proof, *, new_credit):
+    cards = BossCard.objects.filter(
+        pk=card_id, boss_id=proof.boss_id, product_id=proof.product_id, status=BossCard.Status.ACTIVE,
+    )
+    card = (cards.select_for_update() if new_credit else cards).first()
+    if card is None:
+        raise ValueError('只可为本店同一老板的原档正常卡续充')
+    if new_credit:
+        require_no_bank_reversal_on_card(card.pk)
+    require_locked_card_opening_credit(card, boss_cycle=proof.boss_cycle, lock=new_credit)
     return card
 
 
@@ -180,8 +185,8 @@ def credit_store_card_cash(account, *, boss, product, product_version, policy_ve
         raise ValueError('资金请求编号无效')
     with _locked_card_purchase(account, boss=boss, product=product, product_version=product_version,
                                policy_version=policy_version, trade_no=trade_no, receipt_version=receipt_version,
-                               card=card, posting=True) as (store, tier, policy, proof):
-        require_verified_bank_source(proof, posting_actor=account)
+                               card=card, posting_request_id=request_id) as (store, tier, policy, proof, request_key):
+        require_verified_bank_source(proof, posting_actor=account, lock=request_key is None)
         fingerprint = fingerprint_for(_SCOPE, {
             'store': store.slug, 'operator_cycle': account.business_cycle, 'proof': proof.pk,
             'proof_version': proof.version, 'source': proof.source_ref, 'receipt_key': proof.receipt_key,
@@ -189,7 +194,7 @@ def credit_store_card_cash(account, *, boss, product, product_version, policy_ve
             'kind': proof.kind, 'card': proof.card_id, 'boss': proof.boss_id, 'boss_cycle': proof.boss_cycle,
             'product': tier.pk, 'product_version': tier.version, 'policy_version': policy.version, 'paid_fen': proof.paid_fen,
         })
-        previous = _previous_credit(account, request_id, fingerprint, proof)
+        previous = _previous_credit(account, request_key, request_id, fingerprint, proof)
         if previous is None:
             _require_unposted_receipt(proof)
         if card is None:
