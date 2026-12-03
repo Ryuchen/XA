@@ -1,23 +1,40 @@
 """Read CSV audit receipts with separate tenant and platform identities."""
 from uuid import UUID
 
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from django.db import DatabaseError, InterfaceError
+from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
 
+from club_accounts.authentication import ClubAccountAuthentication, ClubAccountAuthenticationUnavailable
+from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
+from club_accounts.tokens import account_for_claims
 from stores.context import current_store
 from stores.hosts import STORE_SLUG
 from stores.license_audit import restrict_audit_logs
 from stores.models import StoreOrderExportAudit
-from stores.platform_auth import IsPlatformAuthenticated, PlatformAuthentication
-from stores.platform_permissions import platform_may
+from stores.platform_auth import IsPlatformAuthenticated, PlatformAuthentication, PlatformAuthenticationUnavailable
+from stores.platform_permissions import platform_may, require_live_platform_access
 from stores.platform_views import admin_origin
 
 from .pagination import ConsolePagination
 from .store_roles import ORDER_EXPORT_AUDIT_VIEW, may_read_store_order_export_audit
 
 
+class OrderExportAuditUnavailable(APIException):
+    status_code = 503
+    default_detail = '订单导出审计暂不可用，请稍后重试'
+    default_code = 'order_export_audit_unavailable'
+
+
 class OrderExportAuditView(APIView):
+    def handle_exception(self, exc):
+        if isinstance(exc, (DatabaseError, InterfaceError,
+                            ClubAccountAuthenticationUnavailable, PlatformAuthenticationUnavailable)):
+            exc = OrderExportAuditUnavailable()
+        return super().handle_exception(exc)
+
     def finalize_response(self, request, response, *args, **kwargs):
         response = super().finalize_response(request, response, *args, **kwargs)
         response['Cache-Control'] = 'no-store'
@@ -66,7 +83,18 @@ class StaffOrderExportAuditView(OrderExportAuditView):
         if request.headers.get('X-Store-Slug') is not None:
             raise ValidationError('导出审计按登录门店查询')
         queryset = StoreOrderExportAudit.objects.filter(store_id=store.pk)
-        return self.audit_page(request, restrict_audit_logs(queryset, use_snapshot=False))
+        response = self.audit_page(request, restrict_audit_logs(queryset, use_snapshot=False))
+        try:
+            if isinstance(request.successful_authenticator, ClubAccountAuthentication):
+                account = account_for_claims(request.auth)
+            else:
+                account = ClubAccount.objects.filter(pk=request.account.pk).first()
+            allowed = may_read_store_order_export_audit(account)
+        except TokenError as exc:
+            raise PermissionDenied('无本店订单导出审计权限') from exc
+        if not allowed:
+            raise PermissionDenied('无本店订单导出审计权限')
+        return response
 
 
 class PlatformOrderExportAuditView(OrderExportAuditView):
@@ -77,6 +105,8 @@ class PlatformOrderExportAuditView(OrderExportAuditView):
         if not admin_origin(request) or not platform_may(request.platform_account, ORDER_EXPORT_AUDIT_VIEW):
             raise PermissionDenied('无平台订单导出审计权限')
         response = self.audit_page(request, StoreOrderExportAudit.objects.all(), allow_store_filter=True)
-        if not platform_may(request.platform_account, ORDER_EXPORT_AUDIT_VIEW):
-            raise PermissionDenied('平台订单导出审计权限已变更')
+        try:
+            require_live_platform_access(request.auth, ORDER_EXPORT_AUDIT_VIEW)
+        except PermissionDenied as exc:
+            raise PermissionDenied('平台订单导出审计权限已变更') from exc
         return response
