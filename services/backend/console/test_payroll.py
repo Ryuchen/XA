@@ -1,6 +1,7 @@
 """Real MySQL/OTP API checks for payroll, attribution and operating ROI."""
 from datetime import datetime, time, timedelta, timezone as datetime_timezone
 from unittest import skipUnless
+from unittest.mock import patch
 
 from django.db import connection
 from django.test import override_settings
@@ -12,15 +13,18 @@ from club_accounts.otp import encrypt_secret, hotp
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
 from console.dictionary_models import BusinessDictionaryItem
+from console.grab_config import save_grab_window
 from console.models import AdminMembership
 from console.payroll import aftersale_cycles
 from console.payroll_calculation import calculate_payroll, operating_roi
-from console.payroll_models import (OperatingCost, PayrollConfig, PayrollRun, SalaryActivity,
+from console.payroll_models import (OperatingCost, PayrollConfig, PayrollEventBarrier, PayrollRun, SalaryActivity,
                                    SalaryAssignment, SalaryPlan)
+from engagement.models import ClubOperationConfig, PointFundingLot
 from orders.models import (AfterSale, DirectPaymentIntent, Order, OrderPlatformSubsidy,
                           OrderPlatformSubsidyShare, OrderProvider, OrderRefund, OrderStatusLog)
-from orders.tests.factories import make_console_user, make_order, make_provider, make_user, make_wallet
-from wallet.models import RechargeRecord, Transaction, get_platform_wallet
+from orders.tests.factories import make_console_user, make_order, make_provider, make_service, make_user, make_wallet
+from wallet.models import IdempotencyKey, RechargeRecord, Transaction, get_platform_wallet
+from wallet.money import LEGACY_COIN_UNITS
 
 
 def moment(day=15, hour=12, month=10):
@@ -231,12 +235,47 @@ class PayrollWorkflowTest(APITestCase):
         forged = self.activity(source=self.dispatch_order(day=16), performed_at=moment(hour=23).isoformat())
         self.assertEqual(forged.status_code, 400)
 
+    @override_settings(GRAB_SINGLE_WINDOW_ENABLED=True, GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True,
+                       GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=True)
     def test_night_end_is_exclusive_and_performance_is_capped(self):
+        PayrollEventBarrier.objects.get_or_create(pk=1)
+        ClubOperationConfig.objects.get_or_create(pk=1)
+        save_grab_window(30, 0, lambda *args: None)
+        dispatcher, token = self.create_staff(['order:view', 'order:dispatch'])
+        dispatch_client = APIClient(HTTP_AUTHORIZATION='Bearer ' + token)
+        service = make_service(price=10000)
+        wallet = make_wallet(self.boss_user, 20000)
+        wallet.account = self.boss
+        wallet.coin_units_per_coin = LEGACY_COIN_UNITS
+        wallet.save(update_fields=['account', 'coin_units_per_coin'])
+        PointFundingLot.objects.create(account=self.boss, source_key='payroll-night-boundary-principal',
+                                       kind=PointFundingLot.Kind.PREPAID, remaining=wallet.balance)
+
         plan = self.plan(dispatch_day_bps=100, dispatch_night_bps=150, performance_fen=800, target_fen=10000)
-        self.assign(plan)
+        self.assign(plan, account=dispatcher)
         self.ok(self.client.put('/api/admin/payroll/config/', {'night_start': '22:00', 'night_end': '08:00', 'revision': 0}, format='json'))
-        self.ok(self.activity(source=self.dispatch_order(amount=10000, hour=8)))
-        self.ok(self.activity(source=self.dispatch_order(amount=10000, day=16, hour=22)))
+        selection = {'customer_id': self.boss.pk, 'service_id': service.pk, 'game_rounds': 1}
+        quote = self.ok(dispatch_client.get('/api/admin/orders/dispatch-quote/', selection))
+        self.assertEqual(quote['amount'], 10000)
+        for at, balance_before in ((moment(hour=8), 20000), (moment(day=16, hour=22), 10000)):
+            request_id = f'payroll-night-boundary-{at.day}-{at.hour}'
+            with patch('django.utils.timezone.now', return_value=at):
+                result = self.ok(dispatch_client.post('/api/admin/orders/dispatch/', {
+                    **selection, 'expected_amount': quote['amount'], 'coin_units_per_coin': LEGACY_COIN_UNITS,
+                    'client_request_id': request_id,
+                }, format='json'))
+            order = Order.objects.get(pk=result['id'])
+            event = order.status_logs.get(action=OrderStatusLog.Action.CREATE)
+            payment = order.transactions.get(tx_type=Transaction.TxType.PAY)
+            self.assertEqual((event.operator_account_id, payment.operator_account_id), (dispatcher.pk, dispatcher.pk))
+            self.assertEqual((event.created_at, payment.created_at, payment.wallet_id), (at, at, wallet.pk))
+            self.assertEqual((payment.status, payment.coin_units_per_coin), (Transaction.Status.SUCCESS, LEGACY_COIN_UNITS))
+            self.assertEqual((payment.amount, payment.balance_before, payment.balance_after),
+                             (-10000, balance_before, balance_before - 10000))
+            receipt = IdempotencyKey.objects.get(account=dispatcher, request_id=request_id, scope='admin.dispatch')
+            self.assertEqual(receipt.response['data']['id'], order.pk)
+            self.ok(self.activity(source=order, account=dispatcher.pk))
+
         line = self.preview()['lines'][0]
         self.assertEqual((line['dispatch_day_amount_fen'], line['dispatch_night_amount_fen']), (10000, 10000))
         self.assertEqual((line['performance_fen'], line['dispatch_commission_fen']), (800, 250))
