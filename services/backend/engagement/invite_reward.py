@@ -36,6 +36,7 @@ from .confirmation import aftersale_deadline, settlement_ready
 from .default_funding_refunds import verified_sources, verify_default_principal_posting
 from .funding_wallet import validate_order_funding_sources
 from .invite_codes import SOURCE_VERSION, active_boss
+from .invite_reward_direct import pending_direct_payment_times
 from .models import InviteRewardReceipt, InviteRewardRuleVersion, PointLedger, RetirementAudit
 from .selected_funding_precision import original_paid_rows, uses_precise_funding
 from .services import change_points, locked_profile
@@ -115,10 +116,14 @@ def _payment_candidates(orders, *, registered_at=None):
     ).select_related('wallet').order_by('created_at', 'pk'):
         payments[row.order_id].append(row)
     candidates = []
+    pending_direct = pending_direct_payment_times(orders)
     for order in orders:
         rows = payments[order.pk]
         direct = getattr(order, 'direct_payment', None)
         if direct and (direct.status != DirectPaymentIntent.Status.AWAITING or direct.evidence_risk_at):
+            if order.pk in pending_direct:
+                candidates.append((None, 0, order, None))
+                continue
             # A channel receipt can require review while the order still says unpaid.
             # Only a confirmed ordering time can move this blocker behind another payment.
             paid_at = min(order.created_at, direct.paid_at or order.created_at)
@@ -130,6 +135,11 @@ def _payment_candidates(orders, *, registered_at=None):
                 if registered_at is not None and paid_at < registered_at:
                     continue
             candidates.append((paid_at, 0, order, None))
+            continue
+        if not rows and order.pk in pending_direct:
+            pending_at = pending_direct[order.pk]
+            if pending_at is None or registered_at is None or pending_at >= registered_at:
+                candidates.append((pending_at, 0, order, None))
             continue
         if is_card_principal_order(order):
             try:
@@ -155,7 +165,8 @@ def _payment_candidates(orders, *, registered_at=None):
         # A paid order with insufficient proof may precede a later verified payment.
         candidates.append((payment.created_at if payment else order.created_at,
                            payment.pk if payment else 0, order, payment))
-    candidates.sort(key=lambda candidate: (candidate[0], candidate[1], candidate[2].pk))
+    # An order must exist before its original payment. This bounds review without assigning a payment time.
+    candidates.sort(key=lambda candidate: (candidate[0] or candidate[2].created_at, candidate[1], candidate[2].pk))
     return candidates
 
 
@@ -445,7 +456,7 @@ def award_invite_reward(invitation_id, request_id):
     ambiguous_times = card_times & wallet_times
     for paid_at, _, order, payment in payments:
         card = isinstance(payment, StoreCardOrderPayment)
-        if paid_at in ambiguous_times or (card and paid_at == registered_at):
+        if paid_at is None or paid_at in ambiguous_times or (card and paid_at == registered_at):
             return InviteRewardDecision('REVIEW', order.pk)
         before_binding = order.created_at < registered_at and not order.inviter_id and not order.inviter_account_id
         if not before_binding and order.inviter_account_id != inviter_id:
