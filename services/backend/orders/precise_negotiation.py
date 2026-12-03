@@ -416,7 +416,7 @@ def _verify_full_wallet(execution, share, recovery, evidence, *, verify_deficit_
         raise ValidationError('优惠订单全退的可用余额或押金承担待核对')
 
 
-def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
+def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True, team_period_end=None):
     proposal, refund, tx = execution.proposal, execution.refund, execution.customer_transaction
     order = refund.order
     from .precise_discount_funding import SHORTFALL_KEY, REFUND_FUNDING_KEY, prelock_receipts, recorded, verify_refund_funding
@@ -496,8 +496,14 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
         verify_both_seats_money(order, execution, basis)
         verify_team_funding_posted(order, execution)
         return tx
+    affected_later = final_later = False
     if team:
-        settlement_transactions += tuple(verified_posted_ids(order, execution, (share,)))
+        if team_period_end is not None and 'retained_addon' in team:
+            from .precise_team_retained_addon import payouts_after_cutoff
+
+            affected_later, final_later = payouts_after_cutoff(order, execution, share, team_period_end)
+        settlement_transactions += tuple(verified_posted_ids(
+            order, execution, (share,), later_assignment_id=share.assignment_id if affected_later else None))
         if 'retained_addon' in team:
             from .precise_team_retained_addon import verified_credit_ids
 
@@ -563,7 +569,7 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
             last_money = deposit
         shop = execution.shop_transaction
         from wallet.settlement_clocks import receipt, require_clock, verify
-        if execution.finalized_at:
+        if execution.finalized_at and not final_later:
             retained = exact.get('retained_income', 0)
             income = share.income_transaction
             report = share.settled_report
@@ -600,7 +606,8 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
                 verify(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE', execution.finalized_at, clock)
             except SettlementError as exc:
                 raise ValidationError('百分位协商门店结算时钟待核对') from exc
-        elif shop or (not team and share.income_transaction_id) or receipt(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE'):
+        elif not final_later and (shop or (not team and share.income_transaction_id)
+                                  or receipt(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE')):
             raise ValidationError('百分位协商未成熟时出现门店流水')
         if (basis.get('partial_refund') or fixed or selected or deposit or vip or discount) and order.transactions.exclude(
                 pk__in={basis['payment_id'], *expected_refund_ids, *deposit_ids, *settlement_transactions}).exists():
@@ -611,8 +618,8 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
             or refund.recovered_coin_units_per_coin != terms_unit(basis)
             or execution.rounding_to_store_units or execution.rounding_transaction_id or execution.inviter_transaction_id
             or not exact and execution.shop_transaction_id
-            or execution.finalized_at != order.settled_at
-            or (order.consumption_confirmed_at and not execution.finalized_at)
+            or (not final_later and (execution.finalized_at != order.settled_at
+                                     or order.consumption_confirmed_at and not execution.finalized_at))
             or tx.coin_units_per_coin != COIN_HUNDREDTHS or tx.amount != paid
             or tx.wallet_id != basis['wallet_id'] or tx.created_at < execution.accepted_at
             or list(order.refund_records.values_list('pk', flat=True)) != [refund.pk]
@@ -714,8 +721,8 @@ def verify_mixed_negotiation_origin(execution):
     return tx
 
 
-def settled_refund_evidence(order):
-    """Verified display proof for a fully or partly refunded precise service."""
+def settled_refund_evidence(order, *, team_period_end=None):
+    """Verify refund evidence, with a cutoff only for the retained add-on fee report."""
     if order.payment_status not in (order.PaymentStatus.REFUNDED, order.PaymentStatus.PARTIALLY_REFUNDED):
         return None
     from stores.db import transaction
@@ -728,12 +735,12 @@ def settled_refund_evidence(order):
         order = Order.objects.select_for_update().get(pk=order.pk)
         try:
             lock_existing_order_money()
-            return _verified_share_under_money_lock(order)
+            return _verified_share_under_money_lock(order, team_period_end=team_period_end)
         except (ValidationError, SettlementError, ValueError):
             return None
 
 
-def _verified_share_under_money_lock(order):
+def _verified_share_under_money_lock(order, *, team_period_end=None):
     """Replay the receipt without acquiring another order lock."""
     from .models import NegotiationExecution
     from .negotiation_execution import verify_execution
@@ -755,7 +762,12 @@ def _verified_share_under_money_lock(order):
     if len(receipts) != 1:
         raise ValidationError('百分位协商退款缺少唯一执行凭证')
     receipt = receipts[0]
-    shares = verify_execution(receipt)
+    if team_period_end is not None:
+        basis = receipt.proposal.precise_basis
+        team = basis.get('team') if isinstance(basis, dict) else None
+        if not isinstance(team, dict) or 'retained_addon' not in team:
+            team_period_end = None
+    shares = verify_execution(receipt, team_period_end=team_period_end)
     verify_termination_evidence(receipt)
     from .precise_team_negotiation import covers_both_seats
     if covers_both_seats(receipt.proposal.precise_basis):
@@ -765,7 +777,7 @@ def _verified_share_under_money_lock(order):
     if len(shares) != 1:
         raise ValidationError('退款缺少唯一陪玩承担凭证')
     share = shares[0]
-    if receipt.finalized_at:
+    if receipt.finalized_at and team_period_end is None:
         _verify_settled_assignment(order, receipt, share.assignment, share, share.settled_report)
     elif not receipt.proposal.precise_basis.get('team') and (share.settled_at or share.assignment.settled_at):
         raise ValidationError('陪玩和整单结算凭证待核对')

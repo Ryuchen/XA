@@ -752,7 +752,7 @@ def verify_termination(order, execution, basis):
         raise ValidationError('双陪协商后保留席位的自然完工待核对')
 
 
-def verified_posted_ids(order, execution, shares):
+def verified_posted_ids(order, execution, shares, *, later_assignment_id=None):
     from wallet.models import ProviderReport
     from .negotiation_settlement import _verify_settled_assignment
 
@@ -764,6 +764,8 @@ def verified_posted_ids(order, execution, shares):
     prior = execution.proposal.precise_basis['team'].get('prior_paid', {})
     by_assignment = {share.assignment_id: share for share in shares}
     for row in order.providers.all():
+        if row.pk == later_assignment_id:
+            continue
         share = by_assignment.get(row.pk)
         if not row.settled_at:
             if execution.finalized_at or (share and (share.settled_at or share.income_transaction_id or share.settled_report_id)):

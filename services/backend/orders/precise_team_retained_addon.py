@@ -72,3 +72,26 @@ def verified_credit_ids(order, execution, terms):
         return _verified_receipt_credits(order, line, rows[0], original, settled_at=at, multiple=False)
     except SettlementError as exc:
         raise ValidationError(str(exc)) from exc
+
+
+def _after_cutoff(cutoff, *times):
+    observed = [at for at in times if at is not None]
+    if observed and min(observed) < cutoff <= max(observed):
+        raise ValidationError('双陪协商结算与实际到账跨报告截止')
+    return bool(observed and min(observed) >= cutoff)
+
+
+def payouts_after_cutoff(order, execution, share, cutoff):
+    """Keep the original refund and retained add-on proofs in scope."""
+    from wallet.settlement_clocks import receipt
+
+    person = receipt(order, 'PRECISE_SHARE', execution.proposal.precise_basis['share_id'], 'PERSON')
+    final = receipt(order, 'PRECISE_REFUND', execution.pk, 'FINALIZE')
+    return (
+        _after_cutoff(cutoff, share.settled_at, share.assignment.settled_at,
+                      share.income_transaction.created_at if share.income_transaction_id else None,
+                      person.observed_at if person else None),
+        _after_cutoff(cutoff, execution.finalized_at, order.settled_at,
+                      execution.shop_transaction.created_at if execution.shop_transaction_id else None,
+                      final.observed_at if final else None),
+    )

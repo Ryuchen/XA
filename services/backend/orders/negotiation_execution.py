@@ -259,7 +259,7 @@ def verify_execution_request(execution):
         raise ValidationError('协商退款凭证不一致，请联系管理员核对')
 
 
-def verify_execution(execution):
+def verify_execution(execution, *, team_period_end=None):
     """Fail closed when persisted refund evidence no longer matches its agreement."""
     from .negotiation_proposals import _decisions, _verified
     if not execution.refund_id or not execution.customer_transaction_id:
@@ -280,7 +280,7 @@ def verify_execution(execution):
         if cutover:
             raise ValidationError('协商原付款单位待核对')
         from .precise_negotiation import verify_refund
-        verify_refund(execution)
+        verify_refund(execution, team_period_end=team_period_end)
     elif cutover:
         verify_credit(execution)
     verify_execution_request(execution)

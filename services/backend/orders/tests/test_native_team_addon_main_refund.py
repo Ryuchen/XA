@@ -26,6 +26,7 @@ from orders.tests import test_release_flow as flow
 from orders.tests.factories import make_console_user, make_provider, make_service, make_user
 from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
 from stores.context import store_context
+from stores.db import transaction
 from stores.models import Store, StoreDomain
 from support.models import SupportContactCard
 from wallet.models import ProviderReport, SystemConfig, Transaction, WALLET_COIN_UNITS_KEY, Wallet, get_platform_wallet
@@ -189,19 +190,21 @@ class NativeTeamAddonMainRefundTest(APITransactionTestCase):
             'reversals': PlatformServiceFeeReversal.objects.filter(accrual__order=order).count(),
         }
 
-    def submit_reports(self, order, staff, actors):
-        base = f'/api/orders/orders/{order.pk}/'
-        self.ok(actors[1][1].post(base + 'complete/', {'completion_image': flow.screenshot()}, format='multipart'))
-        for index, (account, player) in enumerate(actors):
-            report = ProviderReport.objects.get(order=order, provider_account=account)
-            path = f'/api/wallet/reports/{report.pk}/'
-            if index == 0:
-                self.ok(player.post(path + 'images/', {
-                    'kind': 'COMPLETION', 'image': flow.screenshot(),
-                }, format='multipart'))
-            self.ok(player.post(path + 'images/', {'kind': 'RESULT', 'image': flow.screenshot()}, format='multipart'))
-            self.ok(player.post(path + 'submit/', {}, format='json'))
-            self.ok(staff.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+    def submit_report(self, order, staff, actor, *, needs_completion_image=False):
+        account, player = actor
+        report = ProviderReport.objects.get(order=order, provider_account=account)
+        path = f'/api/wallet/reports/{report.pk}/'
+        if needs_completion_image:
+            self.ok(player.post(path + 'images/', {
+                'kind': 'COMPLETION', 'image': flow.screenshot(),
+            }, format='multipart'))
+        self.ok(player.post(path + 'images/', {'kind': 'RESULT', 'image': flow.screenshot()}, format='multipart'))
+        self.ok(player.post(path + 'submit/', {}, format='json'))
+        self.ok(staff.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json'))
+
+    def complete_unaffected(self, order, player):
+        self.ok(player.post(f'/api/orders/orders/{order.pk}/complete/',
+                            {'completion_image': flow.screenshot()}, format='multipart'))
 
     def test_refund_first_seat_and_keep_other_seat_paid_addon(self):
         target, host = self.routes['shenglang']
@@ -332,7 +335,9 @@ class NativeTeamAddonMainRefundTest(APITransactionTestCase):
                               returned['fees'], returned['reversals']), (1, 0, 1, 0, 0))
 
         with store_context(target), flow.settlement_time(self.start + timedelta(minutes=45)):
-            self.submit_reports(order, staff, actors)
+            self.complete_unaffected(order, actors[1][1])
+            self.submit_report(order, staff, actors[0], needs_completion_image=True)
+            self.submit_report(order, staff, actors[1])
 
         with store_context(target), flow.settlement_time(self.start + timedelta(hours=2)):
             confirm_due_consumption()
@@ -374,6 +379,97 @@ class NativeTeamAddonMainRefundTest(APITransactionTestCase):
                 'month': period, 'locks': [model._meta.db_table for model in locks],
                 'before': before, 'after_refund': returned, 'after_settlement': final,
             }, default=str, ensure_ascii=False))
+
+    @override_settings(PLATFORM_SYSTEM_USERNAME='native-team-fee-test-period-system')
+    def test_retained_addon_fee_before_later_main_settlement(self):
+        self.start = timezone.make_aware(datetime(2026, 12, 31, 20))
+        store, host = self.routes['shenglang']
+        order, paid, boss, staff, (first, second) = self.purchase(store, host)
+        private = f'/api/orders/orders/{order.pk}/negotiation-proposal/'
+        month_path = '/api/admin/orders/platform-service-fees/'
+        refund_at = self.start + timedelta(minutes=20)
+        addon_at = self.start + timedelta(hours=2)
+        main_at = self.start + timedelta(hours=4, minutes=5)
+
+        def monthly_totals():
+            return [self.ok(staff.get(month_path, {'month': month})) for month in ('2026-12', '2027-01')]
+
+        def amounts(rows):
+            self.assertEqual([(row['reversed_coin_hundredths'], row['pending_refund_order_ids']) for row in rows],
+                             [(0, []), (0, [])])
+            return [(row['status'], row['net_coin_hundredths'], row['pending_accrual_order_ids']) for row in rows]
+
+        with store_context(store), flow.settlement_time(refund_at):
+            case = self.ok(staff.post('/api/admin/aftersales/open-negotiation/', {
+                'order_id': order.pk, 'affected_provider_account_ids': [first[0].pk],
+                'reason': '第一席首退，另一席保留加购', 'client_request_id': 'native-team-period-case',
+            }, format='json'))
+            path = f'/api/admin/aftersales/{case["id"]}/'
+            proposal = self.ok(staff.post(path + 'negotiation-proposal/', {
+                'refund_units': 200, 'coin_units_per_coin': 100, 'expected_version': 0,
+                'request_id': 'native-team-period-proposal', 'explanation': '从第一席主单待结返还 2 店币',
+                'provider_terms': [{'account_id': first[0].pk, 'retained_units': 1195}],
+            }, format='json'))
+            for client in (boss, first[1]):
+                self.ok(client.post(private, {'proposal_id': proposal['id'], 'accepted': True}, format='json'))
+            execute = path + 'negotiation-execution/'
+            request = {'proposal_id': proposal['id'], 'client_request_id': 'native-team-period-execute'}
+            with patch.object(OrderRefund._meta.get_field('created_at'), '_get_default', return_value=refund_at):
+                refund = self.ok(staff.post(execute, request, format='json'))
+            refund_credit = order.transactions.get(pk=refund['customer_transaction_id'])
+            self.assertEqual((refund_credit.amount, refund_credit.created_at), (200, refund_at))
+
+        with store_context(store), flow.settlement_time(self.start + timedelta(minutes=45)):
+            self.complete_unaffected(order, second[1])
+            self.submit_report(order, staff, second)
+
+        with store_context(store), flow.settlement_time(addon_at):
+            confirm_due_consumption()
+            order.refresh_from_db()
+            self.assertIsNone(order.settled_at)
+            december = ('VERIFIED', 11, [])
+            self.assertEqual(amounts(monthly_totals()), [december, ('VERIFIED', 0, [])])
+            payout = paid.settlements.get()
+            self.assertEqual((payout.income_transaction.amount, payout.settled_at), (1023, addon_at))
+
+        with store_context(store), flow.settlement_time(main_at):
+            self.submit_report(order, staff, first, needs_completion_image=True)
+            confirm_due_consumption()
+            main_id = order.precise_settlement.payment_id
+            a_credit = order.transactions.get(tx_type='INCOME', wallet__account_id=first[0].pk)
+            self.assertEqual(a_credit.created_at, main_at)
+            fees = {row.payment_id: (row.settled_at, row.net_original_coin_hundredths, row.fee_coin_hundredths)
+                    for row in order.platform_service_fees.all()}
+            self.assertEqual(fees, {main_id: (main_at, 2800, 28), paid.buyer_transaction_id: (addon_at, 1100, 11)})
+            clean = [december, ('VERIFIED', 28, [])]
+            review = ('REVIEW', None, [order.pk])
+            self.assertEqual(amounts(monthly_totals()), clean)
+
+            ledger_before = self.ledger(order, paid)
+            cases = (
+                ('later_main_income', a_credit.pk, {'coin_units_per_coin': 10}, [december, review]),
+                ('addon_original_debit', paid.buyer_transaction_id, {'coin_units_per_coin': 10}, [review, review]),
+                ('addon_income', payout.income_transaction_id, {'coin_units_per_coin': 10}, [review, review]),
+                ('main_income_crosses_cutoff', a_credit.pk, {'created_at': addon_at}, [review, review]),
+            )
+            for label, tx_id, fault, expected in cases:
+                with self.subTest(label=label), transaction.atomic():
+                    Transaction.objects.filter(pk=tx_id).update(**fault)
+                    actual = amounts(monthly_totals())
+                    print('D132_FEE_PERIOD ' + json.dumps({
+                        'order': order.order_no, 'case': label, 'transaction': tx_id, 'months': actual,
+                        'refund_credit': refund_credit.pk, 'original_payments': [main_id, paid.buyer_transaction_id],
+                    }, ensure_ascii=False))
+                    self.assertEqual(actual, expected)
+                    if label == 'later_main_income':
+                        self.assertEqual(staff.get(execute, request).status_code, 400)
+                        self.assertEqual(staff.post(execute, request, format='json').status_code, 400)
+                    transaction.set_rollback(True)
+
+            self.assertEqual(amounts(monthly_totals()), clean)
+            self.assertEqual(self.ok(staff.get(execute, request)), refund)
+            self.assertEqual(self.ok(staff.post(execute, request, format='json')), refund)
+            self.assertEqual(self.ledger(order, paid), ledger_before)
 
     def assert_other_ledger(self, store, order, paid, before):
         with store_context(store):

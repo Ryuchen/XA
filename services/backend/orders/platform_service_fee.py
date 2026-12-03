@@ -409,7 +409,7 @@ def _team_addon_fee_scope(order, plan, fees, *, start=None, end=None):
         if order.refund_records.exists():
             from .precise_negotiation import settled_refund_evidence
 
-            share = settled_refund_evidence(order)
+            share = settled_refund_evidence(order, team_period_end=end)
             if not share or not (share.execution.proposal.precise_basis.get('team') or {}).get('retained_addon'):
                 return False
             finalized_at = share.execution.finalized_at
