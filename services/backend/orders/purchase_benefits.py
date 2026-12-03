@@ -173,12 +173,13 @@ def lock_purchase(account, service, units, coupon, expected, reservation_minutes
     service = type(service).objects.select_for_update().filter(visible_service_q(), pk=service.pk).first()
     if service is None:
         raise ValidationError('服务已下架或不可用')
+    from engagement.models import ClubOperationConfig
     operation = None
     if reservation_minutes is not None or (not is_experience(service)
             and not (coupon and coupon.coupon.discount_type == 'QUALIFICATION')):
         # Both ordinary and reservation fallback quotes use effective VIP
         # coupon terms. Lock their sources before the coupon rows.
-        from engagement.models import ClubOperationConfig, VipTier
+        from engagement.models import VipTier
         from users.models import BossType
         operation = ClubOperationConfig.objects.select_for_update().filter(pk=1).first()
         if operation is None:
@@ -188,6 +189,12 @@ def lock_purchase(account, service, units, coupon, expected, reservation_minutes
             if boss_type:
                 account.boss_type = boss_type
             VipTier.objects.select_for_update().filter(boss_type_id=account.boss_type_id).first()
+    elif expected.amount > 0:
+        # Positive experience and qualification orders also establish the currently
+        # published invite terms before their wallet debit, independently of VIP pricing.
+        from engagement.services import config
+        config()
+        ClubOperationConfig.objects.select_for_update().get(pk=1)
     selected_promotion_id = None
     locked_promotion = None
     if operation:

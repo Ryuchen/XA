@@ -1180,3 +1180,4 @@ class H5BrandChange(models.Model):
 
 
 from .refunded_points_models import RefundedPointsConsumptionEvidence, TransferRefundPointsConsumptionEvidence  # noqa: E402,F401
+from .invite_reward_models import InviteRewardReceipt, InviteRewardRuleVersion  # noqa: E402,F401

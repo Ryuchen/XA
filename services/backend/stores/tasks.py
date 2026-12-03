@@ -14,6 +14,7 @@ PERIODIC_STORE_TASKS = frozenset({
     'wallet.tasks.recover_withdrawal_notice_messages',
     'wallet.tasks.recover_closure_return_audits',
     'engagement.tasks.confirm_due_consumption',
+    'engagement.tasks.award_invite_rewards',
     'engagement.tasks.retry_completion_subsidies',
     'engagement.tasks.publish_birthdays',
     'engagement.tasks.drain_broadcast_outbox',

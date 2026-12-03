@@ -457,6 +457,7 @@ CELERY_BEAT_SCHEDULE = {
     'recover-room-image-uploads': {'task': 'orders.tasks.recover_room_image_uploads', 'schedule': 3600.0},
     'auto-confirm-room-orders': {'task': 'orders.tasks.auto_confirm_room_orders', 'schedule': 30.0},
     'confirm-member-consumption': {'task': 'engagement.tasks.confirm_due_consumption', 'schedule': 60.0},
+    'award-invite-rewards': {'task': 'engagement.tasks.award_invite_rewards', 'schedule': 60.0},
     'award-continuations': {'task': 'orders.tasks.award_continuations', 'schedule': 60.0},
     'retry-completion-subsidies': {'task': 'engagement.tasks.retry_completion_subsidies', 'schedule': 60.0},
     'release-provider-income': {'task': 'wallet.tasks.release_due_provider_income', 'schedule': 30.0},

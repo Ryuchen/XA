@@ -292,6 +292,33 @@ def confirm_due_consumption():
 
 
 @shared_task
+def award_invite_rewards():
+    import logging
+    from wallet.models import IdempotencyKey
+    from wallet.services import DERIVED_KEY_PREFIX
+    from .invite_reward import INVITATION_SCOPE, award_invite_reward
+    from .models import InviteRewardRuleVersion
+
+    if not InviteRewardRuleVersion.objects.exists():
+        return 0
+    invitation_ids = (IdempotencyKey.objects.filter(scope=INVITATION_SCOPE, invite_reward__isnull=True)
+                      .order_by('pk').values_list('pk', flat=True).iterator(chunk_size=200))
+    count = 0
+    for invitation_id in invitation_ids:
+        try:
+            request_id = f'{DERIVED_KEY_PREFIX}invite-reward:{invitation_id}'
+            decision = award_invite_reward(invitation_id, request_id)
+            count += int(decision.state == 'AWARDED')
+        except WalletBookWritePaused:
+            break
+        except WalletBookGateUnavailable:
+            raise
+        except Exception:
+            logging.getLogger(__name__).exception('邀请奖励待核对 reference_id=%s', invitation_id)
+    return count
+
+
+@shared_task
 def retry_completion_subsidies():
     """Retry completed free-service orders whose platform funding was short."""
     from stores.conf import settings

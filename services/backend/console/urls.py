@@ -164,6 +164,7 @@ router.register('provider-registrations', ProviderRegistrationViewSet, basename=
 from engagement.console import (RewardViewSet, ClaimViewSet, BroadcastRuleViewSet, BroadcastViewSet, ProviderNamingViewSet,
     ContentViewSet, TierViewSet, PackageViewSet, CampaignViewSet, OperationConfigView, VipResumePreviewView, VipUpgradeReviewViewSet, ExternalPointsView, ContentImageUploadView, GiftBenefitViewSet)
 from engagement.h5_console import H5PageViewSet
+from engagement.invite_reward_console import InviteRewardRuleView
 router.register('h5-pages', H5PageViewSet, basename='h5-page')
 router.register('gift-benefits', GiftBenefitViewSet, basename='gift-benefits')
 router.register('club-rewards', RewardViewSet, basename='club-reward')
@@ -287,6 +288,7 @@ urlpatterns = [
     path('config/kook-dispatch/preview/', KookTemplatePreviewView.as_view()),
     path('config/kook-dispatch/test/', KookProbeView.as_view()),
     path('club-config/', OperationConfigView.as_view()),
+    path('club-config/invite-reward/', InviteRewardRuleView.as_view()),
     path('club-config/vip-resume-preview/', VipResumePreviewView.as_view()),
     path('external-points/', ExternalPointsView.as_view()),
     path('club-content-image/', ContentImageUploadView.as_view()),
