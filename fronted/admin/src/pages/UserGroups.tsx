@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { useSearchParams } from "react-router"
+import { toast } from "sonner"
 import { ApiError, getSession, getStoreSlug, requestId } from "@xa/shared"
 import { adminClient, errorMessage, request } from "@/api/request"
 import { DataTable, Feedback, MutationDialog, PageHeader, Pagination, useList, useLoad } from "@/components/business"
@@ -11,6 +12,8 @@ import { useAdminAuth } from "@/lib/auth"
 
 type Group = { id: number; name: string }
 type Buyer = { account_id: number; account_no: string; business_cycle: number }
+type MemberLookup = Buyer & { member_id: number | null }
+type RemovalIntent = { member_id: number; client_request_id: string }
 type Activity = { id: number; title: string }
 type CampaignIntent = { activity_id: number; client_request_id: string }
 const groupsPath = "/user-groups"
@@ -98,6 +101,68 @@ function GroupDetails({ group, scope }: { group: Group; scope: string }) {
   const members = useList(`user-groups/${group.id}/members`)
   const [adding, setAdding] = useState(false)
   const ready = !!members.data && !members.loading && !members.error
+  const removalKey = `xa:admin:group-removal:${scope}:${group.id}`
+  const [pending, setPending] = useState<RemovalIntent | null>(() => {
+    const saved = readGroupIntent(removalKey)
+    return Number.isSafeInteger(saved?.member_id) && saved.member_id > 0
+      ? { member_id: saved.member_id, client_request_id: saved.client_request_id } : null
+  })
+  const [removing, setRemoving] = useState<(RemovalIntent & { account?: Buyer }) | null>(null)
+
+  function rememberRemoval(intent: RemovalIntent | null) {
+    setPending(intent)
+    try {
+      if (intent) sessionStorage.setItem(removalKey, JSON.stringify(intent))
+      else sessionStorage.removeItem(removalKey)
+    } catch { /* The open group can still retry the original request in memory. */ }
+  }
+
+  function refreshMembers() {
+    if (members.page === 1) return members.reload()
+    members.setPage(1)
+  }
+
+  async function remove() {
+    const sameSession = () => scope === `${getStoreSlug()}:${getSession("admin").sessionId}`
+    if (!removing || !ready || !sameSession()) throw new Error("请重新打开本店群名单后核对")
+    const { member_id, client_request_id, account } = removing
+    try {
+      if (!pending) {
+        if (!account) throw new Error("请从当前名单选择成员")
+        const { data } = await request<MemberLookup>({ url: base + "/members/", params: { account_id: account.account_id } })
+        if (!sameSession()) throw new Error("后台身份已变化，请重新打开本店群名单")
+        if (data?.member_id !== member_id || data.account_id !== account.account_id ||
+            data.account_no !== account.account_no || data.business_cycle !== account.business_cycle) {
+          await refreshMembers()
+          throw new Error("入群记录已变化，请返回名单重新选择")
+        }
+      }
+      rememberRemoval({ member_id, client_request_id })
+      const { data } = await request<{ member_id: number; id: number; changed: boolean }>({
+        url: `${base}/members/${member_id}/remove/`, method: "POST", data: { client_request_id },
+      })
+      if (data?.member_id !== member_id || !Number.isSafeInteger(data.id) || data.id < 1 || typeof data.changed !== "boolean") {
+        throw new Error("移除回执待核，请重试原移除")
+      }
+      rememberRemoval(null)
+      if (sameSession()) {
+        toast.success(`入群记录 #${member_id}${data.changed ? " 已移除" : " 此前已移除"}`)
+        await refreshMembers()
+      }
+    } catch (cause) {
+      if (cause instanceof ApiError) {
+        if (!pending && [400, 401, 403, 404, 409].includes(cause.status)) rememberRemoval(null)
+        if ([403, 404, 409].includes(cause.status) && sameSession()) {
+          if (cause.status === 403) {
+            setRemoving(null)
+            members.setData(null)
+          }
+          void refreshMembers()
+        }
+      }
+      throw cause
+    }
+  }
 
   return <section className="space-y-4" aria-label={group.name}>
     <h2 className="text-xl font-semibold">{group.name}</h2>
@@ -107,10 +172,26 @@ function GroupDetails({ group, scope }: { group: Group; scope: string }) {
       columns={[
         { key: "account_no", label: "老板账号编号" },
         { key: "business_cycle", label: "账号周期" },
+        { key: "actions", label: "操作", render: row => <Button variant="outline" actionTone="reject" size="sm"
+          disabled={!ready || !!pending || ![row.member_id, row.account_id, row.business_cycle].every(
+            id => Number.isSafeInteger(id) && id > 0) || typeof row.account_no !== "string" || !row.account_no.trim()}
+          onClick={() => setRemoving({ member_id: row.member_id, client_request_id: requestId("group-remove"),
+            account: { account_id: row.account_id, account_no: row.account_no, business_cycle: row.business_cycle } })}>
+          移除成员
+        </Button> },
       ]} />
     <Pagination page={members.page} total={members.total} pageSize={members.pageSize} loading={members.loading}
       onChange={members.setPage} onPageSizeChange={members.setPageSize} snapshotAvailable={!!members.data} />
     {adding && <AddMemberDialog base={base} onClose={() => setAdding(false)} onSaved={members.reload} />}
+    {pending && !removing && ready && <div className="flex items-center gap-3">
+      <p role="status" className="text-sm">入群记录 #{pending.member_id} 的移除结果待核。</p>
+      <Button variant="outline" onClick={() => setRemoving(pending)}>重试原移除</Button>
+    </div>}
+    {removing && <MutationDialog title={pending ? "核对原移除" : "移除群成员"} disabled={!ready}
+      description={pending || !removing.account
+        ? `使用原请求核对「${group.name}」的入群记录 #${removing.member_id}。`
+        : `从「${group.name}」移除老板 ${removing.account.account_no}（账号周期 ${removing.account.business_cycle}，入群记录 #${removing.member_id}）。已送达的通知保留，此次入群的待发通知将停止。`}
+      submitText={pending ? "重试原移除" : "确认移除"} submitVariant="destructive" onClose={() => setRemoving(null)} onSubmit={remove} />}
     {!members.error && members.data && <GroupCampaignForm base={base} scope={scope} />}
   </section>
 }
@@ -161,15 +242,18 @@ function AddMemberDialog({ base, onClose, onSaved }: { base: string; onClose: ()
   </MutationDialog>
 }
 
-function restoreCampaign(key: string): CampaignIntent | null {
+function readGroupIntent(key: string) {
   try {
     const saved = JSON.parse(sessionStorage.getItem(key) || "null")
-    if (Number.isSafeInteger(saved?.activity_id) && saved.activity_id > 0 &&
-        typeof saved.client_request_id === "string" && /^[A-Za-z0-9-]{1,64}$/.test(saved.client_request_id)) {
-      return { activity_id: saved.activity_id, client_request_id: saved.client_request_id }
-    }
+    if (typeof saved?.client_request_id === "string" && /^[A-Za-z0-9-]{1,64}$/.test(saved.client_request_id)) return saved
   } catch { /* The same open form also keeps the original request in memory. */ }
   return null
+}
+
+function restoreCampaign(key: string): CampaignIntent | null {
+  const saved = readGroupIntent(key)
+  return Number.isSafeInteger(saved?.activity_id) && saved.activity_id > 0
+    ? { activity_id: saved.activity_id, client_request_id: saved.client_request_id } : null
 }
 
 function GroupCampaignForm({ base, scope }: { base: string; scope: string }) {
