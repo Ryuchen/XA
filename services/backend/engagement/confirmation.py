@@ -195,8 +195,8 @@ def _process_order(order_id, *, lifecycle=None):
         from orders.points_checkout_test import points_consumption_enabled
         if not points_consumption_enabled() or not order.settled_at:
             return False
-        from orders.points_main_order_waiver import verified_zero_coin_waiver
-        if verified_zero_coin_waiver(order):
+        from orders.points_main_order_waiver import verified_maturing_waiver
+        if verified_maturing_waiver(order):
             return False  # Membership confirmation needs its own post-waiver evidence.
         # Receipt, funding and each actual income must remain provable before
         # the ordinary net-paid membership confirmation may run.

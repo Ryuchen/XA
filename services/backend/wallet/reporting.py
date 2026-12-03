@@ -84,9 +84,9 @@ def points_report_snapshot(report, *, allow_finalized=True):
     except PointsFundingPlanError:
         return None
     expected_payout = snapshot.income_at_entry
-    from orders.points_main_order_waiver import zero_coin_candidates
+    from orders.points_main_order_waiver import maturing_waiver_candidates
     if (report.status == ProviderReport.Status.APPROVED and report.order.refund_records.exists()
-            and not zero_coin_candidates(report.order).exists()):
+            and not maturing_waiver_candidates(report.order).exists()):
         from rest_framework.exceptions import ValidationError
         from orders.models import PointsNegotiationPosting
         from orders.negotiation_settlement import report_income

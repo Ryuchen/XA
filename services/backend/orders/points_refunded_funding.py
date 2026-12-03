@@ -71,6 +71,28 @@ def later_addon_runs(order, posting, *, before=None, _verified_first_release=Non
     return runs
 
 
+def verified_waiver_funding(refund, assets, proof):
+    """Calculate cash remaining from an already reconciled SA07 posting."""
+    from .points_native_addon import legacy_income_projection
+    from .points_negotiation_preview import funding_after_refund
+    from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+
+    units = proof['coin_units_per_coin']
+    # The payout stays in hundredths. The legacy fields use the original share projection.
+    if units == COIN_HUNDREDTHS and proof['pending_deduction'] == proof['refund_amount']:
+        provider_income = legacy_income_projection(proof['pending_before'])
+    else:
+        provider_income = convert_coin_units(proof['pending_before'], units, LEGACY_COIN_UNITS)
+    return funding_after_refund(
+        principal_units=assets.redemption.paid_units, gift_units=0, compensation_units=0,
+        returned_prepaid_units=assets.prepaid_units, returned_gift_units=0, returned_compensation_units=0,
+        provider_income_units=provider_income,
+        pending_deduction_units=convert_coin_units(proof['pending_deduction'], units, LEGACY_COIN_UNITS),
+        provider_external_units=convert_coin_units(refund.recovered_amount, units, LEGACY_COIN_UNITS),
+        inviter_rate=0, allocated_units=0,
+        rounding_reserved_units=convert_coin_units(proof['rounding_to_store'], units, LEGACY_COIN_UNITS))
+
+
 def plan_refunded_order(order_id, *, allow_finalized=False):
     """Return verified post-refund cash needs, not an allocation or payout."""
     from .points_main_order_waiver import PARTIAL_EQUIVALENT, POINTS_PROOF
@@ -80,8 +102,6 @@ def plan_refunded_order(order_id, *, allow_finalized=False):
             and waivers.filter(order_id=order_id).exists()):
         from .financial_lock import lock_order_money
         from .main_order_waiver import verify_posted_waiver, waiver_evidence
-        from .points_negotiation_preview import funding_after_refund
-        from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
         order = Order.objects.select_for_update().get(pk=order_id)
         lock_order_money()
@@ -89,16 +109,7 @@ def plan_refunded_order(order_id, *, allow_finalized=False):
             refund = waivers.get(order=order)
             verify_posted_waiver(refund)
             data = waiver_evidence(refund)
-            assets = refund.points_refund
-            units = data['coin_units_per_coin']
-            return funding_after_refund(
-                principal_units=assets.redemption.paid_units, gift_units=0, compensation_units=0,
-                returned_prepaid_units=assets.prepaid_units, returned_gift_units=0, returned_compensation_units=0,
-                provider_income_units=convert_coin_units(data['pending_before'], units, LEGACY_COIN_UNITS),
-                pending_deduction_units=convert_coin_units(data['pending_deduction'], units, LEGACY_COIN_UNITS),
-                provider_external_units=convert_coin_units(refund.recovered_amount, units, LEGACY_COIN_UNITS),
-                inviter_rate=0, allocated_units=0,
-                rounding_reserved_units=convert_coin_units(data['rounding_to_store'], units, LEGACY_COIN_UNITS))
+            return verified_waiver_funding(refund, refund.points_refund, data)
         except (ValidationError, ValueError, OrderRefund.DoesNotExist, OrderRefund.MultipleObjectsReturned) as exc:
             raise PointsFundingPlanError('积分部分免单的原审批或剩余资金待核对') from exc
     plan, _, _ = first_refund_funding_basis(order_id, allow_finalized=allow_finalized)

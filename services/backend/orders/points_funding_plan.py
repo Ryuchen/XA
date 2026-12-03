@@ -107,7 +107,7 @@ def plan_verified_order(order_id, *, allow_finalized=False):
 
     This is a read-only funding plan, not an allocation or payout. Caller must
     hold a tenant transaction and keep it open through any later use.
-    A verified points-only waiver leaves the cash funding and shares intact.
+    A verified first partial waiver uses the original shares and remaining cash.
     """
     from rest_framework.exceptions import ValidationError
     from stores.db import transaction
@@ -116,18 +116,19 @@ def plan_verified_order(order_id, *, allow_finalized=False):
                          OrderSegmentFinancialSnapshot)
     from .segment_financial_capture import _points_shares, verified_points_shares
     from .points_business_access import permits
-    from .points_main_order_waiver import verified_zero_coin_waiver
+    from .points_main_order_waiver import verified_maturing_waiver
     from .team_rules import required_team_size
     if not transaction.get_connection().in_atomic_block:
         raise PointsFundingPlanError('补资测算必须在门店事务内执行')
     order = Order.objects.select_for_update().filter(pk=order_id).first()
     try:
-        zero_waiver = (order and any(permits(order, phase=phase, kind='service') for phase in ('report', 'settlement'))
-                       and verified_zero_coin_waiver(order))
+        maturing_waiver = (
+            order and any(permits(order, phase=phase, kind='service') for phase in ('report', 'settlement'))
+            and verified_maturing_waiver(order))
     except ValidationError as exc:
         raise PointsFundingPlanError('积分部分免单的原支付与实退凭证待核对') from exc
     if (not order or order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE, Order.Status.COMPLETED)
-            or (order.payment_status != Order.PaymentStatus.PAID and not zero_waiver)
+            or (order.payment_status != Order.PaymentStatus.PAID and not maturing_waiver)
             or (order.settled_at and not allow_finalized)):
         raise PointsFundingPlanError('订单状态不支持补资测算')
     if order.settled_at:
@@ -137,7 +138,7 @@ def plan_verified_order(order_id, *, allow_finalized=False):
     attribution = OrderOriginalAttribution.objects.select_for_update().filter(order=order).first()
     coverage = OrderSegmentFinancialCoverage.objects.select_for_update().filter(attribution=attribution).first() if attribution else None
     if (not attribution or attribution.status != 'ACTIVE' or not coverage or coverage.status != 'ACTIVE'
-            or coverage.source != 'WALLET_POINTS' or (order.refund_records.exists() and not zero_waiver)
+            or coverage.source != 'WALLET_POINTS' or (order.refund_records.exists() and not maturing_waiver)
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution=attribution).exists()):
         raise PointsFundingPlanError('订单履约或退款记录尚待核对')
     from .models import OrderPrestartHandoff
@@ -152,7 +153,7 @@ def plan_verified_order(order_id, *, allow_finalized=False):
             or {segment.provider_account_id for segment in segments} != {row.provider_account_id for row in assignments}):
         raise PointsFundingPlanError('订单陪玩及份额待核对')
     try:
-        if zero_waiver:
+        if maturing_waiver:
             receipt = OrderPointsRedemption.objects.select_for_update().get(order=order)
             shares = verified_points_shares(order, assignments, segments, receipt)
         else:
@@ -175,7 +176,7 @@ def plan_verified_order(order_id, *, allow_finalized=False):
                 or snapshot.commission_source != order.commission_source
                 or snapshot.fixed_rule_total != (order.commission_fixed if share.commission_type == 'FIXED' else None)):
             raise PointsFundingPlanError('陪玩收益快照不一致')
-    if not zero_waiver:
+    if not maturing_waiver:
         receipt = OrderPointsRedemption.objects.get(order=order)
     rate = order.inviter_commission_rate_snapshot if order.inviter_id or order.inviter_account_id else 0
     from django.db.models import Sum
@@ -194,6 +195,16 @@ def plan_verified_order(order_id, *, allow_finalized=False):
                                provider_basis_units=order.original_amount if native else None)
     if native:
         split = verify_native_split(order, receipt, assignments[0], ordered_shares[0].provider_income)
+        if maturing_waiver and maturing_waiver['refund_amount']:
+            from .points_refunded_funding import verified_waiver_funding
+
+            refund = order.refund_records.get()
+            cash = verified_waiver_funding(refund, refund.points_refund, maturing_waiver)
+            return replace(plan, customer_coin_units=cash.net_coin_units, principal_units=cash.net_principal_units,
+                           provider_income_units=cash.provider_income_units, net_store_margin_units=cash.store_income_units,
+                           inviter_base_units=cash.inviter_base_units, store_income_units=cash.store_income_units,
+                           wallet_provider_income=maturing_waiver['pending_remaining'],
+                           wallet_store_income=split['store_income'])
         return replace(plan, wallet_provider_income=split['provider_income'], wallet_store_income=split['store_income'])
     return plan
 

@@ -502,15 +502,16 @@ def unverified_points_waiver_arrivals(start, end):
         operator_id=OuterRef('operator_id'), request_body__has_key=PARTIAL_EQUIVALENT,
     ).alias(approved_request=KT('request_body__request_id')).filter(approved_request=OuterRef('client_request_id'))
     # Look up the original source or approval independently of the refund's proof key.
-    linked_points_only = Q(
-        amount=0, customer_transaction__isnull=True, points_refund__coin_units=0,
-        points_refund__is_final=False, points_refund__points_ledger__isnull=False,
+    linked_partial_waiver = Q(
+        points_refund__is_final=False,
         order__points_settlement__redemption_id=F('points_refund__redemption_id'),
+    ) & (
+        Q(points_refund__points_ledger__isnull=False) | Q(points_refund__coin_transaction__isnull=False)
     ) & (Q(benefit_effects__source=SOURCE) | Q(Exists(approval)))
     candidates = OrderRefund.objects.filter(
         Q(**{f'benefit_effects__{POINTS_PROOF}__has_key': PARTIAL_EQUIVALENT})
         | Q(benefit_effects__has_key=POINTS_PROOF, points_refund__is_final=False)
-        | linked_points_only,
+        | linked_partial_waiver,
         order__direct_payment__isnull=True,
     ).filter(
         Q(Exists(movements))

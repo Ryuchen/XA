@@ -434,8 +434,8 @@ def _verified_plan(refund, data):
         from .points_main_order_waiver import original_basis, verify_case_scope, verify_equivalent
 
         receipt = order.points_redemption
-        basis = original_basis(order, share, receipt, settled_zero_waiver=bool(
-            order.settled_at and PARTIAL_EQUIVALENT in data and not amount and units == COIN_HUNDREDTHS))
+        basis = original_basis(order, share, receipt, settled_partial_waiver=bool(
+            order.settled_at and PARTIAL_EQUIVALENT in data and units == COIN_HUNDREDTHS))
         verify_case_scope(case, share, basis)
         verify_equivalent(basis['equivalent_units'], terms, data)
         if (basis != terms.get(POINTS_BASIS) or basis != data.get(POINTS_BASIS)
@@ -719,6 +719,11 @@ def verify_posted_waiver(refund):
         if [row.refund_id for row in assets] != [refund.pk]:
             raise ValueError('积分免单缺少唯一原返还凭证')
         payment = receipt.payment
+        if (points_partial and credit and payment.coin_units_per_coin == COIN_HUNDREDTHS
+                and data['pending_deduction'] == credit.amount and not refund.recovered_amount):
+            from .points_main_order_waiver import verify_maturing_return_sources
+
+            verify_maturing_return_sources(order, assets[0])
     else:
         snapshot = verify_default_principal_posting(order, credit.wallet)
         sources = verified_sources(order, snapshot, lock=False)
@@ -748,9 +753,9 @@ def verify_posted_waiver(refund):
     shop_ids = _verified_shop_credits(refund, data, shop_amount)
     observed = order.transactions.filter(status=Transaction.Status.SUCCESS)
     if points_partial and order.settled_at:
-        from .points_main_order_waiver import verify_zero_waiver_settlement
+        from .points_main_order_waiver import verify_partial_waiver_settlement
 
-        transaction_ids.update(verify_zero_waiver_settlement(order, receipt, share, data))
+        transaction_ids.update(verify_partial_waiver_settlement(refund, receipt, share, data))
         observed = observed.exclude(tx_type__in=(Transaction.TxType.DEPOSIT, Transaction.TxType.DEPOSIT_INCOME))
     if set(observed.values_list('pk', flat=True)) != transaction_ids | shop_ids:
         raise ValueError('免单订单对账发现其他资金流水')

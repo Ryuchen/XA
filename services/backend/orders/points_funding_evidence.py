@@ -407,10 +407,10 @@ def verify_order_funding(order_id, *, allow_finalized=False, allow_unstarted=Fal
                 except (SettlementError, ValidationError) as exc:
                     raise PointsFundingPlanError('追加售后的整单补资凭证待核对') from exc
         from .points_business_access import permits as points_permits
-        from .points_main_order_waiver import zero_coin_candidates
+        from .points_main_order_waiver import maturing_waiver_candidates
         # plan_verified_order rechecks the full waiver under the applicable scope.
         original_cash_path = (any(points_permits(order, phase=phase, kind='service') for phase in ('report', 'settlement'))
-                              and zero_coin_candidates(order).exists())
+                              and maturing_waiver_candidates(order).exists())
         refunded_points = needs_integrated_processing(order) and order.refund_records.exists() and not original_cash_path
         transferred = OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
         if refunded_points and transferred and order.refund_records.count() == 3:

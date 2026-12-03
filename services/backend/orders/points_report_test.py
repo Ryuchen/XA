@@ -21,8 +21,8 @@ def verified_report_snapshot(order, account_id, provider_id, *, allow_finalized=
             or not account_id or not provider_id):
         raise PointsFundingPlanError('订单报单时限或陪玩身份待核对')
     with transaction.atomic():
-        from .points_main_order_waiver import zero_coin_candidates
-        if order.refund_records.exists() and not zero_coin_candidates(order).exists():
+        from .points_main_order_waiver import maturing_waiver_candidates
+        if order.refund_records.exists() and not maturing_waiver_candidates(order).exists():
             from rest_framework.exceptions import ValidationError
             from .models import PointsNegotiationPosting
             from .points_negotiation_termination import enabled, verify_termination_locked

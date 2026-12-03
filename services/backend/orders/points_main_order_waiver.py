@@ -25,19 +25,33 @@ def partial_waiver_proof(refund):
     return None
 
 
-def zero_coin_candidates(order):
-    return order.refund_records.filter(amount=0, customer_transaction__isnull=True,
+def maturing_refund_assets():
+    return Q(points_refund__is_final=False) & (
+        Q(amount=0, customer_transaction__isnull=True, points_refund__coin_units=0)
+        | Q(amount__gt=0, customer_transaction__isnull=False, points_refund__coin_units__gt=0))
+
+
+def maturing_waiver_candidates(order):
+    return order.refund_records.filter(maturing_refund_assets(),
         **{f'benefit_effects__{POINTS_PROOF}__has_key': PARTIAL_EQUIVALENT})
 
 
-def verified_zero_coin_waiver(order):
+def _check_maturing_assets(proof):
+    if (proof['coin_units_per_coin'] != COIN_HUNDREDTHS
+            or not (proof['refund_amount'] or proof['returned_points_hundredths'])
+            or proof['pending_deduction'] != proof['refund_amount']
+            or proof['wallet_deduction'] or proof['deposit_deduction'] or proof['rounding_to_store']):
+        raise ValueError('积分部分免单的实退与未付承担不支持到账')
+
+
+def verified_maturing_waiver(order):
     """Verify the original approval, actual points return and reusable receipt."""
     from wallet.models import IdempotencyKey
     from .main_order_waiver import SCOPE, verify_posted_waiver
 
     if order.payment_status != Order.PaymentStatus.PARTIALLY_REFUNDED:
         return None
-    refund = zero_coin_candidates(order).first()
+    refund = maturing_waiver_candidates(order).first()
     if not refund:
         return None
     try:
@@ -45,17 +59,19 @@ def verified_zero_coin_waiver(order):
         proof = partial_waiver_proof(refund)
         receipt = IdempotencyKey.objects.get(account_id=refund.operator_account_id,
             request_id=refund.client_request_id, scope=SCOPE)
-        if (not proof or proof['coin_units_per_coin'] != COIN_HUNDREDTHS
-                or not proof['returned_points_hundredths']
-                or receipt.request_fingerprint != refund.request_fingerprint
+        if (not proof or receipt.request_fingerprint != refund.request_fingerprint
                 or receipt.response != {**proof, 'status': 'POSTED', 'refund_id': refund.pk}):
             raise ValueError('积分部分免单原号待核对')
+        _check_maturing_assets(proof)
+        if refund.amount:
+            from .points_refunded_funding import verified_waiver_funding
+            verified_waiver_funding(refund, refund.points_refund, proof)
     except (ValueError, ObjectDoesNotExist, MultipleObjectsReturned) as exc:
         raise ValidationError('积分部分免单凭证待核对') from exc
     return proof
 
 
-def original_basis(order, share, receipt, *, settled_zero_waiver=False):
+def original_basis(order, share, receipt, *, settled_partial_waiver=False):
     """Return original facts common to approval, recovery and read-only verification."""
     from engagement.models import ConsumptionConfirmation, LicenseConsumptionPointsDecision, PointLedger
 
@@ -84,7 +100,7 @@ def original_basis(order, share, receipt, *, settled_zero_waiver=False):
             or hasattr(order, 'reservation') or hasattr(order, 'platform_subsidy') or hasattr(order, 'direct_payment')
             or order.used_coupons.exists() or order.addon_intents.filter(payment__isnull=False).exists()
             or OrderPrestartHandoff.objects.filter(order=order).exists()
-            or (not settled_zero_waiver and OrderPointsSettlement.objects.filter(order=order).exists())
+            or (not settled_partial_waiver and OrderPointsSettlement.objects.filter(order=order).exists())
             or OrderPointsFundingAllocation.objects.filter(redemption=receipt).exists()
             or OrderPointsFundingAllocation.objects.filter(service_order=order).exists()
             or not isinstance(order.funding_terms, dict) or order.funding_terms.get(MARKER) != {'receipt_id': receipt.pk}
@@ -207,7 +223,8 @@ def verify_asset_link(order, receipt, row):
     units = receipt.payment.coin_units_per_coin
     if partial:
         clock_valid = not order.settled_at or (
-            not row.coin_units and refund.created_at < order.settled_at
+            refund.created_at < order.settled_at
+            and order.refund_records.filter(maturing_refund_assets(), pk=refund.pk).exists()
             and OrderPointsSettlement.objects.filter(
                 order=order, redemption=receipt, finalized_at=order.settled_at).exists())
     else:
@@ -231,21 +248,53 @@ def verify_asset_link(order, receipt, row):
             raise ValidationError('积分免单返还余额与前序积分流水不一致')
 
 
-def verify_zero_waiver_settlement(order, receipt, share, proof):
-    """Reconcile the ordinary settlement posted after a points-only waiver."""
+def verify_maturing_return_sources(order, row):
+    """Match the positive first return to its original points and prepaid source."""
+    from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
+    from engagement.models import PointLedger
+    from wallet.models import Transaction
+
+    redemption = row.redemption.ledger
+    before_points = PointLedger.objects.filter(account_id=redemption.account_id, pk__lt=redemption.pk).order_by(
+        '-pk').values_list('balance_after', flat=True).first()
+    if before_points is None or redemption.balance_after != before_points + redemption.amount:
+        raise ValidationError('积分免单原抵扣余额与前序积分流水不一致')
+    credit = row.coin_transaction
+    prior = credit.wallet.transactions.filter(status=Transaction.Status.SUCCESS, pk__lt=credit.pk).order_by('-pk').first()
+    if (not prior or prior.pk < row.redemption.payment_id
+            or prior.coin_units_per_coin != COIN_HUNDREDTHS or credit.balance_before != prior.balance_after):
+        raise ValidationError('积分免单店币返款与前序钱包流水不一致')
+    rows = list(order.funding_allocations.order_by('pk'))
+    parts = [RefundablePart(item.pk, item.kind, item.amount, 0) for item in rows]
+    try:
+        split = plan_refund(parts, credit.amount, units=COIN_HUNDREDTHS)
+    except FundingPlanError as exc:
+        raise ValidationError('积分免单原本金批次待核对') from exc
+    if any(item.refunded_amount != split[item.pk] for item in rows):
+        raise ValidationError('积分免单实际返还的本金批次不一致')
+
+
+def verify_partial_waiver_settlement(refund, receipt, share, proof):
+    """Reconcile real arrivals after an eligible first partial waiver."""
     from django.conf import settings
     from wallet.models import Transaction
     from wallet.precise_earnings_deposit import verify_order_deposits
     from .points_settlement_test import _verify_person
     from .settlement import SettlementError
 
+    order = refund.order
     try:
         settlement = OrderPointsSettlement.objects.get(order=order, redemption=receipt, finalized_at=order.settled_at)
         person = settlement.persons.select_related('report', 'income_transaction__wallet').get()
         snapshot = person.segment.financial_snapshot
-        wallet_income = proof['pending_before']
-        paid = receipt.paid_units
-        store_amount = -receipt.payment.amount - wallet_income
+        _check_maturing_assets(proof)
+        wallet_income = proof['pending_remaining']
+        paid, provider = receipt.paid_units, snapshot.income_at_entry
+        if refund.amount:
+            from .points_refunded_funding import verified_waiver_funding
+            cash = verified_waiver_funding(refund, refund.points_refund, proof)
+            paid, provider = cash.net_coin_units, cash.provider_income_units
+        store_amount = convert_coin_units(paid, LEGACY_COIN_UNITS, COIN_HUNDREDTHS) - wallet_income
         if (snapshot.pk != proof[POINTS_BASIS]['snapshot_id'] or person.settled_at > order.settled_at
                 or not order.refunded_at < order.settled_at or order.aftersales.filter(status='OPEN').exists()
                 or settlement.funding_uses.exists() or settlement.addon_settlements.exists()
@@ -254,7 +303,7 @@ def verify_zero_waiver_settlement(order, receipt, share, proof):
                 or (settlement.paid_units, settlement.principal_units, settlement.recovery_units,
                     settlement.gift_units, settlement.compensation_units, settlement.funding_units,
                     settlement.provider_units, settlement.inviter_units, settlement.store_units)
-                   != (paid, paid, 0, 0, 0, 0, snapshot.income_at_entry, 0, paid - snapshot.income_at_entry)):
+                   != (paid, paid, 0, 0, 0, 0, provider, 0, paid - provider)):
             raise ValueError('积分部分免单到账快照待核对')
         _verify_person(order, person, snapshot, share, wallet_income=wallet_income)
         income = person.income_transaction

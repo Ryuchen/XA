@@ -754,16 +754,16 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order):
         from .points_business_access import permits as points_permits
-        from .points_main_order_waiver import verified_zero_coin_waiver
+        from .points_main_order_waiver import verified_maturing_waiver
 
-        zero_waiver = points_permits(order, phase='settlement', kind='service') and verified_zero_coin_waiver(order)
-        if has_pending_waiver(order, posted_points_approval_id=zero_waiver['approval_id'] if zero_waiver else None):
+        maturing_waiver = points_permits(order, phase='settlement', kind='service') and verified_maturing_waiver(order)
+        if has_pending_waiver(order, posted_points_approval_id=maturing_waiver['approval_id'] if maturing_waiver else None):
             return []
         from .models import OrderOriginalShareTransfer
         if OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists():
             from .segment_settlement import settle_due_segment_people
             return settle_due_segment_people(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
-        if order.refund_records.exists() and not zero_waiver:
+        if order.refund_records.exists() and not maturing_waiver:
             if order.refund_records.count() == 2:
                 from .points_followup_settlement import enabled as followup_settlement_enabled, settle_followup_order
                 if followup_settlement_enabled():
@@ -1175,8 +1175,8 @@ def _report_edit_error(report, *, points_evidence=None):
         return ''
     order = report.order
     from .points_service_payment import needs_integrated_processing
-    from .points_main_order_waiver import zero_coin_candidates
-    zero_waiver = False
+    from .points_main_order_waiver import maturing_waiver_candidates
+    maturing_waiver = False
     if (needs_integrated_processing(order) if points_evidence is None else points_evidence):
         from .points_funding_plan import PointsFundingPlanError
         from .points_report_test import verified_report_snapshot
@@ -1186,10 +1186,10 @@ def _report_edit_error(report, *, points_evidence=None):
             return '积分订单报单或收益快照待核对'
         if report.amount != snapshot.incoming_basis or report.commission_rate != snapshot.commission_rate:
             return '积分订单报单金额或抽成快照待核对'
-        zero_waiver = zero_coin_candidates(order).exists()
+        maturing_waiver = maturing_waiver_candidates(order).exists()
     if order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE, Order.Status.COMPLETED):
         return '订单已取消、退款或已回到待接单池，报单流程已停止'
-    if order.payment_status != Order.PaymentStatus.PAID and not zero_waiver:
+    if order.payment_status != Order.PaymentStatus.PAID and not maturing_waiver:
         from .negotiation_settlement import report_allowed
         try:
             if not report_allowed(order, report):
@@ -1257,7 +1257,7 @@ def _approve_order_report(report_id, *, operator, operator_account, lifecycle=No
         if 'report:audit' not in get_account_permissions(operator_account):
             raise PermissionDenied('报单审核权限已变化，请重新登录核对')
     from .points_service_payment import needs_integrated_processing
-    from .points_main_order_waiver import zero_coin_candidates
+    from .points_main_order_waiver import maturing_waiver_candidates
     points_order = needs_integrated_processing(order)
     if points_order and wallet_pause is not None:
         raise wallet_pause
@@ -1275,8 +1275,8 @@ def _approve_order_report(report_id, *, operator, operator_account, lifecycle=No
         raise SettlementError('该报单不是待审核状态，无法重复操作')
     if order.status != Order.Status.COMPLETED:
         raise SettlementError('订单未完成或已退款，不能通过报单')
-    zero_waiver = snapshot is not None and zero_coin_candidates(order).exists()
-    if order.payment_status != Order.PaymentStatus.PAID and not zero_waiver:
+    maturing_waiver = snapshot is not None and maturing_waiver_candidates(order).exists()
+    if order.payment_status != Order.PaymentStatus.PAID and not maturing_waiver:
         from .negotiation_settlement import report_allowed
         if not report_allowed(order, report):
             raise SettlementError('订单未完成或已退款，不能通过报单')
@@ -1302,7 +1302,7 @@ def _approve_order_report(report_id, *, operator, operator_account, lifecycle=No
         )
     report.status = ProviderReport.Status.APPROVED
     report.commission_rate = snapshot.commission_rate if snapshot else own_share.commission_rate if own_share else order.commission_rate
-    if points_order and order.refund_records.exists() and not zero_waiver:
+    if points_order and order.refund_records.exists() and not maturing_waiver:
         from .negotiation_settlement import report_income
         negotiated, retained = report_income(report)
         if not negotiated or retained is None:
