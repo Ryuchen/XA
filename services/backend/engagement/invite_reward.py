@@ -151,19 +151,26 @@ def _restore_wallet_payment_order(candidates):
 
     times = [paid_at or order.created_at for paid_at, _, order, _ in candidates]
     ordered = candidates.copy()
+    review_orders = set()
     for wallet_id, positions in positions_by_wallet.items():
         for start, end, affected in _wallet_reorder_blocks(candidates, positions):
             # Include equal timestamps at either edge of the disputed block.
-            review_at = bisect_left(times, times[start])
+            first_at = bisect_left(times, times[start])
             stop = bisect_right(times, times[end])
-            overlapping_source = any(
-                not isinstance(payment, Transaction) or payment.wallet_id != wallet_id
-                for _, _, _, payment in candidates[review_at:stop]
-            )
-            if overlapping_source or not _verified_wallet_posting_order(affected):
-                ordered[review_at] = (None, 0, candidates[review_at][2], None)
+            overlapping_orders = {
+                order.pk for _, _, order, payment in candidates[first_at:stop]
+                if not isinstance(payment, Transaction) or payment.wallet_id != wallet_id
+            }
+            if overlapping_orders or not _verified_wallet_posting_order(affected):
+                review_orders.update(overlapping_orders)
+                review_orders.update(order.pk for _, _, order, _ in affected)
                 continue
             ordered[start:end + 1] = affected
+
+    # Apply review by order after reordering so ties cannot overwrite a proven prefix.
+    for index, (_, posting_id, order, payment) in enumerate(ordered):
+        if order.pk in review_orders:
+            ordered[index] = (None, posting_id, order, payment)
     return ordered
 
 
@@ -509,8 +516,9 @@ def award_invite_reward(invitation_id, request_id):
     cutoffs = {}
     earlier_payments = []
     payments = _payment_candidates(orders, registered_at=registered_at)
-    card_times = {at for at, _, _, payment in payments if isinstance(payment, StoreCardOrderPayment)}
-    wallet_times = {at for at, _, _, payment in payments if isinstance(payment, Transaction)}
+    # A payment under review can still share its original timestamp with a different source.
+    card_times = {payment.created_at for _, _, _, payment in payments if isinstance(payment, StoreCardOrderPayment)}
+    wallet_times = {payment.created_at for _, _, _, payment in payments if isinstance(payment, Transaction)}
     ambiguous_times = card_times & wallet_times
     for paid_at, _, order, payment in payments:
         card = isinstance(payment, StoreCardOrderPayment)

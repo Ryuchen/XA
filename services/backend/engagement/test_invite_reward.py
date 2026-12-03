@@ -1077,8 +1077,8 @@ class InviteRewardCardTests(StoreCardIssuanceFixtures, TransactionTestCase):
         self.configure_reward(sample)
         paid_at = timezone.now() + timedelta(seconds=1)
         with patch('django.utils.timezone.now', return_value=paid_at):
-            card = self.checkout('same-clock-card')
             wallet = self.checkout('same-clock-wallet', card=False)
+            card = self.checkout('same-clock-card')
         after = paid_at + timedelta(seconds=1)
         due = max(self.finish(card, after), self.finish(wallet, after))
         with store_context(self.store), patch('django.utils.timezone.now', return_value=due):
@@ -1087,6 +1087,15 @@ class InviteRewardCardTests(StoreCardIssuanceFixtures, TransactionTestCase):
             self.assertEqual(result.state, 'REVIEW')
             self.assertFalse(InviteRewardReceipt.objects.exists())
             self.assertFalse(PointLedger.objects.filter(kind=POINT_KIND).exists())
+
+        with patch('django.utils.timezone.now', return_value=after):
+            self.checkout('wallet-before-rollback', card=False)
+        with patch('django.utils.timezone.now', return_value=paid_at):
+            self.checkout('wallet-after-rollback', card=False)
+        with store_context(self.store), patch('django.utils.timezone.now', return_value=due):
+            result = award_invite_reward(sample.reference_id, 'same-clock-ambiguous')
+            self.assertEqual(result.state, 'REVIEW')
+            self.assertFalse(InviteRewardReceipt.objects.exists())
 
     def test_wallet_clock_rollback_keeps_overlapping_card_payment_under_review(self):
         sample = self.register()
@@ -1162,3 +1171,59 @@ class InviteRewardCardTests(StoreCardIssuanceFixtures, TransactionTestCase):
             replay = award_invite_reward(sample.reference_id, key)
             self.assertEqual((replay.state, replay.receipt.pk), ('REPLAYED', receipt.pk))
             self.assertEqual(PointLedger.objects.filter(kind=POINT_KIND).count(), 1)
+
+    def test_overlap_does_not_block_an_earlier_wallet_payment_with_a_tied_clock(self):
+        sample = self.register()
+        original = self.configure_reward(sample, minimum=10000)
+        first_at = timezone.now() + timedelta(seconds=2)
+        second_at = first_at + timedelta(seconds=1)
+        with patch('django.utils.timezone.now', return_value=first_at):
+            first = self.checkout('wallet-first', card=False)
+        with patch('django.utils.timezone.now', return_value=second_at):
+            self.checkout('wallet-second', card=False)
+            card = self.checkout('card-at-second-time')
+        with patch('django.utils.timezone.now', return_value=first_at):
+            self.checkout('wallet-third', card=False)
+        self.assertEqual(card.created_at, second_at)
+
+        due = self.finish(first, second_at + timedelta(seconds=1))
+        with store_context(self.store), patch('django.utils.timezone.now', return_value=due):
+            decision = award_invite_reward(sample.reference_id, 'first-before-card-existed')
+            self.assertEqual((decision.state, decision.order_id), ('AWARDED', first.pk))
+            receipt = decision.receipt
+            self.assertEqual((receipt.rule_id, receipt.ledger.amount, receipt.earlier_payments), (original, 250, []))
+
+    def test_overlap_preserves_the_reordered_prefix_when_block_edges_share_time(self):
+        sample = self.register()
+        self.configure_reward(sample, minimum=11000)
+        first_at = timezone.now() + timedelta(seconds=2)
+        second_at = first_at + timedelta(seconds=1)
+        third_at = first_at + timedelta(seconds=2)
+        with patch('django.utils.timezone.now', return_value=second_at):
+            first = self.checkout('wallet-first', card=False)
+        with patch('django.utils.timezone.now', return_value=first_at):
+            second = self.checkout('wallet-second', card=False)
+        with patch('django.utils.timezone.now', return_value=third_at):
+            third = self.checkout('wallet-third', card=False)
+            card = self.checkout('card-at-third-time')
+        with patch('django.utils.timezone.now', return_value=second_at):
+            fourth = self.checkout('wallet-fourth', card=False)
+        self.assertEqual(card.created_at, third_at)
+
+        key = 'linked-block-edges'
+        due = self.finish(first, third_at + timedelta(seconds=1))
+        with store_context(self.store), patch('django.utils.timezone.now', return_value=due):
+            orders = (first, second, third, fourth, card)
+            candidates = _payment_candidates(orders)
+            self.assertCountEqual([order.pk for _, _, order, _ in candidates], [order.pk for order in orders])
+            debits = [order.transactions.get(tx_type='PAY') for order in (first, second)]
+            self.assertEqual(candidates[:2], [(debit.created_at, debit.pk, debit.order, debit) for debit in debits])
+            decision = award_invite_reward(sample.reference_id, key)
+            self.assertEqual((decision.state, decision.order_id), ('WAITING', second.pk))
+
+        due = self.finish(second, third_at + timedelta(seconds=2))
+        with store_context(self.store), patch('django.utils.timezone.now', return_value=due):
+            decision = award_invite_reward(sample.reference_id, key)
+            self.assertEqual((decision.state, decision.order_id), ('REVIEW', fourth.pk))
+            self.assertFalse(InviteRewardReceipt.objects.exists())
+            self.assertFalse(PointLedger.objects.filter(kind=POINT_KIND).exists())
