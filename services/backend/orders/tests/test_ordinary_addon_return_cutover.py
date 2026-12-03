@@ -452,6 +452,80 @@ class OrdinaryAddonReturnCutoverMySQLTest(TransactionTestCase):
             self.assertEqual((last_receipt['id'], last_receipt['status'], last_receipt['coin_units_per_coin']),
                              (last_ticket.pk, 'ACCEPTED', 10))
 
+            def assert_own_receipt(receipt, units):
+                self.assertEqual((receipt['id'], receipt['payment_id'], receipt['coin_units_per_coin']),
+                                 (last_ticket.pk, first_payment.pk, units))
+                self.assertEqual([(row['account_id'], row['role'], row['accepted']) for row in receipt['decisions']],
+                                 [(original.pk, 'PROVIDER', True)])
+                scale = units // 10
+                self.assertEqual([(row['segment_id'], row['provider_account_id'], row['basis_raw'], row['is_current'])
+                                  for row in receipt['shares']],
+                                 [(original_segment, original.pk, 100 * scale, False),
+                                  (original_segment, original.pk, 500 * scale, True)])
+
+            with self.subTest(receipt='approval'):
+                assert_own_receipt(last_receipt, 10)
+            ledger_before = list(order.transactions.order_by('pk').values())
+            with store_connection.execute_wrapper(reject_writes):
+                receipts = fixture.ok(client.get(user_tickets))
+                self.assertEqual([row['id'] for row in receipts], [last_ticket.pk, first['id']])
+                with self.subTest(receipt='list'):
+                    assert_own_receipt(receipts[0], 100)
+                self.assertEqual(post(last_vote, {'accepted': True}), last_receipt)
+                sibling_tickets = order_url + f'addons/payments/{sibling.pk}/handovers/'
+                self.assertEqual(fixture.ok(client.get(sibling_tickets)), [])
+                denied = client.post(f'{sibling_tickets}{last_ticket.pk}/decision/', {'accepted': True}, format='json')
+                self.assertEqual(denied.status_code, 404, denied.data)
+
+            current_share = last_ticket.shares.filter(is_current=True)
+            current_share.update(segment_id=last_ticket.source_segment_id)
+            try:
+                with store_connection.execute_wrapper(reject_writes), self.subTest(receipt='wrong-segment'):
+                    responses = [client.get(user_tickets), client.post(last_vote, {'accepted': True}, format='json')]
+                    self.assertEqual([response.status_code for response in responses], [400, 400])
+            finally:
+                current_share.update(segment_id=original_segment)
+
+            for actor, tickets in ((fixture.boss, user_tickets), (fixture.admin, staff_tickets)):
+                login(actor)
+                receipt = fixture.ok(client.get(tickets))[0]
+                self.assertEqual((receipt['id'], len(receipt['decisions'])), (last_ticket.pk, 3))
+            login(original_user)
+
+            order.refresh_from_db()
+            main_refund = order.refund_records.get()
+            self.assertEqual((order.payment_status, main_refund.amount), (Order.PaymentStatus.PARTIALLY_REFUNDED, 1000))
+            main_refund_rows = order.refund_records.filter(pk=main_refund.pk)
+            main_refund_rows.update(amount=0)
+            try:
+                with store_connection.execute_wrapper(reject_writes), self.subTest(receipt='zeroed-main-refund'):
+                    responses = [client.get(user_tickets), client.post(last_vote, {'accepted': True}, format='json')]
+                    self.assertEqual([response.status_code for response in responses], [400, 400])
+                    for response in responses:
+                        self.assertIn('核对', str(response.data))
+            finally:
+                main_refund_rows.update(amount=main_refund.amount)
+            with store_connection.execute_wrapper(reject_writes):
+                assert_own_receipt(fixture.ok(client.get(user_tickets))[0], 100)
+                self.assertEqual(post(last_vote, {'accepted': True}), last_receipt)
+
+            cycle = original.business_cycle
+            type(original).objects.filter(pk=original.pk).update(business_cycle=cycle + 1)
+            try:
+                original.refresh_from_db()
+                login(original_user)
+                self.assertEqual(fixture.ok(client.get(user_tickets)), [])
+                denied = client.post(last_vote, {'accepted': True}, format='json')
+                self.assertEqual(denied.status_code, 400, denied.data)
+            finally:
+                type(original).objects.filter(pk=original.pk).update(business_cycle=cycle)
+                original.refresh_from_db()
+                login(original_user)
+            with store_connection.execute_wrapper(reject_writes):
+                self.assertEqual(post(last_vote, {'accepted': True}), last_receipt)
+            self.assertEqual(list(order.transactions.order_by('pk').values()), ledger_before)
+            self.assertEqual(list(debit_rows.all()), debits)
+
             fixture.ok(client.post(order_url + 'complete/', {'completion_image': flow.screenshot()}, format='multipart'))
             submitted_at = []
             for user, account in ((fixture.provider, terminated), (original_user, original)):

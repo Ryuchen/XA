@@ -312,6 +312,15 @@ def _verify_vote_account(decision, order, proposal, request):
         raise ValidationError('加购接替确认不属于当前入店周期')
 
 
+def _own_handover_segment(proposal, account):
+    segments = [segment for segment in (proposal.source_segment, proposal.target_segment)
+                if (segment.provider_account_id, segment.provider_business_cycle)
+                == (account.pk, account.business_cycle)]
+    if len(segments) != 1:
+        raise ValidationError('原加购接替履约段或入店周期待核对')
+    return segments[0].pk
+
+
 def _recover_handover_vote(request, order_id, payment_id, handover_id):
     from django.core.exceptions import ValidationError as DjangoValidationError
     from django.db import DatabaseError
@@ -393,7 +402,10 @@ def _recover_handover_vote(request, order_id, payment_id, handover_id):
                 verify_receipt(payment)
                 _verify_rejected(payment, proposal, pending=proposal.status == 'PENDING')
             _verify_vote_account(vote, order, proposal, request)
-            data = _data(proposal, account=request.account)
+            own_segment_id = None
+            if not points and proposal.previous_id and vote.role == 'PROVIDER':
+                own_segment_id = _own_handover_segment(proposal, request.account)
+            data = _data(proposal, account=request.account, own_segment_id=own_segment_id)
     except (DjangoValidationError, PointsFundingPlanError, SettlementError) as exc:
         raise ValidationError('原加购接替资金或签字凭证待核对') from exc
     except (DatabaseError, ValueError) as exc:
@@ -1485,17 +1497,12 @@ def _verify_same_seat_refund_distribution(order, execution, evidence, error):
         raise ValidationError(error)
 
 
-def _verify_same_seat_main_refund(order, payment):
+def _verify_handover_main_refund(order):
     from console.deposit_clearance import _verified_refund_execution
-    from django.core.exceptions import ValidationError as DjangoValidationError
     from engagement.funding_plan import FundingPlanError, RefundablePart, plan_refund
     from engagement.funding_wallet import validate_order_funding_sources
-    from .models import NegotiationExecution, OrderOriginalShareTransfer, OrderTransferNegotiationEvidence
+    from .models import NegotiationExecution
     from .negotiation_termination import verify_termination_evidence
-    from .negotiation_transfer_evidence import _digest as transfer_digest
-    from .ordinary_positive_pretransfer import verify as verify_pretransfer
-    from .ordinary_transfer_addon_agreement import display as read_agreement
-    from .ordinary_transfer_first_receipt import matches_return_sources
 
     refunds = list(order.refund_records.order_by('pk')[:2])
     refunded = order.payment_status in (Order.PaymentStatus.REFUNDED, Order.PaymentStatus.PARTIALLY_REFUNDED)
@@ -1535,6 +1542,22 @@ def _verify_same_seat_main_refund(order, payment):
     if (sum(row.amount for row in sources) != order.amount
             or any(row.refunded_amount != planned_return[row.pk] for row in sources)):
         raise ValidationError(error)
+    return execution, sources, planned_return
+
+
+def _verify_same_seat_main_refund(order, payment):
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from .models import OrderOriginalShareTransfer, OrderTransferNegotiationEvidence
+    from .negotiation_transfer_evidence import _digest as transfer_digest
+    from .ordinary_positive_pretransfer import verify as verify_pretransfer
+    from .ordinary_transfer_addon_agreement import display as read_agreement
+    from .ordinary_transfer_first_receipt import matches_return_sources
+
+    evidence = _verify_handover_main_refund(order)
+    if evidence is None:
+        return
+    execution, sources, planned_return = evidence
+    refund, error = execution.refund, '原加购接替对应的主单实退凭证待核对'
     if refund.benefit_effects.get('ordinary_transfer_negotiation_version') == 1:
         evidence = OrderTransferNegotiationEvidence.objects.filter(execution=execution, order=order).first()
         if (not evidence or not isinstance(evidence.snapshot, dict)
@@ -1565,6 +1588,43 @@ def _verify_same_seat_main_refund(order, payment):
         except DjangoValidationError as exc:
             raise ValidationError(error) from exc
     return execution
+
+
+def _returned_addon_receipt_segment(order, payment, proposal, account):
+    """Scope a returned ordinary add-on's approved receipt to the original segment."""
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from .addon_payment import _verify_intent, verify_receipt
+    from .models import OrderOriginalShareTransfer
+    from .ordinary_refunded_team_handover import legacy_return_pair, verify
+    from .points_service_payment import needs_integrated_processing
+
+    if (account.account_type != 'PROVIDER' or proposal.status != 'ACCEPTED' or proposal.version != 2
+            or proposal.kind != OrderAddonHandover.Kind.STANDARD or order.required_provider_count != 2
+            or payment.coin_units_per_coin != LEGACY_COIN_UNITS or order.is_gift_snapshot
+            or order.source_order_id or needs_integrated_processing(order) or order.addon_refunds.exists()
+            or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
+        return None
+    refund = order.refund_records.order_by('pk').first()
+    # The order still identifies a partial refund when the receipt amount is damaged.
+    partially_refunded = order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED
+    if (not refund or (not partially_refunded and not 0 < refund.amount < order.amount)
+            or not payment.handovers.filter(version=1, created_at__lt=refund.created_at).exists()):
+        return None
+    original = _verify_handover_main_refund(order)
+    pair = legacy_return_pair(order, payment, refund.created_at)
+    if (not original or original[0].refund_id != refund.pk or not pair or pair[1].pk != proposal.pk
+            or proposal.target_segment_id != payment.intent.segment_id):
+        raise ValidationError('加购转回的原付款及履约段待核对')
+    try:
+        _verify_intent(payment.intent, order)
+        sibling = OrderAddonPayment.objects.filter(intent__order=order).exclude(pk=payment.pk).first()
+        if sibling:
+            _verify_intent(sibling.intent, order)
+            verify_receipt(sibling)
+        verify(proposal)
+    except DjangoValidationError as exc:
+        raise ValidationError('原加购转回签字或履约凭证待核对') from exc
+    return _own_handover_segment(proposal, account)
 
 
 class UserAddonHandoverListView(APIView):
@@ -1599,13 +1659,14 @@ class UserAddonHandoverListView(APIView):
         refunds_checked = False
         main_refund = None
         for row in rows:
-            own_segment_id, verified_shares = None, None
+            verified_shares = None
             source, target = row.source_segment, row.target_segment
             payment = row.payment
             order = payment.intent.order
+            own_segment_id = _returned_addon_receipt_segment(order, payment, row, account)
             transfer = getattr(source, 'original_transfer_out', None)
             # Use both the slot and the transfer so one damaged fact cannot bypass verification.
-            if (row.status == 'ACCEPTED' and row.kind == OrderAddonHandover.Kind.STANDARD
+            if (own_segment_id is None and row.status == 'ACCEPTED' and row.kind == OrderAddonHandover.Kind.STANDARD
                     and (source.slot == target.slot or (transfer and transfer.next_segment_id == target.pk))
                     and not needs_integrated_processing(order)):
                 boundary = source.released_at
@@ -1725,7 +1786,8 @@ class UserAddonHandoverDecisionView(APIView):
                 else:
                     verify_run(run)
             _verify_vote_account(decision, order, proposal, request)
-            return Response({'code': 0, 'data': _data(proposal, account=request.account)})
+            own_segment_id = _returned_addon_receipt_segment(order, payment, proposal, request.account)
+            return Response({'code': 0, 'data': _data(proposal, account=request.account, own_segment_id=own_segment_id)})
         lifecycle = getattr(request, '_addon_handover_lifecycle', None)
         if lifecycle:
             snapshot, accounts = lifecycle
@@ -1853,4 +1915,6 @@ class UserAddonHandoverDecisionView(APIView):
         record_handover_notices(proposal)
         from .notifier import notify_order_update
         transaction.on_commit(lambda: notify_order_update(order))
-        return Response({'code': 0, 'data': _data(proposal, account=request.account), 'msg': '确认已记录'})
+        own_segment_id = _returned_addon_receipt_segment(order, payment, proposal, request.account)
+        return Response({'code': 0, 'data': _data(proposal, account=request.account, own_segment_id=own_segment_id),
+                         'msg': '确认已记录'})
