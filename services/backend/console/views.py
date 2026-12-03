@@ -1834,6 +1834,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         整笔转单失败并回滚。旧打手状态恢复可接单，新打手置忙碌。
         """
         order = self.get_object()
+        from django.db import DatabaseError
         from orders.ordinary_transfer_receipt import SCOPE as ordinary_transfer_scope, replay_transfer as replay_ordinary
         from orders.precise_prestart_handoff import HandoffReceiptReview, HandoffRequestConflict
         from orders.transfer_penalties import (NATIVE_TRANSFER_SCOPE, SCOPE as penalty_scope, TransferPenaltyConflict, TransferPenaltyUnitChanged,
@@ -2130,7 +2131,6 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 from orders.points_service_payment import needs_integrated_processing
                 third_transfer_capture = None
                 if needs_integrated_processing(locked_order) and not native_points:
-                    from django.db import DatabaseError
                     from orders.points_transfer_capture import enabled as points_transfer_capture_enabled, locked_deal
                     if not points_transfer_capture_enabled():
                         raise IllegalTransitionError('积分订单转单的资金处理尚未接通')
