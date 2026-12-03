@@ -1579,29 +1579,68 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
             replay = admin.post(execution, {}, format='json')
             self.assertEqual(replay.data['data']['execution_receipt'], receipt, replay.data)
             self.assertEqual(admin.get(proposals).data['code'], 0)
-            for actor in (self.client, player):
-                result = actor.get(f'/api/orders/{stem}{proposal_id}/')
-                self.assertEqual((result.data['code'], result.data['data']['provider_income_retained_raw']), (0, first_retained))
-                result = actor.get(f'/api/orders/{stem}')
-                self.assertEqual(result.data['code'], 0, result.data)
-                self.assertEqual([row['id'] for row in result.data['data']], [next_id, proposal_id] if followup else [proposal_id])
+            payment_list_url = f'/api/orders/{stem}'
+            summary_url = f'/api/orders/orders/{order.pk}/addons/refund-proposals/'
+            rounds = [(proposal_id, first_amount, receipt, first_retained)]
             if followup:
-                with transaction.atomic():
-                    provider_account = payment.intent.provider
-                    prior_cycle = provider_account.business_cycle
-                    type(provider_account).objects.filter(pk=provider_account.pk).update(business_cycle=prior_cycle + 1)
-                    provider_account.refresh_from_db()
-                    next_cycle = APIClient(HTTP_HOST=self.admin_host,
-                        HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(provider_account)[0])
-                    self.assertEqual(next_cycle.get(f'/api/orders/{stem}{proposal_id}/').status_code, 404)
-                    summary_url = f'/api/orders/orders/{order.pk}/addons/refund-proposals/'
-                    self.assertEqual(next_cycle.get(summary_url).data['data'], [])
-                    from orders.points_service_payment import NATIVE_WALLET_MARKER
-                    order.refresh_from_db()
-                    damaged = {key: value for key, value in order.funding_terms.items() if key != NATIVE_WALLET_MARKER}
-                    Order.objects.filter(pk=order.pk).update(funding_terms=damaged)
-                    self.assertEqual(next_cycle.get(summary_url).data['data'], [])
-                    transaction.set_rollback(True)
+                rounds.insert(0, (next_id, followup, next_receipt, addon_retained))
+            summary = [
+                {'payment_id': payment.pk, 'proposal_id': round_id, 'status': 'ACCEPTED', 'my_accepted': True}
+                for round_id, _, _, _ in rounds
+            ]
+            for round_id, amount, original_receipt, _ in rounds:
+                self.assertEqual((original_receipt['amount_raw'], original_receipt['coin_units_per_coin'],
+                                  original_receipt['wallet_amount'], original_receipt['wallet_coin_units_per_coin']),
+                                 (amount, 100, amount, 100))
+                result = admin.get(f'{proposals}{round_id}/execution-receipt/')
+                self.assertEqual(result.status_code, 200, result.data)
+                self.assertEqual(result.data['data']['execution_receipt'], original_receipt)
+            for role, actor in (('BOSS', self.client), ('PROVIDER', player)):
+                with self.subTest(role=role):
+                    result = actor.get(summary_url)
+                    self.assertEqual((result.status_code, result.data), (200, {'code': 0, 'data': summary}))
+                    result = actor.get(payment_list_url)
+                    self.assertEqual((result.status_code, result.data['code']), (200, 0), result.data)
+                    rows = result.data['data']
+                    self.assertEqual([row['id'] for row in rows], [row['proposal_id'] for row in summary])
+                    for row, (round_id, amount, _, retained) in zip(rows, rounds, strict=True):
+                        exact = actor.get(f'{payment_list_url}{round_id}/')
+                        self.assertEqual((exact.status_code, exact.data), (200, {'code': 0, 'data': row}))
+                        self.assertEqual((row['payment_id'], row['case_id'], row['amount_raw'],
+                                          row['coin_units_per_coin'], row['provider_income_retained_raw'],
+                                          row['refund_executed']),
+                                         (payment.pk, case_id, amount, 100, retained, True))
+            if followup:
+                for actor, account in ((self.client, order.customer_account), (player, payment.intent.provider)):
+                    with self.subTest(rejoined_role=account.account_type), transaction.atomic():
+                        # Exercise the retired and readmitted account states within the existing rollback fixture.
+                        membership = type(account).objects.filter(pk=account.pk)
+                        retired_cycle = account.business_cycle + 1
+                        membership.update(business_cycle=retired_cycle, license_membership_active=False)
+                        for url in (summary_url, payment_list_url):
+                            result = actor.get(url)
+                            self.assertEqual(result.status_code, 401, result.data)
+                        rejoined_cycle = retired_cycle + (account.account_type == 'PROVIDER')
+                        membership.update(business_cycle=rejoined_cycle, license_membership_active=True)
+                        rejoined = APIClient(HTTP_HOST=self.admin_host,
+                            HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(membership.get())[0])
+                        for url in (summary_url, payment_list_url):
+                            result = actor.get(url)
+                            self.assertEqual(result.status_code, 401, result.data)
+                        result = rejoined.get(summary_url)
+                        self.assertEqual((result.status_code, result.data), (200, {'code': 0, 'data': []}))
+                        for url in (payment_list_url, *(f'{payment_list_url}{round_id}/' for round_id, _, _, _ in rounds)):
+                            result = rejoined.get(url)
+                            self.assertEqual(result.status_code, 404, result.data)
+                            self.assertFalse(result.data.get('data'), result.data)
+                        if account.account_type == 'PROVIDER':
+                            from orders.points_service_payment import NATIVE_WALLET_MARKER
+                            order.refresh_from_db()
+                            damaged = {key: value for key, value in order.funding_terms.items()
+                                       if key != NATIVE_WALLET_MARKER}
+                            Order.objects.filter(pk=order.pk).update(funding_terms=damaged)
+                            self.assertEqual(rejoined.get(summary_url).data['data'], [])
+                        transaction.set_rollback(True)
             with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=False):
                 replay = admin.post(execution, {}, format='json')
                 self.assertEqual(replay.data['data']['execution_receipt'], receipt, replay.data)
