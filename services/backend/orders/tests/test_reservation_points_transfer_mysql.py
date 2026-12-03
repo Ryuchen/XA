@@ -28,15 +28,15 @@ from console import test_payroll_late_activity as payroll_fixture
 from console.models import AdminAuditLog
 from console.payroll_models import PayrollEventBarrier, PayrollRun
 from console.points_redemption_config import save_points_terms
-from engagement.models import (ConsumptionConfirmation, MemberProfile, PointLedger, RetirementAudit,
-                               TransferRefundPointsConsumptionEvidence)
+from engagement.models import (ConsumptionConfirmation, MemberProfile, OrderFundingAllocation, PointLedger,
+                               RetirementAudit, TransferRefundPointsConsumptionEvidence)
 from engagement.tasks import confirm_due_consumption
 from orders.addon_funding_release import record_addon_funding_release
 from orders.models import (AfterSale, GameCategory, Order, OrderAddonFundingReleaseRun, OrderAddonHandover, OrderAddonPayment, OrderAddonRefund,
                            OrderAddonConsumption, OrderFinancialLock, OrderOriginalShareTransfer, OrderPointsRedemption,
                            OrderParticipationSegment, OrderSegmentAddonSettlement, OrderSegmentPersonSettlement,
                            OrderPointsTransferFundingRevision, OrderSegmentReportSubmission, OrderSegmentSettlementManifest,
-                           PointsNegotiationPosting,
+                           PointsNegotiationPosting, Reservation,
                            ServiceAddonConfiguration, ServiceAddonPriceOption)
 from orders.tests import test_assigned_order_reservation_guard as reservation_fixture
 from orders.tests import test_release_flow as release_fixture
@@ -161,6 +161,12 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
 
     def book_points_reservation(self, provider_accounts, start, request_id, *, service=None):
         buyer = self.api(self.buyer)
+        reservation_id, path, payload = self.quote_points_reservation(
+            buyer, provider_accounts, start, request_id, service=service)
+        paid = self.ok(buyer.post(path, payload, format='json'))
+        return reservation_id, paid['order']['id']
+
+    def quote_points_reservation(self, buyer, provider_accounts, start, request_id, *, service=None):
         selection = ({'provider_account_ids': [account.pk for account in provider_accounts]} if len(provider_accounts) == 2
                      else {'provider_account_id': provider_accounts[0].pk})
         booking = self.ok(buyer.post('/api/orders/reservations/', {'service_id': (service or self.service).pk,
@@ -171,10 +177,72 @@ class ReservationPointsTransferMySQLTest(TransactionTestCase):
         quote = self.ok(buyer.get(path + 'quote/', {'preview_points_hundredths': 10000}))
         self.assertEqual((quote['amount'], quote['payable_amount']), (10000, 6000))
         self.assertIs(quote['points_preview']['checkout_test_only'], False)
-        paid = self.ok(buyer.post(path + 'convert/', {'discount_selection_token': quote['discount_selection_token'],
+        payload = {'discount_selection_token': quote['discount_selection_token'],
             'points_checkout_test_token': quote['points_preview']['checkout_test_token'], 'expected_amount': 6000,
-            'expected_service': quote['service'], 'client_request_id': request_id}, format='json'))
-        return booking['id'], paid['order']['id']
+            'expected_service': quote['service'], 'client_request_id': request_id}
+        return booking['id'], path + 'convert/', payload
+
+    def test_points_reservation_checks_provider_wallets_before_payment(self):
+        self.team_returned_addon = True
+        self.opening_points_hundredths = 35000
+        self.run_in_stores(self.exercise_provider_wallet_checkout)
+
+    def exercise_provider_wallet_checkout(self):
+        start = self.start + timedelta(hours=3)
+        single = make_service(price=10000, commission_rate=20)
+        self.assert_provider_wallet_checkout([self.replacement], start, single, 'points-wallet-single',
+            ({'account_id': None}, {'account_id': self.staff.pk}, {'is_active': False}))
+        self.assert_provider_wallet_checkout([self.original, self.teammate], start, self.service, 'points-wallet-team',
+            ({'account_id': None},))
+
+    def assert_provider_wallet_checkout(self, accounts, start, service, request_id, faults):
+        buyer = self.api(self.buyer)
+        booking_id, path, payload = self.quote_points_reservation(buyer, accounts, start, request_id, service=service)
+        provider_wallet = Wallet.objects.filter(pk=Wallet.objects.get(account=accounts[-1]).pk)
+        buyer_wallet = Wallet.objects.filter(account=self.buyer)
+        receipt = IdempotencyKey.objects.filter(account=self.buyer, request_id=request_id)
+
+        def money_state():
+            return (buyer_wallet.values().get(), MemberProfile.objects.get(pk=self.points.pk).points_balance,
+                    Order.objects.count(), Transaction.objects.count(), OrderFundingAllocation.objects.count(),
+                    PointLedger.objects.count(), OrderPointsRedemption.objects.count())
+
+        before = money_state()
+        buyer_before, points_before, *_ = before
+        for fault in faults:
+            with self.subTest(request_id=request_id, wallet_fields=fault):
+                provider_wallet.update(**fault)
+                wallet_before = provider_wallet.values().get()
+                denied = buyer.post(path, payload, format='json')
+                self.assertEqual((denied.status_code, denied.data.get('errorCode')),
+                                 (409, 'RESERVATION_PROVIDER_WALLET_REVIEW'), denied.data)
+                booking = Reservation.objects.get(pk=booking_id)
+                self.assertEqual((booking.status, booking.order_id), (Reservation.Status.CONFIRMED, None))
+                self.assertEqual(money_state(), before)
+                self.assertEqual(provider_wallet.values().get(), wallet_before)
+                self.assertFalse(receipt.exists())
+                provider_wallet.update(account=accounts[-1], is_active=True)
+
+        paid = self.ok(buyer.post(path, payload, format='json'))
+        order = Order.objects.get(pk=paid['order']['id'])
+        self.assertEqual(order.transactions.get(tx_type=Transaction.TxType.PAY).amount, -6000)
+        self.assertEqual(OrderPointsRedemption.objects.get(order=order).points_hundredths, 10000)
+        self.assertEqual((buyer_wallet.get().balance, MemberProfile.objects.get(pk=self.points.pk).points_balance),
+                         (buyer_before['balance'] - 6000, points_before - 10000))
+        for account in accounts:
+            self.ok(self.api(account).post(f'/api/orders/orders/{order.pk}/start-service/',
+                {'entry_image': release_fixture.screenshot()}, format='multipart'))
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.Status.IN_SERVICE)
+
+        provider_wallet.update(is_active=False)
+        paid_state = money_state()
+        replay = buyer.post(path, payload, format='json')
+        self.assertEqual(replay.data.get('errorCode'), 'FUND_ALREADY_PROCESSED', replay.data)
+        self.assertEqual(replay.data['fundResult']['data'], paid)
+        self.assertEqual(money_state(), paid_state)
+        self.assertFalse(provider_wallet.get().is_active)
+        provider_wallet.update(is_active=True)
 
     def transfer(self, client, *, share=(4000, 6000)):
         return client.post(f'/api/admin/orders/{self.order_id}/transfer/', {
