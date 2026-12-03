@@ -414,3 +414,62 @@ class StaffGroupGrantReadTests(GroupAuthorityCase):
                              original_cycle)
             AdminMembership.objects.filter(account=employee).update(is_active=False)
         self.assert_grant_status(superuser, employee, enabled=False)
+
+
+class PlatformGroupAccessReadTests(GroupAuthorityCase):
+    databases = GroupAuthorityCase.databases | {'store_b'}
+
+    def assert_access_state(self, store, *, enabled, version):
+        response = self.platform.get(self.access_url(store))
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response['Cache-Control'], 'private, no-store')
+        self.assertEqual(response.json(), {'code': 0, 'data': {'enabled': enabled, 'version': version}})
+
+    def test_reads_each_stores_effective_version_for_the_same_request_number(self):
+        second = Store.objects.create(slug='xinan', name='合成兴安', database_alias='store_b',
+                                      status=Store.Status.ACTIVE, initialized_at=timezone.now())
+        for store in (self.store, second):
+            self.assert_access_state(store, enabled=False, version=0)
+            with store_context(store):
+                self.assertFalse(StoreUserGroupAccess.objects.exists())
+                self.assertFalse(StoreUserGroupAccessChange.objects.exists())
+
+        opened = self.access(self.store, 'same-open')
+        self.assert_access_state(self.store, enabled=True, version=1)
+        self.assert_access_state(second, enabled=False, version=0)
+        self.access(second, 'same-open')
+        self.access(self.store, 'stop-store', enabled=False)
+        self.assertEqual(self.access(self.store, 'same-open'), opened)
+
+        audit_count = self.platform_actor.audit_events.count()
+        for store, enabled, version, changes in (
+            (self.store, False, 2, [('same-open', True, 1), ('stop-store', False, 2)]),
+            (second, True, 1, [('same-open', True, 1)]),
+        ):
+            self.assert_access_state(store, enabled=enabled, version=version)
+            with store_context(store):
+                access = StoreUserGroupAccess.objects.get(pk=store.slug)
+                audit = access.changes.order_by('pk').values_list(
+                    'platform_account_id', 'client_request_id', 'enabled', 'version',
+                )
+                self.assertEqual(list(audit), [(self.platform_actor.pk, *change) for change in changes])
+        self.assertEqual(self.platform_actor.audit_events.count(), audit_count)
+
+    def test_requires_current_platform_store_management_authority_and_host(self):
+        url = self.access_url(self.store)
+        superuser, _, _, _, _ = self.staff_fixture(self.store, 'sl.esports.club')
+        _, finance = platform_client(PlatformRoleGrant.Role.FINANCE)
+        self.assert_access_state(self.store, enabled=False, version=0)
+        self.assertEqual(finance.get(url).status_code, 403)
+        self.assertEqual(superuser.get(url).status_code, 401)
+        self.assertEqual(self.platform.get(url, HTTP_HOST='sl.esports.club').status_code, 403)
+        self.assertEqual(self.platform.get(url, {'store': 'xinan'}).status_code, 400)
+
+        self.platform_actor.grants.update(is_active=False)
+        self.assertEqual(self.platform.get(url).status_code, 401)
+
+    def test_missing_and_uninitialized_stores_are_distinct_from_unopened(self):
+        uninitialized = Store.objects.create(slug='new-group-store', name='合成待初始化店',
+                                             database_alias='store_b')
+        self.assertEqual(self.platform.get(self.access_url(Store(pk=999999))).status_code, 404)
+        self.assertEqual(self.platform.get(self.access_url(uninitialized)).status_code, 503)

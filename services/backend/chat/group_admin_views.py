@@ -21,7 +21,7 @@ from stores.platform_auth import IsPlatformAuthenticated, PlatformAuthentication
 
 from .group_authorization import authorized_group_read, change_staff_grant, staff_grant_status
 from .group_models import StoreUserGroup, StoreUserGroupMember
-from .group_platform_access import GroupAccessUnavailable, change_store_access
+from .group_platform_access import GroupAccessUnavailable, change_store_access, read_store_access
 from .store_user_groups import (add_group_member, create_group, current_group_members, group_member_target,
                                 remove_group_member, stage_activity_campaign)
 
@@ -87,6 +87,17 @@ class PlatformGroupAccessView(APIView):
     authentication_classes = [PlatformAuthentication]
     permission_classes = [IsPlatformAuthenticated]
     parser_classes = [JSONParser]
+
+    def get(self, request, pk):
+        if not is_admin_host(request.get_host()):
+            raise PermissionDenied('请使用平台后台管理入口')
+        try:
+            data = read_store_access(request.auth, pk)
+        except AccountChangeError as exc:
+            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+        except (DatabaseError, InterfaceError, ValueError) as exc:
+            raise GroupAccessUnavailable('暂时无法核验门店用户群开通状态，请稍后重试') from exc
+        return Response({'code': 0, 'data': data}, headers={'Cache-Control': 'private, no-store'})
 
     def post(self, request, pk):
         if not is_admin_host(request.get_host()):

@@ -19,9 +19,7 @@ class GroupAccessUnavailable(APIException):
     default_detail = '门店用户群开通结果待核，请核对后使用原请求编号重试'
 
 
-@directory_transaction.atomic(using='default')
-def change_store_access(token, store_id, client_request_id, *, enabled):
-    request_id = request_value(client_request_id, 'client_request_id', 64)
+def _lock_access_store(token, store_id):
     actor = _locked_actor(token)
     if not platform_may(actor, 'stores:manage'):
         raise PermissionDenied('需要平台门店管理授权')
@@ -30,7 +28,21 @@ def change_store_access(token, store_id, client_request_id, *, enabled):
         raise NotFound('门店不存在')
     if not store_connection_ready(store):
         raise GroupAccessUnavailable('门店业务库尚无法核验，请稍后重试')
+    return actor, store
 
+
+@directory_transaction.atomic(using='default')
+def read_store_access(token, store_id):
+    _, store = _lock_access_store(token, store_id)
+    with store_context(store), transaction.atomic():
+        access = lock_policy() or StoreUserGroupAccess(store_slug=store.slug)
+        return {'enabled': access.enabled, 'version': access.version}
+
+
+@directory_transaction.atomic(using='default')
+def change_store_access(token, store_id, client_request_id, *, enabled):
+    request_id = request_value(client_request_id, 'client_request_id', 64)
+    actor, store = _lock_access_store(token, store_id)
     with store_context(store), transaction.atomic():
         StoreUserGroupAccess.objects.get_or_create(store_slug=store.slug)
         access = lock_policy()
