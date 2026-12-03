@@ -5,8 +5,17 @@ from django.utils import timezone
 
 
 @shared_task
+def drain_group_campaign(campaign_id):
+    from .group_campaign_delivery import recover_group_campaigns
+
+    return recover_group_campaigns(campaign_id=campaign_id)
+
+
+@shared_task
 def drain_chat_notifications():
-    message_count = _drain_message_notices()
+    from .group_campaign_delivery import recover_group_campaigns
+
+    message_count = _drain_message_notices() + recover_group_campaigns()
     if not getattr(settings, 'CHAT_NOTIFICATION_OUTBOX_ENABLED', False):
         return message_count + _drain_transfer_notices()
     from .models import ChatSession, ChatSessionNotificationOutbox

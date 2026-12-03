@@ -1,6 +1,14 @@
 from django.conf import settings
 from django.db import models
 
+from .group_models import (  # noqa: F401
+    StoreUserGroup,
+    StoreUserGroupCampaign,
+    StoreUserGroupCampaignRecipient,
+    StoreUserGroupChange,
+    StoreUserGroupMember,
+)
+
 
 class ChatSession(models.Model):
     """客服会话：每个非客服用户与客服团队之间唯一一个会话（共享会话池）。"""

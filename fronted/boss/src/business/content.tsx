@@ -8,12 +8,13 @@ import {
 import { renewPrivateMedia } from "@xa/shared"
 import { chatDraftKey, readChatDraft, saveChatDraft } from "@xa/shared"
 import { useEffect, useRef, useState } from "react"
-import { Link, useNavigate } from "react-router"
+import { Link, useNavigate, useSearchParams } from "react-router"
 import { useSession } from "@xa/shared"
 import { toast } from "sonner"
 import { Bell, BookOpenText, CalendarDays, ChevronRight, Clock3, Crown, FileText, FileCheck2, ShieldCheck, Headphones, Megaphone, MessageSquareText, Pin, Sparkles, Trophy, WalletCards, AudioLines, ImagePlus, Send } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
+import { GroupActivityPanel } from "./group-activity"
 import {
   api,
   Choice,
@@ -55,9 +56,16 @@ function MessageShortcut({ to, title, note, icon: Icon }: { to: string; title: s
 }
 
 export function MessagesPage() {
-  const query = useQuery()
-  const [section, setSection] = useState(query.get("tab") === "feed" ? "feed" : "private"),
-    [filter, setFilter] = useState(""),
+  const [query, setQuery] = useSearchParams()
+  const tab = query.get("tab")
+  const section = tab === "feed" || tab === "groups" ? tab : "private"
+  const setSection = (next: typeof section) => {
+    const params = new URLSearchParams(query)
+    if (next === "private") params.delete("tab")
+    else params.set("tab", next)
+    setQuery(params, { replace: true })
+  }
+  const [filter, setFilter] = useState(""),
     [before, setBefore] = useState(""),
     [feedKind, setFeedKind] = useState(""),
     [feedBefore, setFeedBefore] = useState(""),
@@ -84,13 +92,21 @@ export function MessagesPage() {
     <Title title="消息中心" description="俱乐部此刻与你的服务进度。" support action={load.data?.unread > 0 ? <Badge variant="outline" className="text-primary">{load.data.unread} 条未读</Badge> : undefined} />
     <div className="boss-messages-layout">
       <section className="boss-message-content" aria-label="消息内容">
-        <div className="boss-message-filters"><div className="boss-tabs" role="group" aria-label="消息内容视图"><Button variant={section === "private" ? "secondary" : "ghost"} aria-pressed={section === "private"} onClick={() => setSection("private")}>我的通知{load.data?.unread ? ` · ${load.data.unread}` : ""}</Button><Button variant={section === "feed" ? "secondary" : "ghost"} aria-pressed={section === "feed"} onClick={() => setSection("feed")}>俱乐部动态</Button></div>
-          {section === "private" ? <><div className="boss-section-heading"><p>订单、账户与服务提醒</p><Button variant="ghost" disabled={busy || !load.data?.unread} onClick={() => void run(async () => { await api.post("/messages/read-all/"); load.reload() }, "全部消息已标记为已读").catch(() => {})}>全部已读</Button></div><div className="boss-message-type-filters" role="group" aria-label="通知分类">{[{ value: "", label: "全部" }, ...Object.entries(noticeLabels).map(([value, label]) => ({ value, label }))].map(item => <Button key={item.value} variant={filter === item.value ? "secondary" : "ghost"} aria-pressed={filter === item.value} onClick={() => { setFilter(item.value); setBefore("") }}>{item.label}</Button>)}</div></> : <div className="boss-message-feed-filter"><Choice label="动态类型" value={feedKind} onChange={value => { setFeedKind(value); setFeedBefore("") }} options={[{ value: "", label: "全部动态" }, { value: "GIFT", label: "礼物" }, { value: "LOTTERY", label: "转盘" }, { value: "RECHARGE", label: "充值" }, { value: "REVIEW", label: "好评" }, { value: "NAMING", label: "冠名" }, { value: "UPGRADE", label: "VIP 升级" }, { value: "BIRTHDAY", label: "生日" }]} /></div>}
+        <div className="boss-message-filters">
+          <div className="boss-tabs" role="group" aria-label="消息内容视图">
+            <Button variant={section === "private" ? "secondary" : "ghost"} aria-pressed={section === "private"} onClick={() => setSection("private")}>我的通知{load.data?.unread ? ` · ${load.data.unread}` : ""}</Button>
+            <Button variant={section === "feed" ? "secondary" : "ghost"} aria-pressed={section === "feed"} onClick={() => setSection("feed")}>俱乐部动态</Button>
+            <Button variant={section === "groups" ? "secondary" : "ghost"} aria-pressed={section === "groups"} onClick={() => setSection("groups")}>群活动</Button>
+          </div>
+          {section === "private" && <><div className="boss-section-heading"><p>订单、账户与服务提醒</p><Button variant="ghost" disabled={busy || !load.data?.unread} onClick={() => void run(async () => { await api.post("/messages/read-all/"); load.reload() }, "全部消息已标记为已读").catch(() => {})}>全部已读</Button></div><div className="boss-message-type-filters" role="group" aria-label="通知分类">{[{ value: "", label: "全部" }, ...Object.entries(noticeLabels).map(([value, label]) => ({ value, label }))].map(item => <Button key={item.value} variant={filter === item.value ? "secondary" : "ghost"} aria-pressed={filter === item.value} onClick={() => { setFilter(item.value); setBefore("") }}>{item.label}</Button>)}</div></>}
+          {section === "feed" && <div className="boss-message-feed-filter"><Choice label="动态类型" value={feedKind} onChange={value => { setFeedKind(value); setFeedBefore("") }} options={[{ value: "", label: "全部动态" }, { value: "GIFT", label: "礼物" }, { value: "LOTTERY", label: "转盘" }, { value: "RECHARGE", label: "充值" }, { value: "REVIEW", label: "好评" }, { value: "NAMING", label: "冠名" }, { value: "UPGRADE", label: "VIP 升级" }, { value: "BIRTHDAY", label: "生日" }]} /></div>}
         </div>
-        {section === "private" ? <State {...load} empty={!rows(load.data?.messages).length} emptyAction={before ? <Button variant="outline" onClick={() => setBefore("")}>返回最新通知</Button> : undefined} emptyTitle="还没有这类通知">
+        {section === "private" && <State {...load} empty={!rows(load.data?.messages).length} emptyAction={before ? <Button variant="outline" onClick={() => setBefore("")}>返回最新通知</Button> : undefined} emptyTitle="还没有这类通知">
           {rows(load.data?.messages).map(item => <Link className={"boss-notice-row" + (!item.is_read ? " unread" : "")} key={item.id} to={"/message-detail?id=" + item.id}><span className="boss-notice-meta"><Badge variant="secondary">{noticeLabels[item.type] || item.type || "通知"}</Badge>{!item.is_read && <span className="boss-notice-dot" aria-label="未读" />}<time>{date(item.created_at)}</time><ChevronRight size={16} /></span><strong>{item.title}</strong><p>{item.preview}</p></Link>)}
           <div className="boss-message-pagination"><Button variant="outline" disabled={!before || load.loading} onClick={() => setBefore("")}>返回最新</Button>{load.data?.next_before && <Button variant="outline" disabled={load.loading} onClick={() => setBefore(String(load.data.next_before))}>查看更多消息</Button>}</div>
-        </State> : <State {...feed} empty={!rows(feed.data?.items).length} emptyAction={feedBefore ? <Button variant="outline" onClick={() => setFeedBefore("")}>返回最新动态</Button> : undefined} emptyTitle="新的精彩即将发生" emptyDescription="礼物、冠名、好评与会员动态会在这里展示。">{rows(feed.data?.items).map(item => <article className="boss-feed-row" key={item.id}><span className="boss-feed-icon"><Sparkles size={16} /></span><div><header><h2>{item.kind_label || item.kind}</h2><time>{date(item.created_at)}</time></header><p>{item.text || item.content || item.message}</p></div></article>)}<div className="boss-message-pagination"><Button variant="outline" disabled={!feedBefore || feed.loading} onClick={() => setFeedBefore("")}>返回最新</Button>{feed.data?.next && <Button variant="outline" disabled={feed.loading} onClick={() => setFeedBefore(String(feed.data.next))}>查看更多动态</Button>}</div></State>}
+        </State>}
+        {section === "feed" && <State {...feed} empty={!rows(feed.data?.items).length} emptyAction={feedBefore ? <Button variant="outline" onClick={() => setFeedBefore("")}>返回最新动态</Button> : undefined} emptyTitle="新的精彩即将发生" emptyDescription="礼物、冠名、好评与会员动态会在这里展示。">{rows(feed.data?.items).map(item => <article className="boss-feed-row" key={item.id}><span className="boss-feed-icon"><Sparkles size={16} /></span><div><header><h2>{item.kind_label || item.kind}</h2><time>{date(item.created_at)}</time></header><p>{item.text || item.content || item.message}</p></div></article>)}<div className="boss-message-pagination"><Button variant="outline" disabled={!feedBefore || feed.loading} onClick={() => setFeedBefore("")}>返回最新</Button>{feed.data?.next && <Button variant="outline" disabled={feed.loading} onClick={() => setFeedBefore(String(feed.data.next))}>查看更多动态</Button>}</div></State>}
+        {section === "groups" && <GroupActivityPanel />}
       </section>
       <aside className="boss-message-shortcuts" aria-label="消息快捷入口"><div><MessageShortcut to="/support" title="联系客服" note="咨询与帮助" icon={Headphones} /><MessageShortcut to="/chat" title="平台会话" note="查看与回复" icon={MessageSquareText} /></div><MessageShortcut to="/announcements" title="平台公告" note="官方发布 · 服务安排与重要通知" icon={Bell} /><Explanation title="消息与隐私说明" returnLabel="返回消息中心">通知按订单、系统、客服与活动分类；俱乐部动态展示当前门店的公开动态。通知内容和平台会话请以当前登录账号显示的信息为准，不要将验证码、支付密码等敏感资料发送给他人。</Explanation></aside>
     </div>
