@@ -393,11 +393,13 @@ def _process_order(order_id, *, lifecycle=None):
         from orders.precise_settlement_models import OrderPreciseSettlement
         precise = OrderPreciseSettlement.objects.select_related(
             'payment__wallet', 'shop_transaction__wallet__user').filter(order=order).first()
+        retained = negotiated and ((negotiated.proposal.precise_basis or {}).get('team') or {}).get('retained_addon')
         if precise:
-            from orders.precise_settlement import verify_plan
-            if not precise.finalized_at:
-                return False
-            verify_plan(order, precise, list(order.providers.order_by('pk')), clock=service_clock)
+            if not retained:
+                from orders.precise_settlement import verify_plan
+                if not precise.finalized_at:
+                    return False
+                verify_plan(order, precise, list(order.providers.order_by('pk')), clock=service_clock)
         elif segment_path:
             # The ordinary segment branch just verified this manifest under
             # the same locks. An alternate negotiated path has not done so.

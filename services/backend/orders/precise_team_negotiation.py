@@ -207,6 +207,7 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
                   and (not refund or bool(refund.benefit_effects.get('preexisting_completion_at'))))
     completed_followup = (staff and previous is not None and len(scope) == 1 and order.status == order.Status.COMPLETED
                           and (not refund or bool(refund.benefit_effects.get('preexisting_completion_at'))))
+    paid_addon = order.addon_intents.filter(payment__isnull=False).exists()
     if (not _ordinary_service(order) or (order.funding_terms is not None and not staff) or not order.requires_boss_selection
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
             or order.status not in (order.Status.IN_SERVICE, order.Status.COMPLETED)
@@ -215,7 +216,9 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
             or plan.discount_terms or plan.vip_discount_terms or plan.finalized_handoff_id
             or plan.finalized_at or plan.shop_transaction_id
             or hasattr(order, 'reservation') or order.room_required_snapshot
-            or order.source_order_id or order.addon_intents.filter(payment__isnull=False).exists()
+            or order.source_order_id
+            or (paid_addon and (staff or len(scope) != 1 or previous or prior_paid
+                or not refund and (order.status != order.Status.IN_SERVICE or order.refund_records.exists())))
             or OrderPlatformSubsidy.objects.filter(order=order).exists()
             or OrderPrestartHandoff.objects.filter(order=order).exists()
             or order.status_logs.filter(action=OrderStatusLog.Action.TRANSFER).exists()
@@ -398,6 +401,11 @@ def basis_for(order, plan, assignments, scope, *, refund, requested, lock, previ
         source_basis['selected_principal']['provider_business_cycle'] = affected['cycle']
     team = {'version': 1, 'seats': seats, 'customer_business_cycle': order.business_cycle,
             'provider_business_cycle': affected['cycle'], **staff_terms}
+    if paid_addon:
+        from .precise_team_retained_addon import original_terms
+
+        team['retained_addon'] = original_terms(order, plan, affected['account_id'],
+                                               before=proposal_at or timezone.now(), lock=lock)
     if prior_paid:
         if not prior:
             raise ValidationError('双陪未受影响席位缺少原到账')
@@ -426,7 +434,8 @@ def is_followup_order(order):
 
     if order.required_provider_count != 2 or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED:
         return False
-    receipts = order.refund_records.filter(negotiation_execution__proposal__precise_basis__team__version=1)
+    receipts = order.refund_records.filter(negotiation_execution__proposal__precise_basis__team__version=1).exclude(
+        negotiation_execution__proposal__precise_basis__team__has_key='retained_addon')
     if marked(order):
         return receipts.filter(negotiation_execution__proposal__precise_basis__team__staff_grab__isnull=False).exists()
     return order.funding_terms is None and receipts.exists()

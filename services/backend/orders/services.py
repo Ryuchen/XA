@@ -621,6 +621,15 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
                            and has_posted_return(order)):
         from .service_settlement import settle_due_service_shares
         return settle_due_service_shares(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
+    if order.required_provider_count == 2 and order.refund_records.filter(
+            negotiation_execution__proposal__precise_basis__team__has_key='retained_addon').exists():
+        from .negotiation_settlement import execution_for_order, settle_due_negotiated
+
+        execution = execution_for_order(order)
+        if not execution:
+            raise SettlementError('双陪保留加购缺少原主退凭证')
+        return settle_due_negotiated(order, execution, operator=operator, operator_account=operator_account,
+                                     trace_id=trace_id)
     from .segment_settlement import completion_transfer_order_eligible
     if (order.settlement_mode == order.SettlementMode.COMPLETION and completion_transfer_order_eligible(order)):
         from .models import OrderOriginalShareTransfer

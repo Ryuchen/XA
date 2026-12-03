@@ -55,12 +55,14 @@ def _verified_team_refund_credits(order, payment, settled_at, refunds):
 
     staff = marked(order)
     if (order.required_provider_count != 2 or (order.funding_terms is not None and not staff) or not settled_at
-            or payment.coin_units_per_coin != COIN_HUNDREDTHS or settled_at != order.settled_at
-            or order.addon_intents.filter(payment__isnull=False).exists()):
+            or payment.coin_units_per_coin != COIN_HUNDREDTHS or settled_at != order.settled_at):
         raise ValueError('双陪原付款或结算待核对')
     current = settled_refund_evidence(order)
     if not current or current.execution.finalized_at != settled_at:
         raise ValueError('双陪协商结算凭证待核对')
+    if (order.addon_intents.filter(payment__isnull=False).exists()
+            and not (current.execution.proposal.precise_basis.get('team') or {}).get('retained_addon')):
+        raise ValueError('双陪保留加购的结算凭证待核对')
     previous = getattr(current, '_verified_previous_share', None)
     executions = (previous.execution, current.execution) if previous else (current.execution,)
     if len(refunds) != len(executions) or {refund.pk for refund in refunds} != {item.refund_id for item in executions}:

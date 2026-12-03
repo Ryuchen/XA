@@ -405,14 +405,23 @@ def _team_addon_fee_scope(order, plan, fees, *, start=None, end=None):
     from .precise_settlement import verify_plan
 
     try:
-        verify_main_payment(order, plan)
-        verify_plan(order, plan, list(order.providers.order_by('pk')), team_period_end=end)
+        finalized_at = plan.finalized_at
+        if order.refund_records.exists():
+            from .precise_negotiation import settled_refund_evidence
+
+            share = settled_refund_evidence(order)
+            if not share or not (share.execution.proposal.precise_basis.get('team') or {}).get('retained_addon'):
+                return False
+            finalized_at = share.execution.finalized_at
+        else:
+            verify_main_payment(order, plan)
+            verify_plan(order, plan, list(order.providers.order_by('pk')), team_period_end=end)
         settlements = plan.addon_settlements.select_related('payment__buyer_transaction')
         if start is not None:
             settlements = settlements.filter(settled_at__gte=start, settled_at__lt=end)
         expected = {row.payment.buyer_transaction_id: (row, row.settled_at) for row in settlements}
-        if plan.finalized_at and (start is None or start <= plan.finalized_at < end):
-            expected[plan.payment_id] = (None, plan.finalized_at)
+        if finalized_at and (start is None or start <= finalized_at < end):
+            expected[plan.payment_id] = (None, finalized_at)
         if len(fees) != len(expected) or {fee.payment_id for fee in fees} != expected.keys():
             return False
         for fee in fees:

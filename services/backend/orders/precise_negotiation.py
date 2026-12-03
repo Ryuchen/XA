@@ -498,6 +498,10 @@ def verify_refund(execution, *, lock_sources=True, verify_staff_funding=True):
         return tx
     if team:
         settlement_transactions += tuple(verified_posted_ids(order, execution, (share,)))
+        if 'retained_addon' in team:
+            from .precise_team_retained_addon import verified_credit_ids
+
+            settlement_transactions += tuple(verified_credit_ids(order, execution, team['retained_addon']))
         verify_team_funding_posted(order, execution)
         if staff_team_basis(basis):
             verify_recovery(execution, shares)

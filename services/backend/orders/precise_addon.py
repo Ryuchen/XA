@@ -332,6 +332,11 @@ def _original_provider(order, intent, plan, *, own_funding=False):
 
     funded = recorded(order)
     team = team_addons_supported(order, plan)
+    if order.refund_records.exists():
+        from .precise_team_retained_addon import matches_original_intent
+
+        if not team or not matches_original_intent(order, intent):
+            raise SettlementError('加购原付款、陪玩或比例抽成待核对')
     shares = plan.shares.select_related('assignment')
     if team:
         shares = shares.filter(provider_account_id=intent.provider_id)
@@ -342,7 +347,6 @@ def _original_provider(order, intent, plan, *, own_funding=False):
             or (funded and (not plan.discount_terms or _principal_intent(intent)))
             or (not funded and plan.discount_terms is not None)
             or order.settlement_mode != order.SettlementMode.REPORT_APPROVAL
-            or order.refund_records.exists()
             or (not funded and not own_funding and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()
             or len(shares) != 1 or shares[0].provider_account_id != intent.provider_id

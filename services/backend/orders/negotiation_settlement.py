@@ -595,6 +595,12 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     from .precise_team_negotiation import original_income, required_team_funding, team_rebalances_funding
     basis = execution.proposal.precise_basis
     team = (basis or {}).get('team')
+    retained = team.get('retained_addon') if team else None
+    addon = None
+    if retained:
+        from .precise_team_retained_addon import posting_line
+
+        addon = posting_line(order, retained)
     unaffected_income = sum(original_income(basis, row) for row in rows if row.provider_account_id not in by_account)
     if not team:
         unaffected_income = convert_coin_units(unaffected_income, LEGACY_COIN_UNITS, burden_units)
@@ -712,6 +718,13 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
             if not amount:
                 from wallet.refund_recovery_order import close_for_zero_unaffected
                 close_for_zero_unaffected(profile, assignment, execution, report)
+        if addon and account_id == retained['provider_id']:
+            from .platform_service_fee import record_team_addon_fee
+            from .precise_addon import post_addon
+
+            addon_row = post_addon(order, order.precise_settlement, addon, report, trace_id, share=assignment,
+                                   settled_at=now, multiple=False, posting_clock=clock)
+            record_team_addon_fee(order, addon_row)
         settled_users.append(user_id); settled_accounts.append(account_id)
     if settled_users:
         EscortProfile.objects.filter(user_id__in=settled_users).update(completed_order_count=F('completed_order_count') + 1)
@@ -729,8 +742,14 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
             _check_credit(execution.inviter_transaction, order=order, amount=net_inviter_commission,
                           account_id=order.inviter_account_id, user_id=order.inviter_id)
         else:
-            if order.transactions.filter(Q(tx_type='SHOP_INCOME') | Q(tx_type='INCOME', remark=f'推荐分佣：{order.order_no}'),
-                                         status='SUCCESS', reversal_of__isnull=True).exists():
+            store_or_referral = order.transactions.filter(
+                Q(tx_type='SHOP_INCOME') | Q(tx_type='INCOME', remark=f'推荐分佣：{order.order_no}'),
+                status='SUCCESS', reversal_of__isnull=True)
+            if addon:
+                addon_shop = addon.payment.settlements.filter(
+                    shop_income_transaction__isnull=False).values('shop_income_transaction_id')
+                store_or_referral = store_or_referral.exclude(pk__in=addon_shop)
+            if store_or_referral.exists():
                 raise SettlementError('门店或推荐收益已有未关联流水')
             if net_inviter_commission and not (order.inviter_id or order.inviter_account_id):
                 raise SettlementError('推荐收益身份待核对')
