@@ -3,7 +3,7 @@ from club_accounts.otp_views import OtpSetupView
 
 from .password_login import PasswordLoginView, PasswordView
 from .boss_registration import BossRegistrationSmsView, BossRegistrationView
-from .pass_history import ProviderPassHistoryView
+from .pass_history import ProviderPassHistoryView, ProviderPassReceiptView
 from .pass_refund import ProviderPassRefundView
 from .pass_points import ProviderPassPointsQuoteView
 from .voice_views import VoiceRecordingDeleteView, VoiceRecordingListView, VoiceRecordingResolveView
@@ -52,6 +52,7 @@ urlpatterns = [
     path('provider-stats/', ProviderStatsView.as_view()),
     path('provider-pass/', ProviderPassView.as_view()),
     path('provider-pass/purchases/', ProviderPassHistoryView.as_view()),
+    path('provider-pass/resolve/', ProviderPassReceiptView.as_view()),
     path('provider-pass/points-quote/', ProviderPassPointsQuoteView.as_view()),
     path('provider-pass/<int:purchase_id>/refund/', ProviderPassRefundView.as_view()),
     path('achievements/', CustomerAchievementView.as_view()),

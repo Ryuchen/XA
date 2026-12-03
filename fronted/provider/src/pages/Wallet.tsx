@@ -44,7 +44,6 @@ import {
 } from "@/components/provider-ui"
 import {
   api,
-  fund,
   useLoad,
   useRefresh,
   money,
@@ -58,6 +57,9 @@ import {
   cancelWithdrawal as cancelOriginalWithdrawal, readPendingWithdrawals, retryPendingWithdrawal, submitWithdrawal,
   type PendingWithdrawal,
 } from "@/lib/withdrawal-recovery"
+import { passPath, readPendingPassRequests, resolvePassRequest, submitPass } from "@/lib/pass-recovery"
+import { PassPurchaseHistory, type PassPurchase } from "@/components/PassPurchaseHistory"
+import type { PendingFundRequest } from "@xa/shared"
 
 type Account = {
   id: number
@@ -1122,19 +1124,7 @@ type PassData = {
   current_delay_seconds: number
   no_pass_delay_seconds: number
   products: PassProduct[]
-  history: {
-    id: number
-    tier_display: string
-    days: number
-    paid_amount: number
-    point_discount_amount?: number
-    points_hundredths?: number
-    points_returned?: number
-    starts_at: string
-    expires_at: string
-    refundable: boolean
-    refunded: boolean
-  }[]
+  history: PassPurchase[]
 }
 type PassPointsQuote = {
   points_hundredths: number
@@ -1152,12 +1142,21 @@ function pointHundredths(value: string): number | null {
   return Number.isSafeInteger(amount) && amount <= 2147483647 ? amount : null
 }
 export function PassPage() {
-  const data = useLoad(() => api<PassData>("/users/provider-pass/")),
+  const store = useCurrentStore()
+  const session = useSession("provider")
+  return <ScopedPassPage key={`${store.slug}:${session.revision}`} />
+}
+
+function ScopedPassPage() {
+  const guard = useViewGuard()
+  const pending = useLoad(readPendingPassRequests)
+  const [historyVersion, setHistoryVersion] = useState(0)
+  const data = useLoad(() => api<PassData>(passPath)),
     [product, setProduct] = useState<PassProduct | null>(null),
     [refundId, setRefundId] = useState<number | null>(null),
     [busy, setBusy] = useState(false),
-    [notice, setNotice] = useState(""),
-    [issue, setIssue] = useState(""),
+    [notice, setNotice] = useState<{ text: string; tone: "info" | "success" } | null>(null),
+    [receiptNotice, setReceiptNotice] = useState(""),
     [pointInput, setPointInput] = useState(""),
     [pointQuote, setPointQuote] = useState<PassPointsQuote | null>(null),
     [pointError, setPointError] = useState(""),
@@ -1165,6 +1164,8 @@ export function PassPage() {
     pointQuoteSeq = useRef(0)
   const selectedPoints = pointInput === "" ? 0 : pointHundredths(pointInput)
   const wantsPoints = selectedPoints !== null && selectedPoints > 0
+  const needsCheck = pending.loading || !!pending.error || !pending.data || pending.data.length > 0
+  const refundRow = data.data?.history.find(row => row.id === refundId && row.refundable && !row.refunded)
   const units = data.data?.coin_units_per_coin ?? COIN_UNIT
   const selectedPriceChanged = !!product && !!data.data &&
     (product.coin_units_per_coin !== units ||
@@ -1173,37 +1174,71 @@ export function PassPage() {
     pointQuoteSeq.current++
     setPointInput(""); setPointQuote(null); setPointError(""); setPointQuoting(false)
   }, [product?.tier])
+  useEffect(() => {
+    const changed = () => { void pending.reload().catch(() => {}) }
+    window.addEventListener("storage", changed)
+    return () => window.removeEventListener("storage", changed)
+  }, [pending.reload])
+  function refreshRecords() {
+    setHistoryVersion(version => version + 1)
+    return data.reload().catch(() => {})
+  }
   useRefresh(async () => {
-    if (!busy) await data.reload()
+    if (!busy) await refreshRecords()
   }, ["wallet_update"])
+  async function complete(action: () => Promise<void>, success: string) {
+    const current = guard()
+    setBusy(true)
+    setNotice(null)
+    setReceiptNotice("")
+    try {
+      await action()
+      if (current()) setNotice({ text: success, tone: "success" })
+    } catch (cause) {
+      if (current()) setNotice({ text: message(cause), tone: "info" })
+    } finally {
+      if (current()) {
+        setProduct(null)
+        setRefundId(null)
+        await Promise.all([pending.reload().catch(() => {}), refreshRecords()])
+        if (current()) setBusy(false)
+      }
+    }
+  }
+  async function checkReceipt(original: PendingFundRequest) {
+    if (busy) return
+    const current = guard()
+    setBusy(true)
+    setNotice(null)
+    setReceiptNotice("")
+    try {
+      const id = await resolvePassRequest(original)
+      if (!current()) return
+      if (id) {
+        setNotice({ text: `已查回原${original.path === passPath ? "购买" : "退款"}回执，购买记录 #${id}。`, tone: "success" })
+        await refreshRecords()
+      } else {
+        setReceiptNotice(`请求号 ${original.requestId} 的结果仍待核对，已保留原记录。`)
+      }
+    } catch (cause) {
+      if (current()) setReceiptNotice(message(cause))
+    } finally {
+      if (current()) {
+        await pending.reload().catch(() => {})
+        if (current()) setBusy(false)
+      }
+    }
+  }
   async function buy() {
-    if (!product || busy || issue || data.loading || data.error || data.data?.purchase_block_reason ||
+    if (!product || busy || needsCheck || data.loading || data.error || data.data?.purchase_block_reason ||
         selectedPriceChanged || selectedPoints === null || pointQuoting ||
         (wantsPoints && (!pointQuote || !pointQuote.balance_sufficient)) ||
         (!wantsPoints && (data.data?.balance ?? 0) < product.daily_price)) return
-    setBusy(true)
-    try {
-      const value = await fund<PassData>("/users/provider-pass/", {
-        tier: product.tier,
-        days: 1,
-        expected_daily_price: product.daily_price,
-        ...(units !== COIN_UNIT ? { coin_units_per_coin: units } : {}),
-        ...(wantsPoints && pointQuote ? { points_quote_token: pointQuote.quote_token } : {}),
-      })
-      data.setData(value)
-      setProduct(null)
-      setNotice("采购成功")
-    } catch (cause) {
-      if (uncertain(cause))
-        setIssue("采购结果未确认，请刷新通行证及钱包流水核对，暂勿重复提交。")
-      else {
-        setProduct(null)
-        setNotice(message(cause))
-      }
-    } finally {
-      await data.reload().catch(() => {})
-      setBusy(false)
-    }
+    await complete(() => submitPass({
+      tier: product.tier, days: 1, expected_daily_price: product.daily_price,
+      ...(units !== COIN_UNIT ? { coin_units_per_coin: units } : {}),
+      ...(wantsPoints && pointQuote ? { points_quote_token: pointQuote.quote_token } : {}),
+    }), "采购成功")
   }
   async function previewPoints() {
     if (!product || selectedPoints === null || selectedPoints <= 0 || pointQuoting || selectedPriceChanged) return
@@ -1226,27 +1261,23 @@ export function PassPage() {
     }
   }
   async function refundPass() {
-    if (refundId == null || busy || issue || data.loading || data.error) return
-    setBusy(true)
-    try {
-      await fund(`/users/provider-pass/${refundId}/refund/`, {})
-      setRefundId(null)
-      setNotice("通行证退款成功")
-    } catch (cause) {
-      if (uncertain(cause)) setIssue("退款结果未确认，请先刷新采购记录和钱包流水核对。")
-      else {
-        setRefundId(null)
-        setNotice(message(cause))
-      }
-    } finally {
-      await data.reload().catch(() => {})
-      setBusy(false)
-    }
+    if (!refundRow || busy || needsCheck || data.loading || data.error) return
+    await complete(() => submitPass({}, refundRow.id), "通行证退款成功")
   }
   return (
     <div className="space-y-6">
       <PageHeader title="接单通行证" back="/mine" />
-      <Notice tone={["提现申请已提交", "收款账户已保存", "收款账户已保存，已重新核对。", "已解绑", "采购成功", "通行证退款成功"].includes(notice) ? "success" : "info"}>{notice}</Notice>
+      <Notice tone={notice?.tone}>{notice?.text}</Notice>
+      {!!pending.data?.length && <Panel className="gap-3 p-4 md:p-4">
+        <h2 className="text-sm font-semibold">待核对的通行证交易</h2>
+        {pending.data.map(original => <div key={original.key} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+          <span className="min-w-0 break-all">{original.path === passPath ? "购买" : "退款"}请求号 {original.requestId}</span>
+          <Button type="button" variant="outline" disabled={busy} onClick={() => void checkReceipt(original)}>按原号查回</Button>
+        </div>)}
+      </Panel>}
+      <Notice tone="warning">{receiptNotice}</Notice>
+      {pending.error && <Notice error>{pending.error} <Button type="button" variant="outline"
+        onClick={() => void pending.reload().catch(() => {})}>重新读取待核记录</Button></Notice>}
       <LoadState
         hasData={data.data != null}
         loading={data.loading}
@@ -1263,7 +1294,7 @@ export function PassPage() {
                     {data.data.active_tier_display || "当前无通行证"}
                   </h2>
                 </div>
-                <div className="flex items-center gap-2">{data.data.active_tier && <Status value="ACTIVE" label="生效中" />}<Button type="button" variant="outline" disabled={busy || data.loading} onClick={() => void data.reload().catch(() => {})}>刷新状态</Button></div>
+                <div className="flex items-center gap-2">{data.data.active_tier && <Status value="ACTIVE" label="生效中" />}<Button type="button" variant="outline" disabled={busy || data.loading} onClick={() => void refreshRecords()}>刷新状态</Button></div>
               </div>
               <div className="mt-5">
                 <DetailGrid
@@ -1320,15 +1351,12 @@ export function PassPage() {
                     className="mt-5 h-11 w-full"
                     variant="outline"
                     disabled={
-                      busy ||
+                      busy || needsCheck ||
                       data.loading || !!data.error ||
                       (!data.data!.points_payment_available && data.data!.balance < row.daily_price) ||
                       !!data.data!.purchase_block_reason
                     }
-                    onClick={() => {
-                      setProduct({ ...row, coin_units_per_coin: units })
-                      setIssue("")
-                    }}
+                    onClick={() => setProduct({ ...row, coin_units_per_coin: units })}
                   >
                     {data.data!.purchase_block_reason
                       ? "暂不可购买"
@@ -1337,34 +1365,11 @@ export function PassPage() {
                 </section>
               ))}
             </div>
-            <Panel className="gap-3 p-4 md:p-4">
-              <h2 className="flex items-center gap-2 text-sm font-semibold">
-                <History className="size-4 text-primary" />
-                采购记录
-              </h2>
-              {!data.data.history.length && (
-                <p className="text-sm text-muted-foreground">暂无采购记录</p>
-              )}
-              {data.data.history.map((row) => (
-                <div className="space-y-1 border-t pt-3 text-sm" key={row.id}>
-                  <strong>
-                    {row.tier_display} · {row.days} 天
-                  </strong>
-                  <p>{money(row.paid_amount, units)} {coinText(" 浪花")}</p>
-                  {!!row.points_hundredths && <p>积分抵扣 {row.points_hundredths / 100} 积分，抵 {money(row.point_discount_amount, units)} {coinUnit()}</p>}
-                  <p className="text-xs text-muted-foreground">
-                    {date(row.starts_at)} — {date(row.expires_at)}
-                  </p>
-                  {row.refunded ? <p className="text-xs text-muted-foreground">已退款{row.points_returned ? `，退回 ${row.points_returned / 100} 积分` : ""}</p> : row.refundable && (
-                    <Button type="button" variant="outline" disabled={busy || data.loading}
-                      onClick={() => { setIssue(""); setRefundId(row.id) }}>申请退款</Button>
-                  )}
-                </div>
-              ))}
-            </Panel>
           </>
         )}
       </LoadState>
+      <PassPurchaseHistory recent={data.data?.history} units={units} refresh={historyVersion}
+        disabled={busy || needsCheck || data.loading || !!data.error} onRefund={setRefundId} />
       <Confirm
         open={!!product}
         title="确认采购通行证"
@@ -1372,12 +1377,11 @@ export function PassPage() {
         onClose={() => setProduct(null)}
         onConfirm={() => void buy()}
         busy={busy}
-        disabled={!!issue || data.loading || !!data.error || !!data.data?.purchase_block_reason ||
+        disabled={needsCheck || data.loading || !!data.error || !!data.data?.purchase_block_reason ||
           selectedPriceChanged || selectedPoints === null || pointQuoting || (wantsPoints && (!pointQuote || !pointQuote.balance_sufficient)) ||
           (!!product && !wantsPoints && (data.data?.balance ?? 0) < product.daily_price)}
         label="确认采购"
       >
-        <Notice tone="warning">{issue}</Notice>
         {selectedPriceChanged && <p role="status" className="text-sm">采购价格或钱包单位已更新，请重新选择通行证。</p>}
         {data.loading && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><RefreshCw className="size-4 animate-spin" aria-hidden="true" />正在更新通行证与钱包余额…</p>}
         {data.error && <Notice error>
@@ -1408,17 +1412,6 @@ export function PassPage() {
           {pointError && <p role="alert" className="text-sm text-destructive">{pointError}</p>}
           {pointQuote && !selectedPriceChanged && <p role="status" className="text-sm">实际使用 {pointQuote.points_hundredths / 100} 积分，抵扣 {money(pointQuote.discount_units, units)} {coinUnit()}；{pointQuote.balance_sufficient ? "钱包余额充足" : "钱包余额不足"}。</p>}
         </div>}
-        {issue && (
-          <Button
-            variant="outline"
-            onClick={() => {
-              setProduct(null)
-              void data.reload().catch(() => {})
-            }}
-          >
-            查看最新通行证
-          </Button>
-        )}
       </Confirm>
       <Confirm
         open={refundId != null}
@@ -1427,20 +1420,15 @@ export function PassPage() {
         onClose={() => setRefundId(null)}
         onConfirm={() => void refundPass()}
         busy={busy}
-        disabled={!!issue || data.loading || !!data.error}
+        disabled={needsCheck || !refundRow || data.loading || !!data.error}
         label="确认退款"
       >
-        <Notice tone="warning">{issue}</Notice>
-        {refundId != null && data.data && (() => {
-          const row = data.data.history.find((item) => item.id === refundId)
-          return row ? <DetailGrid items={[
-            { label: "通行证", value: row.tier_display },
-              { label: "退回金额", value: `${money(row.paid_amount, units)} ${coinUnit()}` },
-            ...(row.points_hundredths ? [{ label: "退回积分", value: `${row.points_hundredths / 100} 积分` }] : []),
-            { label: "原生效时间", value: date(row.starts_at) },
-          ]} /> : null
-        })()}
-        {issue && <Button variant="outline" onClick={() => { setRefundId(null); void data.reload().catch(() => {}) }}>查看采购记录</Button>}
+        {refundRow ? <DetailGrid items={[
+          { label: "通行证", value: refundRow.tier_display },
+          { label: "退回金额", value: `${money(refundRow.paid_amount, units)} ${coinUnit()}` },
+          ...(refundRow.points_hundredths ? [{ label: "退回积分", value: `${refundRow.points_hundredths / 100} 积分` }] : []),
+          { label: "原生效时间", value: date(refundRow.starts_at) },
+        ]} /> : <Notice tone="warning">当前记录已无法确认可退款，请重新核对。</Notice>}
       </Confirm>
     </div>
   )

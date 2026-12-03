@@ -137,6 +137,23 @@ test("unknown fund result preserves the same id when retrying reordered payload"
   assert.equal(ids[0], ids[1]);
 });
 
+test("a fresh-only purchase keeps an existing original number without another POST", async () => {
+  login();
+  const path = "/users/provider-pass/", payload = { tier: "BRONZE", days: 1 };
+  let submissions = 0;
+  globalThis.fetch = async () => {
+    submissions++;
+    throw new TypeError("network interrupted");
+  };
+  await assert.rejects(fundRequest("provider", path, payload, { rejectExistingRequest: true }));
+  const original = listPendingFundRequests("provider", value => value === path);
+  assert.equal(original.length, 1);
+  await assert.rejects(fundRequest("provider", path, payload, { rejectExistingRequest: true }),
+    (error: { errorCode: string }) => error.errorCode === "FUND_REQUEST_PENDING");
+  assert.equal(submissions, 1);
+  assert.deepEqual(listPendingFundRequests("provider", value => value === path), original);
+});
+
 test("explicit fund intent id is retained and processed receipt is recovered", async () => {
   login();
   let submitted: any;
