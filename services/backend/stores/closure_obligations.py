@@ -11,12 +11,12 @@ import json
 from collections import Counter
 
 from django.db import DatabaseError, InterfaceError
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 
 from console.models import AdminAuditLog
 from console.payroll_calculation import fingerprint, verified_payroll_run_lines
 from console.payroll_models import PayrollRun, PayrollSeparationSettlement
-from engagement.models import MemberBenefitGrant, MemberTag, PointLedger, RewardClaim, RewardItem
+from engagement.models import MemberBenefitGrant, MemberTag, PointFundingLot, PointLedger, RewardClaim, RewardItem
 from orders.models import AfterSale, Order, OrderContinuation, OrderProvider, Reservation
 from wallet.models import (
     IncomeHold, ProviderReport, RechargeGiftApproval, WithdrawRequest,
@@ -479,6 +479,11 @@ def _completed_lottery_points_without_receipt(alias):
 
 
 def _read_reward_claims(store):
+    from engagement.services import (
+        original_lottery_credit, valid_balance_reward_funding_lot, valid_balance_reward_transaction,
+    )
+    from wallet.models import Transaction
+
     alias = store.database_alias
     count, facts, blockers, _state = _status_rows(
         RewardClaim.objects.using(alias).filter(status__in=[
@@ -489,6 +494,40 @@ def _read_reward_claims(store):
     )
     unverified_claims = [(pk, RewardItem.Kind.TAG) for pk in _completed_tags_without_delivery_evidence(alias)]
     unverified_claims.extend((pk, RewardItem.Kind.POINTS) for pk in _completed_lottery_points_without_receipt(alias))
+    reversals = Transaction.objects.using(alias).filter(
+        reversal_of_id=OuterRef('balance_transaction_id'), status=Transaction.Status.SUCCESS,
+    )
+    balance_claims = list(
+        RewardClaim.objects.using(alias)
+        .filter(status=RewardClaim.Status.COMPLETED, kind_snapshot=RewardItem.Kind.BALANCE)
+        .select_related('balance_transaction__wallet')
+        .annotate(credit_reversed=Exists(reversals))
+        .order_by('pk')
+    )
+    lots = PointFundingLot.objects.using(alias).in_bulk(
+        [f'reward-claim:{claim.pk}' for claim in balance_claims], field_name='source_key',
+    )
+    for claim in balance_claims:
+        credit = original_lottery_credit(claim)
+        lot = lots.get(f'reward-claim:{claim.pk}')
+        if (credit is None or claim.credit_reversed or not valid_balance_reward_transaction(claim, credit)
+                or not valid_balance_reward_funding_lot(claim, credit, lot)
+                or (claim.balance_transaction_id is None and credit.reversals.using(alias)
+                    .filter(status=Transaction.Status.SUCCESS).exists())):
+            unverified_claims.append((claim.pk, RewardItem.Kind.BALANCE))
+            continue
+        facts.append({
+            'id': claim.pk, 'type': 'reward_claim', 'status': claim.status,
+            'kind': claim.kind_snapshot, 'receipt_state': 'VERIFIED',
+            'transaction_id': credit.pk, 'account_id': claim.account_id, 'wallet_id': credit.wallet_id,
+            'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
+            'balance_before': credit.balance_before, 'balance_after': credit.balance_after,
+            'created_at': credit.created_at.isoformat(),
+            'receipt_binding': 'LINKED' if claim.balance_transaction_id else 'LEGACY_LOTTERY',
+            'funding_lot_id': lot.pk, 'funding_lot_remaining': lot.remaining,
+            'funding_lot_coin_units_per_coin': lot.coin_units_per_coin,
+            'funding_lot_created_at': lot.created_at.isoformat(),
+        })
     for claim_id, kind in unverified_claims:
         facts.append({
             'id': claim_id, 'type': 'reward_claim', 'status': RewardClaim.Status.COMPLETED,

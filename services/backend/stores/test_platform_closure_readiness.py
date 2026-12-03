@@ -388,6 +388,238 @@ class PlatformClosureReadinessTests(TransactionTestCase):
             self.assertEqual(PointLedger.objects.filter(account_id=account_id).count(), 2)
             self.assertFalse(Transaction.objects.filter(wallet__account_id=account_id).exists())
 
+    def test_completed_balance_rewards_require_the_original_same_store_credit(self):
+        from club_accounts.services import get_or_create_account_for_legacy_user
+        from engagement.models import LotteryCampaign, LotteryPrize, OrderFundingAllocation, PointFundingLot
+        from engagement.models import RewardClaim, RewardItem
+        from orders.tests.factories import make_provider, make_service
+        from wallet.models import Transaction
+
+        account_id, claim_id, credit_id = 809151, 809152, 809154
+        credits = []
+        create_claim = RewardClaim.objects.create
+        create_transaction = Transaction.objects.create
+
+        def create_credit(**fields):
+            if fields.get('tx_type') == Transaction.TxType.GIFT and fields['wallet'].account_id == account_id:
+                fields['id'] = credit_id
+            return create_transaction(**fields)
+
+        for store, host, amount in ((self.first, 'sl.esports.club', 300), (self.second, 'xa.esports.club', 700)):
+            with store_context(store):
+                account = ClubAccount.objects.create_account(
+                    id=account_id, username='closure-balance-owner', account_type='BOSS', account_no='XA809151',
+                )
+                Wallet.objects.create(account=account)
+                MemberProfile.objects.create(account=account, points_balance=1000)
+                campaign = LotteryCampaign.objects.create(
+                    id=809153, name='隔离余额奖池', point_cost=10, enabled=True, pity_enabled=False,
+                )
+                reward = RewardItem.objects.create(
+                    code='closure-balance', name='隔离余额奖品', kind='BALANCE',
+                    balance_amount=amount, is_active=True, in_shop=False,
+                )
+                LotteryPrize.objects.create(campaign=campaign, reward=reward, probability=10000)
+                token, _ = issue_account_tokens(account)
+            boss = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + token)
+            with (
+                patch.object(RewardClaim.objects, 'create',
+                             side_effect=lambda **fields: create_claim(id=claim_id, **fields)),
+                patch.object(Transaction.objects, 'create', side_effect=create_credit),
+            ):
+                issued = boss.post('/api/club/lottery/', {
+                    'campaign_id': campaign.pk, 'version': campaign.version,
+                    'client_request_id': 'closure-balance-reward',
+                }, format='json')
+            self.assertEqual(issued.status_code, 200, issued.data)
+            with store_context(store):
+                credit = RewardClaim.objects.get(pk=claim_id, status='COMPLETED').balance_transaction
+                self.assertEqual((credit.pk, credit.amount, credit.coin_units_per_coin), (credit_id, amount, 10))
+                credits.append(credit)
+            if store.pk == self.second.pk:
+                spent = 200
+                with store_context(store):
+                    provider_user = make_provider(deposit_mode='CASH', deposit_paid=40000)
+                    provider = get_or_create_account_for_legacy_user(provider_user)
+                    profile = provider_user.escort_profile
+                    profile.account = provider
+                    profile.save(update_fields=['account'])
+                    service = make_service(price=spent)
+                with override_settings(
+                    ORDINARY_SERVICE_FUNDING_ENABLED=True, BOSS_FUNDING_SELECTION_ENABLED=True,
+                    ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                    PLATFORM_PASS_REPAYMENT_ENABLED=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+                ):
+                    paid = boss.post('/api/orders/create/', {
+                        'service_id': service.pk, 'provider_id': provider.pk, 'gift_balance_amount': spent,
+                        'client_request_id': 'closure-balance-spend',
+                    }, format='json')
+                self.assertEqual(paid.data['code'], 0, paid.data)
+                with store_context(store):
+                    lot = PointFundingLot.objects.get(source_key=f'reward-claim:{claim_id}')
+                    allocation = OrderFundingAllocation.objects.get(order_id=paid.data['data']['id'], lot=lot)
+                    payment = Transaction.objects.get(order_id=allocation.order_id, tx_type=Transaction.TxType.PAY)
+                    self.assertEqual((allocation.kind, allocation.amount, payment.amount, lot.remaining),
+                                     ('GIFT', spent, -spent, amount - spent))
+            self.enter_settlement(store)
+        self.assertEqual(credits[0].pk, credits[1].pk)
+        self.assertEqual(self.platform_client(self.viewer).get(self.url(self.second)).status_code, 403)
+        scoped = self.platform_client(self.scoped)
+        self.assertEqual(scoped.get(self.url(self.first)).status_code, 403)
+
+        blocker = {'code': 'REWARD_CLAIMS_OUTSTANDING', 'resource': 'reward_claim',
+                   'reference': f'reward_claim:{claim_id}'}
+
+        def preflight(store, client):
+            response = client.get(self.url(store))
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response['Cache-Control'], 'no-store')
+            data = response.data['data']
+            self.assertFalse(data['can_finalize'])
+            self.assertNotContains(response, '隔离余额奖品')
+            obligations = data['obligations']
+            count = next(row['count'] for row in obligations['metrics'] if row['code'] == 'REWARD_CLAIMS')
+            return obligations['facts_sha256'], count, blocker in obligations['blockers']
+
+        neighbor = preflight(self.first, self.client)
+        self.assertEqual(neighbor[1:], (0, False))
+        with (
+            CaptureQueriesContext(connections['default']) as control_queries,
+            CaptureQueriesContext(connections[self.second.database_alias]) as tenant_queries,
+        ):
+            verified = preflight(self.second, scoped)
+        self.assertEqual(verified[1:], (0, False))
+        self.assertEqual(preflight(self.second, scoped), verified)
+        writes = {'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'ALTER', 'DROP', 'REPLACE'}
+        self.assertFalse([
+            row['sql'] for capture in (control_queries, tenant_queries) for row in capture.captured_queries
+            if row['sql'].lstrip().split(None, 1)[0].upper() in writes
+        ])
+
+        credit = credits[1]
+        with store_context(self.second):
+            Transaction.objects.filter(pk=credit.pk).update(
+                balance_before=credit.balance_before + 1, balance_after=credit.balance_after + 1,
+            )
+        changed = preflight(self.second, scoped)
+        self.assertEqual(changed[1:], verified[1:])
+        self.assertNotEqual(changed[0], verified[0])
+
+        with store_context(self.second):
+            Transaction.objects.filter(pk=credit.pk).update(
+                amount=credit.amount + 1, balance_before=credit.balance_before, balance_after=credit.balance_after,
+            )
+        damaged = preflight(self.second, scoped)
+        self.assertEqual(damaged[1:], (None, True))
+        self.assertNotEqual(damaged[0], verified[0])
+        self.assertEqual(preflight(self.first, self.client), neighbor)
+
+        with store_context(self.second):
+            Transaction.objects.filter(pk=credit.pk).update(amount=credit.amount)
+        self.assertEqual(preflight(self.second, scoped), verified)
+
+        with store_context(self.second):
+            PointFundingLot.objects.filter(pk=lot.pk).update(remaining=credit.amount + 1)
+        self.assertEqual(preflight(self.second, scoped)[1:], (None, True))
+        with store_context(self.second):
+            PointFundingLot.objects.filter(pk=lot.pk).update(remaining=lot.remaining)
+        self.assertEqual(preflight(self.second, scoped), verified)
+
+        with store_context(self.second):
+            reversal = Transaction.objects.create(
+                wallet_id=credit.wallet_id, reversal_of=credit, tx_type='GIFT', amount=-credit.amount,
+                balance_before=credit.balance_after, balance_after=credit.balance_before,
+                coin_units_per_coin=credit.coin_units_per_coin, status='SUCCESS',
+            )
+        self.assertEqual(preflight(self.second, scoped)[1:], (None, True))
+        with store_context(self.second):
+            Transaction.objects.filter(pk=reversal.pk).update(status='FAILED')
+        self.assertEqual(preflight(self.second, scoped), verified)
+        with store_context(self.second):
+            RewardClaim.objects.filter(pk=claim_id).update(balance_transaction=None)
+        historical = preflight(self.second, scoped)
+        self.assertEqual(historical[1:], (0, False))
+        self.assertNotEqual(historical[0], verified[0])
+        self.assertEqual(preflight(self.second, scoped), historical)
+        with store_context(self.second):
+            self.assertIsNone(RewardClaim.objects.get(pk=claim_id).balance_transaction_id)
+            Transaction.objects.filter(pk=credit.pk).update(remark='未关联原奖品的流水')
+        self.assertEqual(preflight(self.second, scoped)[1:], (None, True))
+        self.assertEqual(preflight(self.first, self.client), neighbor)
+
+    def test_legacy_balance_reward_cannot_borrow_a_linked_credit(self):
+        from django.utils import timezone
+
+        from engagement.models import PointFundingLot, RewardClaim, RewardItem
+        from wallet.models import Transaction
+
+        amount = 700
+        with store_context(self.second):
+            account = ClubAccount.objects.create_account(
+                username='closure-legacy-balance-owner', account_type='BOSS', account_no='XA809161',
+            )
+            wallet = Wallet.objects.create(account=account, balance=2 * amount, total_gift=2 * amount)
+            MemberProfile.objects.create(account=account, points_balance=0)
+            reward = RewardItem.objects.create(
+                code='closure-legacy-balance', name='隔离历史余额奖品', kind='BALANCE', balance_amount=amount,
+            )
+            fields = {
+                'account': account, 'reward': reward, 'source': 'LOTTERY', 'status': 'COMPLETED',
+                'kind_snapshot': reward.kind, 'name_snapshot': reward.name, 'balance_amount': amount,
+            }
+            legacy = RewardClaim.objects.create(event_key='closure-legacy-claim', **fields)
+            current = RewardClaim.objects.create(event_key='closure-current-claim', **fields)
+
+            def post_credit(claim, before):
+                return Transaction.objects.create(
+                    wallet=wallet, tx_type=Transaction.TxType.GIFT, amount=amount,
+                    balance_before=before, balance_after=before + amount,
+                    remark=f'积分抽奖：{claim.name_snapshot}（权益记录 {claim.pk}）',
+                )
+
+            legacy_credit = post_credit(legacy, 0)
+            current_credit = post_credit(current, amount)
+            for claim in (legacy, current):
+                PointFundingLot.objects.create(
+                    account=account, source_key=f'reward-claim:{claim.pk}', kind='GIFT', remaining=amount,
+                )
+            RewardClaim.objects.filter(pk__in=[legacy.pk, current.pk]).update(completed_at=timezone.now())
+            RewardClaim.objects.filter(pk=current.pk).update(balance_transaction=current_credit)
+
+        self.enter_settlement(self.second)
+        client = self.platform_client(self.scoped)
+
+        def preflight():
+            response = client.get(self.url(self.second))
+            self.assertEqual(response.status_code, 200, response.data)
+            obligations = response.data['data']['obligations']
+            count = next(row['count'] for row in obligations['metrics'] if row['code'] == 'REWARD_CLAIMS')
+            claims = [row['reference'] for row in obligations['blockers'] if row['resource'] == 'reward_claim']
+            return count, claims, response.data['data']['funds']
+
+        count, blockers, funds = preflight()
+        self.assertEqual((count, blockers), (0, []))
+        wallet_mismatch = {'code': 'WALLET_LOT_MISMATCH', 'resource': 'boss_account',
+                           'reference': f'account:{account.pk}'}
+        self.assertNotIn(wallet_mismatch, funds['blockers'])
+
+        with store_context(self.second):
+            Transaction.objects.filter(pk=legacy_credit.pk).update(remark='原流水证据缺失')
+            Transaction.objects.filter(pk=current_credit.pk).update(remark=legacy_credit.remark)
+        count, blockers, _funds = preflight()
+        self.assertEqual((count, blockers), (None, [f'reward_claim:{legacy.pk}']))
+
+        with store_context(self.second):
+            self.assertIsNone(RewardClaim.objects.get(pk=legacy.pk).balance_transaction_id)
+            self.assertEqual(RewardClaim.objects.get(pk=current.pk).balance_transaction_id, current_credit.pk)
+            Transaction.objects.filter(pk=legacy_credit.pk).update(remark=legacy_credit.remark)
+            Transaction.objects.filter(pk=current_credit.pk).update(remark=current_credit.remark)
+            PointFundingLot.objects.filter(source_key=f'reward-claim:{legacy.pk}').update(remaining=amount - 10)
+        count, blockers, funds = preflight()
+        self.assertEqual((count, blockers), (0, []))
+        self.assertEqual((funds['status'], funds['totals']), ('UNKNOWN', None))
+        self.assertIn(wallet_mismatch, funds['blockers'])
+
     def test_get_has_no_business_or_audit_writes(self):
         self.enter_settlement(self.first)
         with store_context(self.first):

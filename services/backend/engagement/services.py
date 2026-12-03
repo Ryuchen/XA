@@ -4,7 +4,7 @@ import secrets
 import string
 from datetime import timedelta
 from stores.db import transaction
-from django.db.models import Q, Sum, F
+from django.db.models import Exists, OuterRef, Q, Sum, F
 from django.conf import settings
 from django.utils import timezone
 from rest_framework.exceptions import APIException, NotFound, ValidationError
@@ -608,6 +608,18 @@ def valid_balance_reward_transaction(claim, tx):
             and claim.completed_at and claim.created_at <= tx.created_at <= claim.completed_at)
 
 
+def valid_balance_reward_funding_lot(claim, tx, lot):
+    """Check that the original gift lot's remaining amount is within its issued amount."""
+    return (
+        lot is not None and lot.account_id == claim.account_id and lot.kind == PointFundingLot.Kind.GIFT
+        and lot.source_key == f'reward-claim:{claim.pk}'
+        and lot.coin_units_per_coin in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+        and lot.coin_units_per_coin >= tx.coin_units_per_coin
+        and tx.created_at <= lot.created_at <= claim.completed_at
+        and 0 <= lot.remaining <= convert_coin_units(tx.amount, tx.coin_units_per_coin, lot.coin_units_per_coin)
+    )
+
+
 def reserve_reward(reward):
     if not reward.is_active:
         raise ValidationError('奖品暂未上架')
@@ -935,19 +947,21 @@ def _reject_lottery_request_conflict():
     raise ValidationError(LotteryRequestConflict.default_detail)
 
 
-def _original_lottery_credit(claim):
+def original_lottery_credit(claim):
     if claim.balance_transaction_id:
         return claim.balance_transaction
     # Before the FK, the credit carried the original claim number and name.
-    if not claim.completed_at:
+    if claim.source != 'LOTTERY' or not claim.completed_at:
         return None
     from wallet.models import Transaction
-    matches = list(Transaction.objects.select_related('wallet').filter(
+    alias = claim._state.db
+    bound_claims = RewardClaim.objects.using(alias).filter(balance_transaction_id=OuterRef('pk'))
+    matches = list(Transaction.objects.using(alias).select_related('wallet').filter(
         wallet__account_id=claim.account_id, coin_units_per_coin=LEGACY_COIN_UNITS,
         remark=f'积分抽奖：{claim.name_snapshot}（权益记录 {claim.pk}）',
         created_at__range=(claim.created_at, claim.completed_at),
-    ).order_by('id')[:2])
-    return matches[0] if len(matches) == 1 else None
+    ).annotate(bound_to_claim=Exists(bound_claims)).order_by('id')[:2])
+    return matches[0] if len(matches) == 1 and not matches[0].bound_to_claim else None
 
 
 def _lottery_points_after_draw(draw, ledgers, previous):
@@ -991,14 +1005,11 @@ def _verify_lottery_replay(batch, account, campaign_id, count, expected_version)
             raise LotteryReceiptReview()
         points = _lottery_points_after_draw(draw, ledgers, points)
         if claim.kind_snapshot == RewardItem.Kind.BALANCE or claim.balance_transaction_id:
-            tx = _original_lottery_credit(claim)
-            lot = PointFundingLot.objects.filter(account=account, source_key=f'reward-claim:{claim.pk}',
-                                                 kind=PointFundingLot.Kind.GIFT).first()
-            if (not tx or not valid_balance_reward_transaction(claim, tx) or tx.reversals.filter(status='SUCCESS').exists() or not lot
-                    or lot.coin_units_per_coin not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
-                    or lot.coin_units_per_coin < tx.coin_units_per_coin
-                    or not tx.created_at <= lot.created_at <= claim.completed_at
-                    or lot.remaining > convert_coin_units(tx.amount, tx.coin_units_per_coin, lot.coin_units_per_coin)):
+            tx = original_lottery_credit(claim)
+            lot = PointFundingLot.objects.filter(source_key=f'reward-claim:{claim.pk}').first()
+            if (not tx or not valid_balance_reward_transaction(claim, tx)
+                    or tx.reversals.filter(status='SUCCESS').exists()
+                    or not valid_balance_reward_funding_lot(claim, tx, lot)):
                 raise LotteryReceiptReview()
     if points != batch.points_balance:
         raise LotteryReceiptReview()
