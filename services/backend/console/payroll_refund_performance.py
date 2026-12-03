@@ -3,6 +3,7 @@ from collections import defaultdict
 from datetime import timedelta
 from django.db.models import Case, F, When
 from django.db.models.functions import Coalesce
+from django.utils import timezone
 
 from rest_framework.exceptions import ValidationError
 
@@ -311,8 +312,25 @@ def closed_period_refund_performance(run_id, *, cutoff=None, period_end=None):
     run = PayrollRun.objects.get(pk=run_id)
     monthly_events = monthly_payment_refund_events(run.month, cutoff=cutoff, period_end=period_end)
     events = [row for row in monthly_events if row['kind'] == 'REFUND']
+    later_refunds = [event for event in events if event['occurred_at'] > run.confirmed_at]
+    lines = run.snapshot.get('lines', [])
+    from .payroll_reemployment_refund_waiver import reemployment_refund_waivers
+    _, source_end = month_bounds(run.month)
+    waivers = reemployment_refund_waivers(
+        later_refunds, {line['account'] for line in lines},
+        period_end=min(source_end, period_end) if period_end else source_end, cutoff=cutoff or timezone.now(),
+    )
+    recorded_adjustments = set()
+    if waivers:
+        prior = PayrollRefundPerformanceAdjustment.objects.filter(original_run=run, account_id__in=waivers)
+        for account, refund_id, addon_id in prior.values_list('account_id', 'refund_id', 'addon_refund_id'):
+            source = ('ORDER', refund_id) if refund_id is not None else ('ADDON', addon_id)
+            recorded_adjustments.add((account, source))
+
     adjustments = []
-    for line in run.snapshot.get('lines', []):
+    for line in lines:
+        account = line['account']
+        waived = {(event['origin'], event['id']) for _, event in waivers.get(account, [])}
         plan = line['plan_snapshot']
         basis = line['performance_basis_fen']
         from .payroll_models import PayrollSeparationSettlement
@@ -357,7 +375,7 @@ def closed_period_refund_performance(run_id, *, cutoff=None, period_end=None):
         # A sale after a refund must not affect the performance immediately
         # before that refund. Replay payments and refunds in event order;
         # later sales are paid through their own late-recognition path.
-        later = sorted([*late_payments, *(event for event in events if event['occurred_at'] > run.confirmed_at)],
+        later = sorted([*late_payments, *later_refunds],
                        key=lambda row: (row['occurred_at'], row['origin'], row['kind'], row['id']))
         for event in later:
             if event['kind'] == 'PAYMENT':
@@ -365,10 +383,16 @@ def closed_period_refund_performance(run_id, *, cutoff=None, period_end=None):
                 continue
             if plan['target_scope'] == 'PERSON' and event['account_id'] != line['account']:
                 continue
+            source = (event['origin'], event['id'])
             before = _performance(basis, plan)
-            basis += event['amount_fen']
+            if source in waived:
+                # A recorded effect still needs a zero projection so existing revisions can reconcile it.
+                if (account, source) not in recorded_adjustments:
+                    continue
+            else:
+                basis += event['amount_fen']
             after = _performance(basis, plan)
-            adjustments.append({'account_id': line['account'], 'refund_id': event['id'], 'refund_origin': event['origin'],
+            adjustments.append({'account_id': account, 'refund_id': event['id'], 'refund_origin': event['origin'],
                 'original_run_id': run.pk, 'performance_before_fen': before,
                 'performance_after_fen': after, 'adjustment_fen': after - before})
     return adjustments

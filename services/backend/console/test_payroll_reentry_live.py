@@ -16,7 +16,8 @@ from console.dictionary_models import BusinessDictionaryItem
 from console.payroll_calculation import plan_snapshot
 from console.payroll_models import (
     PayrollEventBarrier, PayrollReemployment, PayrollReemploymentPlan, PayrollReemploymentRefundWaiver,
-    PayrollRefundPerformanceApplication, PayrollRun, PayrollSeparationSettlement, SalaryPlan,
+    PayrollRefundPerformanceAdjustment, PayrollRefundPerformanceApplication,
+    PayrollRun, PayrollSeparationSettlement, SalaryPlan,
 )
 from console.payroll_reemployment_refund_waiver import capture_reemployment_refund_waivers
 from console.payroll_refund_performance import verify_refund_wallet_event
@@ -375,6 +376,113 @@ class PayrollReentryLiveTest(TransactionTestCase):
         self.assertFalse(PayrollRefundPerformanceApplication.objects.filter(
             adjustment__account=self.employee, adjustment__refund=refund).exists())
 
+    def exercise_confirmed_reentry_waiver(self, *, live):
+        colleague, _ = self.staff([])
+        with self.on(self.earliest.replace(day=5)):
+            _, first_closeout = self.close(self.earliest, live=live)
+        with self.on(self.earliest.replace(day=6)):
+            old_plan_id = self.reenter(first_closeout, live=live)
+        with self.on(self.earliest.replace(day=7)):
+            old_order, old_debit = self.pay(200, 'confirmed-reentry-old-pay')
+        with self.on(self.prior.replace(day=5)):
+            old_run, closeout = self.close(self.prior, live=live)
+
+        with self.on(self.current.replace(day=5)):
+            self.reenter(closeout, live=live)
+            self.assign(self.current)
+            self.assign(self.current, account=colleague)
+            _, new_debit = self.pay(800, 'confirmed-reentry-new-pay')
+        with self.on(self.current.replace(day=6)):
+            preview = self.preview(self.current)
+            self.assertEqual(self.performance(self.employee_line(preview)), (800, 400, 1400))
+            confirmed = self.record_run(self.current, preview, live=live)
+
+        with self.on(self.current.replace(day=7)):
+            path = f'/api/admin/orders/{old_order.pk}/refund'
+            quote = self.data(self.orders.admin.get(f'{path}-preview/'))
+            payload = {'reason': '已确认重入工资后的旧单退款', 'plan_token': quote['plan_token'],
+                       'client_request_id': 'confirmed-reentry-old-refund'}
+            for _ in range(2):
+                self.data(self.orders.admin.post(f'{path}/', payload, format='json'))
+            refund = old_order.refund_records.get()
+            credit = verify_refund_wallet_event(refund)
+            self.assertEqual((credit.amount, credit.coin_units_per_coin), (200, 10))
+            self.assertGreater(credit.created_at, confirmed.confirmed_at)
+            self.assertEqual(timezone.localdate(credit.created_at).replace(day=1), self.current)
+            self.assertEqual(old_order.transactions.filter(tx_type=Transaction.TxType.REFUND).count(), 1)
+
+        following = (self.current.replace(day=28) + timedelta(days=4)).replace(day=1)
+        with self.on(following.replace(day=5)):
+            self.assign(following)
+            self.assign(following, account=colleague)
+            pending = self.preview(following)
+            pending_employee = self.employee_line(pending)
+            pending_other = self.employee_line(pending, account=colleague)
+            entry = {'kind': 'PERFORMANCE', 'original_run_id': confirmed.pk, 'refund_id': refund.pk,
+                     'refund_origin': 'ORDER', 'activity_id': None, 'amount_fen': 100, 'waived_fen': 0}
+            for line in (pending_employee, pending_other):
+                self.assertEqual((line['total_fen'], line['refund_deduction_plan']['entries']), (900, [entry]))
+
+            if live:
+                self.assertEqual((recover_separation_performance_waivers.run(), recover_separation_performance_waivers.run()), (1, 0))
+            else:
+                with transaction.atomic():
+                    self.assertEqual(capture_reemployment_refund_waivers(closeout), 1)
+                    self.assertEqual(capture_reemployment_refund_waivers(closeout), 0)
+            waiver = PayrollReemploymentRefundWaiver.objects.get()
+            self.assertEqual((waiver.settlement_id, waiver.refund_id, waiver.source_run_id, waiver.plan_id,
+                              waiver.source_payment_id), (closeout.pk, refund.pk, old_run.pk, old_plan_id, old_debit.pk))
+            for bad_proof in ({'source_payment_id': new_debit.pk}, {'settlement_id': first_closeout.pk},
+                              {'created_at': timezone.now() + timedelta(days=1)}):
+                with self.subTest(bad_proof=bad_proof), transaction.atomic():
+                    PayrollReemploymentRefundWaiver.objects.filter(pk=waiver.pk).update(**bad_proof)
+                    self.assertEqual(self.employee_line(self.preview(following)), pending_employee)
+                    transaction.set_rollback(True)
+
+            revised = self.preview(following)
+            employee = self.employee_line(revised)
+            self.assertEqual((employee['total_fen'], employee['refund_deduction_plan']['deducted_fen'],
+                              employee['refund_deduction_plan']['entries']), (1000, 0, []))
+            self.assertEqual(self.employee_line(revised, account=colleague), pending_other)
+
+            with transaction.atomic():
+                # Preserve earlier adjustment records for the existing append-only correction.
+                prior = PayrollRefundPerformanceAdjustment.objects.create(
+                    account=self.employee, original_run=confirmed, refund=refund,
+                    before_fen=400, after_fen=300, amount_fen=100,
+                )
+                correction = self.employee_line(self.preview(following))['refund_deduction_plan']
+                revision, = correction['performance_revisions']
+                self.assertEqual((correction['deducted_fen'], revision['adjustment_id'], revision['corrected_amount_fen']),
+                                 (0, prior.pk, 0))
+                transaction.set_rollback(True)
+
+            if live:
+                self.assertEqual(self.confirm(following, pending).status_code, 409)
+            new_run = self.record_run(following, revised, live=live)
+            if live:
+                for run in (confirmed, new_run):
+                    replay = self.data(self.confirm(run.month, {'fingerprint': run.fingerprint}))
+                    self.assertEqual((replay['run_id'], replay['fingerprint'], replay['lines']),
+                                     (run.pk, run.fingerprint, run.snapshot['lines']))
+                applied, = PayrollRefundPerformanceApplication.objects.filter(adjustment__refund=refund)
+                self.assertEqual((applied.adjustment.account_id, applied.run_id, applied.amount_fen),
+                                 (colleague.pk, new_run.pk, 100))
+
+            for run in (confirmed, new_run):
+                history, = self.data(self.payroll.get('/api/admin/payroll/runs/', {
+                    'month': run.month.strftime('%Y-%m'),
+                }))['list']
+                self.assertEqual((history['id'], history['fingerprint'], history['snapshot']),
+                                 (run.pk, run.fingerprint, run.snapshot))
+            self.assertFalse(PayrollRefundPerformanceAdjustment.objects.filter(
+                account=self.employee, original_run=confirmed, refund=refund).exists())
+            roi = self.data(self.payroll.get('/api/admin/operating-roi/', {
+                'start_date': self.current.isoformat(), 'end_date': self.current.replace(day=7).isoformat(),
+            }))['operating']
+            self.assertEqual((roi['paid_consumption_fen'], roi['refunded_consumption_fen'],
+                              roi['net_consumption_fen']), (800, 200, 600))
+
     def deferred_performance(self, preview):
         line = self.employee_line(preview)
         version, = line['reemployment_performance_sources']
@@ -416,3 +524,11 @@ class PayrollReentryLiveTest(TransactionTestCase):
     @skipUnless(connection.vendor == 'mysql', 'Real payroll confirmation and reemployment require MySQL')
     def test_live_deferred_reentry_preview_and_confirmation(self):
         self.exercise_deferred_waiver(live=True)
+
+    @skipUnless(connection.vendor == 'sqlite', 'SQLite preview with historical employment fixtures')
+    def test_confirmed_reentry_preview_with_prior_cycle_waiver(self):
+        self.exercise_confirmed_reentry_waiver(live=False)
+
+    @skipUnless(connection.vendor == 'mysql', 'Real payroll confirmation and reemployment require MySQL')
+    def test_live_confirmed_reentry_and_next_month_waiver(self):
+        self.exercise_confirmed_reentry_waiver(live=True)
