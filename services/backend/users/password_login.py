@@ -78,7 +78,7 @@ def _check_sms_cooldown(account):
         remaining = (latest.sms_sent_at + timedelta(seconds=60) - timezone.now()).total_seconds()
         if remaining > 0:
             from math import ceil
-            raise PasswordSmsError(f'验证码已发送，请 {ceil(remaining)} 秒后再试', 429, 'SMS_RATE_LIMITED')
+            raise PasswordSmsError(f'请在 {ceil(remaining)} 秒后再获取验证码', 429, 'SMS_RATE_LIMITED')
 
 
 def _check_locked_account(locked, authenticated):
