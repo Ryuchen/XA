@@ -38,7 +38,8 @@ from orders.tests.test_reservation_api import LIST_URL, slot
 from stores.context import store_context
 from stores.models import Store
 from stores.tests_hosts import xinan_store
-from users.models import EscortProfile
+from users.models import EscortProfile, RecruitmentAdmission, RecruitmentResult
+from users.recruitment_eligibility import MISSING_CURRENT_ADMISSION
 from users.test_recruitment_readmission import ReentryFixtures
 from wallet.models import CashDepositTopup, SystemConfig
 
@@ -74,6 +75,9 @@ class ReadmittedOrderEntryTests(ReentryFixtures, APITransactionTestCase):
         self.assertIn('locmem', settings.CACHES['default']['BACKEND'])
         emit('resources', databases={alias: connections[alias].settings_dict['NAME']
                                     for alias in sorted(self.databases)}, message_broker=settings.CELERY_BROKER_URL)
+        self.prepare_stores()
+
+    def prepare_stores(self):
         self.a = Store.objects.create(slug='shenglang', name='声浪合成门店', entity_prefix='SL',
             database_alias='store_a', status=Store.Status.ACTIVE, initialized_at=timezone.now())
         self.b = xinan_store()
@@ -187,7 +191,7 @@ class ReadmittedOrderEntryTests(ReentryFixtures, APITransactionTestCase):
             self.assertIsNone(profile.wechat_avatar_verified_at)
             self.assertEqual(observed, ['/sns/oauth2/access_token'])
 
-    def prepare_store(self, store, host):
+    def start_reentry(self, host):
         self.host = host
         self.client = APIClient(HTTP_HOST=host)
         ReentryFixtures.setUp(self)
@@ -196,7 +200,10 @@ class ReadmittedOrderEntryTests(ReentryFixtures, APITransactionTestCase):
         self.assertEqual(self.original.deposit_mode, 'EARNINGS')
         self.assertFalse(self.original.deposit_proof)
         self.assertFalse(CashDepositTopup.objects.exists())
-        reentry = self.submit_reentry()
+        return self.submit_reentry()
+
+    def prepare_store(self, store, host):
+        reentry = self.start_reentry(host)
         training, exam = self.record_pair('entry-exam', reentry=reentry)
         self.assertEqual(exam['training_result_id'], training['id'])
         self.authenticate_admin(PERMISSIONS)
@@ -210,7 +217,15 @@ class ReadmittedOrderEntryTests(ReentryFixtures, APITransactionTestCase):
         self.wechat_callback('sync_avatar', profile)
         self.success(self.owner.post('/api/users/escorts/status/', {'status': 'AVAILABLE'}, format='json'))
         admin_actor = self.authenticate_admin(['escort:view', 'user:ban'])
-        admin = self.client
+        emit('provider', store=store.slug, account=self.account.pk, cycle=self.account.business_cycle,
+             original_admission=self.first_receipt['admission_id'], admission=admission['admission_id'],
+             exam=exam['id'], wechat_avatar_verified_at=profile.wechat_avatar_verified_at,
+             avatar_source=profile.avatar_source, legacy_exempt=profile.wechat_avatar_legacy_exempt,
+             wechat_bound=self.account.is_openid_bound, login='password_sms', deposit_mode=self.original.deposit_mode)
+        return {**self.prepare_order_context(store, host), 'admin': self.client,
+                'profile': profile, 'admin_actor': admin_actor.pk}
+
+    def prepare_order_context(self, store, host):
         buyer = make_user()
         buyer_account = get_or_create_account_for_legacy_user(buyer)
         link_legacy_relations(buyer, buyer_account)
@@ -228,15 +243,9 @@ class ReadmittedOrderEntryTests(ReentryFixtures, APITransactionTestCase):
         for delay, tier in enumerate(('BLACK', 'GOLD', 'SILVER', 'BRONZE', 'NONE')):
             SystemConfig.objects.update_or_create(key='provider_pass_delay_seconds_' + tier,
                                                    defaults={'value': str(delay)})
-        emit('provider', store=store.slug, account=self.account.pk, cycle=self.account.business_cycle,
-             original_admission=self.first_receipt['admission_id'], admission=admission['admission_id'],
-             exam=exam['id'], wechat_avatar_verified_at=profile.wechat_avatar_verified_at,
-             avatar_source=profile.avatar_source, legacy_exempt=profile.wechat_avatar_legacy_exempt,
-             wechat_bound=self.account.is_openid_bound, login='password_sms', deposit_mode=self.original.deposit_mode)
-        return dict(store=store.slug, provider=self.account, client=self.owner, admin=admin, profile=profile,
-                    admin_actor=admin_actor.pk, service=service, boss=boss, wallet=wallet)
+        return dict(store=store.slug, provider=self.account, client=self.owner, service=service, boss=boss, wallet=wallet)
 
-    def offer(self, local, suffix):
+    def pay_offer(self, local, suffix):
         key = 'xa42-order-' + suffix
         data = self.success(local['boss'].post('/api/orders/create/', {
             'service_id': local['service'].pk, 'dispatch_mode': 'AUTO_GRAB', 'client_request_id': key,
@@ -246,6 +255,10 @@ class ReadmittedOrderEntryTests(ReentryFixtures, APITransactionTestCase):
         payment = order.transactions.get(tx_type='PAY')
         self.assertLess(payment.amount, 0)
         self.assertEqual(payment.wallet_id, local['wallet'].pk)
+        return order, payment
+
+    def offer(self, local, suffix):
+        order, payment = self.pay_offer(local, suffix)
         # Run the actual post-commit opening task in the store context; the broker is process-local.
         self.assertEqual(open_committed_grab_order.run(order.pk), 'OPENED')
         round_ = OrderGrabRound.objects.get(pool__order=order)
@@ -256,7 +269,7 @@ class ReadmittedOrderEntryTests(ReentryFixtures, APITransactionTestCase):
         self.assertEqual(unranked_delay, 4)
         visible_at = latest_open + timedelta(seconds=unranked_delay)
         sleep(max(0, (visible_at - timezone.now()).total_seconds()) + 0.1)
-        emit('opening', store=local['store'], order=order.pk, request=key, payment=payment.pk,
+        emit('opening', store=local['store'], order=order.pk, request='xa42-order-' + suffix, payment=payment.pk,
              debit=payment.amount, round=round_.pk, opened_by=latest_open, visible_by=visible_at,
              deadline=round_.deadline, status=round_.single_state.status)
         return order, round_
@@ -309,6 +322,63 @@ class ReadmittedOrderEntryTests(ReentryFixtures, APITransactionTestCase):
              reservation=booking.pk, request=key, status=booking.status, confirmed_at=booking.confirmed_at,
              deadline=booking.confirmation_deadline, confirm_log=log.pk, clock_receipt=clock.pk,
              clock_state=clock.state, upper_at=clock.upper_at)
+
+    def test_same_grab_request_succeeds_after_current_rule_readmission(self):
+        key = 'xa42-grab-after-rule-change'
+        with store_context(self.b):
+            neighbour = self.prepare_store(self.b, 'xa.esports.club')
+            neighbour_order, neighbour_round = self.offer(neighbour, 'reentry-rule-xa')
+            self.grab(neighbour, neighbour_order, neighbour_round, key)
+
+        with store_context(self.a):
+            old_intake = self.start_reentry('sl.esports.club')
+            self.assertEqual(self.account.pk, neighbour['provider'].pk)
+            _, old_exam = self.record_pair('before-rule-change', reentry=old_intake)
+            previous = self.rule
+            self.rule = previous.position.rules.create(
+                version=2, title=previous.title, accepting=True, validity_days=7, operator=previous.operator,
+                training_standard='当前培训要求', assessment_standard='当前考核要求',
+            )
+            current = self.submit_reentry('current-rule-intake')
+            self.assertEqual((current['id'], current['business_cycle'], current['revision'], current['position_version']),
+                             (old_intake['id'], self.account.business_cycle, old_intake['revision'] + 1, 2))
+            profile = EscortProfile.objects.get(account=self.account)
+            self.wechat_callback('bind_wechat', profile)
+            local = self.prepare_order_context(self.a, 'sl.esports.club')
+            order, round_ = self.offer(local, 'reentry-rule-sl')
+            url = f'/api/orders/orders/{order.pk}/grab/'
+            request = {'client_request_id': key}
+
+            def denied_without_receipt(message):
+                result = self.owner.post(url, request, format='json')
+                self.assertEqual((result.status_code, result.data.get('msg')), (400, message))
+                self.assertFalse(OrderGrabReceiptProbe.objects.filter(round=round_).exists())
+                self.assertFalse(OrderGrabSingleAdmission.objects.filter(round=round_).exists())
+                order.refresh_from_db()
+                self.assertEqual((order.status, order.provider_account_id), ('PENDING', None))
+                emit('grab-denied', store=self.a.slug, account=self.account.pk, cycle=self.account.business_cycle,
+                     order=order.pk, round=round_.pk, request=key, http=result.status_code, reason=message,
+                     receipts=0, candidates=0)
+
+            denied_without_receipt('首次接单前请从本人微信获取头像')
+            self.wechat_callback('sync_avatar', profile)
+            self.assertEqual(self.client.post(self.admit, self.admission_body(current, old_exam['id']),
+                                              format='json').status_code, 409)
+            denied_without_receipt(MISSING_CURRENT_ADMISSION)
+            _, exam = self.record_pair('current-rule-exam', reentry=current)
+            denied_without_receipt(MISSING_CURRENT_ADMISSION)
+            admission = self.accepted(self.client.post(self.admit, self.admission_body(current, exam['id']), format='json'))
+            self.assertEqual((admission['account_id'], admission['business_cycle'], admission['assessment_result_id']),
+                             (self.account.pk, self.account.business_cycle, exam['id']))
+            self.success(self.owner.post('/api/users/escorts/status/', {'status': 'AVAILABLE'}, format='json'))
+            self.grab(local, order, round_, key)
+            self.assertTrue(RecruitmentResult.objects.filter(pk=old_exam['id'], position_rule=previous, passed=True).exists())
+            self.assertTrue(RecruitmentAdmission.objects.filter(pk=self.first_receipt['admission_id'],
+                assessment_result_id=self.original_results[1]['id']).exists())
+
+        with store_context(self.b):
+            self.assertEqual(OrderGrabSingleAdmission.objects.filter(round=neighbour_round,
+                account=neighbour['provider'], receipt__request_key=key, status='ACTIVE').count(), 1)
 
     def test_same_readmitted_provider_enters_then_loses_access_only_in_own_store(self):
         with store_context(self.a):
