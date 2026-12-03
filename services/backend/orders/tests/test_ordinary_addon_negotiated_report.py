@@ -228,7 +228,7 @@ class OrdinaryAddonNegotiatedReportTest(APITestCase):
             slug = tenant.slug
             if slug == 'xinan':
                 from unittest.mock import patch
-                with patch('stores.test_platform_pass_repayment.xinan_store', return_value=tenant):
+                with patch('wallet.test_wallet_precision_audit.xinan_store', return_value=tenant):
                     finance.setUp()
             else:
                 finance.setUp()

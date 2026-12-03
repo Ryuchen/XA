@@ -2617,7 +2617,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         for store, host in zip(self.stores, hosts, strict=True):
             StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
         finance = PlatformPassRepaymentTests(methodName='test_scoped_registration_and_cross_store_duplicate')
-        with patch('stores.test_platform_pass_repayment.xinan_store', return_value=self.stores[1]):
+        with patch.object(WalletPrecisionAuditTests, 'make_stores', return_value=self.stores):
             finance.setUp()
         for store, host in zip(self.stores, hosts, strict=True):
             with self.subTest(store=store.slug), store_context(store):

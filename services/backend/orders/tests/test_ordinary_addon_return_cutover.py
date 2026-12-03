@@ -34,7 +34,7 @@ class OrdinaryAddonReturnCutoverMySQLTest(TransactionTestCase):
 
         stores = self._scenario()
         finance = PlatformPassRepaymentTests(methodName='test_scoped_registration_and_cross_store_duplicate')
-        with patch('stores.test_platform_pass_repayment.xinan_store', return_value=stores[1]):
+        with patch('wallet.test_wallet_precision_audit.WalletPrecisionAuditTests.make_stores', return_value=stores):
             finance.setUp()
         self.addCleanup(finance.doCleanups)
         with store_context(stores[0]):
