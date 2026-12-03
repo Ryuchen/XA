@@ -1015,6 +1015,15 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()), MEDIA_ROOT=self.enterContext(TemporaryDirectory()),
             ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club'], PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True,
             LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LEGACY_FORCE_AUTH_COMPAT=False))
+        def operator(hostname, permissions):
+            user = make_console_user(permissions)
+            staff = get_or_create_account_for_legacy_user(user)
+            membership = user.admin_membership
+            membership.account = staff
+            membership.save(update_fields=['account'])
+            token, _ = issue_account_tokens(staff)
+            return APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {token}'), membership
+
         clients, managers, bosses = {}, {}, {}
         for store, hostname in ((left, 'sl.esports.club'), (right, 'xa.esports.club')):
             self.seed(store)
@@ -1022,13 +1031,10 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
             with store_context(store):
                 WalletBookWriteGate.objects.get_or_create(pk=1)
                 PayrollEventBarrier.objects.get_or_create(pk=1)
-                for users, permissions in ((clients, ['wallet:recharge']), (managers, ['recharge:view', 'recharge:gift_approve'])):
-                    user = make_console_user(permissions)
-                    staff = get_or_create_account_for_legacy_user(user)
-                    user.admin_membership.account = staff
-                    user.admin_membership.save(update_fields=['account'])
-                    token, _ = issue_account_tokens(staff)
-                    users[store.slug] = APIClient(HTTP_HOST=hostname, HTTP_AUTHORIZATION=f'Bearer {token}')
+                clients[store.slug], _ = operator(hostname, ['wallet:recharge'])
+                managers[store.slug], _ = operator(hostname, ['recharge:view', 'recharge:gift_approve'])
+                if store == left:
+                    second_client, second_membership = operator(hostname, ['wallet:recharge'])
                 bosses[store.slug] = Wallet.objects.get(pk=61001).account_id
                 RechargePackage.objects.create(amount=100, gift_amount=5, active=True)
 
@@ -1036,30 +1042,58 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                     'trade_no': 'isolated-book-recharge-1', 'client_request_id': 'isolated-book-recharge-1'}
         pending = {**original, 'trade_no': 'isolated-book-recharge-2', 'client_request_id': 'isolated-book-recharge-2'}
         alias = {**original, 'client_request_id': 'isolated-book-new-receipt-alias'}
+        handover = {**original, 'client_request_id': 'isolated-book-second-operator'}
         decision = {'decision': 'APPROVED', 'reason': '隔离收款凭证和原档位已核对'}
 
-        def recharge(store, body):
-            return clients[store.slug].post('/api/admin/wallets/recharge/', {
+        def recharge(store, body, *, client=None):
+            return (client or clients[store.slug]).post('/api/admin/wallets/recharge/', {
                 **body, 'account_id': bosses[store.slug], 'proof_image': screenshot(),
             }, format='multipart')
 
         source = recharge(left, original)
         self.assertEqual(source.data['code'], 0, source.data)
+        handed_over = recharge(left, handover, client=second_client)
+        self.assertEqual(handed_over.status_code, 200, handed_over.data)
+        self.assertTrue(handed_over.data['data']['replayed'], handed_over.data)
+        self.assertEqual(handed_over.data['data']['record']['id'], source.data['data']['record']['id'])
         with store_context(left):
             old = RechargeRecord.objects.get(trade_no=original['trade_no'])
             self.assertEqual(old.gift_approval.status, RechargeGiftApproval.Status.PENDING)
+            self.assertNotEqual(old.operator_account_id, second_membership.account_id)
+            handover_key = IdempotencyKey.objects.get(
+                account_id=second_membership.account_id, request_id=handover['client_request_id'])
             self.assertTrue(pause_wallet_writes('isolated-book-recharge-pause'))
         gift_path = f'/api/admin/recharge-records/{old.pk}/gift-decision/'
         replay = recharge(left, original)
         self.assertTrue(replay.data['data']['replayed'], replay.data)
+        recovered_by_second = recharge(left, handover, client=second_client)
+        self.assertEqual(recovered_by_second.status_code, 200, recovered_by_second.data)
+        self.assertTrue(recovered_by_second.data['data']['replayed'], recovered_by_second.data)
+        record = recovered_by_second.data['data']['record']
+        self.assertEqual((record['id'], record['trade_no'], record['paid_fen']), (old.pk, original['trade_no'], 100))
+        for change in ({'amount': 101}, {'trade_no': pending['trade_no']}):
+            contradicts = recharge(left, {**handover, **change}, client=second_client)
+            self.assertEqual(contradicts.status_code, 409, contradicts.data)
+        for stopped in (recharge(left, pending, client=second_client), recharge(left, alias),
+                        managers[left.slug].post(gift_path, decision, format='json')):
+            self.assertEqual((stopped.status_code, stopped.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), stopped.data)
+        with store_context(left):
+            second_membership.is_active = False
+            second_membership.save(update_fields=['is_active'])
+        revoked = recharge(left, handover, client=second_client)
+        self.assertEqual(revoked.status_code, 403, revoked.data)
         denied = clients[left.slug].post(gift_path, decision, format='json')
         self.assertEqual(denied.status_code, 403, denied.data)
-        for stopped in (recharge(left, pending), recharge(left, alias), managers[left.slug].post(gift_path, decision, format='json')):
-            self.assertEqual((stopped.status_code, stopped.data.get('errorCode')), (503, 'WALLET_BOOK_WRITE_PAUSED'), stopped.data)
         another = recharge(right, original)
         self.assertEqual(another.data['code'], 0, another.data)
         with store_context(left):
+            self.assertEqual(IdempotencyKey.objects.get(pk=handover_key.pk).response, handover_key.response)
             self.assertFalse(IdempotencyKey.objects.filter(request_id__in=[pending['client_request_id'], alias['client_request_id']]).exists())
+            self.assertEqual(list(RechargeRecord.objects.values_list('pk', 'operator_account_id')),
+                             [(old.pk, old.operator_account_id)])
+            self.assertEqual(list(Transaction.objects.filter(wallet_id=61001)
+                                  .values_list('pk', 'tx_type', 'amount', 'balance_before', 'balance_after')),
+                             [(old.recharge_tx_id, Transaction.TxType.TOPUP, 100, 79, 179)])
             self.assertEqual(Wallet.objects.get(pk=61001).balance, 179)
             self.assertTrue(convert_live_wallets(pause_request_id='isolated-book-recharge-pause')['changed'])
             self.assertTrue(resume_wallet_writes('isolated-book-recharge-pause', expected_coin_units=100))
