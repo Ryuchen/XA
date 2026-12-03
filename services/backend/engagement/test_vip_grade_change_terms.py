@@ -1,21 +1,25 @@
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user
+from club_accounts.tokens import issue_account_tokens
 from coupons.benefits import grant_periodic
 from coupons.models import Coupon, UserCoupon, VipMonthlyCouponGrant, VipMonthlyCutover
-from engagement.models import ClubOperationConfig, ConsumptionConfirmation, VipTier
+from engagement.models import ClubOperationConfig, ConsumptionConfirmation, PointFundingLot, VipTier
 from engagement.refunds import reverse_refund_benefits
 from engagement.services import config, update_vip
-from orders.models import OrderRefund
+from orders.models import Order, OrderRefund
 from orders.tests import test_gift_basket as gift_fixture
-from orders.tests.factories import make_boss_type, make_order, make_service, make_user
+from orders.tests.factories import make_boss_type, make_console_user, make_order, make_service, make_user
 from stores.db import transaction
+from wallet.models import Transaction, get_platform_wallet
+from wallet.services import get_wallet
 
 
 @override_settings(VIP_TERMS_FREEZE_ENABLED=True, VIP_MONTHLY_DECISIONS_ENABLED=True,
@@ -131,9 +135,138 @@ class VipGradeChangeTermsTest(APITestCase):
 class VipGiftRefundTermsTest(APITestCase):
     setUp = gift_fixture.GiftBasketTests.setUp
 
+    @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, WALLET_HUNDREDTHS_API_ENABLED=True,
+                       DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL')
+    def test_cross_month_gift_refund_preserves_single_use_of_original_vip_vouchers(self):
+        def ok(response):
+            self.assertEqual((response.status_code, response.data['code']), (200, 0), response.data)
+            return response.data['data']
+
+        buyer = APIClient(HTTP_HOST='sl.esports.club',
+                          HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
+        operator = make_console_user(['order:view', 'order:refund'])
+        staff = get_or_create_account_for_legacy_user(operator)
+        operator.admin_membership.account = staff
+        operator.admin_membership.save(update_fields=['account'])
+        admin = APIClient(HTTP_HOST='admin.esports.club',
+                          HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(staff)[0])
+        profile = self.provider.escort_profile
+        profile.deposit_paid = 40000
+        profile.save(update_fields=['deposit_paid'])
+        for wallet, balance in ((self.wallet, 30000), (get_wallet(account=self.recipient), 0),
+                                (get_platform_wallet(), 1000)):
+            wallet.balance, wallet.coin_units_per_coin = balance, 100
+            wallet.save(update_fields=['balance', 'coin_units_per_coin'])
+        principal = PointFundingLot.objects.create(account=self.account, kind='PREPAID',
+            source_key='cross-month-gift-voucher-principal', remaining=30000, coin_units_per_coin=100)
+        config()
+        regular = make_service(price=1000, commission_rate=60, commission_override=True)
+        companion = make_service(price=300, commission_rate=60, commission_override=True,
+            benefit_kind='COMPANION_HOUR', platform='PC', price_unit='小时')
+        tier = VipTier.objects.create(level=1, boss_type=make_boss_type(), recharge_threshold=1970,
+            monthly_coupon_count=1, monthly_discount=70, companion_service_ids=[companion.pk],
+            benefits={'issuance': {'companion_quantity': 1}})
+        gift = make_service(name='普通礼物', price=2007, commission_rate=7,
+                            service_category=self.one.service_category)
+
+        def discount_options(service, quantity=1):
+            return ok(buyer.post('/api/orders/discount-options-preview/',
+                                 {'service_id': service.pk, 'game_rounds': quantity}, format='json'))['options']
+
+        def checkout(service, option, key, amount, quantity=1):
+            return {'service_id': service.pk, 'provider_id': self.recipient.pk, 'game_rounds': quantity,
+                    'discount_selection_token': option['selection_token'], 'expected_amount': amount,
+                    'coin_units_per_coin': 100, 'client_request_id': key}
+
+        paid_at = datetime(2027, 1, 31, 23, 30, tzinfo=ZoneInfo('Asia/Shanghai')).astimezone(UTC)
+        confirmation_time = ConsumptionConfirmation._meta.get_field('confirmed_at')
+        # Django caches the timestamp callable before the simulated payment.
+        with (patch('django.utils.timezone.now', return_value=paid_at),
+              patch.object(confirmation_time, '_get_default', return_value=paid_at)):
+            sent = ok(buyer.post('/api/orders/gifts/send/', {'gift_service_id': gift.pk,
+                'provider_id': self.recipient.pk, 'quantity': 1, 'expected_amount': 20070,
+                'coin_units_per_coin': 100, 'client_request_id': 'cross-month-original-gift'}, format='json'))
+            order_id = sent['id']
+            case = ok(buyer.post(f'/api/orders/orders/{order_id}/aftersale/',
+                {'reason': '核对原礼物本金', 'client_request_id': 'cross-month-original-case'}, format='json'))
+            self.account.refresh_from_db()
+            self.assertEqual(self.account.boss_type_id, tier.boss_type_id)
+            monthly = UserCoupon.objects.filter(account=self.account, coupon__grant_key__startswith='vip-month:')
+            january = monthly.get()
+            upgrade = UserCoupon.objects.get(account=self.account, coupon__grant_key__startswith='vip-upgrade:')
+            january_option = next(option for option in discount_options(regular) if option['coupon_id'] == january.pk)
+        self.assertEqual(Transaction.objects.get(order_id=order_id, wallet=self.wallet, amount__lt=0).amount, -20070)
+
+        create = '/api/orders/create/'
+        expired_request = checkout(regular, january_option, 'expired-january', 7000)
+        with patch('django.utils.timezone.now', return_value=paid_at + timedelta(hours=1)):
+            ok(buyer.get('/api/coupons/mine/'))
+            february = monthly.exclude(pk=january.pk).get()
+            # The original quote is already rejected before the refund changes the tier.
+            refused = buyer.post(create, expired_request, format='json')
+            self.assertEqual(refused.data['code'], 400, refused.data)
+            self.assertIn('请重新报价', refused.data['msg'])
+
+        refunded_at = paid_at + timedelta(hours=2)
+        refund_time = OrderRefund._meta.get_field('created_at')
+        with (patch('django.utils.timezone.now', return_value=refunded_at),
+              patch.object(refund_time, '_get_default', return_value=refunded_at)):
+            quote = ok(admin.get(f'/api/admin/orders/{order_id}/refund-preview/',
+                                 {'refund_amount': 500, 'coin_units_per_coin': 100}))
+            self.assertTrue(quote['eligible'], quote)
+            result = ok(admin.post(f"/api/admin/aftersales/{case['id']}/refund/", {
+                'refund_amount': 500, 'coin_units_per_coin': 100, 'plan_token': quote['plan_token'],
+                'client_request_id': 'cross-month-original-refund', 'resolution': '核对原本金并实退'}, format='json'))
+            self.assertEqual(result['status'], 'PARTIALLY_REFUNDED')
+            self.account.refresh_from_db()
+            self.wallet.refresh_from_db()
+            refund = OrderRefund.objects.select_related('customer_transaction').get(order_id=order_id)
+            self.assertEqual((refund.customer_transaction.amount, self.wallet.balance), (500, 10430))
+            self.assertIsNone(self.account.boss_type_id)
+            active = {row['id']: row['availability_status'] for row in ok(buyer.get('/api/coupons/mine/'))}
+            self.assertEqual((active[january.pk], active[february.pk], active[upgrade.pk]),
+                             ('EXPIRED', 'UNUSED', 'UNUSED'))
+
+            regular_options = {row['coupon_id']: row for row in discount_options(regular)}
+            self.assertNotIn(january.pk, regular_options)
+            self.assertNotIn(upgrade.pk, regular_options)
+            refused = buyer.post(create, expired_request, format='json')
+            self.assertEqual(refused.data['code'], 400, refused.data)
+            self.assertIn('请重新报价', refused.data['msg'])
+            self.assertFalse(Transaction.objects.filter(wallet=self.wallet, tx_type='PAY').exists())
+
+            upgrade_option = next(option for option in discount_options(companion, 2)
+                                  if option['coupon_id'] == upgrade.pk)
+            for voucher, service, option, quantity, amount, key in (
+                (february, regular, regular_options[february.pk], 1, 7000, 'use-original-monthly'),
+                (upgrade, companion, upgrade_option, 2, 3000, 'use-original-upgrade'),
+            ):
+                with self.subTest(voucher=voucher.pk):
+                    payload = checkout(service, option, key, amount, quantity)
+                    quote = ok(buyer.post('/api/orders/quote/', payload, format='json'))
+                    self.assertEqual((quote['amount'], quote['user_coupon_id']), (amount, voucher.pk))
+                    paid = ok(buyer.post(create, payload, format='json'))
+                    voucher.refresh_from_db()
+                    self.assertEqual((voucher.status, voucher.order_id, voucher.used_at), ('USED', paid['id'], refunded_at))
+                    with patch('django.utils.timezone.now', return_value=refunded_at + timedelta(seconds=1)):
+                        replay = buyer.post(create, payload, format='json')
+                    self.assertEqual((replay.data['code'], replay.data.get('errorCode')),
+                                     (409, 'FUND_ALREADY_PROCESSED'), replay.data)
+                    self.assertEqual(replay.data['fundResult']['data']['id'], paid['id'])
+                    voucher.refresh_from_db()
+                    self.assertEqual((voucher.status, voucher.order_id, voucher.used_at), ('USED', paid['id'], refunded_at))
+                    payment = Transaction.objects.get(order_id=paid['id'], wallet=self.wallet, tx_type='PAY')
+                    self.assertEqual((payment.amount, payment.coin_units_per_coin), (-amount, 100))
+
+        self.wallet.refresh_from_db()
+        principal.refresh_from_db()
+        january.refresh_from_db()
+        self.assertEqual((self.wallet.balance, principal.remaining), (430, 430))
+        self.assertEqual((january.status, january.order_id, january.used_at), ('UNUSED', None, None))
+        self.assertEqual(Order.objects.filter(customer_account=self.account).count(), 3)
+        self.assertEqual(monthly.count(), 2)
+
     def test_gift_payment_and_refund_keep_pre_downgrade_terms(self):
-        from orders.models import Order
-        from orders.tests.factories import make_console_user
         low = VipTier.objects.create(level=2, boss_type=make_boss_type(), recharge_threshold=100,
                                      monthly_coupon_count=1, monthly_discount=90)
         original = make_service(name='原安全箱权益', price=10000, benefit_kind='SAFEBOX_33', platform='PC')
@@ -173,8 +306,6 @@ class VipGiftRefundTermsTest(APITestCase):
         self.assertTrue(safe.vip_terms_locked_by_downgrade)
 
     def test_gift_refund_rolls_back_if_vip_coupon_ownership_is_ambiguous(self):
-        from orders.models import Order
-        from orders.tests.factories import make_console_user
         high = VipTier.objects.create(level=3, boss_type=make_boss_type(), recharge_threshold=1500,
                                       monthly_coupon_count=1, monthly_discount=80)
         config()
