@@ -6,6 +6,7 @@ from django.conf import settings
 from django.db import DatabaseError, InterfaceError
 
 from .context import current_store
+from .license_policy import PREPAID_CARD_FEATURE
 from rest_framework.exceptions import APIException, PermissionDenied, ValidationError
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,8 @@ def check_license_benefits(feature=None, *, use_snapshot=True):
     An unavailable control plane uses only a signed local snapshot. Without
     one, callers defer irreversible award decisions rather than guess.
     """
-    if not getattr(settings, 'LICENSE_BENEFIT_ENFORCEMENT_ENABLED', True):
+    if (feature != PREPAID_CARD_FEATURE
+            and not getattr(settings, 'LICENSE_BENEFIT_ENFORCEMENT_ENABLED', True)):
         return 'ALLOW', {'status': 'ENFORCEMENT_DISABLED'}
     if feature is not None:
         from .license_policy import FEATURE_DEFAULTS

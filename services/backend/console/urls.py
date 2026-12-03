@@ -468,6 +468,7 @@ urlpatterns = [
     path('orders/<int:order_id>/segments/<int:segment_id>/report-review/', SegmentReportReviewView.as_view()),
     path('orders/<int:order_id>/segment-settlement-plan/', SegmentSettlementPlanView.as_view()),
     path('orders/<int:order_id>/segment-refund-preview/', SegmentRefundPreviewView.as_view()),
+    path('store-card-funding/', include('wallet.store_card_admin')),
     path('deposit-applications/', StaffDepositApplicationListView.as_view()),
     path('deposit-applications/<int:pk>/process/', StaffDepositApplicationProcessView.as_view()),
     path('deposit-applications/<int:pk>/reject/', StaffDepositApplicationRejectView.as_view()),

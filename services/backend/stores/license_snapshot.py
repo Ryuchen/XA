@@ -18,7 +18,7 @@ from django.utils.crypto import salted_hmac
 from django.utils.dateparse import parse_datetime
 
 from .context import current_database, current_store, store_context
-from .license_policy import (FEATURE_DEFAULTS, TIERS, LicenseGrant, evaluate_scheduled,
+from .license_policy import (FEATURE_DEFAULTS, PREPAID_CARD_FEATURE, TIERS, LicenseGrant, evaluate_scheduled,
                              feature_mode, validate_feature_overrides)
 
 logger = logging.getLogger(__name__)
@@ -57,6 +57,8 @@ def _validate_row(row, store, *, now):
         checked = _parse_time(payload['checked_at'])
         if row.checked_at != checked or checked > now:
             return None
+        features = set(FEATURE_DEFAULTS)
+        legacy_features = features - {PREPAID_CARD_FEATURE}
         for terms in (payload['current'], payload['scheduled']):
             if terms is None:
                 continue
@@ -68,7 +70,7 @@ def _validate_row(row, store, *, now):
             if not start <= effective < end:
                 return None
             modes = payload['tier_modes'].get(terms['tier'])
-            if not isinstance(modes, dict) or set(modes) != set(FEATURE_DEFAULTS):
+            if not isinstance(modes, dict) or set(modes) not in (features, legacy_features):
                 return None
             validate_feature_overrides(modes)
         expected_tiers = {terms['tier'] for terms in (payload['current'], payload['scheduled']) if terms}
@@ -89,6 +91,9 @@ def _evaluate(payload, store, *, now, source, signature):
     current, scheduled = payload['current'], payload['scheduled']
     decision = evaluate_scheduled(grant(current), grant(scheduled), store_slug=store.slug, now=now)
     overrides = payload['tier_modes'].get(decision.tier.code, {}) if decision.tier else {}
+    if PREPAID_CARD_FEATURE in FEATURE_DEFAULTS and PREPAID_CARD_FEATURE not in overrides:
+        # A valid snapshot from before registration carries no card grant.
+        overrides = {**overrides, PREPAID_CARD_FEATURE: 'OFF'}
     if scheduled and now >= _parse_time(scheduled['effective_at']):
         current, scheduled = scheduled, None
     return {'status': decision.status, 'tier': decision.tier.code if decision.tier else None,

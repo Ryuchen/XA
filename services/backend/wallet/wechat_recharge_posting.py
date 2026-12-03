@@ -267,6 +267,15 @@ def _post_assets(receipt, wallet, actor, key):
     if max(wallet.balance + amount + gift, wallet.total_recharge + amount,
             wallet.total_gift + gift) > coin_amount_limit(wallet.coin_units_per_coin):
         raise RechargeIntentConflict('充值后余额或累计金额超过系统范围')
+    from .store_card_receipts import claim_store_receipt
+    try:
+        if not claim_store_receipt(receipt.transaction_id, purpose='WALLET'):
+            raise ValueError('该收款流水已登记，请先核对原充值回执')
+    except ValueError as exc:
+        # The authenticated channel receipt was saved separately; do not erase
+        # it when stopping this attempt to post ordinary wallet funds.
+        raise RechargeIntentConflict(str(exc)) from exc
+
     record = RechargeRecord.objects.create(
         account_id=intent.buyer_id, user_id=wallet.user_id, account_business_cycle=intent.buyer_cycle,
         amount=amount, gift_amount=gift, trade_no=receipt.transaction_id, receipt_key=key, bonus_snapshot=quote,

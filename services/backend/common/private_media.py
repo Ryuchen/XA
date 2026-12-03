@@ -39,6 +39,8 @@ PRIVATE_FIELDS = {
     'orders.ordersegmentsubmissionimage': ('image',),
     'wallet.rechargerecord': ('proof_image',),
     'wallet.cashdeposittopup': ('proof_image',),
+    'wallet.storecardcashproof': ('proof_image',),
+    'wallet.storecardbankentry': ('proof_image',),
     'users.escortprofile': ('cheat_proof',),
     'chat.chatmessage': ('image',),
     'orders.orderroommessageimage': ('image',),
@@ -109,6 +111,12 @@ def may_read(account, obj):
         permission = 'recharge:view'
     elif label == 'wallet.cashdeposittopup':
         permission = 'escort:deposit_topup'
+    elif label == 'wallet.storecardcashproof':
+        from wallet.store_card_cash_proof import may_read_cash_proof
+        return may_read_cash_proof(account, obj)
+    elif label == 'wallet.storecardbankentry':
+        from wallet.store_card_bank import may_read_bank_entry
+        return may_read_bank_entry(account, obj)
     elif label == 'users.escortprofile':
         if account.account_type == ClubAccount.AccountType.PROVIDER and obj.account_id == account.pk:
             return True
@@ -242,7 +250,7 @@ def private_media(request, ticket):
         # Infer the media type from actual image bytes, never a user filename.
         handle = _local_file(field).open('rb')
         try:
-            if label == 'orders.orderroommessageimage':
+            if label in ('orders.orderroommessageimage', 'wallet.storecardcashproof', 'wallet.storecardbankentry'):
                 from orders.room_image_integrity import image_matches
                 if not image_matches(handle, obj.content_sha256):
                     raise Http404
@@ -264,7 +272,8 @@ def private_media(request, ticket):
                 raise Http404
             handle.seek(0)
             from .catalog_images import DISPLAY_MAX_BYTES, compress_catalog_image
-            if field.size > DISPLAY_MAX_BYTES:
+            # Bank evidence must match the digest used for financial review.
+            if label != 'wallet.storecardbankentry' and field.size > DISPLAY_MAX_BYTES:
                 display, _ = compress_catalog_image(handle)
                 handle.close()
                 handle = BytesIO(display)

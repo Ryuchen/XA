@@ -3,6 +3,11 @@
 
 ORDER_EXPORT_AUDIT_FINANCE = 'order_export_audit_finance'
 ORDER_EXPORT_AUDIT_VIEW = 'order_export_audit:view'
+CARD_BANK_REGISTRAR = 'store_card_bank_registrar'
+CARD_BANK_REGISTER = 'store_card_cash:register'
+CARD_BANK_VERIFIER = 'store_card_cash_verifier'
+CARD_BANK_VERIFY = 'store_card_cash:verify'
+CARD_BANK_ROLES = {CARD_BANK_REGISTRAR: CARD_BANK_REGISTER, CARD_BANK_VERIFIER: CARD_BANK_VERIFY}
 
 
 def may_read_store_order_export_audit(account):

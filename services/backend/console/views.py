@@ -4682,6 +4682,15 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             )
             if not allowed:
                 return Response({'code': 409, 'msg': reason}, status=409)
+            if trade_no:
+                from wallet.store_card_receipts import claim_store_receipt
+                try:
+                    if not claim_store_receipt(trade_no, purpose='WALLET'):
+                        raise ValueError('该收款流水已登记，请先核对原充值回执')
+                except ValueError as exc:
+                    transaction.set_rollback(True)
+                    return Response({'code': 409, 'errorCode': 'RECHARGE_RECEIPT_CLAIM_CONFLICT',
+                                     'msg': str(exc)}, status=409)
             try:
                 with transaction.atomic():
                     record = RechargeRecord.objects.create(

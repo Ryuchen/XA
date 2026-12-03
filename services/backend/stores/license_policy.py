@@ -20,6 +20,8 @@ TIERS = {
     'ULTRA': LicenseTier('ULTRA', 588000, None, None),
 }
 
+PREPAID_CARD_FEATURE = 'PREPAID_CARD'
+
 # These are entitlement defaults, not proof that a particular backend feature
 # is implemented. Tier settings can change only for these non-core groups.
 FEATURE_DEFAULTS = {
@@ -37,6 +39,7 @@ FEATURE_DEFAULTS = {
     'AUDIT_LOG_VIEW': ('RECENT', 'FULL', 'FULL'),
     'ADVANCED_ANALYTICS': ('OFF', 'FULL', 'FULL'),
     'WHITE_LABEL_API': ('OFF', 'OFF', 'FULL'),
+    PREPAID_CARD_FEATURE: ('OFF', 'OFF', 'OFF'),
 }
 CORE_ACTIONS = frozenset({
     'LOGIN', 'SERVICE_DIRECTORY', 'ORDER', 'DISPATCH', 'RESERVATION', 'REPORT', 'SETTLEMENT',

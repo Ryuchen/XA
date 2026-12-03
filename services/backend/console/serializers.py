@@ -2493,7 +2493,7 @@ class AdminRoleSerializer(EntityNumberModelSerializer):
         return list(dict.fromkeys(value))
 
     def validate(self, attrs):
-        from .store_roles import ORDER_EXPORT_AUDIT_FINANCE, ORDER_EXPORT_AUDIT_VIEW, is_store_finance
+        from .store_roles import CARD_BANK_ROLES, ORDER_EXPORT_AUDIT_FINANCE, ORDER_EXPORT_AUDIT_VIEW, is_store_finance
         code = attrs.get('code', getattr(self.instance, 'code', ''))
         name = attrs.get('name', getattr(self.instance, 'name', ''))
         if is_store_finance(code, name):
@@ -2503,6 +2503,10 @@ class AdminRoleSerializer(EntityNumberModelSerializer):
             raise serializers.ValidationError({'permissions': '导出审计财务角色仅可查看本店订单导出审计'})
         if code not in ('super_admin', ORDER_EXPORT_AUDIT_FINANCE) and ORDER_EXPORT_AUDIT_VIEW in permissions:
             raise serializers.ValidationError({'permissions': '此权限仅可授予导出审计财务角色'})
+        if code in CARD_BANK_ROLES and permissions != [CARD_BANK_ROLES[code]]:
+            raise serializers.ValidationError({'permissions': '店存卡登记或核证角色须单独配置对应权限'})
+        if code not in ('super_admin', *CARD_BANK_ROLES) and any(p in permissions for p in CARD_BANK_ROLES.values()):
+            raise serializers.ValidationError({'permissions': '店存卡收款权限仅可授予对应专用角色'})
         if self.instance:
             if attrs.get('code', self.instance.code) != self.instance.code:
                 raise serializers.ValidationError({'code': '已有角色的标识不可修改'})

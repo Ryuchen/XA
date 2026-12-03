@@ -1348,3 +1348,7 @@ from .wechat_recharge_models import (  # noqa: E402,F401
 )
 from .wechat_recharge_models import WeChatRechargeRefundRequest  # noqa: E402,F401
 from .store_card_models import BossCard, PrepaidCardProduct, StoreCardReceipt, StoreReceiptClaim  # noqa: E402,F401
+from .store_card_cash_proof import StoreCardCashProof  # noqa: E402,F401
+from .store_card_issuance import StoreCardIssuancePolicy  # noqa: E402,F401
+from .store_card_funding import StoreCardCredit  # noqa: E402,F401
+from .store_card_bank import StoreCardBankEntry, StoreCardPurchaseOrder  # noqa: E402,F401

@@ -161,6 +161,8 @@ PERMISSION_GROUPS = [
             ('wallet:recharge', '企微充值入账'),
             ('recharge:view', '查看充值记录'),
             ('recharge:gift_approve', '审批充值赠送调整'),
+            ('store_card_cash:register', '登记本店店存卡银行原流水'),
+            ('store_card_cash:verify', '核对本店店存卡银行原流水'),
             ('transaction:view', '查看流水'),
         ],
     },

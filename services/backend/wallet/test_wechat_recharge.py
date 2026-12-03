@@ -100,6 +100,23 @@ class WeChatRechargeTest(APITestCase):
         self.assertFalse(RechargeRecord.objects.exists())
         channel.set_response(payload)
         evidence = query_payment_evidence(gateway, **options)
+        from stores.db import transaction
+        from .models import StoreReceiptClaim
+        from .store_card_receipts import claim_store_receipt
+
+        with transaction.atomic():
+            self.assertTrue(claim_store_receipt(payload['transaction_id'], purpose='CARD'))
+            conflicted = register_verified_receipt(evidence)
+            with self.assertRaisesRegex(RechargeIntentConflict, '已登记为其他用途'):
+                post_verified_recharge(intent.pk, actor=staff)
+            conflicted.refresh_from_db()
+            self.assertIsNone(conflicted.recharge_id)
+            self.assertTrue(conflicted.evidence_signature)
+            self.assertEqual(register_verified_receipt(evidence).pk, conflicted.pk)
+            self.assertFalse(RechargeRecord.objects.exists())
+            self.assertFalse(Transaction.objects.exists())
+            transaction.set_rollback(True)  # discard the artificial CARD reservation and fixture receipt
+
         receipt = register_verified_receipt(evidence)
         self.assertEqual(register_verified_receipt(evidence).pk, receipt.pk)
         self.assertFalse(Transaction.objects.exists())
@@ -145,6 +162,7 @@ class WeChatRechargeTest(APITestCase):
         self.assertEqual(self.client.get(original_url).data['data']['status'], 'POSTED')
         self.assertEqual(self.client.get(queue_url).data['data']['total'], 0)
         self.assertEqual(post_verified_recharge(intent.pk, actor=staff).pk, posted.pk)
+        self.assertEqual(StoreReceiptClaim.objects.get(receipt_key=posted.receipt_key).purpose, 'WALLET')
         self.assertEqual((posted.amount, posted.gift_amount, posted.paid_fen, posted.operator_account_id),
                          (1230, 80, 123, staff.pk))
         self.assertNotIn(pending, closure_obligation_readiness(current_store())['blockers'])
