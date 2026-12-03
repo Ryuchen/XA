@@ -10,7 +10,7 @@ from rest_framework.response import Response
 
 from club_accounts.models import ClubAccount
 from users.models import ProviderRegistration, RecruitmentAdmission, RecruitmentResult
-from users.recruitment_eligibility import current_readmission_evidence
+from users.recruitment_eligibility import current_readmission_evidence, original_admission_evidence
 from users.recruitment_models import RecruitmentReentryApplication, application_reference
 from wallet.models import IdempotencyKey
 from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize_request_id
@@ -66,9 +66,10 @@ def prepare_admission(request, application, data, *, actor=None):
         if (receipt.scope != SCOPE or receipt.request_fingerprint != fingerprint
                 or not isinstance(receipt.response, dict) or type(receipt.response.get('admission_id')) is not int):
             raise AdmissionConflict('请求编号已用于其他录取或业务')
-        admissions = RecruitmentAdmission.objects.all()
         if isinstance(application, RecruitmentReentryApplication):
             admissions = current_readmission_evidence([application.account_id])
+        else:
+            admissions = original_admission_evidence(application)
         original = admissions.filter(pk=receipt.response['admission_id'], **application_reference(application),
             account_id=application.account_id, admitted_by=actor, assessment_result_id=data['assessment_result_id']).first()
         if original is None:

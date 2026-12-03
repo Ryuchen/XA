@@ -34,11 +34,31 @@ def _current_admissions(account_ids):
     return RecruitmentAdmission.objects.filter(account_id__in=account_ids, business_cycle=F('account__business_cycle'))
 
 
-def current_readmission_evidence(account_ids):
-    return _current_admissions(account_ids).alias(
+def _with_original_assessment(admissions, original_hash):
+    return admissions.alias(
         assessment_identity_hex=identity_hash_hex('assessment_result__identity_hash'),
-        original_identity_hex=identity_hash_hex('reentry_application__original_application__id_number_hash'),
-    ).filter(reentry_application__isnull=False,
+        original_identity_hex=identity_hash_hex(original_hash),
+    ).filter(
+        assessment_identity_hex=F('original_identity_hex'),
+        assessment_result__stage=RecruitmentResult.Stage.ASSESSMENT, assessment_result__passed=True,
+        **{f'{original_hash}__regex': rf'\A{IDENTITY_HASH_PATTERN}\Z'},
+    )
+
+
+def original_admission_evidence(application):
+    admissions = RecruitmentAdmission.objects.filter(
+        application=application, account_id=application.account_id,
+        application__status=ProviderRegistration.Status.APPROVED,
+        admitted_by_id=application.reviewer_id, admitted_at=application.reviewed_at,
+        assessment_result__application=application,
+        assessment_result__position_rule_id=application.recruitment_rule_id,
+        assessment_result__application_revision=application.revision,
+    )
+    return _with_original_assessment(admissions, 'application__id_number_hash')
+
+
+def current_readmission_evidence(account_ids):
+    admissions = _current_admissions(account_ids).filter(reentry_application__isnull=False,
         account_id=F('reentry_application__account_id'), business_cycle=F('reentry_application__business_cycle'),
         reentry_application__original_application__account_id=F('account_id'),
         reentry_application__original_application__status=ProviderRegistration.Status.APPROVED,
@@ -46,10 +66,8 @@ def current_readmission_evidence(account_ids):
         assessment_result__reentry_application_id=F('reentry_application_id'),
         assessment_result__position_rule_id=F('reentry_application__recruitment_rule_id'),
         assessment_result__application_revision=F('reentry_application__revision'),
-        reentry_application__original_application__id_number_hash__regex=rf'\A{IDENTITY_HASH_PATTERN}\Z',
-        assessment_identity_hex=F('original_identity_hex'),
-        assessment_result__stage=RecruitmentResult.Stage.ASSESSMENT, assessment_result__passed=True,
     )
+    return _with_original_assessment(admissions, 'reentry_application__original_application__id_number_hash')
 
 
 def recruitment_acceptance_error(account):

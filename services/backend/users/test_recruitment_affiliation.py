@@ -29,6 +29,7 @@ from users.provider_registration import identity_hash
 from users.recruitment_eligibility import (
     MISSING_CURRENT_ADMISSION, recruitment_acceptance_error, roster_recruitment_errors,
 )
+from users.recruitment_models import RecruitmentReentryApplication
 from wallet.models import CashDepositTopup, IdempotencyKey, Transaction, Wallet
 
 
@@ -115,6 +116,56 @@ class RecruitmentAffiliationTests(recruitment.ReentryFixtures, APITestCase):
         self.assertEqual(Transaction.objects.count(), 1)
         self.assertEqual(deposit.platform_transaction.balance_after - deposit.platform_transaction.balance_before,
                          deposit.platform_transaction.amount)
+
+    def test_original_admission_replay_and_reentry_intake_require_original_identity(self):
+        self.seed_retired()
+        original_rule = self.rule
+        self.rule = original_rule.position.rules.create(
+            version=2, title=original_rule.title, accepting=True, validity_days=7,
+            operator=original_rule.operator, training_standard='新版培训要求', assessment_standard='新版考核要求',
+        )
+        self.assertEqual(self.accepted(self.client.post(self.admit, self.first_body, format='json')), self.first_receipt)
+
+        application = ProviderRegistration.objects.filter(pk=self.original.pk)
+        assessment = RecruitmentResult.objects.filter(pk=self.original_results[1]['id'])
+        digest = self.original.id_number_hash
+        lookalike = digest.translate(str.maketrans('0123456789', '０１２３４５６７８９'))
+        self.assertNotEqual(digest.encode(), lookalike.encode())
+        key = 'verified-original-intake'
+        intake = {'position_code': self.rule.position.code, 'expected_position_version': self.rule.version,
+                  'client_request_id': key}
+        for scenario, original_digest, assessed_digest in (
+            ('lookalike', digest, lookalike),
+            ('empty', '', ''),
+        ):
+            application.update(id_number_hash=original_digest)
+            assessment.update(identity_hash=assessed_digest)
+            if scenario == 'lookalike' and connections['store_a'].vendor == 'mysql':
+                self.assertTrue(assessment.alias(ordinary_digest=Collate(
+                    'identity_hash', 'utf8mb4_unicode_ci',
+                )).filter(ordinary_digest=F('application__id_number_hash')).exists())
+            with self.subTest(scenario=scenario, operation='original-replay'):
+                replay = self.client.post(self.admit, self.first_body, format='json')
+                self.assertEqual(replay.status_code, 409, replay.data)
+            with self.subTest(scenario=scenario, operation='reentry-intake'):
+                denied = self.owner.post(recruitment.INTAKE_URL, intake, format='json')
+                self.assertEqual(denied.status_code, 409, denied.data)
+                self.assertFalse(RecruitmentReentryApplication.objects.filter(account=self.account).exists())
+                self.assertFalse(IdempotencyKey.objects.filter(account=self.account, request_id=key).exists())
+                self.assertEqual(RecruitmentAdmission.objects.filter(account=self.account).count(), 1)
+                self.assertEqual(AdminAuditLog.objects.filter(resource='recruitment-admission').count(), 1)
+                self.assertFalse(CashDepositTopup.objects.exists())
+                self.assertFalse(Transaction.objects.exists())
+
+        application.update(id_number_hash=digest)
+        assessment.update(identity_hash=digest)
+        self.assertEqual(self.accepted(self.client.post(self.admit, self.first_body, format='json')), self.first_receipt)
+        current = self.submit_reentry(key)
+        self.assertEqual(current['position_version'], self.rule.version)
+        self.assertEqual(assessment.get().position_rule_id, original_rule.pk)
+        self.assertEqual(RecruitmentAdmission.objects.filter(account=self.account).count(), 1)
+        self.assertEqual(AdminAuditLog.objects.filter(resource='recruitment-admission').count(), 1)
+        self.assertFalse(Transaction.objects.exists())
 
     def test_readmission_replay_owner_progress_and_worker_require_same_identity(self):
         self.seed_retired()
