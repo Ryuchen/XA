@@ -398,26 +398,63 @@ class GrabSingleFlowTest(APITransactionTestCase):
         from orders.precise_settlement_models import OrderPreciseSettlement
 
         order = self.prepare_precise_public_single()
+        payment = order.transactions.get(tx_type='PAY')
+        first_round = OrderGrabRound.objects.get(pool__order=order)
+        self.wallet.refresh_from_db()
+        paid_balance = self.wallet.balance
+        self.assertEqual((order.payment_status, payment.amount, payment.coin_units_per_coin),
+                         ('PAID', -1500, 100))
+
+        profile = self.providers[0].escort_profile
+        profile.pass_tier = 'BLACK'
+        profile.save(update_fields=['pass_tier'])
         url = f'/api/orders/orders/{order.pk}/grab/'
         self.auth(self.accounts[0])
         first = self.client.post(url, {'team_size': 1, 'client_request_id': 'precise-first-grab'}, format='json')
         self.assertEqual((first.data['code'], first.data['data']['status']), (0, 'PENDING'), first.data)
-        profile = self.providers[0].escort_profile
+        time.sleep(0.02)
+        self.auth(self.accounts[1])
+        other_request = {'team_size': 1, 'client_request_id': 'precise-other-first-round-grab'}
+        other = self.client.post(url, other_request, format='json')
+        self.assertEqual((other.data['code'], other.data['data']['status']), (0, 'PENDING'), other.data)
+        first_id, other_id = first.data['data']['receipt_id'], other.data['data']['receipt_id']
+
+        # The equal-metrics leader has a proved earlier receipt and then loses eligibility.
         profile.status = 'OFFLINE'
         profile.save(update_fields=['status'])
         time.sleep(1.05)
-        self.assertEqual(resolve(order.pk), 'REOPENED')
+        self.assertEqual(resolve(order.pk, expected_round_id=first_round.pk), 'REOPENED')
+        first_state = first_round.single_state
+        snapshot = first_state.ranking_snapshot
+        self.assertEqual((first_state.status, snapshot['winner_id']), ('REOPENED', first_id))
+        self.assertEqual([row['id'] for row in snapshot['candidates']], [first_id, other_id])
+        self.assertEqual([(
+            member['submitted_pass_tier'], member['net_original_amount'],
+            member['good_evaluations'], member['valid_evaluations'],
+        ) for row in snapshot['candidates'] for member in row['members']], [('BLACK', 0, 0, 0)] * 2)
+        reopened = first_round.pool.rounds.get(number=first_round.number + 1)
+        self.assertTrue(reopened.simultaneous_visibility)
+        self.assertEqual(reopened.deadline - reopened.opened_at, timedelta(seconds=first_round.pool.window_seconds))
+        self.assertEqual(resolve(order.pk, expected_round_id=first_round.pk), 'STALE_ROUND')
+        order.refresh_from_db()
+        self.wallet.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status, self.wallet.balance), ('PENDING', 'PAID', paid_balance))
         self.assertFalse(order.providers.exists())
 
-        self.auth(self.accounts[1])
+        replay = self.client.post(url, other_request, format='json')
+        self.assertEqual((replay.data['data']['receipt_id'], replay.data['data']['status']), (other_id, 'NOT_WON'))
+        self.assertFalse(reopened.receipt_probes.exists())
         second = self.client.post(url, {'team_size': 1, 'client_request_id': 'precise-second-grab'}, format='json')
         self.assertEqual((second.data['code'], second.data['data']['status']), (0, 'PENDING'), second.data)
+        new_receipt = reopened.receipt_probes.get(pk=second.data['data']['receipt_id'])
+        self.assertEqual(new_receipt.request_key, 'precise-second-grab')
         time.sleep(1.05)
-        self.assertEqual(resolve(order.pk), 'ASSIGNED')
+        self.assertEqual(resolve(order.pk, expected_round_id=reopened.pk), 'ASSIGNED')
         share = OrderPreciseSettlement.objects.get(order=order).shares.get()
         self.assertEqual((share.settlement.payment_id, share.provider_account_id, share.provider_income),
-                         (order.transactions.get(tx_type='PAY').pk, self.accounts[1].pk, 1395))
-        self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
+                         (payment.pk, self.accounts[1].pk, 1395))
+        self.assertEqual(list(order.transactions.values_list('pk', 'tx_type', 'amount', 'coin_units_per_coin')),
+                         [(payment.pk, 'PAY', payment.amount, payment.coin_units_per_coin)])
 
     def test_paid_order_rank_preview_is_stable_when_candidate_metrics_match(self):
         from orders.grab_receipt_probe import record_intent
