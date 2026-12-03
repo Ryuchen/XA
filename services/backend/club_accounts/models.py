@@ -60,6 +60,8 @@ class ClubAccount(AbstractBaseUser):
         related_name='club_accounts',
     )
     business_cycle = models.PositiveIntegerField(default=1, editable=False)
+    boss_session_generation = models.PositiveBigIntegerField(default=0, editable=False)
+    boss_verified_phone_version = models.UUIDField(default=uuid.uuid4, null=True, editable=False)
     license_membership_active = models.BooleanField(default=True, editable=False)
     account_no = models.CharField(max_length=32, unique=True, db_index=True)
     can_login = models.BooleanField(default=True, db_index=True)
@@ -105,7 +107,8 @@ class ClubAccount(AbstractBaseUser):
                                              using=kwargs.get('using'))
         if not self._state.adding:
             fields = kwargs.get('update_fields')
-            protected = {'account_type', 'license_membership_active', 'business_cycle'}
+            protected = {'account_type', 'license_membership_active', 'business_cycle',
+                         'boss_session_generation', 'boss_verified_phone_version'}
             if fields is not None and protected.intersection(fields):
                 raise ValueError('账号类型和业务周期须通过账号生命周期服务更新')
             if fields is None:
@@ -114,6 +117,24 @@ class ClubAccount(AbstractBaseUser):
                 kwargs['update_fields'] = [field.name for field in self._meta.concrete_fields
                     if not field.primary_key and not getattr(field, 'generated', False)
                     and field.name not in protected and field.attname in self.__dict__]
+            if self.account_type == self.AccountType.BOSS:
+                written = set(kwargs['update_fields'])
+                phone_fields = written.intersection({'phone', 'is_phone_verified'})
+                if phone_fields or 'password' in written:
+                    from django.db import router, transaction
+                    alias = kwargs.get('using') or router.db_for_write(type(self), instance=self)
+                    with transaction.atomic(using=alias):
+                        current = type(self).objects.using(alias).select_for_update().values(
+                            'boss_session_generation', *phone_fields).get(pk=self.pk)
+                        if any(current[name] != getattr(self, name) for name in phone_fields):
+                            # A profile edit cannot transfer proof to another phone, even after a round trip.
+                            self.boss_verified_phone_version = None
+                            written.add('boss_verified_phone_version')
+                        if 'password' in written and current['boss_session_generation'] != self.boss_session_generation:
+                            # A stale form or password-hash upgrade must not restore the pre-recovery hash.
+                            written.remove('password')
+                        kwargs['update_fields'] = written
+                        return self._save_account(*args, **kwargs)
         return self._save_account(*args, **kwargs)
 
     def _save_account(self, *args, **kwargs):

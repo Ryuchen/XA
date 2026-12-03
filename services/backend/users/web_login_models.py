@@ -20,6 +20,7 @@ class WebLoginSession(models.Model):
     expected_account = models.ForeignKey('club_accounts.ClubAccount', null=True, blank=True,
         on_delete=models.CASCADE, related_name='web_login_requests')
     expected_business_cycle = models.PositiveIntegerField(null=True, blank=True, editable=False)
+    boss_session_generation = models.PositiveBigIntegerField(default=0, editable=False)
     confirmed_account = models.ForeignKey('club_accounts.ClubAccount', null=True, blank=True,
         on_delete=models.CASCADE, related_name='web_login_confirmations')
     wechat_openid = models.CharField(max_length=100, blank=True)
@@ -56,3 +57,15 @@ class PasswordLoginChallenge(models.Model):
     class Meta:
         verbose_name = '账号密码短信登录挑战'
         indexes = [models.Index(fields=['account', 'created_at'], name='password_sms_account_idx')]
+
+
+class BossPasswordRecoveryChallenge(models.Model):
+    """One rotating challenge per store and submitted number, including unknown numbers."""
+    phone_key = models.CharField(max_length=64, primary_key=True)
+    nonce = models.UUIDField(default=uuid.uuid4, unique=True)
+    account = models.ForeignKey('club_accounts.ClubAccount', null=True, on_delete=models.SET_NULL)
+    binding_hash = models.CharField(max_length=64, blank=True)
+    sms_hash = models.CharField(max_length=64, blank=True)
+    requested_at = models.DateTimeField(null=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    consumed = models.BooleanField(default=False)

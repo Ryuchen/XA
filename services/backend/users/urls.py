@@ -2,6 +2,7 @@ from django.urls import path
 from club_accounts.otp_views import OtpSetupView
 
 from .password_login import PasswordLoginView, PasswordView
+from .boss_password_recovery import BossRecoverySmsView, BossRecoveryView
 from .boss_registration import BossRegistrationSmsView, BossRegistrationView
 from .pass_history import ProviderPassHistoryView
 from .pass_refund import ProviderPassRefundView
@@ -34,6 +35,8 @@ urlpatterns = [
     path('password-login/', PasswordLoginView.as_view()),
     path('boss-registration/sms/', BossRegistrationSmsView.as_view()),
     path('boss-registration/', BossRegistrationView.as_view()),
+    path('boss-password-recovery/sms/', BossRecoverySmsView.as_view()),
+    path('boss-password-recovery/', BossRecoveryView.as_view()),
     path('password/', PasswordView.as_view()),
     path('h5-login/start/', H5LoginStartView.as_view()),
     path('h5-login/callback/', H5LoginCallbackView.as_view()),

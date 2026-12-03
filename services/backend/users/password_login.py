@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import secrets
+import uuid
 from collections.abc import Mapping
 from datetime import timedelta
 
@@ -32,6 +33,14 @@ class PasswordSmsError(ValueError):
 
 def masked_phone(phone):
     return phone[:3] + '****' + phone[-4:] if len(phone) >= 7 else '已绑定手机号'
+
+
+def valid_sms_phone(phone):
+    return isinstance(phone, str) and phone.isascii() and phone.isdigit() and 5 <= len(phone) <= 20
+
+
+def valid_boss_password(password):
+    return isinstance(password, str) and 8 <= len(password) <= 128
 
 
 def sms_digest(challenge, code):
@@ -92,7 +101,7 @@ def _check_locked_account(locked, authenticated):
 
 def start_password_sms(account, scope):
     phone = account.phone or ''
-    if not phone.isascii() or not phone.isdigit() or not 5 <= len(phone) <= 20:
+    if not valid_sms_phone(phone):
         raise PasswordSmsError('当前账号尚未设置可用手机号，请联系门店管理员补齐后再登录', 400, 'PHONE_REQUIRED')
     with transaction.atomic():
         locked = ClubAccount.objects.select_for_update().get(pk=account.pk)
@@ -146,7 +155,12 @@ def verify_password_sms(account, scope, raw, code):
             else:
                 challenge.consumed = True
                 challenge.save(update_fields=['consumed'])
-                if not locked.is_phone_verified:
+                if locked.account_type == ClubAccount.AccountType.BOSS and (
+                        not locked.is_phone_verified or locked.boss_verified_phone_version is None):
+                    locked.is_phone_verified = True
+                    locked.boss_verified_phone_version = uuid.uuid4()
+                    locked._save_account(update_fields=['is_phone_verified', 'boss_verified_phone_version', 'updated_at'])
+                elif not locked.is_phone_verified:
                     locked.is_phone_verified = True
                     locked.save(update_fields=['is_phone_verified', 'updated_at'])
                 result = locked
@@ -284,12 +298,14 @@ class PasswordView(APIView):
         password = request.data.get('password') or ''
         if not re.fullmatch(r'[A-Za-z0-9_.-]{3,32}', username):
             return Response({'code': 400, 'msg': '登录账号须为 3–32 位字母、数字、点、下划线或短横线'})
-        if not isinstance(password, str) or not 8 <= len(password) <= 128:
+        if not valid_boss_password(password):
             return Response({'code': 400, 'msg': '登录密码须为 8–128 位'})
         if ClubAccount.objects.filter(username=username).exclude(pk=account.pk).exists():
             return Response({'code': 409, 'msg': '该登录账号已被使用，请更换'}, status=409)
         with transaction.atomic():
             locked = ClubAccount.objects.select_for_update().get(pk=account.pk)
+            if locked.boss_session_generation != account.boss_session_generation:
+                return Response({'code': 401, 'msg': '登录已失效，请重新登录'}, status=401)
             if not locked.is_phone_verified:
                 return Response({'code': 400, 'msg': '手机号验证状态已变化，请重新验证'}, status=400)
             locked.username = username

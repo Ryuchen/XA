@@ -47,6 +47,28 @@ def matching_counter(secret,code,last_counter=-1):
 def recovery_hash(code,key=None):
     return salted_hmac('xa:otp:recovery:v1',code.replace('-','').replace(' ','').upper(),secret=key or settings.SECRET_KEY,algorithm='sha256').hexdigest()
 
+
+def consume_bound_otp(credential, code):
+    """Consume one proof on an already locked credential; return whether it was a recovery code."""
+    if not isinstance(code, str) or len(code) > 32:
+        raise ValueError('请输入动态验证码或备用恢复码')
+    secret = decrypt_secret(credential.secret_ciphertext)
+    if not secret:
+        raise ValueError('绑定状态已变化，请重新登录')
+    counter = matching_counter(secret, code, credential.last_counter)
+    if counter is not None:
+        credential.last_counter = counter
+        credential.save(update_fields=['last_counter'])
+        return False
+    if len(code.replace('-', '').replace(' ', '')) == 16:
+        hashes = [recovery_hash(code, key) for key in [settings.SECRET_KEY, *settings.SECRET_KEY_FALLBACKS]]
+        for saved in credential.recovery_hashes:
+            if any(hmac.compare_digest(saved, candidate) for candidate in hashes):
+                credential.recovery_hashes.remove(saved)
+                credential.save(update_fields=['recovery_hashes'])
+                return True
+    raise ValueError('动态验证码错误、已使用或已过期')
+
 def _failure(message):
     return Response({'code':400,'msg':message,'errorCode':'OTP_INVALID'})
 
@@ -116,27 +138,19 @@ def otp_login_gate(account,data,scope,*,existing_only=False,setup_only=False):
         if not isinstance(code,str) or len(code)>32:return _failure('请输入动态验证码或备用恢复码')
         recovery_used=False
         backup_codes=[]
-        try:
-            secret=decrypt_secret(credential.secret_ciphertext if credential else challenge.secret_ciphertext)
-        except ValueError as exc:return _failure(str(exc))
-        if not secret:return _failure('绑定状态已变化，请重新登录')
-        counter=matching_counter(secret,code,credential.last_counter if credential else -1)
-        if counter is None and credential and len(code.replace('-','').replace(' ',''))==16:
-            hashes=[recovery_hash(code,key) for key in [settings.SECRET_KEY,*settings.SECRET_KEY_FALLBACKS]]
-            found=next((saved for saved in credential.recovery_hashes if any(hmac.compare_digest(saved,item) for item in hashes)),None)
-            if found:
-                credential.recovery_hashes.remove(found);recovery_used=True
-        if counter is None and not recovery_used:return _failure('动态验证码错误、已使用或已过期')
         if credential is None:
-            # A challenge created before another enrollment cannot replace its new secret.
             if not challenge.secret_ciphertext:return _failure('请重新开始绑定')
+            try:secret=decrypt_secret(challenge.secret_ciphertext)
+            except ValueError as exc:return _failure(str(exc))
+            counter=matching_counter(secret,code)
+            if counter is None:return _failure('动态验证码错误、已使用或已过期')
             backup_codes=[secrets.token_hex(8).upper() for _ in range(8)]
             backup_codes=[code[:8]+'-'+code[8:] for code in backup_codes]
             credential=OtpCredential.objects.create(account=account,secret_ciphertext=challenge.secret_ciphertext,
                 last_counter=counter,recovery_hashes=[recovery_hash(code) for code in backup_codes])
         else:
             if challenge.secret_ciphertext:return _failure('账号已完成绑定，请重新登录')
-            if counter is not None:credential.last_counter=counter
-            credential.save(update_fields=['last_counter','recovery_hashes'])
+            try:recovery_used=consume_bound_otp(credential,code)
+            except ValueError as exc:return _failure(str(exc))
         challenge.consumed=True;challenge.save(update_fields=['consumed'])
         return {'otp_verified':True,'recoveryCodes':backup_codes,'recoveryCodeUsed':recovery_used}
