@@ -14,7 +14,7 @@ from django.db import DatabaseError, InterfaceError
 from django.db.models import Q
 
 from console.models import AdminAuditLog
-from console.payroll_calculation import fingerprint
+from console.payroll_calculation import fingerprint, verified_payroll_run_lines
 from console.payroll_models import PayrollRun, PayrollSeparationSettlement
 from engagement.models import MemberBenefitGrant, MemberTag, PointLedger, RewardClaim, RewardItem
 from orders.models import AfterSale, Order, OrderContinuation, OrderProvider, Reservation
@@ -259,18 +259,10 @@ def _read_other_rights(store):
 
 
 def _verified_payroll_run_amounts(run):
-    snapshot = run.snapshot
-    if (not isinstance(snapshot, dict) or snapshot.get('month') != run.month.strftime('%Y-%m')
-            or snapshot.get('can_confirm') is not True or snapshot.get('fingerprint') != run.fingerprint
-            or fingerprint({key: value for key, value in snapshot.items() if key != 'fingerprint'}) != run.fingerprint
-            or not isinstance(snapshot.get('lines'), list)):
-        return {}
     amounts = {}
-    for line in snapshot['lines']:
-        if not isinstance(line, dict):
-            return {}
-        account_id, amount = line.get('account'), line.get('total_fen')
-        if type(account_id) is not int or type(amount) is not int or account_id in amounts:
+    for account_id, line in verified_payroll_run_lines(run).items():
+        amount = line.get('total_fen')
+        if type(amount) is not int:
             return {}
         amounts[account_id] = amount
     return amounts

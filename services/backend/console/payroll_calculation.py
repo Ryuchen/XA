@@ -56,6 +56,24 @@ def fingerprint(value):
                                      default=str).encode()).hexdigest()
 
 
+def verified_payroll_run_lines(run):
+    snapshot = run.snapshot
+    if (not isinstance(snapshot, dict) or snapshot.get('month') != run.month.strftime('%Y-%m')
+            or snapshot.get('can_confirm') is not True or snapshot.get('fingerprint') != run.fingerprint
+            or not isinstance(snapshot.get('lines'), list)
+            or fingerprint({key: value for key, value in snapshot.items() if key != 'fingerprint'}) != run.fingerprint):
+        return {}
+    lines = {}
+    for line in snapshot['lines']:
+        if not isinstance(line, dict):
+            return {}
+        account_id = line.get('account')
+        if type(account_id) is not int or account_id in lines:
+            return {}
+        lines[account_id] = line
+    return lines
+
+
 def parse_month(value):
     try:
         if not isinstance(value, str) or len(value) != 7:

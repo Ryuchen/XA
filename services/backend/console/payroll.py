@@ -25,7 +25,7 @@ from .permissions import IsConsoleUser, get_account_permissions
 from .pagination import ConsolePagination
 from .payroll_calculation import (aftersale_cycles, calculate_payroll, eligible_recharges, fingerprint, month_bounds, name_of, operating_roi,
                                   parse_month, plan_snapshot, raw_to_fen, recharge_source_amount_fen,
-                                  refund_accounting_enabled, round_ratio)
+                                  refund_accounting_enabled, round_ratio, verified_payroll_run_lines)
 from .payroll_models import (OperatingCost, PayrollConfig, PayrollLock, PayrollRun,
                             SalaryActivity, SalaryAssignment, SalaryPlan)
 
@@ -776,12 +776,16 @@ class PayrollSeparationSettlementView(APIView):
         require(request, 'salary:view')
         if request.query_params.get('kind') == 'settlements':
             from .payroll_models import PayrollSeparationSettlement
-            state = request.query_params.get('state', 'pending_reemployment')
+            settlement_id = serializers.IntegerField(min_value=1, default=None).run_validation(
+                request.query_params.get('settlement_id', serializers.empty))
+            state = request.query_params.get('state', 'all' if settlement_id else 'pending_reemployment')
             if state not in ('pending_reemployment', 'reemployed', 'all'):
                 raise serializers.ValidationError({'state': '不支持的结清状态'})
             after_id = serializers.IntegerField(min_value=0).run_validation(request.query_params.get('after_id', 0))
             qs = PayrollSeparationSettlement.objects.filter(pk__gt=after_id).select_related(
-                'account', 'final_run', 'confirmed_by', 'reemployment').order_by('pk')
+                'account', 'final_run', 'reemployment').order_by('pk')
+            if settlement_id:
+                qs = qs.filter(pk=settlement_id)
             if request.query_params.get('account_id'):
                 account_id = serializers.IntegerField(min_value=1).run_validation(request.query_params['account_id'])
                 qs = qs.filter(account_id=account_id)
@@ -789,10 +793,15 @@ class PayrollSeparationSettlementView(APIView):
                 qs = qs.filter(reemployment__isnull=state == 'pending_reemployment')
             rows = list(qs[:101])
             items = []
+            lines_by_run = {}
             for row in rows[:100]:
                 reemployment = getattr(row, 'reemployment', None)
+                if row.final_run_id not in lines_by_run:
+                    lines_by_run[row.final_run_id] = verified_payroll_run_lines(row.final_run)
+                name = lines_by_run[row.final_run_id].get(row.account_id, {}).get('account_name')
                 items.append({'id': row.pk, 'account_id': row.account_id,
-                              'account_name': name_of(row.account), 'account_no': row.account.account_no,
+                              'account_name': name if isinstance(name, str) else None,
+                              'account_no': row.account.account_no,
                               'final_run_id': row.final_run_id,
                               'month': row.final_run.month.strftime('%Y-%m'),
                               'settled_fen': row.settled_fen, 'reference': row.reference,

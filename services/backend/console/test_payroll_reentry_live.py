@@ -11,9 +11,9 @@ from rest_framework.test import APIClient
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
-from common.mysql_test_support import require_disposable_mysql
+from common.mysql_test_support import mysql_settlement_time, require_disposable_mysql
 from console.dictionary_models import BusinessDictionaryItem
-from console.payroll_calculation import plan_snapshot
+from console.payroll_calculation import fingerprint, plan_snapshot
 from console.payroll_models import (
     PayrollEventBarrier, PayrollReemployment, PayrollReemploymentPlan, PayrollReemploymentRefundWaiver,
     PayrollRefundPerformanceAdjustment, PayrollRefundPerformanceApplication,
@@ -26,7 +26,7 @@ from orders.models import Order
 from orders.tests import test_service_funding_api as funding_fixture
 from orders.tests.factories import make_console_user
 from orders.tests.test_addon_configuration import staff_client
-from stores.context import store_context
+from stores.context import current_store, store_context
 from stores.db import transaction
 from stores.models import Store, StoreDomain
 from wallet.models import Transaction
@@ -508,6 +508,176 @@ class PayrollReentryLiveTest(TransactionTestCase):
     @staticmethod
     def performance(line):
         return line['performance_basis_fen'], line['performance_fen'], line['total_fen']
+
+    def test_separation_list_keeps_valid_rows_and_original_receipts(self):
+        if self.other_store is None:
+            self.skipTest('Requires two registered store databases')
+
+        def record(month, changes, *, employee, operator, reference, settlement_id=None):
+            line = {'account': employee.pk, 'account_name': '原月姓名', 'total_fen': 1000}
+            snapshot = {'month': month.strftime('%Y-%m'), 'can_confirm': True, 'lines': [line]}
+            snapshot = changes(snapshot, line)
+            digest = fingerprint(snapshot)
+            if isinstance(snapshot, dict):
+                snapshot['fingerprint'] = digest
+            run = PayrollRun.objects.create(month=month, fingerprint=digest, snapshot=snapshot,
+                                            confirmed_by=operator)
+            return PayrollSeparationSettlement.objects.create(
+                pk=settlement_id, account=employee, final_run=run, settled_fen=1000,
+                reference=reference, note=f'{reference}审批说明', confirmed_by=operator)
+
+        original = record(self.current, lambda snapshot, line: snapshot, employee=self.employee,
+                          operator=self.operator, reference='声浪原线下凭证')
+        corruptions = {
+            '非对象快照': lambda snapshot, line: [snapshot],
+            '空明细': lambda snapshot, line: {**snapshot, 'lines': None},
+            '混入非对象': lambda snapshot, line: {**snapshot, 'lines': [None, line]},
+            '找不到原员工': lambda snapshot, line: {**snapshot, 'lines': [{**line, 'account': self.employee.pk + 1}]},
+            '字符串员工号': lambda snapshot, line: {**snapshot, 'lines': [{**line, 'account': str(self.employee.pk)}]},
+            '浮点员工号': lambda snapshot, line: {**snapshot, 'lines': [{**line, 'account': float(self.employee.pk)}]},
+            '布尔员工号': lambda snapshot, line: {**snapshot, 'lines': [{**line, 'account': True}, line]},
+            '重复员工号': lambda snapshot, line: {**snapshot, 'lines': [line, line]},
+            '非文本姓名': lambda snapshot, line: {**snapshot, 'lines': [{**line, 'account_name': {'bad': 'name'}}]},
+            '错误月份': lambda snapshot, line: {**snapshot, 'month': self.current.strftime('%Y-%m')},
+        }
+        broken = []
+        month = self.current
+        for reason, changes in corruptions.items():
+            month = (month - timedelta(days=1)).replace(day=1)
+            broken.append(record(month, changes, employee=self.employee, operator=self.operator, reference=reason))
+        month = (month - timedelta(days=1)).replace(day=1)
+        changed = record(month, lambda snapshot, line: snapshot, employee=self.employee,
+                         operator=self.operator, reference='指纹失配')
+        snapshot = changed.final_run.snapshot
+        snapshot['lines'][0]['account_name'] = '快照被改写'
+        PayrollRun.objects.filter(pk=changed.final_run_id).update(snapshot=snapshot)
+        broken.append(changed)
+        self.employee.nickname = '重入后的名称'
+        self.employee.save(update_fields=['nickname'])
+
+        def assert_receipt(item, stored, name):
+            self.assertEqual(
+                (item['id'], item['account_id'], item['account_name'], item['final_run_id'], item['settled_fen'],
+                 item['reference'], item['note'], item['confirmed_by_id']),
+                (stored.pk, stored.account_id, name, stored.final_run_id, stored.settled_fen,
+                 stored.reference, stored.note, stored.confirmed_by_id),
+            )
+
+        query = {'kind': 'settlements', 'state': 'all'}
+        reader = staff_client(['salary:view'])
+        rows = self.data(reader.get(self.closeout_url, query))['list']
+        self.assertEqual(len(rows), len(broken) + 1)
+        assert_receipt(rows[0], original, '原月姓名')
+        for item, stored in zip(rows[1:], broken, strict=True):
+            with self.subTest(reference=stored.reference):
+                assert_receipt(item, stored, None)
+
+        with store_context(self.other_store):
+            employee, _ = self.staff([])
+            operator, _ = self.staff(['salary:view'])
+            other = record(self.current, lambda snapshot, line: {
+                **snapshot, 'lines': [{**line, 'account_name': '兴安原姓名'}],
+            }, employee=employee, operator=operator, reference='兴安原线下凭证', settlement_id=original.pk)
+            other_reader = staff_client(['salary:view'])
+            by_id = {'kind': 'settlements', 'settlement_id': original.pk}
+            other_row, = self.data(other_reader.get(self.closeout_url, by_id))['list']
+            assert_receipt(other_row, other, '兴安原姓名')
+        original_row, = self.data(reader.get(self.closeout_url, by_id))['list']
+        assert_receipt(original_row, original, '原月姓名')
+
+    def test_reads_original_separation_after_reemployment_and_late_addon(self):
+        from console.models import AdminAuditLog
+        from engagement.models import PointFundingLot
+        from orders.tests.test_addon_intents import AddonIntentTests
+        from stores.closure_obligations import _read_payroll
+        from wallet.services import get_wallet
+
+        if connection.vendor == 'sqlite':
+            # SQLite substitutes the MySQL event lock only. The API still records the audit.
+            self.enterContext(override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True))
+            self.enterContext(patch('console.payroll_event_barrier._acquire'))
+        self.plan.target_fen = 12500
+        self.plan.save(update_fields=['target_fen'])
+        with self.on(self.prior.replace(day=5)):
+            old_run, closeout = self.close(self.prior, live=True)
+        with self.on(self.prior.replace(day=6)):
+            plan_id = self.reenter(closeout, live=True)
+
+        purchase_day = self.prior.replace(day=7)
+        purchase_at = timezone.make_aware(datetime.combine(purchase_day, time(12)))
+        purchase_clock = (mysql_settlement_time(purchase_at) if connection.vendor == 'mysql'
+                          else self.on(purchase_day))
+        with purchase_clock, override_settings(
+                ADDON_PAYMENT_INTERNAL_TESTING=True, BOSS_FUNDING_SELECTION_ENABLED=False,
+                ORDINARY_SERVICE_FUNDING_ENABLED=False):
+            addon = AddonIntentTests()
+            addon.setUp()
+            addon.config.condition_mode = 'NONE'
+            addon.config.conditions = ''
+            addon.config.save(update_fields=['condition_mode', 'conditions'])
+            profile = addon.provider_user.escort_profile
+            profile.account = addon.provider
+            profile.save(update_fields=['account'])
+            wallet = get_wallet(account=addon.boss, user=addon.boss_user)
+            wallet.balance = 3000
+            wallet.save(update_fields=['balance'])
+            PointFundingLot.objects.create(account=addon.boss, source_key='late-addon-reentry',
+                                           kind='PREPAID', remaining=wallet.balance)
+            Transaction.objects.create(wallet=wallet, order=addon.order, tx_type='PAY',
+                amount=-addon.order.amount, balance_before=addon.order.amount + wallet.balance,
+                balance_after=wallet.balance)
+            intent = self.data(addon.client.post(addon.url, {
+                **addon.payload, 'gift_balance_amount': 0, 'compensation_balance_amount': 0,
+            }, format='json'))
+            paid = self.data(addon.client.post(f"{addon.url}{intent['id']}/pay/", {}, format='json'))
+
+        original = self.employee_line(old_run.snapshot)
+        self.employee.nickname = '重入后的名称'
+        self.employee.save(update_fields=['nickname'])
+        self.assign(self.current)
+        preview = self.preview(self.current)
+        current = self.employee_line(self.data(self.confirm(self.current, preview)))
+        version, = current['reemployment_performance_sources']
+        source, = (item for item in version['sources'] if item['origin'] == 'ADDON')
+        self.assertEqual((current['total_fen'], version['plan_id'], version['original_run_id'],
+                          version['applied_fen'], source['id'], source['amount_fen']),
+                         (1460, plan_id, old_run.pk, 460, paid['payment_id'], 1500))
+
+        query = {'kind': 'settlements', 'settlement_id': closeout.pk}
+        reader = staff_client(['salary:view'])
+        row, = self.data(reader.get(self.closeout_url, query))['list']
+        self.assertEqual(
+            (row['id'], row['account_id'], row['account_name'], row['final_run_id'],
+             row['month'], row['settled_fen'], row['reference']),
+            (closeout.pk, original['account'], original['account_name'], old_run.pk,
+             self.prior.strftime('%Y-%m'), original['total_fen'], closeout.reference),
+        )
+        self.assertEqual(row['settled_fen'], 1000)
+        self.assertIsNotNone(row['reemployment_id'])
+        self.assertEqual(self.data(reader.get(self.closeout_url, {'kind': 'settlements'}))['list'], [])
+        self.assertEqual(self.data(reader.get(self.closeout_url, {**query, 'settlement_id': closeout.pk + 1}))['list'], [])
+        self.assertEqual(staff_client([]).get(self.closeout_url, query).status_code, 403)
+        if self.other_store:
+            with store_context(self.other_store):
+                other_reader = staff_client(['salary:view'])
+                self.assertEqual(self.data(other_reader.get(self.closeout_url, query))['list'], [])
+
+        count, facts, _, state = _read_payroll(current_store())
+        receipt, = (fact for fact in facts if fact['type'] == 'payroll_separation')
+        self.assertEqual((count, state, receipt['id'], receipt['receipt_state'], receipt['settled_fen']),
+                         (None, 'UNVERIFIABLE', closeout.pk, 'VERIFIED', 1000))
+        with transaction.atomic():
+            AdminAuditLog.objects.filter(pk=receipt['audit_id']).update(status_code=400)
+            _, facts, _, _ = _read_payroll(current_store())
+            receipt, = (fact for fact in facts if fact['type'] == 'payroll_separation')
+            self.assertEqual(receipt['receipt_state'], 'REVIEW')
+            self.assertNotIn('settled_fen', receipt)
+            transaction.set_rollback(True)
+        history, = self.data(reader.get('/api/admin/payroll/runs/', {
+            'month': self.prior.strftime('%Y-%m'),
+        }))['list']
+        self.assertEqual((history['id'], history['fingerprint'], history['snapshot']),
+                         (old_run.pk, old_run.fingerprint, old_run.snapshot))
 
     @skipUnless(connection.vendor == 'sqlite', 'SQLite preview with historical employment fixtures')
     def test_preview_and_roi_with_prior_cycle_waiver(self):
