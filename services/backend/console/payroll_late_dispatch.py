@@ -137,6 +137,15 @@ def current_terms(activity, *, cutoff):
             if refunded_fen > prior_terms['source_basis_fen']:
                 raise ValidationError('前期迟登记派单退款超过补发基数，请先核对')
             original_basis += prior_terms['source_basis_fen'] - refunded_fen
+    prior_addons = []
+    for paid_run in PayrollRun.objects.filter(month__lt=activity.recognition_month).order_by('month'):
+        paid_line = next((row for row in paid_run.snapshot.get('lines', [])
+                          if row.get('account') == activity.account_id), {})
+        prior_addons.extend(source for source in paid_line.get('late_addon_sources', [])
+                            if source['original_run_id'] == original.pk
+                            and source.get('reemployment_plan_id') == terms.get('reemployment_plan_id'))
+    original_basis += sum(source['commission_basis_fen'] for source in prior_addons
+                          if source['bucket'] == terms['bucket'])
     commission = (round_ratio(original_basis + basis, terms['rate_bps'], 10000)
                   - round_ratio(original_basis, terms['rate_bps'], 10000))
     if not terms.get('reemployment_id') and plan['target_scope'] == 'PERSON' and plan['performance_fen']:
@@ -150,14 +159,8 @@ def current_terms(activity, *, cutoff):
         # Earlier confirmed payroll periods can already have paid the
         # original month's late add-ons. Their frozen positive basis consumes
         # the same personal performance cap as this late dispatch.
-        for paid_run in (PayrollRun.objects.none() if terms.get('reemployment_id') else
-                         PayrollRun.objects.filter(month__lt=activity.recognition_month).order_by('month')):
-            paid_line = next((row for row in paid_run.snapshot.get('lines', [])
-                              if row.get('account') == activity.account_id), None)
-            if paid_line:
-                perf_basis += sum(source['original_period_net_fen']
-                    for source in paid_line.get('late_addon_sources', [])
-                    if source['original_run_id'] == original.pk and source.get('counts_performance', True))
+        perf_basis += sum(source['original_period_net_fen'] for source in prior_addons
+                          if source.get('counts_performance', True))
         def performance(value):
             return round_ratio(plan['performance_fen'], max(0, min(plan['target_fen'], value)), plan['target_fen'])
         performance_amount = performance(perf_basis + terms.get('performance_source_basis_fen', terms['source_basis_fen'])) - performance(perf_basis)

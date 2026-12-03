@@ -76,6 +76,7 @@ def derive_late_store_orders(month, cutoff, late_addons):
             basis = line['performance_basis_fen']
             for source in prior_addons:
                 if (source['original_run_id'] == original.pk and source['account_id'] == account_id
+                        and source.get('reemployment_plan_id') is None
                         and source.get('counts_performance', source['paid_after_confirmation'])):
                     basis += source['original_period_net_fen']
             for source in recognized_orders.values():
