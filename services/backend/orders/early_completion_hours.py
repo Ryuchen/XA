@@ -1224,6 +1224,15 @@ def apply_dual_hourly_seat_refund(order_id, seat_number, *, actor, client_reques
             from console.payroll_event_barrier import lock_payment_refund_events
             lock_payment_refund_events()
         order = Order.objects.select_for_update().filter(pk=order_id).first()
+        if order:
+            from .early_completion_models import TransferredHourlyAgreement
+
+            agreement = TransferredHourlyAgreement.objects.filter(order=order).select_related(
+                'transfer__next_segment', 'transfer__previous_segment').first()
+            if agreement:
+                from .dual_hourly_transfer_refund import apply_locked
+
+                return apply_locked(order, agreement, seat_number, actor, key, pause=pause)
         if not order or not Reservation.objects.filter(order=order, seats__number=seat_number,
                                                        seats__provider_account=actor).exists():
             raise PermissionDenied('仅本店目标席陪玩可办理提前完成退款')

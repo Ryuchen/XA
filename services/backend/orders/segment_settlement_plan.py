@@ -67,7 +67,8 @@ def _fail(message):
 
 
 def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _allow_points=False,
-                                  _preview_unstarted=False, _allow_subsidy=False, _allow_recorded_refunds=False):
+                                  _preview_unstarted=False, _allow_subsidy=False, _allow_recorded_refunds=False,
+                                  _sa08_gross_refund=None):
     """Calculate non-refunded wallet-funded transfer shares, without mutation.
 
     Includes per-person readiness, but readiness is not permission to pay:
@@ -80,6 +81,13 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
     from .models import OrderPlatformSubsidy
     from .direct_payment_models import DirectPaymentIntent
     from wallet.models import Transaction
+    from .dual_hourly_transfer_refund import is_transferred_refund
+
+    sa08_gross = _sa08_gross_refund is not None
+    if sa08_gross and (not allow_recorded or not is_transferred_refund(_sa08_gross_refund)
+                       or _sa08_gross_refund.order_id != order.pk
+                       or order.payment_status != order.PaymentStatus.PARTIALLY_REFUNDED):
+        _fail('原同席退款凭证待核对')
 
     from .negotiation_zero import marked_execution_id
     if marked_execution_id(order) and not _allow_recorded_refunds:
@@ -146,9 +154,9 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
             or (_allow_points and not points_internal)
             or (_allow_subsidy and not subsidy_internal)
             or (not order.amount and not subsidy_internal)
-            or (order.payment_status != order.PaymentStatus.PAID and not native_refund and not (_allow_recorded_refunds
+            or (order.payment_status != order.PaymentStatus.PAID and not sa08_gross and not native_refund and not (_allow_recorded_refunds
                 and order.payment_status in (order.PaymentStatus.PARTIALLY_REFUNDED, order.PaymentStatus.REFUNDED)))
-            or (order.refund_records.exists() and not (_allow_recorded_refunds or native_refund)) or order.is_gift_snapshot
+            or (order.refund_records.exists() and not (_allow_recorded_refunds or native_refund or sa08_gross)) or order.is_gift_snapshot
             or (not subsidy_internal and OrderPlatformSubsidy.objects.filter(order=order).exists())
             or DirectPaymentIntent.objects.filter(order=order).exists()):
         _fail('订单成交、退款或资金来源待核对，不能生成逐段收益')
@@ -425,6 +433,7 @@ class SegmentSettlementPlanView(APIView):
                 return Response({'code':404, 'msg':'订单当前不支持逐段收益核对'}, status=404)
             try:
                 with clock_scope(require_clock()):
+                    from .dual_hourly_transfer_refund import transferred_refund, verify_transferred_refund, waits_for_refund
                     from .segment_settlement import _ordinary_transfer_refund
                     if (getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is True
                             and order.status in (Order.Status.IN_SERVICE, Order.Status.COMPLETED)
@@ -448,6 +457,10 @@ class SegmentSettlementPlanView(APIView):
                                 plan = plan_points_transfer(order.pk, read_only=True).segments
                     elif not supports(order):
                         return Response({'code':404, 'msg':'订单当前不支持逐段收益核对'}, status=404)
+                    elif refund := transferred_refund(order):
+                        plan = verify_transferred_refund(order, refund).settlement
+                    elif waits_for_refund(order):
+                        raise SettlementError('同席提前完成待核对原返款')
                     elif _ordinary_transfer_refund(order):
                         from .negotiation_transfer_settlement import build_locked
                         plan, _ = build_locked(order)

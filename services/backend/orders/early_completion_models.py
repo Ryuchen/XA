@@ -145,3 +145,45 @@ class DualHourlyConfirmation(models.Model):
             models.CheckConstraint(condition=models.Q(party__in=['BOSS', 'PROVIDER'], business_cycle__gt=0),
                                    name='dual_hours_confirmation_values_valid'),
         ]
+
+
+class TransferredHourlyAgreement(models.Model):
+    """Frozen seat and payment for a single verified transfer."""
+
+    order = models.OneToOneField('orders.Order', on_delete=models.PROTECT,
+                                 related_name='transferred_hourly_agreement')
+    seat_number = models.PositiveSmallIntegerField()
+    transfer = models.OneToOneField('orders.OrderOriginalShareTransfer', on_delete=models.PROTECT, related_name='+')
+    payment = models.ForeignKey('wallet.Transaction', on_delete=models.PROTECT, related_name='+')
+    source = models.ForeignKey('engagement.DefaultPaymentSource', on_delete=models.PROTECT, related_name='+')
+    purchased_seconds = models.PositiveIntegerField()
+    threshold_seconds = models.PositiveSmallIntegerField()
+    threshold_version = models.PositiveIntegerField()
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(seat_number__in=[1, 2], purchased_seconds__gte=3600,
+                                   threshold_seconds__gt=0, threshold_seconds__lt=3600),
+                name='transfer_hours_agreement_values',
+            ),
+        ]
+
+
+class TransferredHourlyConfirmation(models.Model):
+    agreement = models.ForeignKey(TransferredHourlyAgreement, on_delete=models.PROTECT, related_name='confirmations')
+    segment = models.ForeignKey('orders.OrderParticipationSegment', null=True, on_delete=models.PROTECT,
+                                related_name='+')
+    receipt = models.OneToOneField('wallet.IdempotencyKey', on_delete=models.PROTECT, related_name='+')
+    actor = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    business_cycle = models.PositiveIntegerField()
+    actual_seconds = models.PositiveIntegerField()
+    confirmed_at = models.DateTimeField(editable=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['agreement', 'actor'], name='transfer_hours_one_actor'),
+            models.UniqueConstraint(fields=['agreement', 'segment'], name='transfer_hours_one_segment'),
+            models.CheckConstraint(condition=models.Q(business_cycle__gt=0, actual_seconds__gt=0),
+                                   name='transfer_hours_confirmation_values'),
+        ]

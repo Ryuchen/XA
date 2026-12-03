@@ -138,6 +138,7 @@ def submit_team_evidence(request, order_id, field, image):
             expected = Order.Status.GRABBED if field == 'entry_image' else Order.Status.IN_SERVICE
             continuation = None
             dual_hourly = None
+            sa08_remaining = False
             from .early_completion_hours import HOURLY_UNITS, verify_dual_hourly_refund, waits_for_dual_hourly_refund
             from .negotiation_zero import MARKER as ZERO_NEGOTIATION_MARKER
             zero_continuation = (isinstance(order.funding_terms, dict) and ZERO_NEGOTIATION_MARKER in order.funding_terms)
@@ -155,7 +156,21 @@ def submit_team_evidence(request, order_id, field, image):
                         raise IllegalTransitionError('本席结单截图已提交，请继续办理房间结单')
                     if assignment.provider_business_cycle != request.account.business_cycle:
                         return Response({'code':409,'msg':'订单陪玩所属周期待核对，请联系客服'}, status=409)
-            if (field == 'completion_image' and order.status == expected and not dual_hourly
+                else:
+                    from .dual_hourly_transfer_refund import transferred_refund, verify_transferred_refund
+
+                    if transferred := transferred_refund(order):
+                        from .dual_hourly_transfer_plan import _seat_segments
+                        from .financial_lock import lock_existing_order_money
+
+                        lock_existing_order_money()
+                        plan = verify_transferred_refund(order, transferred)
+                        _, _, remaining = _seat_segments(order, plan.seat_number)
+                        if (remaining.provider_account_id, remaining.provider_business_cycle) != (
+                                request.account.pk, request.account.business_cycle):
+                            raise IllegalTransitionError('该席已办理提前完成，请查看原结单凭证')
+                        sa08_remaining = True
+            if (field == 'completion_image' and order.status == expected and not (dual_hourly or sa08_remaining)
                     and (order.payment_status != 'PAID' or zero_continuation)):
                 from .negotiation_termination import continuing_team
                 from rest_framework.exceptions import ValidationError
@@ -174,12 +189,21 @@ def submit_team_evidence(request, order_id, field, image):
                         continuation = continuing_team(order, verify=True)
                 except (ValidationError, ValueError) as exc:
                     raise IllegalTransitionError('协商退款凭证待核对，暂不能完成订单') from exc
-            if order.status != expected or (order.payment_status != 'PAID' and not (continuation or dual_hourly)):
+            if order.status != expected or (order.payment_status != 'PAID'
+                                            and not (continuation or dual_hourly or sa08_remaining)):
                 return Response({'code':400,'msg':'当前订单状态不能提交该截图，请刷新订单'})
             waits_for_refund = field == 'completion_image' and waits_for_dual_hourly_refund(order)
             if waits_for_refund and order.provider_completion_facts.filter(provider_account=request.account).exists():
                 raise IllegalTransitionError('本席结单截图已提交，待核对提前完成退款')
             if field == 'completion_image':
+                if order.price_unit_snapshot in HOURLY_UNITS and order.payment_status == Order.PaymentStatus.PAID:
+                    from .dual_hourly_transfer_plan import incoming_seat_for_early_review
+
+                    completed = order.provider_completion_facts.filter(
+                        provider_account=request.account, segment__original_transfer_in__isnull=False,
+                    ).select_related('segment').first()
+                    if completed and incoming_seat_for_early_review(order, completed.segment):
+                        raise IllegalTransitionError('本席本人结单凭证已保存，请使用原请求编号')
                 if (order.room_required_snapshot is True and order.room.completion_requests.filter(status='VERIFIED',
                         confirmation__status__in=['RUNNING', 'PAUSED']).exists()):
                     return Response({'code':409,'msg':'结单申请已核实，凭证不能再修改'}, status=409)
@@ -259,7 +283,7 @@ def submit_team_evidence(request, order_id, field, image):
                     order = transition(order.pk, Order.Status.IN_SERVICE,
                         operator=request.legacy_user, operator_account=request.account)
                 else:
-                    if dual_hourly and not dual_hourly_other_completion_matches(order, request.account.pk):
+                    if (dual_hourly or sa08_remaining) and not dual_hourly_other_completion_matches(order, request.account.pk):
                         raise IllegalTransitionError('另一席的结单凭证待核对')
                     order = complete_team_fulfillment(order, operator=request.legacy_user, operator_account=request.account)
             transaction.on_commit(lambda: notify_order_update(order))

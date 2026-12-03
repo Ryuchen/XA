@@ -18,7 +18,7 @@ from orders.settlement import SettlementError
 from orders.tests import test_release_flow as flow
 from orders.tests.factories import make_provider, make_service
 from orders.tests.test_reservation_api import slot
-from stores.context import resolve_store, store_context
+from stores.context import current_store, resolve_store, store_context
 from stores.db import transaction
 from stores.models import Store
 from wallet.models import IdempotencyKey, ProviderReport, Transaction, Wallet
@@ -30,6 +30,7 @@ from wallet.models import IdempotencyKey, ProviderReport, Transaction, Wallet
                    KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False)
 class DualHourlyRefundTest(APITransactionTestCase):
     databases = {'default', 'store_a'} if settings.ISOLATED_CONTROL_PLANE else {'default'}
+    databases |= {'store_b'} if 'store_b' in settings.DATABASES else set()
     login = flow.ReleaseFlowTest.login
     ok = flow.ReleaseFlowTest.ok
 
@@ -41,6 +42,9 @@ class DualHourlyRefundTest(APITransactionTestCase):
             })
             self.enterContext(store_context(resolve_store('shenglang', publish_snapshot=False)))
             self.client = APIClient(HTTP_HOST='sl.esports.club')
+        self.set_up_hourly_fixtures()
+
+    def set_up_hourly_fixtures(self):
         flow.ReleaseFlowTest.setUp(self)
         save_deadlines(30, 60, 0, lambda *_: None)
         from console.room_confirmation_config import save_room_confirmation
@@ -103,6 +107,436 @@ class DualHourlyRefundTest(APITransactionTestCase):
 
     def early_url(self, order, seat=1):
         return f'/api/orders/orders/{order.pk}/early-completion/hours/seats/{seat}/'
+
+    def test_transferred_paid_seat_plan_totals_time_once_and_preserves_the_other_seat(self):
+        self.check_transferred_seat_return()
+
+    def test_transferred_paid_seat_refund_matures_in_xinan(self):
+        if 'store_b' not in self.databases:
+            self.skipTest('需要登记的第二门店测试库')
+        Store.objects.update_or_create(slug='xinan', defaults={
+            'name': '兴安', 'database_alias': 'store_b', 'status': Store.Status.ACTIVE,
+            'initialized_at': timezone.now(),
+        })
+        self.enterContext(store_context(resolve_store('xinan', publish_snapshot=False)))
+        self.client = APIClient(HTTP_HOST='xa.esports.club')
+        self.set_up_hourly_fixtures()
+        self.check_transferred_seat_return(late_signing=True)
+
+    @override_settings(SEGMENT_STANDARD_TRANSFER_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       ORIGINAL_ATTRIBUTION_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True,
+                       SEGMENT_REPORT_ENABLED=True, SEGMENT_SETTLEMENT_ENABLED=True)
+    def check_transferred_seat_return(self, *, late_signing=False):
+        from dataclasses import replace
+
+        from engagement.confirmation import aftersale_deadline, process_order
+        from engagement.models import ClubOperationConfig
+        from orders.dual_hourly_transfer_refund import PROOF
+        from orders.dual_hourly_transfer_plan import Confirmation, plan_transferred_seat_completion
+        from orders.models import OrderOriginalShareTransfer, OrderSegmentPersonSettlement, TransferredHourlyAgreement
+        from orders.platform_service_fee_refunds import fee_after_refunds
+        from orders.services import settle_order
+        from orders.tests.test_platform_service_fee import PlatformServiceFeeTests
+        from wallet.models import IdempotencyKey, SystemConfig
+
+        self.store = current_store()
+        license_ = PlatformServiceFeeTests.authorize_store(self)
+        ClubOperationConfig.objects.get_or_create(pk=1)
+        incoming = make_provider(deposit_paid=40000)
+        account = get_or_create_account_for_legacy_user(incoming)
+        self.accounts[incoming.pk] = account
+        link_legacy_relations(incoming, account)
+        profile = incoming.escort_profile
+        profile.account = account
+        profile.save(update_fields=['account'])
+        order = self.paid_order()
+        handover = order.in_service_at + timedelta(minutes=40)
+        url = f'/api/orders/orders/{order.pk}/'
+        self.login(self.admin)
+        with flow.settlement_time(handover):
+            self.ok(self.client.post(f'/api/admin/orders/{order.pk}/transfer/', {
+                'reason': '隔离同席转单验收', 'transfers': [{
+                    'old_provider_id': self.affected_account.pk, 'new_provider_id': account.pk,
+                    'original_share': {'retained': 8000, 'transferred': 12000, 'agreement': '双方确认原价份额'},
+                }],
+            }, format='json'))
+            event = OrderOriginalShareTransfer.objects.get(previous_segment__attribution__order=order)
+            self.login(self.provider)
+            self.ok(self.client.post(url + 'participation-evidence/', {
+                'segment_id': event.previous_segment_id, 'completion_image': flow.screenshot(),
+            }, format='multipart'))
+            self.login(incoming)
+            self.ok(self.client.post(url + 'participation-start/', {
+                'segment_id': event.next_segment_id, 'entry_image': flow.screenshot(),
+                'client_request_id': 'seat-plan-handover-start',
+            }, format='multipart'))
+
+        completion_at = handover + timedelta(minutes=30)
+        other_completion_at = order.in_service_at + timedelta(hours=2)
+        before_boundary = completion_at - timedelta(seconds=1)
+        with flow.settlement_time(before_boundary):
+            rejected = self.confirm_by_http(order, self.boss, 'original-boss', seconds=4200)
+            self.assertEqual(rejected.status_code, 409, rejected.data)
+            self.assertIn('超出目标席可核对时间', rejected.data['msg'])
+            self.assertFalse(TransferredHourlyAgreement.objects.filter(order=order).exists())
+            self.assertFalse(IdempotencyKey.objects.filter(account=self.boss_account, request_id='original-boss').exists())
+            self.assertFalse(order.provider_completion_facts.filter(provider_account=account).exists())
+            self.assertFalse(order.refund_records.exists())
+            payment = order.transactions.get(tx_type='PAY')
+            source = DefaultPaymentSource.objects.get(snapshot__order=order)
+            self.assertEqual((payment.wallet.balance, source.refunded_amount), (60000, 0))
+            self.assertEqual(list(order.transactions.values_list('tx_type', 'amount')), [('PAY', -40000)])
+        at = completion_at
+        if late_signing:
+            self.submit_completion(order, incoming, completion_at)
+            at += timedelta(seconds=10)
+            with flow.settlement_time(at), transaction.atomic():
+                order.provider_completion_facts.filter(provider_account=account).update(completed_at=at + timedelta(seconds=1))
+                rejected = self.confirm_by_http(order, incoming, 'bad-end', seconds=1800)
+                self.assertEqual(rejected.status_code, 409, rejected.data)
+                self.assertIn('本人结单凭证', rejected.data['msg'])
+                self.assertFalse(IdempotencyKey.objects.filter(request_id='bad-end').exists())
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                self.submit_completion(order, self.other, other_completion_at)
+                completed = Order.objects.get(pk=order.pk)
+                with flow.settlement_time(aftersale_deadline(completed)):
+                    rejected = self.confirm_by_http(order, self.boss, 'expired-boss', seconds=4200)
+                    self.assertEqual(rejected.status_code, 409, rejected.data)
+                    self.assertIn('售后期限', rejected.data['msg'])
+                with flow.settlement_time(other_completion_at + timedelta(seconds=1)):
+                    self.assertEqual(self.confirm_by_http(order, self.boss, 'completed-boss', seconds=4200).status_code, 201)
+                transaction.set_rollback(True)
+        boss = Confirmation(self.boss_account.pk, self.boss_account.business_cycle, 4200, at)
+        signer_a = Confirmation(self.affected_account.pk, self.affected_account.business_cycle, 2400, at)
+        signer_c = Confirmation(account.pk, account.business_cycle, 1800, at)
+        old_id, new_id = event.previous_segment_id, event.next_segment_id
+        confirmations = {old_id: signer_a, new_id: signer_c}
+
+        def plan(boss_signature=boss, segment_signatures=confirmations, seat=1):
+            return plan_transferred_seat_completion(order.pk, seat, boss=boss_signature,
+                confirmations=segment_signatures, threshold_seconds=2700)
+
+        with flow.settlement_time(at):
+            with self.assertRaisesRegex(SettlementError, '各段陪玩'):
+                plan(segment_signatures={old_id: signer_a})
+            with self.assertRaisesRegex(SettlementError, '履约段本人'):
+                plan(segment_signatures={old_id: signer_a, new_id: replace(signer_c, actor_id=self.other_account.pk)})
+            with self.assertRaisesRegex(SettlementError, '超出履约段'):
+                plan(segment_signatures={old_id: signer_a, new_id: replace(signer_c, actual_seconds=1801)})
+            with self.assertRaisesRegex(SettlementError, '各履约段合计'):
+                plan(boss_signature=replace(boss, actual_seconds=4199))
+            with self.assertRaisesRegex(SettlementError, '原预约归属'):
+                plan(seat=2)
+
+            self.login(incoming)
+            self.assertEqual(self.ok(self.client.get(self.early_url(order)))['state'], 'AWAITING_CONFIRMATIONS')
+            self.assertEqual(self.confirm_by_http(order, self.other, 'other-seat', seconds=1800).status_code, 404)
+            self.assertEqual(self.confirm_by_http(order, incoming, 'wrong-seat', seconds=1800, seat=2).status_code, 404)
+            self.assertEqual(self.confirm_by_http(order, self.provider, 'outside-a', seconds=2401).status_code, 409)
+            self.assertEqual(self.confirm_by_http(order, incoming, 'outside-c', seconds=1801).status_code, 409)
+            if late_signing:
+                rejected = self.confirm_by_http(order, self.boss, 'outside-boss', seconds=4201)
+                self.assertEqual(rejected.status_code, 409, rejected.data)
+                self.assertIn('超出目标席可核对时间', rejected.data['msg'])
+                self.login(incoming)
+                repeated_end = self.client.post(url + 'complete/', {'completion_image': flow.screenshot(),
+                    'client_request_id': 'replace-incoming-completion'}, format='multipart')
+                self.assertEqual(repeated_end.data['code'], 400, repeated_end.data)
+            a = self.confirm_by_http(order, self.provider, 'original-a', seconds=2400)
+            self.assertEqual(a.status_code, 201, a.data)
+            if late_signing:
+                missing = self.refund_by_http(order, incoming, 'original-seat-refund')
+                self.assertEqual(missing.status_code, 409, missing.data)
+                self.assertIn('三方原时长确认', missing.data['msg'])
+                self.assertFalse(IdempotencyKey.objects.filter(request_id='original-seat-refund').exists())
+            boss_result = self.confirm_by_http(order, self.boss, 'original-boss', seconds=4200)
+            self.assertEqual(boss_result.status_code, 201, boss_result.data)
+            self.assertEqual(boss_result.data['data']['state'], 'AWAITING_OTHER_PARTY')
+            self.assertEqual(parse_datetime(boss_result.data['data']['boss_confirmation']['confirmed_at']), at)
+            self.assertEqual(IdempotencyKey.objects.filter(account=self.boss_account, request_id='original-boss').count(), 1)
+            print(f'store={self.store.slug} order={order.order_no} original-boss=4200 '
+                  f'at_4199={before_boundary.isoformat()} rejected=409 confirmation=0 receipt=0 refund=0 '
+                  f'wallet=60000 original_principal_returned=0 retry_at={at.isoformat()} accepted=201', flush=True)
+            SystemConfig.objects.update_or_create(key='order_hourly_completion_threshold', defaults={
+                'value': '{"threshold_seconds": 500, "version": 1}',
+            })
+            self.assertEqual(self.confirm_by_http(order, incoming, 'original-c', seconds=1799).status_code, 409)
+            self.assertFalse(IdempotencyKey.objects.filter(request_id='original-c').exists())
+            c = self.confirm_transferred_seat_with_replay(order, incoming, account, at)
+            self.assertEqual(c.status_code, 201, c.data)
+            final = self.ok(self.client.get(self.early_url(order)))
+            self.assertEqual(self.ok(self.client.get(self.early_url(order))), final)
+            self.assertEqual(final, c.data['data'])
+            self.assertEqual((final['state'], final['actual_seconds'], final['billable_seconds'],
+                              final['threshold_seconds'], final['threshold_version']),
+                             ('CONFIRMED', 4200, 5400, 2700, 0))
+            self.assertEqual([(row['segment_id'], row['confirmation']['actual_seconds'])
+                              for row in final['segment_confirmations']], [(old_id, 2400), (new_id, 1800)])
+            self.assertEqual(final['segment_confirmations'][1]['confirmation']['client_request_id'], 'original-c')
+            self.assertNotIn('client_request_id', final['segment_confirmations'][0]['confirmation'])
+            for user, key, seconds, response in (
+                (self.provider, 'original-a', 2400, a),
+                (self.boss, 'original-boss', 4200, boss_result),
+                (incoming, 'original-c', 1800, c),
+            ):
+                retry = self.confirm_by_http(order, user, key, seconds=seconds)
+                self.assertEqual((retry.status_code, retry.data), (201, response.data))
+                read = self.ok(self.client.get(self.early_url(order)))
+                my_signature = read['boss_confirmation'] if user == self.boss else next(
+                    entry['confirmation'] for entry in read['segment_confirmations']
+                    if 'client_request_id' in entry['confirmation'])
+                self.assertEqual(my_signature['client_request_id'], key)
+                self.assertEqual(self.confirm_by_http(order, user, key, seconds=seconds - 1).status_code, 409)
+            agreement = TransferredHourlyAgreement.objects.get(order=order)
+            signed = {row.segment_id: Confirmation(row.actor_id, row.business_cycle, row.actual_seconds,
+                                                    row.confirmed_at) for row in agreement.confirmations.all()}
+            candidate = plan_transferred_seat_completion(
+                order.pk, seat_number=1, boss=signed.pop(None), confirmations=signed,
+                threshold_seconds=agreement.threshold_seconds)
+
+        payment = order.transactions.get(tx_type='PAY')
+        source = DefaultPaymentSource.objects.get(snapshot__order=order)
+        self.assertEqual((candidate.payment_id, candidate.source_id), (payment.pk, source.pk))
+        self.assertEqual((candidate.actual_seconds, candidate.billable_seconds, candidate.refund_amount),
+                         (4200, 5400, 5000))
+        self.assertEqual(candidate.provider_deductions, {old_id: 1600, new_id: 2400})
+        self.assertEqual(candidate.rounding_to_store, 0)
+        self.assertEqual({row.account_id: row.income for row in candidate.settlement.persons},
+                         {self.affected_account.pk: 4800, account.pk: 7200, self.other_account.pk: 16000})
+        self.assertEqual((candidate.settlement.deal_amount, candidate.settlement.store_income), (40000, 7000))
+        self.assertEqual((payment.balance_after, payment.wallet.balance, source.refunded_amount), (60000, 60000, 0))
+        if not late_signing:
+            self.submit_completion(order, incoming, at + timedelta(seconds=1))
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status), (Order.Status.IN_SERVICE, Order.PaymentStatus.PAID))
+        self.assertFalse(order.provider_completion_facts.filter(provider_account=self.other_account).exists())
+        self.assertTrue(order.provider_completion_facts.filter(provider_account=account, segment_id=new_id).exists())
+        self.login(incoming)
+        with flow.settlement_time(at + timedelta(seconds=2)):
+            self.assertEqual(self.ok(self.client.get(self.early_url(order))), final)
+
+        # Exercise the actual review and refund routes with the signed order.
+        other_id = event.previous_segment.attribution.segments.get(provider_account=self.other_account).pk
+
+        def review_segment(segment_id, user):
+            self.login(user)
+            for action, values in (('open', {}), ('upload', {'image': flow.screenshot()}), ('submit', {'version': 0})):
+                self.ok(self.client.post(url + 'segment-report/', {
+                    'action': action, 'segment_id': segment_id,
+                    'client_request_id': f'confirmed-seat-{segment_id}-{action}', **values,
+                }, format='multipart' if action == 'upload' else 'json'))
+            self.login(self.admin)
+            result = self.client.post(f'/api/admin/orders/{order.pk}/segments/{segment_id}/report-review/',
+                {'action': 'approve', 'version': 1}, format='json')
+            self.assertEqual(self.ok(result)['status'], 'APPROVED')
+            return result
+
+        at += timedelta(seconds=3)
+        with flow.settlement_time(at):
+            reviews = [review_segment(old_id, self.provider)]
+            pre_completion = self.refund_by_http(order, incoming, 'original-seat-refund')
+            self.assertEqual(pre_completion.status_code, 409, pre_completion.data)
+            self.assertFalse(order.refund_records.exists())
+        due_at = other_completion_at + timedelta(seconds=4, hours=max(order.service_freeze_hours, order.service_aftersale_hours))
+        with flow.settlement_time(at + timedelta(seconds=2)):
+            self.assertEqual(self.refund_by_http(order, incoming, 'original-seat-refund').status_code, 409)
+            reviews.append(review_segment(new_id, incoming))
+        with transaction.atomic():
+            self.submit_completion(order, self.other, other_completion_at)
+            with flow.settlement_time(other_completion_at + timedelta(seconds=1)):
+                review_segment(other_id, self.other)
+            with flow.settlement_time(due_at):
+                # After the deadline, consensus still blocks the original gross plan.
+                self.assertEqual(settle_order(Order.objects.select_for_update().get(pk=order.pk)), [])
+                expired = self.refund_by_http(order, incoming, 'original-seat-refund')
+                self.assertEqual(expired.status_code, 409, expired.data)
+                self.assertIn('售后期限', expired.data['msg'])
+                self.assertFalse(order.refund_records.exists())
+                self.assertFalse(order.transactions.filter(tx_type__in=['INCOME', 'SHOP_INCOME']).exists())
+            transaction.set_rollback(True)
+
+        with flow.settlement_time(at + timedelta(seconds=3)), transaction.atomic():
+            order.provider_completion_facts.filter(segment_id=new_id).update(evidence='')
+            rejected = self.refund_by_http(order, incoming, 'original-seat-refund')
+            self.assertEqual(rejected.status_code, 409, rejected.data)
+            self.assertIn('本人结单凭证', rejected.data['msg'])
+            self.assertFalse(order.refund_records.exists())
+            transaction.set_rollback(True)
+        with flow.settlement_time(at + timedelta(seconds=4)), transaction.atomic():
+            agreement.confirmations.filter(segment_id=new_id).update(actual_seconds=1799)
+            self.assertEqual(self.refund_by_http(order, incoming, 'original-seat-refund').status_code, 409)
+            self.assertFalse(order.refund_records.exists())
+            transaction.set_rollback(True)
+        with flow.settlement_time(at + timedelta(seconds=4)), transaction.atomic():
+            order.transfer_limit_seats.filter(current_account=account).update(current_account=self.affected_account)
+            self.assertEqual(self.refund_by_http(order, incoming, 'original-seat-refund').status_code, 409)
+            self.assertFalse(order.refund_records.exists())
+            transaction.set_rollback(True)
+        other_assignment = order.providers.get(provider_account=self.other_account)
+        with flow.settlement_time(at + timedelta(seconds=5)):
+            self.assertEqual(self.refund_by_http(order, self.provider, 'outgoing-refund').status_code, 403)
+            self.assertEqual(self.refund_by_http(order, self.other, 'other-refund').status_code, 403)
+            self.assertEqual(self.refund_by_http(order, incoming, 'wrong-seat-refund', seat=2).status_code, 403)
+            first = self.ok(self.refund_by_http(order, incoming, 'original-seat-refund'))
+            confirmed_refund = self.ok(self.client.get(self.early_url(order)))
+            self.assertEqual((confirmed_refund['state'], confirmed_refund['refund_id']), ('APPLIED', first['refund_id']))
+            with override_settings(EARLY_COMPLETION_HOURS_ENABLED=False, ORDER_PLATFORM_SERVICE_FEE_ENABLED=False):
+                self.assertEqual(self.ok(self.refund_by_http(order, incoming, 'original-seat-refund')), first)
+                self.assertEqual(self.refund_by_http(order, incoming, 'another-refund').status_code, 409)
+                self.assertEqual(self.confirm_by_http(order, incoming, 'original-c', seconds=1800).data, c.data)
+            self.assertEqual((first['state'], first['refund_amount'], first['coin_units_per_coin']), ('APPLIED', 5000, 10))
+            refund = order.refund_records.get(pk=first['refund_id'])
+            self.assertEqual(refund.benefit_effects[PROOF]['deductions'], [[old_id, 1600], [new_id, 2400]])
+            credit = refund.customer_transaction
+            self.assertEqual((credit.wallet_id, credit.amount, credit.balance_before, credit.balance_after),
+                             (payment.wallet_id, 5000, 60000, 65000))
+            order.refresh_from_db()
+            return_phase = f'{order.status}/{order.payment_status}'
+            self.assertEqual((order.status, order.payment_status, order.completed_at),
+                             (Order.Status.IN_SERVICE, Order.PaymentStatus.PARTIALLY_REFUNDED, None))
+            self.assertFalse(order.provider_completion_facts.filter(provider_account=self.other_account).exists())
+            self.assertFalse(order.transactions.filter(tx_type__in=['INCOME', 'SHOP_INCOME']).exists())
+            after = order.providers.get(pk=other_assignment.pk)
+            self.assertEqual((after.provider_account_id, after.settlement_base, after.provider_income, after.released_at),
+                (other_assignment.provider_account_id, other_assignment.settlement_base, other_assignment.provider_income, None))
+            self.login(self.other)
+            self.ok(self.client.post(url + 'segment-report/', {'segment_id': other_id,
+                'action': 'open', 'client_request_id': 'other-open-before-completion'}, format='json'))
+            waiting = self.client.post(url + 'segment-report/', {'segment_id': other_id, 'action': 'submit',
+                'version': 0, 'client_request_id': 'other-submit-before-completion'}, format='json')
+            self.assertEqual(waiting.data['msg'], '本次履约结束后才能提交报单')
+        self.submit_completion(order, self.other, other_completion_at)
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.completed_at), (Order.Status.COMPLETED, other_completion_at))
+        with flow.settlement_time(other_completion_at + timedelta(seconds=1)):
+            reviews.append(review_segment(other_id, self.other))
+            summary = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/segment-settlement-plan/'))
+            self.assertEqual({row['account_id']: row['income'] for row in summary['persons']},
+                             {self.affected_account.pk: 4800, account.pk: 7200, self.other_account.pk: 16000})
+            self.assertEqual(summary['store_income'], 7000)
+
+        if 'store_b' in self.databases:
+            from club_accounts.tokens import issue_account_tokens
+
+            other_slug = 'xinan' if self.store.slug == 'shenglang' else 'shenglang'
+            other_alias = 'store_b' if other_slug == 'xinan' else DualHourlyStoreIsolationTest.first_alias
+            other_host = 'xa.esports.club' if other_slug == 'xinan' else 'sl.esports.club'
+            other_store, _, _ = DualHourlyStoreIsolationTest.store_order(other_slug, other_alias, order_id=order.pk)
+            crossed = APIClient(HTTP_HOST=other_host,
+                HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
+            endpoint = self.early_url(order)
+            statuses = (crossed.get(endpoint).status_code, crossed.post(endpoint, {
+                'actual_seconds': 1800, 'client_request_id': 'original-c',
+            }, format='json').status_code, crossed.post(endpoint + 'refund/', {
+                'client_request_id': 'original-seat-refund',
+            }, format='json').status_code)
+            self.assertEqual(statuses, (401, 401, 401))
+            with store_context(other_store):
+                collision = Order.objects.get(pk=order.pk)
+                self.assertEqual(collision.order_no, f'{other_slug}-isolation')
+                self.assertFalse(TransferredHourlyAgreement.objects.filter(order=collision).exists())
+                self.assertFalse(collision.refund_records.exists())
+                self.assertFalse(IdempotencyKey.objects.filter(request_id__in=['original-c', 'original-seat-refund']).exists())
+            print(f'cross_store={self.store.slug}->{other_slug} same_order_id={order.pk} statuses={statuses} '
+                  'other_store_confirmations=0 other_store_refunds=0 other_store_receipts=0', flush=True)
+
+        with flow.settlement_time(other_completion_at + timedelta(seconds=2)), transaction.atomic():
+            pending = settle_order(Order.objects.select_for_update().get(pk=order.pk))
+            self.assertEqual(pending, [])
+        self.assertFalse(order.platform_service_fees.exists())
+        self.assertFalse(order.transactions.filter(tx_type__in=['INCOME', 'SHOP_INCOME']).exists())
+        with flow.settlement_time(due_at), transaction.atomic():
+            DefaultPaymentSource.objects.filter(pk=source.pk).update(refunded_amount=0)
+            with self.assertRaisesRegex(SettlementError, '原双陪预约付款来源待核对'):
+                process_order(order.pk)
+            self.assertFalse(order.transactions.filter(tx_type__in=['INCOME', 'SHOP_INCOME']).exists())
+            transaction.set_rollback(True)
+        with flow.settlement_time(due_at):
+            process_order(order.pk)
+            order.refresh_from_db()
+            self.assertIsNotNone(order.settled_at)
+            process_order(order.pk)
+            self.assertEqual(self.ok(self.refund_by_http(order, incoming, 'original-seat-refund')), first)
+            self.assertEqual(self.confirm_by_http(order, self.boss, 'original-boss', seconds=4200).data, boss_result.data)
+            fee = order.platform_service_fees.get()
+            self.assertEqual((fee.payment_id, fee.license_reference, fee.original_coin_hundredths,
+                              fee.net_original_coin_hundredths, fee.fee_coin_hundredths),
+                             (payment.pk, str(license_.pk), 400000, 350000, 3500), fee.review_reason)
+            self.assertEqual(fee_after_refunds(fee), (3500, None))
+            with transaction.atomic():
+                OrderSegmentPersonSettlement.objects.filter(manifest__order=order, account=account).update(amount=9600)
+                self.assertEqual(fee_after_refunds(fee), (None, 'REFUND_EVIDENCE_UNVERIFIED'))
+                transaction.set_rollback(True)
+        credits = dict(order.transactions.filter(tx_type='INCOME').values_list('wallet__account_id', 'amount'))
+        self.assertEqual(credits, {self.affected_account.pk: 4800, account.pk: 7200, self.other_account.pk: 16000})
+        shop = order.transactions.get(tx_type='SHOP_INCOME')
+        self.assertEqual(shop.amount, 7000)
+        self.assertEqual(refund.amount + sum(credits.values()) + shop.amount, -payment.amount)
+
+        source.refresh_from_db()
+        payment.wallet.refresh_from_db()
+        self.assertEqual((payment.wallet.balance, source.refunded_amount), (65000, 5000))
+        self.assertEqual((source.allocation.refunded_amount, source.allocation.lot.remaining), (5000, 65000))
+        self.assertEqual(order.refund_records.count(), 1)
+        self.assertEqual(IdempotencyKey.objects.filter(request_id='original-seat-refund').count(), 1)
+        print(f'store={self.store.slug} order={order.order_no} payment={payment.pk} source={source.pk} '
+              f'seat=1 agreement={agreement.pk} original_request=dual-hourly-payment '
+              f'A={old_id}:2400:original-a C={new_id}:1800:original-c boss=4200:original-boss '
+              f'billable={final["billable_seconds"]} original_replay=201 rejected_changes=409 '
+              f'other_seat_write=404 other_seat_completed=True order_status={order.status}/{order.payment_status} '
+              f'refund_phase={return_phase} actual_c_end={order.provider_completion_facts.get(segment_id=new_id).completed_at} '
+              f'boss_signed_at={boss_result.data["data"]["boss_confirmation"]["confirmed_at"]} other_ended_at={order.completed_at} '
+              f'reviews={[response.data for response in reviews]} original-seat-refund={first!r} '
+              f'source_refunded={source.refunded_amount} balance={payment.wallet.balance} '
+              f'credits={credits} shop={shop.amount} fee={fee.fee_coin_hundredths}', flush=True)
+        print(f'A_accept={a.data!r}\nboss_accept={boss_result.data!r}\nC_accept_and_read={c.data!r}', flush=True)
+
+    def confirm_transferred_seat_with_replay(self, order, incoming, account, at):
+        observer = transaction.get_connection()
+        if observer.vendor != 'mysql':
+            return self.confirm_by_http(order, incoming, 'original-c', seconds=1800)
+
+        from concurrent.futures import ThreadPoolExecutor
+        from time import monotonic, sleep
+
+        from django.db import connections
+        from club_accounts.tokens import issue_account_tokens
+        from common.mysql_test_support import mysql_locking_sessions, require_disposable_mysql
+
+        require_disposable_mysql(observer)
+        endpoint = self.early_url(order)
+        token = issue_account_tokens(account)[0]
+        host = self.client.defaults.get('HTTP_HOST', 'testserver')
+
+        def replay():
+            try:
+                client = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + token)
+                return client.post(endpoint, {'actual_seconds': 1800, 'client_request_id': 'original-c'}, format='json')
+            finally:
+                connections.close_all()
+
+        # The writer uses the fixture clock. The waiting request replays the
+        # first signed response from the original confirmation timestamp.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with transaction.atomic():
+                Order.objects.select_for_update().get(pk=order.pk)
+                waiting = pool.submit(replay)
+                deadline = monotonic() + 8
+                while monotonic() < deadline and not waiting.done():
+                    if mysql_locking_sessions(observer, Order._meta.db_table, row_id=order.pk):
+                        break
+                    sleep(0.02)
+                else:
+                    self.fail('第二个签认请求没有等待同一笔订单的行锁')
+                first = self.confirm_by_http(order, incoming, 'original-c', seconds=1800)
+            second = waiting.result(timeout=15)
+        self.assertEqual((first.status_code, second.status_code, second.data), (201, 201, first.data))
+        self.assertEqual(IdempotencyKey.objects.filter(account=account, request_id='original-c').count(), 1)
+        self.assertEqual(order.transferred_hourly_agreement.confirmations.filter(actor=account).count(), 1)
+        print(f'store={self.store.slug} order={order.order_no} at={at.isoformat()} '
+              f'original-c first=201 concurrent_replay=201 receipts=1 confirmations=1', flush=True)
+        return first
 
     def confirm_by_http(self, order, user, key, *, seconds=3900, seat=1, **headers):
         self.login(user)
@@ -1149,7 +1583,8 @@ class DualHourlyStoreIsolationTest(APITransactionTestCase):
     first_alias = 'store_a' if settings.ISOLATED_CONTROL_PLANE else 'default'
     databases = {'default', first_alias, 'store_b'} if 'store_b' in settings.DATABASES else {'default'}
 
-    def store_order(self, slug, alias):
+    @staticmethod
+    def store_order(slug, alias, *, order_id=890030):
         from club_accounts.models import ClubAccount
         from club_accounts.tokens import issue_account_tokens
         from stores.context import resolve_store, store_context
@@ -1167,7 +1602,7 @@ class DualHourlyStoreIsolationTest(APITransactionTestCase):
                 id=890020, username='hourly-isolation-provider', account_type='PROVIDER',
                 nickname='预约验收陪玩', account_no='P890020')
             service = make_service(price=10000, price_unit='小时')
-            Order.objects.create(id=890030, order_no=f'{slug}-isolation', service=service,
+            Order.objects.create(id=order_id, order_no=f'{slug}-isolation', service=service,
                 customer_account=boss, provider_account=provider, amount=40000, original_amount=40000)
             return store, issue_account_tokens(boss)[0], issue_account_tokens(provider)[0]
 

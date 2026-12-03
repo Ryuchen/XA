@@ -2,7 +2,7 @@
 from hashlib import sha256
 
 from django.conf import settings
-from django.db.models import Exists, OuterRef
+from django.db.models import Exists, OuterRef, Q, Subquery
 from django.shortcuts import get_object_or_404
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.views import APIView
@@ -18,9 +18,10 @@ from wallet.services import (
 from wallet.settlement_clocks import sample
 
 from . import early_completion_hours as hours
+from . import dual_hourly_transfer_confirmation as transferred
 from .early_completion_rounds import EarlyCompletionConflict, _body, _participant_cycle
 from .financial_lock import lock_existing_order_money
-from .models import Order, ReservationSeat
+from .models import Order, OrderOriginalShareTransfer, ReservationSeat
 from .settlement import SettlementError
 from .state_machine import IllegalTransitionError
 
@@ -40,12 +41,23 @@ def _locked_seat(request, order_id, seat_number):
         orders = orders.filter(customer_account=actor)
     elif actor.account_type == 'PROVIDER':
         seats = ReservationSeat.objects.filter(
-            reservation__order_id=OuterRef('pk'), number=seat_number, provider_account=actor)
-        orders = orders.filter(Exists(seats))
+            reservation__order_id=OuterRef('pk'), number=seat_number)
+        transferred_seat = ReservationSeat.objects.filter(
+            reservation__order_id=OuterRef('previous_segment__attribution__order_id'), number=seat_number)
+        incoming = OrderOriginalShareTransfer.objects.filter(
+            previous_segment__attribution__order_id=OuterRef('pk'),
+            previous_segment__provider_account_id__in=Subquery(transferred_seat.values('provider_account_id')),
+            next_segment__provider_account=actor)
+        orders = orders.filter(Q(Exists(seats.filter(provider_account=actor))) | Q(Exists(incoming)))
     else:
         raise PermissionDenied('仅本单老板和目标席陪玩可确认')
     order = get_object_or_404(orders, pk=order_id)
     return order, order.dual_hourly_agreements.filter(seat__number=seat_number).first()
+
+
+def _is_transferred(order, agreement):
+    return agreement is None and OrderOriginalShareTransfer.objects.filter(
+        previous_segment__attribution__order=order).exists()
 
 
 def _request_number(raw):
@@ -132,6 +144,10 @@ class DualHourlyConfirmationView(APIView):
     def get(self, request, order_id, seat_number):
         try:
             order, agreement = _locked_seat(request, order_id, seat_number)
+            if _is_transferred(order, agreement):
+                if not hasattr(order, 'transferred_hourly_agreement'):
+                    _require_enabled()
+                return transferred.confirmation(order, seat_number, request.account)
             if agreement is None:
                 _require_enabled()
             bases = hours._dual_hourly_bases(order)
@@ -161,6 +177,8 @@ class DualHourlyConfirmationView(APIView):
         actor = request.account
         try:
             order, agreement = _locked_seat(request, order_id, seat_number)
+            if _is_transferred(order, agreement):
+                return transferred.confirmation(order, seat_number, actor, key=key, actual=actual)
             receipt = IdempotencyKey.objects.filter(account=actor, request_id=key).first()
             if receipt is None:
                 _require_enabled()

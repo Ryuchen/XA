@@ -20,6 +20,7 @@ from wallet.settlement_clocks import (ClockConflict, ClockUnavailable, record,
 from .models import (Order, OrderParticipationSegment, OrderSegmentReport, OrderSegmentReportImage,
                      OrderSegmentReportSubmission, OrderSegmentSubmissionImage, OrderTransferNegotiationEvidence)
 from .order_operation_receipts import order_receipt
+from .settlement import SettlementError
 
 
 def enabled():
@@ -34,6 +35,17 @@ def supports(order):
     from .segment_native_wallet import has_transfer as has_native_transfer
     from .ordinary_transfer_capability import enabled as ordinary_transfer_enabled
     from .points_service_payment import needs_integrated_processing
+    if (enabled() and order.status in (Order.Status.IN_SERVICE, Order.Status.COMPLETED)
+            and order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED):
+        from .dual_hourly_transfer_refund import transferred_refund, verify_transferred_refund
+
+        refund = transferred_refund(order)
+        if refund:
+            try:
+                verify_transferred_refund(order, refund)
+            except SettlementError:
+                return False
+            return True
     if (enabled() and order.status in (Order.Status.IN_SERVICE, Order.Status.COMPLETED)
             and order.payment_status == Order.PaymentStatus.PAID and has_native_transfer(order)):
         return True
@@ -329,15 +341,21 @@ class SegmentReportActionView(APIView):
                     return Response({'code':400, 'msg':'报单版本无效'})
                 if version != report.version:
                     return Response({'code':409, 'msg':'报单已更新，请刷新核对'}, status=409)
-                if not segment.released_at and order.status != Order.Status.COMPLETED:
-                    return Response({'code':400, 'msg':'本次履约结束后才能提交报单'})
+                try:
+                    clock = require_clock()
+                    if not segment.released_at and order.status != Order.Status.COMPLETED:
+                        from .dual_hourly_transfer_plan import can_review_incoming_segment
+
+                        if (segment.provider_business_cycle != request.account.business_cycle
+                                or not can_review_incoming_segment(order, segment, clock.at)):
+                            return Response({'code':400, 'msg':'本次履约结束后才能提交报单'})
+                except ClockUnavailable:
+                    return Response({'code':503, 'msg':'门店数据库时钟不可用，报单未提交'}, status=503)
+                except SettlementError as exc:
+                    return Response({'code':409, 'msg':str(exc)}, status=409)
                 images = list(report.draft_images.filter(active=True).order_by('pk'))
                 if not segment.entry_image or not segment.completion_image or not images:
                     return Response({'code':400, 'msg':'请补齐本次入队、结单及战绩截图'})
-                try:
-                    clock = require_clock()
-                except ClockUnavailable:
-                    return Response({'code':503, 'msg':'门店数据库时钟不可用，报单未提交'}, status=503)
                 submission = OrderSegmentReportSubmission.objects.create(report=report, version=report.version + 1,
                     status='PENDING', entry_image=segment.entry_image.name, completion_image=segment.completion_image.name,
                     submitted_at=clock.at)
@@ -420,6 +438,11 @@ class SegmentReportReviewView(APIView):
                 return Response({'code':409, 'msg':'报单状态已变化，请刷新核对'}, status=409)
             try:
                 clock = require_clock()
+                if action == 'approve' and not segment.released_at and order.status != Order.Status.COMPLETED:
+                    from .dual_hourly_transfer_plan import can_review_incoming_segment
+
+                    if not can_review_incoming_segment(order, segment, clock.at):
+                        return Response({'code':409, 'msg':'本次履约结束后才能通过报单'}, status=409)
                 verify(order, 'SUBMISSION', latest.pk, 'SUBMIT', latest.submitted_at, clock)
                 if clock.at < latest.submitted_at:
                     raise ClockConflict('报单提交时间晚于当前数据库时间，需核对')
@@ -427,6 +450,8 @@ class SegmentReportReviewView(APIView):
                 return Response({'code':503, 'msg':'门店数据库时钟不可用，审核未记录'}, status=503)
             except ClockConflict:
                 return Response({'code':409, 'msg':'原报单时钟证据待核对，不能审核'}, status=409)
+            except SettlementError as exc:
+                return Response({'code':409, 'msg':str(exc)}, status=409)
             latest.status = 'APPROVED' if action == 'approve' else 'REJECTED'
             latest.reviewed_at = clock.at; latest.reviewer = request.account; latest.review_remark = remark.strip()
             latest.save(update_fields=['status','reviewed_at','reviewer','review_remark'])

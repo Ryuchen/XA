@@ -112,7 +112,7 @@ def reject_legacy_refund(order):
         raise RefundError('本单逐段退款分摊及资金处理待核对', code='SEGMENT_SETTLEMENT_REFUND_REVIEW')
 
 
-def _terms(order, plan, *, points_funding=None, ordinary_transfer_funding=None):
+def _terms(order, plan, *, points_funding=None, ordinary_transfer_funding=None, sa08_refund=None):
     terms = {'deal_amount': plan.deal_amount, 'segments': [asdict(row) for row in plan.segments],
         'people': [{'account_id':p.account_id, 'segment_ids':list(p.segment_ids), 'income':p.income} for p in plan.persons],
         'inviter_income':plan.inviter_income, 'store_income':plan.store_income,
@@ -121,6 +121,12 @@ def _terms(order, plan, *, points_funding=None, ordinary_transfer_funding=None):
         'inviter_rate':order.inviter_commission_rate_snapshot, 'deposit_percent':order.service_deposit_percent,
         'aftersale_hours':order.service_aftersale_hours, 'freeze_hours':order.service_freeze_hours,
         'completed_at':order.completed_at.isoformat() if order.completed_at else None}
+    if sa08_refund is not None:
+        from .dual_hourly_transfer_refund import PROOF
+
+        terms[PROOF] = {'refund_id': sa08_refund.pk, 'credit_id': sa08_refund.customer_transaction_id,
+                        'net_principal': plan.deal_amount - sa08_refund.amount,
+                        **sa08_refund.benefit_effects[PROOF]}
     if plan.native_wallet_transfer:
         terms['native_wallet_transfer'] = plan.native_wallet_transfer
     if points_funding is not None:
@@ -621,6 +627,16 @@ def _verify_person_posting(order, row):
     manifest = row.manifest
     if not isinstance(manifest.plan, dict):
         raise SettlementError('逐段收益清单待核对')
+    from .dual_hourly_transfer_refund import PROOF, transferred_refund, verify_transferred_refund
+
+    refund = transferred_refund(order)
+    if refund or PROOF in manifest.plan:
+        if not refund:
+            raise SettlementError('原同席退款凭证待核对')
+        rebuilt = verify_transferred_refund(order, refund).settlement
+        if manifest.plan != _terms(order, rebuilt, sa08_refund=refund) or manifest.plan_hash != _hash(manifest.plan):
+            raise SettlementError('同席退款逐段收益凭证待核对')
+        verify_clock(order, 'PERSON', row.pk, 'PERSON', row.settled_at, require_clock())
     prior = verify_cutover(order, manifest)
     native = 'native_wallet_transfer' in manifest.plan
     if native:
@@ -1006,7 +1022,15 @@ def _verify_finalized(order, manifest):
                 or manifest.voluntary_payment_revisions.exists() or manifest.paid_handover_revisions.exists()
                 or manifest.paid_completion_revisions.exists() or manifest.ordinary_followup_revisions.exists()):
             raise SettlementError('逐段钱包切换的原清单存在未核对版本')
-    if precise_manifest and ('native_wallet_transfer' in manifest.plan or not needs_integrated_processing(order)):
+    from .dual_hourly_transfer_refund import PROOF, transferred_refund, verify_transferred_refund
+
+    refund = transferred_refund(order)
+    if refund or PROOF in manifest.plan:
+        if not refund:
+            raise SettlementError('原同席退款凭证待核对')
+        plan = verify_transferred_refund(order, refund).settlement
+        terms = _terms(order, plan, sa08_refund=refund)
+    elif precise_manifest and ('native_wallet_transfer' in manifest.plan or not needs_integrated_processing(order)):
         plan = build_segment_settlement_plan(order, allow_recorded=True)
         terms = _terms(order, plan)
     elif needs_integrated_processing(order):
@@ -1079,6 +1103,9 @@ def _finalize(order, manifest, plan, *, trace_id):
     from wallet.notifier import notify_wallet_update
     from .models import OrderSegmentReportSubmission
     from .services import _credit_wallet
+    from .dual_hourly_transfer_refund import PROOF, transferred_refund
+
+    sa08 = PROOF in manifest.plan
     clock = require_clock()
     records = _validate_records(order, manifest, plan, now=clock)
     if (len(records) != len(plan.persons) or any(person.blockers for person in plan.persons)
@@ -1130,7 +1157,8 @@ def _finalize(order, manifest, plan, *, trace_id):
     store_tx = _credit_wallet(order=order, amount=convert_coin_units(plan.store_income - all_rounding, plan.coin_units_per_coin, units),
         tx_type=Transaction.TxType.SHOP_INCOME, coin_units_per_coin=units,
         remark=f'平台收入：{order.order_no}', event='order.settle.platform', trace_id=trace_id, platform=True,
-        log_after_commit=units == COIN_HUNDREDTHS or 'points_funding' in manifest.plan)
+        log_after_commit=units == COIN_HUNDREDTHS or 'points_funding' in manifest.plan or sa08,
+        posting_clock=clock if sa08 else None)
     rounding_tx = _credit_wallet(order=order, amount=rounding, tx_type=Transaction.TxType.SHOP_INCOME,
         remark=f'退款取整差额：{order.order_no}', event='order.settle.rounding', trace_id=trace_id, platform=True,
         log_after_commit='ordinary_transfer_funding' in manifest.plan)
@@ -1183,6 +1211,15 @@ def _finalize(order, manifest, plan, *, trace_id):
     order.save(update_fields=['provider_income', 'inviter_commission', 'shop_income', 'settlement_store_funding', 'settlement_addon_contribution', 'report_ready_at',
                               'consumption_ready_at', 'settled_at'])
     record(order, 'MANIFEST', manifest.pk, 'FINALIZE', clock)
+
+    if sa08:
+        from .platform_service_fee import record_at_settlement
+
+        refund = transferred_refund(order)
+        if refund is None:
+            raise SettlementError('原同席退款凭证待核对')
+        payment = Transaction.objects.get(pk=manifest.plan[PROOF]['payment_id'], order=order)
+        record_at_settlement(order, payment, now, prior_refunds=(refund,))
     return True
 
 
@@ -1284,7 +1321,16 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
     from .segment_wallet_cutover import capture_cutover, precise_deposit_pair, require_recipient
 
     points_funding = None
-    if native_transfer:
+    from .dual_hourly_transfer_refund import transferred_refund, verify_transferred_refund, waits_for_refund
+
+    sa08_refund = transferred_refund(order) if not points_order and not native_transfer else None
+    if sa08_refund:
+        if not settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
+            return []
+        plan = verify_transferred_refund(order, sa08_refund).settlement
+    elif not points_order and not native_transfer and waits_for_refund(order):
+        return []
+    elif native_transfer:
         plan = build_segment_settlement_plan(order, allow_recorded=True)
     elif points_order:
         plan, points_funding = _points_transfer_terms(order)
@@ -1313,7 +1359,9 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
             raise SettlementError('赠送或赔付支付的转单须先核对门店补资')
         plan = build_segment_settlement_plan(order, allow_recorded=True)
     if not points_order:
-        if _ordinary_transfer_refund(order):
+        if sa08_refund:
+            source = plan.deal_amount - sa08_refund.amount
+        elif _ordinary_transfer_refund(order):
             source = (ordinary_funding['net_principal_units'] + ordinary_funding['planned_provider_external_units']
                       + ordinary_funding['allocated_units'] - ordinary_funding['release_units'])
         elif points_funding is not None:
@@ -1327,7 +1375,7 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
             raise SettlementError('逐段收益与资金来源不守恒')
     terms = _terms(order, plan, points_funding=points_funding,
         ordinary_transfer_funding=(ordinary_funding if _ordinary_transfer_refund(order)
-                                   and ordinary_transfer_permits(order) else None))
+                                   and ordinary_transfer_permits(order) else None), sa08_refund=sa08_refund)
     manifest = OrderSegmentSettlementManifest.objects.select_for_update().filter(order=order).first()
     if manifest:
         from .segment_addon_settlement_revision import verify_revisions
@@ -1529,7 +1577,9 @@ def _settle_due_segment_people_clocked(order, *, points_order, supported_addon, 
         income = _credit_wallet(order=order, amount=convert_coin_units(person.income, plan.coin_units_per_coin, units),
             tx_type=Transaction.TxType.INCOME, coin_units_per_coin=units,
             remark=f'订单收入：{order.order_no}', event='order.settle.segment', trace_id=trace_id,
-            user_id=user_id, account_id=person.account_id, log_after_commit=points_order or units == COIN_HUNDREDTHS)
+            user_id=user_id, account_id=person.account_id,
+            log_after_commit=points_order or units == COIN_HUNDREDTHS or sa08_refund is not None,
+            posting_clock=clock if sa08_refund else None)
         deposit_before = profile.deposit_paid
         hold = None
         if native_fixed:

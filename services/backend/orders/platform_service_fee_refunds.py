@@ -94,6 +94,23 @@ def primary_cash_basis(payment, settled_at, gross, refunds, *, team_period_end=N
     from .precise_vip_discount import fee_proof_required as vip_fee_proof_required, verify_fee_settlement
 
     refunds = list(refunds)
+    from .dual_hourly_transfer_refund import PROOF, is_transferred_refund
+
+    if len(refunds) == 1 and is_transferred_refund(refunds[0]):
+        from .segment_settlement import verify_finalized
+        from stores.db import transaction
+
+        refund = refunds[0]
+        manifest = getattr(order, 'segment_settlement_manifest', None)
+        if (not manifest or not settled_at or order.settled_at != settled_at
+                or paid != gross or refund.created_at > settled_at):
+            raise ValueError('同席提前完成平台服务费基数待核对')
+        with transaction.atomic():
+            verify_finalized(order, manifest)
+        proof = manifest.plan.get(PROOF, {})
+        if (proof.get('payment_id'), proof.get('refund_id')) != (payment.pk, refund.pk):
+            raise ValueError('同席提前完成平台服务费基数待核对')
+        return gross - _hundredths(refund.amount, payment.coin_units_per_coin)
     team_credits = {}
     if team_fee_proof_required(order, payment):
         if refunds:

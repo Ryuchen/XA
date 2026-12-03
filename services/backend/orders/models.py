@@ -1881,6 +1881,7 @@ from .ordinary_addon_paid_models import OrdinaryAddonPaidRefundEvidence, Ordinar
 from .early_completion_models import (  # noqa: E402,F401
     DualHourlyAgreement, DualHourlyConfirmation, EarlyCompletionHours, EarlyCompletionHoursConfirmation,
     EarlyCompletionRoundsConfirmation,
+    TransferredHourlyAgreement, TransferredHourlyConfirmation,
 )
 from .platform_service_fee_models import PlatformServiceFeeAccrual, PlatformServiceFeeReversal  # noqa: E402,F401
 from .precise_settlement_models import OrderPreciseFundingRelease, OrderPreciseSettlement, OrderPreciseSettlementShare  # noqa: E402,F401
