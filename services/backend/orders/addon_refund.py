@@ -10,6 +10,7 @@ from rest_framework.views import APIView
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import IsConsoleUser, get_account_permissions, is_console_account
+from stores.context import current_database
 from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .aftersale_scope import applies_to, normalize_scope
@@ -781,11 +782,43 @@ class UserAddonRefundProposalView(APIView):
                         decisions__account=request.account).first())
 
     @scoped_addon_refund_action
-    def get(self, request, order_id, payment_id, proposal_id):
+    def _read(self, request, order_id, payment_id, proposal_id):
         proposal = self._visible(request, order_id, payment_id, proposal_id)
         if not proposal:
+            return None
+        account = request.account
+        if account.business_cycle > 1 and not self._matches_original_cycle(proposal, account):
+            return None
+        return _data(proposal, account=account)
+
+    def _matches_original_cycle(self, proposal, account):
+        intent = proposal.payment.intent
+        if account.account_type == ClubAccount.AccountType.BOSS:
+            order = intent.order
+            return (intent.buyer_id == order.customer_account_id == account.pk
+                    and order.business_cycle == account.business_cycle)
+        if account.account_type != ClubAccount.AccountType.PROVIDER:
+            return False
+        shares = proposal.participants.filter(account=account).values_list('share_plan', flat=True).first()
+        if not isinstance(shares, list) or not shares:
+            return False
+        segment_ids = [share.get('segment_id') if isinstance(share, dict) else None for share in shares]
+        if any(type(segment_id) is not int or not 0 < segment_id < 2 ** 63 for segment_id in segment_ids):
+            return False
+        return OrderParticipationSegment.objects.filter(pk__in=segment_ids, attribution__order_id=intent.order_id,
+            provider_account=account, provider_business_cycle=account.business_cycle).count() == len(segment_ids)
+
+    def get(self, request, order_id, payment_id, proposal_id):
+        data = self._read(request, order_id, payment_id, proposal_id)
+        # Check the request's original identity after releasing the read transaction.
+        account = request.account
+        if account._state.db != current_database() or not ClubAccount.objects.filter(
+                pk=account.pk, account_type=account.account_type, business_cycle=account.business_cycle,
+                is_active=True, can_login=True, license_membership_active=True).exists():
+            return Response({'code': 403, 'msg': '账号状态已变化，请重新登录'}, status=403)
+        if data is None:
             return Response({'code': 404, 'msg': '方案不存在'}, status=404)
-        return Response({'code': 0, 'data': _data(proposal, account=request.account)})
+        return Response({'code': 0, 'data': data})
 
     @transaction.atomic
     @scoped_addon_refund_action
