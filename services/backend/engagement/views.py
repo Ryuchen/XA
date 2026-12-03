@@ -5,9 +5,11 @@ from django.db.models.functions import Coalesce
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from orders.models import Order
 from users.models import Achievement
@@ -16,8 +18,9 @@ from .models import (Broadcast, LotteryCampaign, LotteryDraw, MemberProfile,
     MemberTag, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier)
 from .serializers import (CampaignSerializer, ClaimDetailsSerializer, ClaimSerializer, ContentSerializer,
     MemberEditSerializer, RewardSerializer, TierSerializer, lottery_daily_remaining, with_claim_return_status)
-from .services import (LotteryReceiptReview, LotteryRequestConflict, completed_consumption, draw_batch,
-                       locked_profile, lottery_batch_draws, lottery_rarity, lottery_ten_guarantee, redeem)
+from .services import (ClaimReceiptReview, LotteryReceiptReview, LotteryRequestConflict, completed_consumption, draw_batch,
+                       locked_profile, lottery_batch_draws, lottery_claim_original_cycle, lottery_rarity,
+                       lottery_ten_guarantee, redeem)
 from .provider_entitlement_lifecycle import provider_entitlement_edit
 from .public_content import PUBLIC_CONTENT_LIMIT, current_content, published_content
 
@@ -233,10 +236,32 @@ class ClaimsView(APIView):
         page = window[:size]
         return Response({'code': 0, 'data': {'items': ClaimSerializer(page, many=True).data,
                                              'next': page[-1].pk if len(window) > size else None}})
+    @api_lock_conflict
     @provider_entitlement_edit
     @transaction.atomic
     def patch(self, request, pk):
-        claim = get_object_or_404(RewardClaim.objects.select_for_update(), pk=pk, account=request.account)
+        account = request.account
+        if account.account_type == ClubAccount.AccountType.BOSS:
+            # Follow retirement's account-before-claim lock order.
+            account = ClubAccount.objects.select_for_update().get(pk=account.pk)
+        claim = get_object_or_404(RewardClaim.objects.select_for_update(), pk=pk, account=account)
+        physical = claim.kind_snapshot == RewardItem.Kind.PHYSICAL
+        if (physical and claim.source == 'LOTTERY') or (
+                (physical or claim.status == RewardClaim.Status.PENDING)
+                and LotteryDraw.objects.filter(claim=claim).exists()):
+            if (account.account_type != ClubAccount.AccountType.BOSS or not account.is_active or not account.can_login
+                    or account.boss_session_generation != request.account.boss_session_generation):
+                raise AuthenticationFailed('登录已失效，请重新登录')
+            if not account.can_view:
+                raise PermissionDenied('当前账号无权查看或修改中奖权益')
+            try:
+                original_cycle = lottery_claim_original_cycle(claim)
+            except ClaimReceiptReview as error:
+                return Response({'code': 409, 'errorCode': error.default_code, 'msg': str(error.detail)}, status=409)
+            if (not account.license_membership_active or account.business_cycle != request.account.business_cycle
+                    or original_cycle != account.business_cycle):
+                return Response({'code': 409, 'errorCode': 'CLAIM_CYCLE_CHANGED',
+                    'msg': '中奖权益不属于当前业务周期，请联系客服核对'}, status=409)
         suspended_tag = None
         if claim.status == 'COMPLETED' and claim.kind_snapshot == 'TAG':
             suspended_tag = MemberTag.objects.select_for_update().filter(account=claim.account,

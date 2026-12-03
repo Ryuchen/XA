@@ -983,27 +983,44 @@ def _lottery_points_after_draw(draw, ledgers, previous):
     return award.balance_after
 
 
-def _verify_lottery_replay(batch, account, campaign_id, count, expected_version):
-    if not settings.WALLET_BOOK_WRITE_GATE_ENABLED:
-        return batch
-    draws = lottery_batch_draws(batch)
-    if ((batch.account_id, batch.business_cycle, batch.campaign_id, batch.count)
-            != (account.pk, account.business_cycle, campaign_id, count)
-            or (expected_version is not None and batch.campaign_version != expected_version)
-            or len(draws) != count or sum(draw.point_cost for draw in draws) != batch.total_point_cost):
+def _lottery_draw_matches_original(draw, claim, batch, index):
+    if (draw.draw_index != index or draw.event_key != claim.event_key or draw.account_id != claim.account_id
+            or claim.reward_id != draw.prize.reward_id or draw.prize.campaign_id != draw.campaign_id
+            or claim.source != 'LOTTERY'):
+        return False
+    if batch is None:
+        return True
+    event_key = batch.event_key if batch.count == 1 else f'{batch.event_key}:{index}'
+    return ((draw.account_id, draw.business_cycle, draw.campaign_id, draw.campaign_version)
+            == (batch.account_id, batch.business_cycle, batch.campaign_id, batch.campaign_version)
+            and draw.event_key == event_key)
+
+
+def _verify_lottery_batch_points(batch, draws):
+    if len(draws) != batch.count or sum(draw.point_cost for draw in draws) != batch.total_point_cost:
         raise LotteryReceiptReview()
     ledger_keys = [key for draw in draws for key in (draw.event_key, f'{draw.event_key}:award')]
     ledgers = PointLedger.objects.in_bulk(ledger_keys, field_name='event_key')
     points = None
     for index, draw in enumerate(draws, 1):
-        claim = draw.claim
-        event_key = batch.event_key if count == 1 else f'{batch.event_key}:{index}'
-        if ((draw.account_id, draw.business_cycle, draw.campaign_id, draw.campaign_version, draw.draw_index)
-                != (account.pk, account.business_cycle, campaign_id, batch.campaign_version, index)
-                or draw.event_key != event_key or claim.event_key != event_key or claim.account_id != account.pk
-                or claim.reward_id != draw.prize.reward_id or draw.prize.campaign_id != campaign_id or claim.source != 'LOTTERY'):
+        if not _lottery_draw_matches_original(draw, draw.claim, batch, index):
             raise LotteryReceiptReview()
         points = _lottery_points_after_draw(draw, ledgers, points)
+    if points != batch.points_balance:
+        raise LotteryReceiptReview()
+
+
+def _verify_lottery_replay(batch, account, campaign_id, count, expected_version):
+    if not settings.WALLET_BOOK_WRITE_GATE_ENABLED:
+        return batch
+    if ((batch.account_id, batch.business_cycle, batch.campaign_id, batch.count)
+            != (account.pk, account.business_cycle, campaign_id, count)
+            or (expected_version is not None and batch.campaign_version != expected_version)):
+        raise LotteryReceiptReview()
+    draws = lottery_batch_draws(batch)
+    _verify_lottery_batch_points(batch, draws)
+    for draw in draws:
+        claim = draw.claim
         if claim.kind_snapshot == RewardItem.Kind.BALANCE or claim.balance_transaction_id:
             tx = original_lottery_credit(claim)
             lot = PointFundingLot.objects.filter(source_key=f'reward-claim:{claim.pk}').first()
@@ -1011,8 +1028,6 @@ def _verify_lottery_replay(batch, account, campaign_id, count, expected_version)
                     or tx.reversals.filter(status='SUCCESS').exists()
                     or not valid_balance_reward_funding_lot(claim, tx, lot)):
                 raise LotteryReceiptReview()
-    if points != batch.points_balance:
-        raise LotteryReceiptReview()
     batch._verified_replay_draws = draws
     return batch
 
@@ -1176,6 +1191,45 @@ class ClaimReceiptReview(APIException):
     status_code = 409
     default_code = 'CLAIM_RECEIPT_REVIEW'
     default_detail = '原权益经办凭证待核对，请保留原记录'
+
+
+def lottery_claim_original_cycle(claim):
+    draw = LotteryDraw.objects.select_related('batch', 'prize', 'claim').filter(claim=claim).first()
+    if draw is None or draw.business_cycle < 1:
+        raise ClaimReceiptReview()
+    batch = draw.batch
+    if not _lottery_draw_matches_original(draw, claim, batch, draw.draw_index if batch else 1):
+        raise ClaimReceiptReview()
+    # Automatic prizes are completed in the same transaction as the original award.
+    if claim.status == RewardClaim.Status.PENDING and claim.kind_snapshot in (
+            RewardItem.Kind.POINTS, RewardItem.Kind.BALANCE):
+        raise ClaimReceiptReview()
+    key = draw.event_key
+    if batch is not None:
+        if batch.count not in (1, 10) or not 1 <= draw.draw_index <= batch.count:
+            raise ClaimReceiptReview()
+        # Internal callers may omit the expected version, while the HTTP request supplies it.
+        if batch.request_fingerprint not in (
+            fingerprint({'campaign_id': batch.campaign_id, 'count': batch.count, 'version': version})
+            for version in (None, batch.campaign_version)
+        ):
+            raise ClaimReceiptReview()
+        key = batch.event_key
+    elif LotteryBatch.objects.filter(event_key=key).exists():
+        raise ClaimReceiptReview()
+    prefix, _, request_id = key.rpartition(':')
+    if prefix != f'draw:{claim.account_id}:{draw.business_cycle}':
+        raise ClaimReceiptReview()
+    try:
+        request_key(request_id)
+        if batch is not None:
+            _verify_lottery_batch_points(batch, lottery_batch_draws(batch))
+        else:
+            ledgers = PointLedger.objects.in_bulk([draw.event_key, f'{draw.event_key}:award'], field_name='event_key')
+            _lottery_points_after_draw(draw, ledgers, previous=None)
+    except (ValidationError, LotteryReceiptReview) as exc:
+        raise ClaimReceiptReview() from exc
+    return draw.business_cycle
 
 
 def _claim_delivery_terms(claim):
