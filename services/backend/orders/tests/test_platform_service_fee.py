@@ -750,6 +750,58 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         with self.assertRaisesRegex(ValueError, '原计提或付款凭证待核对'):
             _adjustment_facts(fee, list(fee.order.refund_records.all()))
 
+    def test_paid_fee_and_cross_month_refund_survive_another_effective_renewal(self):
+        from stores.license_status import status_for_store
+        from stores.models import StoreLicenseCode
+
+        fee, charge_month, refund_month = self.exercise_late_legacy_refund(renewed_license=True, partial_only=True)
+        order = fee.order
+        original_fee = order.platform_service_fees.values().get()
+        original_refund = order.refund_records.values().get()
+        original_reversal = fee.reversals.values().get()
+        credit = Transaction.objects.get(pk=original_refund['customer_transaction_id'])
+        self.assertEqual((fee.rate_bps, fee.fee_coin_hundredths), (100, 1010))
+        self.assertEqual((credit.amount, credit.coin_units_per_coin, credit.status),
+                         (4000, 10, Transaction.Status.SUCCESS))
+        self.assertEqual(original_reversal['refund_transaction_id'], credit.pk)
+        settled_license = StoreLicenseCode.objects.get(pk=fee.settlement_license_reference)
+        actor = PlatformAccount.objects.get(username=f'service-fee-owner-{self.store.slug}')
+        renewed_at = credit.created_at + timedelta(seconds=1)
+        with patch('django.utils.timezone.now', return_value=renewed_at):
+            current = status_for_store(self.store)
+            self.assertEqual((current['status'], current['current']['id']), ('ACTIVE', fee.settlement_license_reference))
+            token, _ = issue_tokens(actor, 'SMS', actor.phone)
+            _, code = issue(AccessToken(token), store_slug=self.store.slug, tier=settled_license.tier, kind='RENEW')
+            renewal, activated = _activate_after_verified_store_auth(
+                store=self.store, actor_id=settled_license.activated_by_id, code=code,
+            )
+        self.assertTrue(activated)
+        self.assertEqual(renewal.starts_at, settled_license.ends_at)
+        self.assertGreater(renewal.activated_at, credit.created_at)
+
+        base = f'/api/admin/orders/{order.pk}/'
+        with patch('django.utils.timezone.now', return_value=renewal.starts_at + timedelta(seconds=1)):
+            current = status_for_store(self.store)
+            self.assertEqual((current['status'], current['current']['id']), ('ACTIVE', str(renewal.pk)))
+            replay = self.ok(self.client.post(base + 'refund/', {
+                'client_request_id': original_refund['client_request_id'], 'reason': original_refund['reason'],
+                'refund_amount': 40000, 'coin_units_per_coin': 100,
+            }, format='json'))
+            self.assertEqual((replay['id'], replay['payment_status']), (order.pk, Order.PaymentStatus.PARTIALLY_REFUNDED))
+            detail = self.ok(self.client.get(base + 'platform-service-fee/'))
+            self.assertEqual((detail['status'], detail['fee_coin_hundredths']), ('ACCRUED', 610))
+            for month, accrued, reversed_fee in ((charge_month, 1010, 0), (refund_month, 0, 400)):
+                month_query = {'month': month.strftime('%Y-%m')}
+                period = self.ok(self.client.get('/api/admin/orders/platform-service-fees/', month_query))
+                self.assertEqual((period['status'], period['accrued_coin_hundredths'],
+                                  period['reversed_coin_hundredths'], period['net_coin_hundredths']),
+                                 ('VERIFIED', accrued, reversed_fee, accrued - reversed_fee))
+        self.assertEqual(order.platform_service_fees.values().get(), original_fee)
+        self.assertEqual(order.refund_records.values().get(), original_refund)
+        self.assertEqual(fee.reversals.values().get(), original_reversal)
+        self.assertEqual(list(order.transactions.filter(tx_type=Transaction.TxType.REFUND, wallet_id=credit.wallet_id)
+                              .values_list('pk', 'amount', 'created_at')), [(credit.pk, 4000, credit.created_at)])
+
     def test_period_fee_keeps_original_charge_and_separate_actual_refund_month(self):
         from stores.db import transaction
 
