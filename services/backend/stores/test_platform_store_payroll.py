@@ -10,7 +10,8 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from console.dictionary_models import BusinessDictionaryItem
 from console.models import AdminAuditLog
-from console.payroll_models import PayrollConfig, SalaryAssignment, SalaryPlan
+from console.payroll_calculation import PAYROLL_SNAPSHOT_REVIEW, fingerprint
+from console.payroll_models import PayrollConfig, PayrollRun, SalaryAssignment, SalaryPlan
 from orders.tests.factories import make_console_user
 from stores.context import resolve_store, store_context
 from stores.models import PlatformAccount, PlatformAuditEvent, PlatformRoleGrant, Store
@@ -165,8 +166,49 @@ class PlatformStorePayrollTests(TransactionTestCase):
         response = self.client.post('/api/admin/platform/store-payroll/xinan/confirm', body, format='json')
         self.assertEqual(response.status_code, 503, response.data)
         with store_context(self.second):
-            from console.payroll_models import PayrollRun
             self.assertFalse(PayrollRun.objects.filter(month='2026-11-01').exists())
+
+    def test_scoped_history_keeps_original_number_when_snapshot_needs_review(self):
+        run_id = 809155
+        original = {}
+        for store, amount in ((self.first, 1000), (self.second, 1400)):
+            snapshot = {'month': '2026-11', 'can_confirm': True,
+                        'lines': [{'account': 809151, 'total_fen': amount}]}
+            snapshot['fingerprint'] = fingerprint(snapshot)
+            original[store.slug] = snapshot
+            with store_context(store):
+                confirmer = get_or_create_account_for_legacy_user(make_console_user(['salary:confirm']))
+                PayrollRun.objects.create(pk=run_id, month='2026-11-01',
+                                          fingerprint=snapshot['fingerprint'], snapshot=snapshot,
+                                          confirmed_by=confirmer)
+
+        base = '/api/admin/platform/store-payroll'
+        path = f'{base}/xinan/runs'
+        query = {'month': '2026-11'}
+        self.assertEqual(self.client.get(f'{base}/shenglang/runs', query).status_code, 404)
+        good = self.client.get(path, query).data['data']
+        self.assertEqual((good['id'], good['snapshot']), (run_id, original['xinan']))
+
+        damaged = {**original['xinan'], 'lines': [{'account': 809151, 'total_fen': 7}]}
+        with store_context(self.second):
+            PayrollRun.objects.filter(pk=run_id).update(snapshot=damaged)
+        audits = PlatformAuditEvent.objects.filter(
+            account=self.finance, action='store_payroll.view', target_store_slug='xinan', target_id='runs',
+        )
+        audit_count = audits.count()
+        response = self.client.get(path, query)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response['Cache-Control'], 'no-store')
+        self.assertEqual(response.data['data'], {
+            **good, 'snapshot': None, 'status': 'REVIEW', 'warnings': [PAYROLL_SNAPSHOT_REVIEW],
+        })
+        self.assertEqual(audits.count(), audit_count + 1)
+        with store_context(self.first):
+            self.assertEqual(PayrollRun.objects.get(pk=run_id).snapshot, original['shenglang'])
+        with store_context(self.second):
+            self.assertEqual(PayrollRun.objects.get(pk=run_id).snapshot, damaged)
+            PayrollRun.objects.filter(pk=run_id).update(snapshot=original['xinan'])
+        self.assertEqual(self.client.get(path, query).data['data'], good)
 
     def test_store_admin_creation_keeps_real_store_actor(self):
         with store_context(self.first):

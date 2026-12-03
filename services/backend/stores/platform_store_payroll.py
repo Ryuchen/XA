@@ -16,7 +16,10 @@ from console.models import AdminAuditLog
 from console.payroll_event_barrier import PayrollEventBarrierError
 from console.payroll import (PayrollConfigSerializer, SalaryAssignmentSerializer, SalaryPlanSerializer,
                              assert_open, confirm_payroll_locked, costing_lock, employee_is_payroll_eligible, employee_queryset)
-from console.payroll_calculation import calculate_payroll, name_of, parse_month, plan_snapshot, refund_accounting_enabled
+from console.payroll_calculation import (
+    PAYROLL_SNAPSHOT_REVIEW, calculate_payroll, name_of, parse_month, plan_snapshot,
+    refund_accounting_enabled, verified_payroll_run_lines,
+)
 from console.payroll_models import PayrollConfig, PayrollRun, SalaryAssignment, SalaryPlan
 from stores.context import store_context
 from stores.db import transaction as tenant_transaction
@@ -87,10 +90,17 @@ class StorePayrollView(APIView):
                     else:
                         month = parse_month(request.query_params.get('month'))
                         run = PayrollRun.objects.filter(month=month).first()
-                        data = None if not run else {'id': run.pk, 'month': month.strftime('%Y-%m'),
-                            'fingerprint': run.fingerprint, 'snapshot': run.snapshot,
-                            'confirmed_at': run.confirmed_at.isoformat(),
-                            'confirmed_by_name': name_of(run.confirmed_by) if run.confirmed_by_id else f'平台账号 {run.confirmed_by_platform_id}'}
+                        data = None
+                        if run:
+                            snapshot = run.snapshot if verified_payroll_run_lines(run) else None
+                            confirmer = (name_of(run.confirmed_by) if run.confirmed_by_id
+                                         else f'平台账号 {run.confirmed_by_platform_id}')
+                            data = {'id': run.pk, 'month': month.strftime('%Y-%m'),
+                                    'fingerprint': run.fingerprint, 'snapshot': snapshot,
+                                    'confirmed_at': run.confirmed_at.isoformat(),
+                                    'confirmed_by_name': confirmer}
+                            if snapshot is None:
+                                data.update(status='REVIEW', warnings=[PAYROLL_SNAPSHOT_REVIEW])
                 PlatformAuditEvent.objects.create(account=actor, action='store_payroll.view',
                     target_store_slug=slug, target_type='store_payroll', target_id=resource,
                     detail={'resource': resource, 'month': request.query_params.get('month', '')[:7]})
