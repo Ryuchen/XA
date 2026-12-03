@@ -667,7 +667,7 @@ class PlatformClosureReadinessTests(TransactionTestCase):
         path = '/api/admin/payroll/separation-settlements/'
         reference = 'TEST-OFFLINE-SALARY-PROOF'
 
-        def settle(store):
+        def settle(store, *, replay_with_string_ids=False):
             # The read regression uses the real payroll API and its middleware.
             # SQLite substitutes only the unavailable payroll row lock.
             payroll_lock = (patch('console.payroll_event_barrier.lock_payroll_events')
@@ -693,12 +693,24 @@ class PlatformClosureReadinessTests(TransactionTestCase):
                 audit = AdminAuditLog.objects.get(path=path, method='POST', status_code=200)
                 self.assertEqual(audit.request_body, payload)
                 self.assertEqual((audit.resource, audit.object_id), ('payroll', ''))
+                if replay_with_string_ids:
+                    payload.update(run_id=str(payload['run_id']), account_id=str(payload['account_id']))
+                    replay = salary.client.post(path, payload, format='json')
+                    self.assertEqual(replay.status_code, 200, replay.data)
+                    self.assertEqual(replay.data['data'], response.data['data'])
+                    string_audit = AdminAuditLog.objects.exclude(pk=audit.pk).get(
+                        path=path, method='POST', status_code=200)
+                    self.assertEqual(string_audit.request_body, payload)
+                    # The original form is unavailable, so only the retry can prove the receipt.
+                    AdminAuditLog.objects.filter(pk=audit.pk).update(request_body={})
+                    audit = string_audit
                 return response.data['data']['id'], audit
 
         first_id, first_audit = settle(self.first)
-        second_id, second_audit = settle(self.second)
-        self.assertEqual((first_id, first_audit.operator_account_id, first_audit.request_body),
-                         (second_id, second_audit.operator_account_id, second_audit.request_body))
+        second_id, second_audit = settle(self.second, replay_with_string_ids=True)
+        self.assertEqual((second_id, second_audit.operator_account_id), (first_id, first_audit.operator_account_id))
+        self.assertEqual(second_audit.request_body, {**first_audit.request_body,
+            'run_id': str(first_audit.request_body['run_id']), 'account_id': str(first_audit.request_body['account_id'])})
         self.enter_settlement(self.first)
         self.enter_settlement(self.second)
 
@@ -740,6 +752,22 @@ class PlatformClosureReadinessTests(TransactionTestCase):
                         object_id=second_audit.object_id)
                 self.assertIn(blocker, second_review['obligations']['blockers'])
                 self.assertEqual(snapshot(self.first)['snapshot_sha256'], first_before['snapshot_sha256'])
+        self.assertEqual(snapshot(self.second)['snapshot_sha256'], second_before['snapshot_sha256'])
+
+        body = second_audit.request_body
+        account_id = body['account_id']
+        for field, value in (
+            ('account_id', True), ('account_id', float(account_id)), ('account_id', f'{account_id}.0'),
+            ('account_id', ''), ('account_id', f'0{account_id}'), ('account_id', str(first_audit.operator_account_id)),
+            ('run_id', True), ('run_id', float(body['run_id'])), ('run_id', ''),
+            ('settled_fen', str(body['settled_fen'])),
+        ):
+            with self.subTest(field=field, value=value):
+                with store_context(self.second):
+                    AdminAuditLog.objects.filter(pk=second_audit.pk).update(request_body={**body, field: value})
+                self.assertIn(blocker, snapshot(self.second)['obligations']['blockers'])
+        with store_context(self.second):
+            AdminAuditLog.objects.filter(pk=second_audit.pk).update(request_body=body)
         self.assertEqual(snapshot(self.second)['snapshot_sha256'], second_before['snapshot_sha256'])
 
         with store_context(self.second):

@@ -271,7 +271,7 @@ def _verified_payroll_run_amounts(run):
 def _payroll_separation_audits(alias, separations):
     references = Counter(row.reference.strip().casefold() for row in separations)
     candidates = {
-        (row.confirmed_by_id, str(row.final_run_id), row.account_id): row
+        (row.confirmed_by_id, str(row.final_run_id), str(row.account_id)): row
         for row in separations
         if row.settled_fen > 0 and row.reference.strip() and references[row.reference.strip().casefold()] == 1
     }
@@ -290,19 +290,20 @@ def _payroll_separation_audits(alias, separations):
         # These actions share the POST route but never record a separation payment.
         if body.get('action') in ('reemploy', 'set_reemployment_plan'):
             continue
-        account_id, amount = body.get('account_id'), body.get('settled_fen')
+        run_id, account_id, amount = body.get('run_id'), body.get('account_id'), body.get('settled_fen')
         reference, note = body.get('reference'), body.get('note', '')
-        if (type(account_id) is not int or type(amount) is not int
+        if (type(run_id) not in (int, str) or type(account_id) not in (int, str) or type(amount) is not int
                 or not isinstance(reference, str) or not isinstance(note, str)):
             continue
-        row = candidates.get((actor_id, str(body.get('run_id')), account_id))
+        # Match the saved IDs' decimal form without parsing or coercing audit strings.
+        row = candidates.get((actor_id, str(run_id), str(account_id)))
         if (row is None or row.pk in verified or row.settled_fen != amount or row.reference != reference.strip()
                 or row.note != note.strip() or created_at < row.confirmed_at):
             continue
         run = row.final_run
         if run.pk not in amounts_by_run:
             amounts_by_run[run.pk] = _verified_payroll_run_amounts(run)
-        if run.confirmed_at <= row.confirmed_at and amounts_by_run[run.pk].get(account_id) == amount:
+        if run.confirmed_at <= row.confirmed_at and amounts_by_run[run.pk].get(row.account_id) == amount:
             verified[row.pk] = pk
     return verified
 
