@@ -111,9 +111,30 @@ def _has_alternative_application_pair(row, refund):
     return False
 
 
+def _verify_processed_application(row):
+    from wallet.models import Transaction
+
+    if not row.refund_transaction_id:
+        raise ValueError('原退押金办理证据待核对')
+    refund = row.refund_transaction
+    debit = Transaction.objects.select_related('wallet__user').filter(deposit_pair=refund).first()
+    _verify_application_pair(row, refund, debit)
+    receipt = row.processing_request
+    if receipt:
+        if (receipt.scope != PROCESS_SCOPE or receipt.account_id != row.operator_id
+                or not isinstance(receipt.response, dict)
+                or receipt.request_fingerprint != _processing_fingerprint(row, receipt, debit, receipt.response)):
+            raise ValueError('原退押金经办回执待核对')
+        return receipt
+    if (IdempotencyKey.objects.filter(account_id=row.operator_id, scope=PROCESS_SCOPE,
+                                      response__data__id=row.pk).exists()
+            or _has_alternative_application_pair(row, refund)):
+        raise ValueError('原退押金办理证据待核对')
+    return None
+
+
 def _processed(row, *, actor, key, reason):
     from wallet.book_snapshot import read_wallet_book
-    from wallet.models import Transaction
 
     scope = read_wallet_book() if settings.WALLET_BOOK_WRITE_GATE_ENABLED else nullcontext()
     try:
@@ -121,25 +142,13 @@ def _processed(row, *, actor, key, reason):
             row.refresh_from_db()
             if not can_process_as(actor):
                 return Response({'code': 403, 'msg': '本店退押金权限已变化，请重新登录核对'}, status=403)
-            if row.status != 'REFUNDED' or not row.refund_transaction_id:
+            if row.status != 'REFUNDED':
                 return _process_review()
-            refund = row.refund_transaction
-            counterpart = Transaction.objects.select_related('wallet__user').filter(deposit_pair=refund).first()
-            _verify_application_pair(row, refund, counterpart)
-            receipt = row.processing_request
+            receipt = _verify_processed_application(row)
             if receipt:
-                if (receipt.scope != PROCESS_SCOPE or receipt.account_id != row.operator_id
-                        or not isinstance(receipt.response, dict)
-                        or receipt.request_fingerprint != _processing_fingerprint(row, receipt, counterpart, receipt.response)):
-                    raise ValueError('原退押金经办回执待核对')
                 if (receipt.account_id, receipt.request_id, row.resolution) != (actor.pk, key, reason):
                     return _process_conflict()
                 return Response(receipt.response)
-            if IdempotencyKey.objects.filter(account_id=row.operator_id, scope=PROCESS_SCOPE,
-                                             response__data__id=row.pk).exists():
-                return _process_review()
-            if _has_alternative_application_pair(row, refund):
-                return _process_review()
     except ValueError as exc:
         return _process_review(str(exc))
     return Response({'code': 0, 'msg': '申请已办理', 'data': _data(row)})
@@ -253,6 +262,11 @@ class ProviderDepositApplicationView(APIView):
                     if (existing.business_cycle != request.account.business_cycle or existing.amount != amount
                             or existing.coin_units_per_coin != units or existing.note != note.strip()):
                         return Response({'code': 409, 'msg': '申请编号已用于其他请求'})
+                    if existing.status == 'REFUNDED':
+                        try:
+                            _verify_processed_application(existing)
+                        except ValueError as exc:
+                            return _process_review(str(exc))
                     return Response({'code': 0, 'data': _data(existing)})
                 if DepositRefundApplication.objects.select_for_update().filter(profile=profile, status='PENDING').exists():
                     return Response({'code': 409, 'msg': '已有待处理退押金申请'})

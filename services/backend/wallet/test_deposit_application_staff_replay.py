@@ -25,6 +25,8 @@ class DepositApplicationStaffReplayTest(APITransactionTestCase):
         databases.add('store_a')
     reset_sequences = True
     approval = {'request_id': 'staff-original-return', 'reason': '核对原申请后退还'}
+    owner_path = '/api/wallet/deposit-applications/'
+    owner_request = {'amount': 1000, 'request_id': 'owner-original-return'}
 
     @contextmanager
     def clock(self, at):
@@ -43,8 +45,7 @@ class DepositApplicationStaffReplayTest(APITransactionTestCase):
             owner = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.account)[0])
             staff = cash.refund_client(self)
             staff.defaults['HTTP_HOST'] = host
-            opened = owner.post('/api/wallet/deposit-applications/', {
-                'amount': 1000, 'request_id': 'owner-original-return'}, format='json')
+            opened = owner.post(self.owner_path, self.owner_request, format='json')
             self.assertEqual((opened.status_code, opened.data['data']['status']), (200, 'PENDING'), opened.data)
             path = f"/api/admin/deposit-applications/{opened.data['data']['id']}/process/"
             due = paid.created_at + timedelta(days=8)
@@ -196,6 +197,69 @@ class DepositApplicationStaffReplayTest(APITransactionTestCase):
                 self.assertEqual(self.book(store), book_with_bad_debit)
                 bad_debit.update(balance_after=later_debit.balance_after)
                 self.assertEqual(self.book(store), book)
+
+    def test_owner_replay_requires_original_refund_evidence(self):
+        neighbour, target = test_wallet_precision_audit.WalletPrecisionAuditTests.make_stores(self)
+        _, _, _, other, _ = self.open_store(neighbour, 'sl.esports.club', legacy=False)
+        staff, _, _, application, paid = self.open_store(target, 'xa.esports.club', legacy=True)
+        self.assertEqual((application.pk, application.refund_transaction_id),
+                         (other.pk, other.refund_transaction_id))
+        with store_context(neighbour):
+            other_owner = APIClient(HTTP_HOST='sl.esports.club',
+                                    HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(other.account)[0])
+        with store_context(target):
+            owner = APIClient(HTTP_HOST='xa.esports.club',
+                              HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(application.account)[0])
+            later_topup, later_refund, later_debit = self.refund_again(staff, application, paid)
+            self.assertEqual(later_refund.created_at, later_debit.created_at)
+            archived_refund_id = application.refund_transaction_id
+            original_debit = Transaction.objects.get(deposit_pair_id=archived_refund_id)
+            self.profile.refresh_from_db()
+            paid_before = self.profile.deposit_paid
+
+        books = self.book(neighbour), self.book(target)
+        legacy = owner.post(self.owner_path, self.owner_request, format='json')
+        signed = other_owner.post(self.owner_path, self.owner_request, format='json')
+        for response, expected in ((legacy, application), (signed, other)):
+            self.assertEqual((response.status_code, response.data['data']['status'],
+                              response.data['data']['refund_transaction_id']),
+                             (200, 'REFUNDED', expected.refund_transaction_id), response.data)
+        self.assertIn(owner.post(self.owner_path, self.owner_request, format='json',
+                                 HTTP_HOST='sl.esports.club').status_code, (401, 403))
+
+        original = DepositRefundApplication.objects.filter(pk=application.pk)
+        debit = Transaction.objects.filter(pk=original_debit.pk)
+        later_postings = Transaction.objects.filter(pk__in=[later_refund.pk, later_debit.pk])
+        for label, rows, changed, restored in (
+            ('valid neighbour with no local link', original, {'refund_transaction_id': None},
+             {'refund_transaction_id': archived_refund_id}),
+            ('same amount topup', original, {'refund_transaction_id': later_topup.pk},
+             {'refund_transaction_id': archived_refund_id}),
+            ('later refund pair', original, {'refund_transaction_id': later_refund.pk},
+             {'refund_transaction_id': archived_refund_id}),
+            ('ambiguous copies at original processing time', later_postings, {'created_at': application.processed_at},
+             {'created_at': later_refund.created_at}),
+            ('broken pair', debit, {'deposit_pair_id': None}, {'deposit_pair_id': archived_refund_id}),
+            ('wrong operator', debit, {'operator_account_id': self.staff_account.pk},
+             {'operator_account_id': original_debit.operator_account_id}),
+            ('wrong cycle', debit, {'deposit_business_cycle': application.business_cycle + 1},
+             {'deposit_business_cycle': application.business_cycle}),
+            ('wrong unit', debit, {'coin_units_per_coin': 100}, {'coin_units_per_coin': 10}),
+        ):
+            with self.subTest(label=label), store_context(target):
+                rows.update(**changed)
+                try:
+                    denied = owner.post(self.owner_path, self.owner_request, format='json')
+                    self.assertEqual((denied.status_code, denied.data.get('errorCode')),
+                                     (409, 'DEPOSIT_APPLICATION_PROCESS_REVIEW'), denied.data)
+                finally:
+                    rows.update(**restored)
+        self.assertEqual(owner.post(self.owner_path, self.owner_request, format='json').data, legacy.data)
+        self.assertEqual(other_owner.post(self.owner_path, self.owner_request, format='json').data, signed.data)
+        self.assertEqual((self.book(neighbour), self.book(target)), books)
+        with store_context(target):
+            self.profile.refresh_from_db()
+            self.assertEqual(self.profile.deposit_paid, paid_before)
 
     def dml_statements(self, queries):
         return [item['sql'] for item in queries
