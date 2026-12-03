@@ -1,11 +1,13 @@
+from contextlib import ExitStack
 from datetime import datetime, time, timedelta
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from unittest import skipUnless
 from unittest.mock import patch
 
-from django.db import connection
+from django.db import connection, connections
 from django.test import TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -88,6 +90,23 @@ class LateDispatchRefundTest(TransactionTestCase):
         self.assertEqual((adjustment.get('payment_tx_id'), adjustment.get('paid_at')),
                          (payment.pk, payment.created_at.isoformat()))
 
+    def assert_confirmed_history(self, run):
+        month = run.month.strftime('%Y-%m')
+        with ExitStack() as stack:
+            captured = {alias: stack.enter_context(CaptureQueriesContext(connections[alias]))
+                        for alias in sorted(self.databases)}
+            response = self.client.get('/api/admin/payroll/runs/', {'month': month})
+        saved, = self.data(response)['list']
+        self.assertEqual(response['X-Store-Slug'], 'shenglang')
+        self.assertEqual((saved['id'], saved['fingerprint'], saved['snapshot']),
+                         (run.pk, run.fingerprint, run.snapshot))
+        self.assertEqual(datetime.fromisoformat(saved['confirmed_at']), run.confirmed_at)
+        self.assertTrue(any(PayrollRun._meta.db_table in row['sql'] for row in captured[run._state.db]))
+        allowed = {'SELECT', 'SHOW', 'SET', 'BEGIN', 'START', 'SAVEPOINT', 'RELEASE', 'COMMIT', 'ROLLBACK'}
+        for alias, queries in captured.items():
+            commands = {row['sql'].split(maxsplit=1)[0].upper() for row in queries}
+            self.assertEqual(commands - allowed, set(), alias)
+
     @skipUnless(connection.vendor == 'sqlite', 'SQLite verifies the original debit in the live registration and preview')
     def test_supplement_snapshot_identifies_exact_debit(self):
         recognition = timezone.localdate().replace(day=1)
@@ -99,6 +118,7 @@ class LateDispatchRefundTest(TransactionTestCase):
         _, activity, preview = self.record_late(order, first, recognition)
         self.assert_debit(activity['source_snapshot']['late_compensation'], payment)
         self.assert_debit(preview['lines'][0]['late_adjustments'][0], payment)
+        self.assert_confirmed_history(first)
 
     @skipUnless(connection.vendor == 'mysql', 'Precise staff-service refunds and payroll confirmation require MySQL')
     @override_settings(
@@ -162,6 +182,7 @@ class LateDispatchRefundTest(TransactionTestCase):
             for run in (first, late_run):
                 replay = self.confirm(run.month.strftime('%Y-%m'), run.fingerprint)
                 self.assertEqual((replay['run_id'], replay['lines']), (run.pk, run.snapshot['lines']))
+                self.assert_confirmed_history(run)
                 persisted = PayrollRun.objects.get(pk=run.pk)
                 self.assertEqual((persisted.fingerprint, persisted.snapshot), (run.fingerprint, run.snapshot))
 
