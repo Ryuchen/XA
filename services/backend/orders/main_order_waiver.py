@@ -886,6 +886,9 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
     if lifecycle is not None:
         settlement_lifecycle.verify(order_id, lifecycle, include_inviter=False)
     lock_order_money()
+    # Staff receipts are per account. The same order can post a refund number only once.
+    if order.refund_records.select_for_update().filter(client_request_id=request_id).exists():
+        raise WaiverConflict('此操作编号已用于其他请求')
     dual = order.required_provider_count == 2
     if dual and refund_amount != convert_coin_units(order.amount, LEGACY_COIN_UNITS, input_units):
         raise ValidationError('双陪主单仅支持首次全额免单，请填写原实付金额')

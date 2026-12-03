@@ -115,7 +115,7 @@ def _verify_pending(order, case, terms, result, *, partial):
                 raise WaiverConflict()
         amount = result['refund_amount']
         saved = (result.get('pending_before'), result.get('pending_remaining'), result.get('remaining_refundable'))
-        if (pending_before < 0 or amount >= remaining or pending != min(pending_before, amount)
+        if (pending_before < 0 or amount > remaining or pending != min(pending_before, amount)
                 or any(type(value) is not int for value in saved)
                 or saved != (pending_before, pending_before - pending, remaining - amount)):
             raise WaiverConflict()
@@ -187,6 +187,8 @@ def _receipt_data(order_id, path, actor, legacy_user, request_id):
                 approved_order_units, LEGACY_COIN_UNITS, result['coin_units_per_coin'])):
         raise WaiverConflict()
     if result['status'] == 'PENDING_FUNDS':
+        if order.refund_records.filter(client_request_id=key).exists():
+            raise WaiverConflict()
         _verify_pending(order, case, terms, result, partial=partial)
         outcome = 'shortfall'
     else:

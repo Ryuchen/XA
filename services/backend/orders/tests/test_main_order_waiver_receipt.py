@@ -8,16 +8,17 @@ from django.utils import timezone
 from rest_framework.test import APITransactionTestCase
 
 from club_accounts.models import ClubAccount
+from console.models import AdminAuditLog
 from engagement.confirmation import aftersale_deadline
 from engagement.models import DefaultPaymentSource
-from orders.main_order_waiver import PERMISSION, SCOPE
+from orders.main_order_waiver import AUDIT_RESOURCE, PERMISSION, SCOPE
 from orders.models import AfterSale
 from orders.tests import test_main_order_waiver as waiver_fixtures
 from orders.tests import test_release_flow as flow
 from orders.tests.test_main_order_waiver import STORE_ALIAS, WAIVER_SETTINGS, WaiverFixture, waiver_store
 from stores.context import resolve_store, store_context
 from stores.models import Store
-from wallet.models import IdempotencyKey
+from wallet.models import IdempotencyKey, Wallet
 
 
 @override_settings(**WAIVER_SETTINGS)
@@ -202,20 +203,50 @@ class MainOrderWaiverReceiptTest(WaiverFixture, APITransactionTestCase):
         self.assertEqual(saved, {first_key: first, second_key: second})
 
     def test_reads_each_original_receipt_after_cumulative_full_waiver(self):
-        order = self.completed_order(available=300)
+        order = self.completed_order(available=190)
+        payment = order.transactions.get(tx_type='PAY')
         self.login(self.admin)
         receipts = [self.submit_partial(order, amount, f'waiver-receipt-final-{amount}')
-                    for amount in (300, 200, 500)]
-        order.refresh_from_db()
-        self.assertEqual(order.payment_status, 'REFUNDED')
-        for body, receipt in receipts:
-            key = body['client_request_id']
-            with self.subTest(key=key):
-                self.assertEqual(receipt['status'], 'POSTED')
-                self.assert_receipt(order, body, receipt, client_request_id=key)
+                    for amount in (300, 200)]
+        body, pending = self.submit_partial(order, 500, 'waiver-receipt-final-500')
+        key = body['client_request_id']
+        self.assertEqual((pending['status'], pending['shortfall'], pending['payment_id'],
+                          pending['remaining_refundable']), ('PENDING_FUNDS', 10, payment.pk, 0))
+        self.assert_receipt(order, body, pending, client_request_id=key)
+        other = self.seeded_approver('aftersale')
+        self.login(other)
+        self.assert_denied(self.client.post(self.route, body, format='json'), 409)
+        self.assert_denied(self.read(order.pk, client_request_id=key), 404)
+        self.login(self.admin)
         actor_id = self.accounts[self.admin.pk].pk
-        self.assert_partial_credits(order, [(body['client_request_id'], actor_id, receipt['refund_id'],
-                                             receipt['refund_amount']) for body, receipt in receipts])
+        saved = IdempotencyKey.objects.get(scope=SCOPE, account_id=actor_id, request_id=key)
+        approval = AdminAuditLog.objects.get(pk=pending['approval_id'])
+        terms = approval.request_body
+        self.assertEqual((approval.operator_account_id, terms['payment_id'], terms['request_id'],
+                          terms['approved_amount'], terms['fingerprint']),
+                         (actor_id, payment.pk, key, 500, saved.request_fingerprint))
+        saved.response = {**pending, 'remaining_refundable': 10}
+        saved.save(update_fields=['response'])
+        self.assert_denied(self.read(order.pk, client_request_id=key), 409)
+        saved.response = pending
+        saved.save(update_fields=['response'])
+        credits = [(request['client_request_id'], actor_id, result['refund_id'], request['refund_amount'])
+                   for request, result in receipts]
+        self.assert_partial_credits(order, credits)
+        self.assertEqual(Wallet.objects.get(pk=payment.wallet_id).balance, payment.balance_after + 500)
+
+        self.fund_provider(10, 'waiver-cumulative-supplement')
+        self.login(self.admin)
+        posted = self.ok(self.client.post(self.route, body, format='json'))
+        self.assertEqual((posted['status'], posted['approval_id'], posted['payment_id']),
+                         ('POSTED', pending['approval_id'], payment.pk))
+        self.assertEqual(self.ok(self.client.post(self.route, body, format='json')), posted)
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status), ('COMPLETED', 'REFUNDED'))
+        for request, receipt in (*receipts, (body, posted)):
+            self.assert_receipt(order, request, receipt, client_request_id=request['client_request_id'])
+        self.assert_partial_credits(order, [*credits, (key, actor_id, posted['refund_id'], 500)])
+        self.assertEqual(Wallet.objects.get(pk=payment.wallet_id).balance, payment.balance_before)
 
     def test_two_approvers_read_only_their_own_partial_key(self):
         order = self.completed_order(available=140)
@@ -224,6 +255,21 @@ class MainOrderWaiverReceiptTest(WaiverFixture, APITransactionTestCase):
         first_body, first = self.submit_partial(order, 300, first_key)
         other = self.seeded_approver('aftersale')
         self.login(other)
+        payment = order.transactions.get(tx_type='PAY')
+        first_case = order.aftersales.values('client_request_id', 'status', 'history').get()
+        original_ledger = list(order.transactions.order_by('pk').values_list('pk', 'amount'))
+        duplicate = self.payload(order, refund_amount=650, client_request_id=first_key)
+        rejected = self.client.post(self.route, duplicate, format='json')
+        self.assert_denied(rejected, 409)
+        self.assertIn('此操作编号已用于其他请求', str(rejected.data))
+        self.assert_denied(self.read(order.pk, client_request_id=first_key), 404)
+        self.assertFalse(IdempotencyKey.objects.filter(account=self.accounts[other.pk], request_id=first_key).exists())
+        self.assertEqual(list(AdminAuditLog.objects.filter(resource=AUDIT_RESOURCE, object_id=str(order.pk))
+                              .values_list('pk', flat=True)), [first['approval_id']])
+        self.assertEqual(order.aftersales.values('client_request_id', 'status', 'history').get(), first_case)
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('pk', 'amount')), original_ledger)
+        self.assertEqual(Wallet.objects.get(pk=payment.wallet_id).balance, payment.balance_after + 300)
+
         second_body, pending = self.submit_partial(order, 650, second_key)
         self.assertEqual((first['status'], pending['status'], pending['shortfall']), ('POSTED', 'PENDING_FUNDS', 10))
         self.assertEqual((first['case_id'], first['payment_id']), (pending['case_id'], pending['payment_id']))
@@ -246,6 +292,10 @@ class MainOrderWaiverReceiptTest(WaiverFixture, APITransactionTestCase):
         second = self.ok(self.client.post(self.route, second_body, format='json'))
         self.assertEqual((second['status'], second['approval_id']), ('POSTED', pending['approval_id']))
         self.assertNotEqual(first['refund_id'], second['refund_id'])
+        self.assertEqual(self.ok(self.client.post(self.route, second_body, format='json')), second)
+        self.assert_denied(self.client.post(
+            self.route, {**second_body, 'reason': '更换原审批说明'}, format='json'), 409)
+        self.assertEqual(Wallet.objects.get(pk=payment.wallet_id).balance, payment.balance_after + 950)
         for user, body, receipt, foreign_key in (
                 (self.admin, first_body, first, second_key), (other, second_body, second, first_key)):
             self.login(user)
@@ -277,6 +327,45 @@ class MainOrderWaiverReceiptTest(WaiverFixture, APITransactionTestCase):
             self.assert_denied(self.read(order.pk, client_request_id=first_key, client=original_client,
                                          HTTP_HOST='xa.esports.club'), 401)
             self.assert_partial_credits(other_order, [])
+
+    def test_historical_pending_duplicate_conflicts_without_touching_original_credit(self):
+        order = self.completed_order(available=140)
+        payment = order.transactions.get(tx_type='PAY')
+        self.login(self.admin)
+        key = 'waiver-old-duplicate'
+        first_body, first = self.submit_partial(order, 300, key)
+        other = self.seeded_approver('aftersale')
+        self.login(other)
+        body, pending = self.submit_partial(order, 650, 'waiver-old-pending')
+        self.assert_receipt(order, body, pending, client_request_id=body['client_request_id'])
+
+        # Reproduce a pending approval from before the order-level collision check.
+        approval = AdminAuditLog.objects.get(pk=pending['approval_id'])
+        approval.request_body = {**approval.request_body, 'request_id': key, 'case_request_id': key}
+        approval.save(update_fields=['request_body'])
+        IdempotencyKey.objects.filter(account=self.accounts[other.pk], request_id=body['client_request_id']).update(
+            request_id=key)
+        case = order.aftersales.get()
+        case.history[-1] = {**case.history[-1], 'client_request_id': key}
+        case.client_request_id = key
+        case.save(update_fields=['history', 'client_request_id'])
+        self.fund_provider(10, 'waiver-old-duplicate-supplement')
+
+        self.login(other)
+        self.assert_denied(self.read(order.pk, client_request_id=key), 409)
+        self.assert_denied(self.client.post(self.route, {**body, 'client_request_id': key}, format='json'), 409)
+        self.login(self.admin)
+        self.assert_receipt(order, first_body, first, client_request_id=key)
+        self.assertEqual(self.ok(self.client.post(self.route, first_body, format='json')), first)
+        self.assert_partial_credits(order, [(key, self.accounts[self.admin.pk].pk, first['refund_id'], 300)])
+        self.assertEqual(list(order.transactions.order_by('pk').values_list('amount', flat=True)), [-1000, 300])
+        self.assertEqual(Wallet.objects.get(pk=payment.wallet_id).balance, payment.balance_after + 300)
+        self.assertEqual(Wallet.objects.get(pk=self.provider_wallet.pk).balance, 150)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.deposit_paid, 100)
+        approval.refresh_from_db()
+        self.assertEqual(approval.request_body['request_id'], key)
+        self.assertEqual(IdempotencyKey.objects.get(account=self.accounts[other.pk], request_id=key).response, pending)
 
     def test_first_partial_pending_uses_its_original_hundredth_book(self):
         waiver_fixtures.MainOrderWaiverTest.use_hundredth_wallets(self)
