@@ -326,6 +326,13 @@ def _wallet_execution_receipt(proposal, refund, *, verify_payment=True, mixed_re
                 verify_refund_funding(refund, cutoff=mixed_refund_cutoff)
             else:
                 verify_receipt(payment, mixed_refund_cutoff=mixed_refund_cutoff)
+                from .precise_team_retained_addon import staff_order
+
+                if (intent.order.required_provider_count == 2
+                        and staff_order(intent.order, getattr(intent.order, 'precise_settlement', None))):
+                    from .precise_staff_addon_refund import verify
+
+                    verify(refund)
             if not funded and has_other_paid_addons(payment):
                 verify_multi_refund_links(intent.order, cutoff=refund.created_at)
                 earlier = intent.order.addon_refunds.filter(

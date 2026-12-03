@@ -473,6 +473,10 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     from .precise_addon_store_funding import funded_refund_payment
     discount_addon = funded_payment(order)
     target = OrderAddonPayment.objects.filter(pk=payment_id, intent__order=order).select_related('intent').first()
+    from .precise_staff_addon_refund import original_payments
+
+    staff_addon = (target is not None and order.required_provider_count == 2 and target.pk in {
+        row.pk for row in original_payments(order, getattr(order, 'precise_settlement', None))})
     own_addon = target if target and funded_refund_payment(target) else None
     if funded_addon := discount_addon or own_addon:
         if funded_addon.pk != payment_id:
@@ -485,6 +489,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
                 raise ValidationError('主单原补资未足额')
         except (PointsFundingPlanError, SettlementError) as exc:
             raise ValidationError('主单原补资待核对') from exc
+    if staff_addon:
+        prelock_receipts(order)
     receipts = OrderAddonRefund.objects.filter(order=order, payment_id=payment_id, proposal_id=proposal_id)
     precise_receipt = receipts.exclude(buyer_coin_units_per_coin=LEGACY_COIN_UNITS,
                                      buyer_transaction__coin_units_per_coin=LEGACY_COIN_UNITS).first()
@@ -494,8 +500,17 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
         if precise_receipt.payment.coin_units_per_coin == LEGACY_COIN_UNITS:
             verify_receipt(precise_receipt.payment)
         return verify_precise_execution(precise_receipt)
+    if staff_addon:
+        from .points_funding_plan import PointsFundingPlanError
+        from .settlement import SettlementError
+
+        try:
+            if not verified_capacity_locked(order).fully_funded:
+                raise ValidationError('客服双陪主单原补资未足额')
+        except (PointsFundingPlanError, SettlementError) as exc:
+            raise ValidationError('客服双陪主单原补资待核对') from exc
     from .points_addon_receipt_usage import prelock as prelock_addon_receipts
-    usage_receipts = not funded_addon and prelock_addon_receipts(order, payment_id=payment_id)
+    usage_receipts = not (funded_addon or staff_addon) and prelock_addon_receipts(order, payment_id=payment_id)
     from .ordinary_addon_production import eligible as ordinary_addon_eligible
     production_addon = ordinary_addon_eligible(order, allow_open=True)
     native = OrderAddonPayment.objects.select_related('intent').filter(pk=payment_id, intent__order=order,
@@ -795,6 +810,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
     guard_unpaid_participants_locked(payment, saved)
     if proposal.source_plan != _source_plan(payment, proposal.amount):
         raise ValidationError('退款来源已变化，请重新确认方案')
+    if staff_addon and any(part['kind'] != 'PREPAID' for part in proposal.source_plan):
+        raise ValidationError('客服双陪加购只支持原本金退款')
     from .addon_payment import verify_receipt
     verify_receipt(payment)
 
@@ -1126,7 +1143,8 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
             or order.settled_at or order.refund_records.exists()
             or (source_units == LEGACY_COIN_UNITS and (proposal.amount != payment.intent.amount or payment.refund_records.exists()))
             or payment.handovers.exists()
-            or usage_receipts or (not funded_addon and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
+            or usage_receipts or (not (funded_addon or staff_addon)
+                                  and OrderPointsFundingAllocation.objects.filter(service_order=order).exists())
             or any((deposit_deduction and not precise_deposit_due) or (wallet_deduction and not precise_wallet_due)
                    for _, _, _, _, _, wallet_deduction, deposit_deduction in plans)
             or (source_units == LEGACY_COIN_UNITS and payment.allocations.exclude(kind='PREPAID').exists())

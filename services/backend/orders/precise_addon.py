@@ -234,6 +234,12 @@ def precise_pending_plan(payment, amount, *, refunded_before=None, before=None, 
     used = contribution.amount if contribution else 0
     available = max(split['provider_income'] - previously_refunded - used, 0)
     addon = min(raw, available)
+    if team and addon != raw:
+        from .precise_team_retained_addon import staff_order
+
+        order = payment.intent.order
+        if staff_order(order, getattr(order, 'precise_settlement', None)):
+            return None
     plan = {'version': 1, 'coin_units_per_coin': COIN_HUNDREDTHS, 'payment_id': payment.pk,
             'provider_account_id': split['provider_account_id'], 'segment_id': split['segment_id'],
             'amount': raw, 'refunded_before': previously_refunded, 'provider_income_before': available,
@@ -832,7 +838,7 @@ def timely_case_opening(order, opened_at):
     return bool(deadline and opened_at < deadline)
 
 
-def _team_refund_maturity(payment, cutoff):
+def _mature_team_refund_share(payment, cutoff):
     from wallet.settlement_clocks import receipt, validate_receipt
 
     intent = payment.intent
@@ -854,7 +860,7 @@ def _team_refund_maturity(payment, cutoff):
         validate_receipt(clock.clock_evidence, posted_at, None)
     except SettlementError as exc:
         raise ValidationError('双陪加购的逐席入账时钟待核对') from exc
-    return posted_at
+    return share
 
 
 def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=None):
@@ -877,10 +883,17 @@ def verify_refund_episode(payment, refund, *, next_opened_at=None, refund_as_of=
     order = payment.intent.order
     team = is_precise_team_payment(payment)
     matured_at = order.settled_at if funded or (mixed and precise_plan) else None
+    ordered_tie = False
     if team:
-        matured_at = _team_refund_maturity(payment, refund_as_of)
-    if matured_at and (refund.created_at >= matured_at or (refund.provider_transaction_id
-            and refund.provider_transaction.created_at >= matured_at)):
+        share = _mature_team_refund_share(payment, refund_as_of)
+        matured_at = share.posted_at if share else None
+        if share and matured_at == refund.created_at:
+            from .precise_staff_addon_refund import original_payments, tied_payout_follows_refund
+
+            ordered_tie = (payment.pk in {row.pk for row in original_payments(order, order.precise_settlement)}
+                           and tied_payout_follows_refund(refund, share))
+    if matured_at and ((refund.created_at >= matured_at and not ordered_tie)
+            or (refund.provider_transaction_id and refund.provider_transaction.created_at >= matured_at)):
         raise ValidationError('加购退款晚于原收益成熟时点')
     payments = OrderAddonPayment.objects.filter(intent__order=order)
     if refund_as_of is not None:
@@ -1001,11 +1014,15 @@ def amounts_for_order(order, plan, *, mixed_refund_cutoff=None, team_period_end=
     from .precise_team_retained_addon import staff_order, verify_staff_reservation
 
     if staff_order(order, plan):
-        if (len(payments) > 2 or refunds.exists()
+        if (len(payments) > 2
                 or len({(row.intent.provider_id, row.intent.segment_id) for row in payments}) != 1
                 or any(row.funding_required for row in payments)):
             raise SettlementError('客服双陪须核对同一履约段内至多两笔自足原加购付款')
         try:
+            if refund := refunds.first():
+                from .precise_staff_addon_refund import verify
+
+                verify(refund)
             for payment in payments:
                 verify_staff_reservation(order, plan, cutoff=payment.paid_at, verify_usage=False)
         except ValidationError as exc:
@@ -1170,7 +1187,12 @@ def refundable(order, payment, *, case=None):
     from .staff_grab_funding import marked, recorded_shortfall
 
     if order.required_provider_count == 2 and marked(order) and recorded_shortfall(order):
-        return False
+        from .precise_staff_addon_refund import original_payments
+
+        plan = getattr(order, 'precise_settlement', None)
+        if (order.addon_refunds.exists() or order.providers.filter(settled_at__isnull=False).exists()
+                or payment.pk not in {row.pk for row in original_payments(order, plan)}):
+            return False
     team = is_precise_team_payment(payment)
     if order.required_provider_count == 2 and (not team
             or not pending_refund_deductions(payment, LEGACY_COIN_UNITS)):

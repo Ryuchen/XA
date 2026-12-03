@@ -24,6 +24,14 @@ def verify_run(run, *, _skip_usage=False, witness_receipt_id=None, _verified_fir
     from .precise_discount_addon_funding import applies_to_run, verify_run as verify_discount_run
     if applies_to_run(run):
         return verify_discount_run(run)
+    if run.refund_id:
+        from .precise_team_retained_addon import staff_order
+
+        order = run.refund.order
+        if order.required_provider_count == 2 and staff_order(order, getattr(order, 'precise_settlement', None)):
+            from .precise_staff_addon_refund import verify
+
+            return verify(run.refund)
     from .points_service_payment import uses_native_payment
     if run.refund_id and uses_native_payment(run.refund.order):
         from .points_native_addon_refund import verify_run as verify_native_run
@@ -353,6 +361,12 @@ def record_addon_funding_release(order, refund):
         return verify_run(previous_run)
     from .precise_addon import is_precise_team_payment
     if is_precise_team_payment(refund.payment):
+        from .precise_team_retained_addon import staff_order
+
+        if staff_order(order, getattr(order, 'precise_settlement', None)):
+            from .precise_staff_addon_refund import record
+
+            return record(refund)
         if OrderPointsFundingAllocation.objects.filter(service_order=order).exists():
             raise ValidationError('双陪纯本金加购退款的原补资待核对')
         return None

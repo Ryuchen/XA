@@ -39,6 +39,7 @@ def verify_staff_reservation(order, plan, *, cutoff, verify_usage):
             or rows[0].amount != original.get('amount') or rows[0].amount <= 0):
         raise ValidationError('客服双陪加购须核实主单原缺口及足额的同笔到账')
     verify_original_allocations_for_read(order, rows, cutoff=cutoff, verify_usage=verify_usage)
+    return rows
 
 
 def retained_parts(terms):

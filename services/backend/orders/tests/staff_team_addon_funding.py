@@ -1,5 +1,6 @@
 """Use the two original staff winners and the same verified platform receipt."""
 from contextlib import contextmanager
+from datetime import timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -20,7 +21,7 @@ from stores.models import PlatformAuditEvent, PlatformPointsFundingOperation
 from users import receipt_usage_ledger
 from users.models import PassRefundRepaymentReceipt
 from users.receipt_usage_models import PassReceiptUsageEvent
-from wallet.models import Transaction, Wallet
+from wallet.models import SettlementClockEvidence, Transaction, Wallet
 
 
 @contextmanager
@@ -71,7 +72,116 @@ def verified_allocation(test, payload, response, claim_id=None):
     return operation, row
 
 
-def exercise(test, order, players, reviewer, allocation_url, allocation, auth, *, settle_without_refund, two_addons=False):
+def _partial_refund(test, order, players, reviewer, reservation, payments, allocation_url, allocation, auth, reserved,
+                    refund_addon_index):
+    paid, _, paid_url, paid_receipt = payments[refund_addon_index]
+    sibling, sources, pay_url, pay_receipt = payments[1 - refund_addon_index]
+    test.assertEqual((paid.intent.config_version, sibling.intent.config_version),
+                     (refund_addon_index + 1, 2 - refund_addon_index))
+    key = str(uuid4())
+    case = test.ok(test.admin.post('/api/admin/aftersales/open-negotiation/', {
+        'order_id': order.pk, 'addon_payment_id': paid.pk, 'reason': '仅退该笔未履行部分',
+        'client_request_id': key, 'affected_provider_account_ids': [paid.intent.provider_id],
+        'affected_segment_ids': [paid.intent.segment_id],
+    }, format='json'))
+    proposals = f'/api/admin/orders/{order.pk}/addons/payments/{paid.pk}/refund-proposals/'
+    body = {'case_id': case['id'], 'case_request_id': key, 'request_id': str(uuid4()), 'create_only': True,
+            'amount_raw': 500, 'coin_units_per_coin': 100, 'explanation': '按原付款本金退还'}
+    invalid = test.admin.post(proposals, {**body, 'amount_raw': 9400}, format='json')
+    test.assertEqual(invalid.status_code, 400, invalid.data)
+    test.assertFalse(paid.refund_proposals.exists())
+    proposal = test.ok(test.admin.post(proposals, body, format='json'))
+    customer_path = f'/api/orders/orders/{order.pk}/addons/payments/{paid.pk}/refund-proposals/{proposal["id"]}/'
+    for participant in (test.boss, players[1]):
+        test.ok(participant.post(customer_path, {'accepted': True}, format='json'))
+
+    execute = f'{proposals}{proposal["id"]}/execute/'
+    receipt = f'{proposals}{proposal["id"]}/execution-receipt/'
+    wallet_id = paid.buyer_transaction.wallet_id
+    before = Wallet.objects.get(pk=wallet_id).balance
+    with observe_money_locks(test, order.pk, reservation.receipt_id, refund=True):
+        result = test.ok(test.admin.post(execute, {}, format='json'))['execution_receipt']
+    refund = paid.refund_records.get(pk=result['refund_id'])
+    test.assertEqual((refund.buyer_transaction.amount, refund.buyer_coin_units_per_coin,
+                      refund.buyer_transaction.wallet_id, refund.provider_transaction_id), (500, 100, wallet_id, None))
+    test.assertEqual(list(refund.earning_deductions.values_list('payment_id', 'segment_id', 'amount')),
+                     [(paid.pk, paid.intent.segment_id, 50)])
+    refunded = list(paid.allocations.filter(refunded_amount__gt=0).values_list('kind', 'refunded_amount'))
+    test.assertEqual({kind for kind, _ in refunded}, {'PREPAID'})
+    test.assertEqual(sum(value for _, value in refunded), 500)
+    test.assertEqual(list(sibling.allocations.order_by('pk').values_list(
+        'lot_id', 'kind', 'amount', 'refunded_amount')), sources)
+    run = refund.funding_release_run
+    test.assertEqual((run.allocated_before, run.required_amount, run.released_amount), (1498, 1498, 0))
+    test.assertFalse(run.releases.exists())
+    test.assertFalse(PassReceiptUsageEvent.objects.filter(state_id=reservation.receipt_id, kind='RELEASE_100').exists())
+    test.assertEqual(test.ok(test.admin.get(receipt))['execution_receipt'], result)
+    for _ in range(2):
+        test.assertEqual(test.ok(test.admin.post(execute, {}, format='json'))['execution_receipt'], result)
+    test.assertEqual(Wallet.objects.get(pk=wallet_id).balance, before + 500)
+    test.assertEqual(order.addon_refunds.count(), 1)
+    test.assertEqual(test.ok(test.client.post(allocation_url, allocation, format='json', **auth)), reserved)
+    wrong_store = allocation_url.replace('/xinan/', '/shenglang/')
+    test.assertEqual(test.client.post(wrong_store, allocation, format='json', **auth).status_code, 404)
+    with transaction.atomic():
+        type(run).objects.filter(pk=run.pk).update(required_amount=1497)
+        test.assertIsNone(test.ok(test.admin.get(receipt))['execution_receipt'])
+        test.assertEqual(test.admin.post(execute, {}, format='json').status_code, 400)
+        transaction.set_rollback(True)
+    with transaction.atomic():
+        snapshot = [row[:3] + [False] for row in run.allocation_snapshot]
+        type(run).objects.filter(pk=run.pk).update(allocation_snapshot=snapshot)
+        test.assertIsNone(test.ok(test.admin.get(receipt))['execution_receipt'])
+        test.assertEqual(test.admin.post(execute, {}, format='json').status_code, 400)
+        transaction.set_rollback(True)
+    test.ok(test.admin.post(f'/api/admin/aftersales/{case["id"]}/resolve/', {'resolution': '原号返还已核对'},
+                            format='json'))
+    path = f'/api/orders/orders/{order.pk}/'
+    accounts = order.providers.order_by('pk').values_list('provider_account_id', flat=True)
+    for player in players:
+        test.ok(player.post(path + 'complete/', {'completion_image': screenshot()}, format='multipart'))
+    for player, account in zip(players, accounts, strict=True):
+        test._approve_staff_negotiated_refund(order, player, reviewer, account=account)
+    process_order(order.pk)
+    order.refresh_from_db()
+    test.assertIsNotNone(order.settled_at)
+    test.assertEqual(list(order.precise_settlement.shares.order_by('pk').values_list(
+        'income_transaction__amount', flat=True)), [1349, 1349])
+    test.assertEqual((paid.settlements.get().income_transaction.amount, sibling.settlements.get().income_transaction.amount),
+                     (8800, 9300))
+    test.assertEqual(test.ok(test.boss.post(paid_url, {}, format='json')), paid_receipt)
+    test.assertEqual(test.ok(test.boss.post(pay_url, {}, format='json')), pay_receipt)
+    test.assertEqual(test.ok(test.admin.get(receipt))['execution_receipt'], result)
+    unaffected = order.precise_settlement.shares.exclude(
+        provider_account_id=paid.intent.provider_id).get()
+    test.assertGreater(unaffected.income_transaction.created_at, refund.created_at)
+    test.assertGreater(unaffected.income_transaction_id, refund.buyer_transaction_id)
+    with transaction.atomic():
+        # Preserve both original wallet rows and the refund execution, and model an equal clock tick.
+        Transaction.objects.filter(pk__in=[unaffected.income_transaction_id, refund.buyer_transaction_id]).update(
+            created_at=refund.created_at)
+        type(unaffected).objects.filter(pk=unaffected.pk).update(posted_at=refund.created_at)
+        type(unaffected.assignment).objects.filter(pk=unaffected.assignment_id).update(settled_at=refund.created_at)
+        test.assertEqual(SettlementClockEvidence.objects.filter(order=order, subject_type='PRECISE_SHARE',
+            subject_id=unaffected.pk, operation='PERSON').update(observed_at=refund.created_at), 1)
+        test.assertEqual(test.ok(test.admin.get(receipt))['execution_receipt'], result)
+        test.assertEqual(test.ok(test.admin.post(execute, {}, format='json'))['execution_receipt'], result)
+
+        Transaction.objects.filter(pk=unaffected.income_transaction_id).update(order=None)
+        test.assertIsNone(test.ok(test.admin.get(receipt))['execution_receipt'])
+        test.assertEqual(test.admin.post(execute, {}, format='json').status_code, 400)
+        transaction.set_rollback(True)
+    with transaction.atomic():
+        Transaction.objects.filter(pk=unaffected.income_transaction_id).update(
+            created_at=refund.buyer_transaction.created_at - timedelta(microseconds=1))
+        test.assertIsNone(test.ok(test.admin.get(receipt))['execution_receipt'])
+        test.assertEqual(test.admin.post(execute, {}, format='json').status_code, 400)
+        transaction.set_rollback(True)
+    test.assertEqual(test.ok(test.admin.get(receipt))['execution_receipt'], result)
+
+
+def exercise(test, order, players, reviewer, allocation_url, allocation, auth, *, settle_without_refund,
+             two_addons=False, refund_addon_index=None):
     path = f'/api/orders/orders/{order.pk}/'
     for player in players:
         test.ok(player.post(path + 'start/', {'entry_image': screenshot()}, format='multipart'))
@@ -116,6 +226,10 @@ def exercise(test, order, players, reviewer, allocation_url, allocation, auth, *
 
     payments = [(paid, addon_sources, pay, receipt)]
     if two_addons:
+        if refund_addon_index is not None:
+            config.version = 2
+            config.save(update_fields=['version'])
+            selection['configuration_version'] = config.version
         second = test.ok(test.boss.post(path + 'addons/intents/', {
             **selection, 'request_id': str(uuid4()),
         }, format='json'))
@@ -150,6 +264,12 @@ def exercise(test, order, players, reviewer, allocation_url, allocation, auth, *
     test.assertEqual(denied.status_code, 400, denied.data)
     test.assertEqual(OrderAddonPayment.objects.filter(intent__order=order).count(), len(payments))
     test.assertEqual(Wallet.objects.get(pk=debit.wallet_id).balance, before_denied)
+    if refund_addon_index is not None:
+        config.version = 3
+        config.save(update_fields=['version'])
+        _partial_refund(test, order, players, reviewer, original, payments, allocation_url, allocation, auth, reserved,
+                        refund_addon_index)
+        return
     if settle_without_refund:
         for player in players:
             test.ok(player.post(path + 'complete/', {'completion_image': screenshot()}, format='multipart'))

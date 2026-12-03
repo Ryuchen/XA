@@ -154,6 +154,12 @@ def permits_order_funding(order):
         allowed_addon_id = addon.pk if addon else None
         if staff_order(order, plan) and order.addon_intents.filter(payment__isnull=False).exists():
             try:
+                if refund := order.addon_refunds.first():
+                    from .precise_staff_addon_refund import original_payments, verify
+
+                    verify(refund)
+                    ids = tuple(row.pk for row in original_payments(order, plan))
+                    return matches_simple_ordinary_funding_order(order, allow_open_case=True, staff_team_addon_ids=ids)
                 terms = original_terms(order, plan, None, before=timezone.now(), lock=False, staff=True)
             except ValidationError:
                 return False
