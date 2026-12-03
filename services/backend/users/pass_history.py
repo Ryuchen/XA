@@ -17,7 +17,7 @@ from club_accounts.authentication import ClubAccountAuthentication
 from club_accounts.models import ClubAccount, LegacyAccountMap
 from club_accounts.permissions import IsClubAccountAuthenticated
 from wallet.models import IdempotencyKey, Transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.receipts import fingerprint_for
 from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
 
@@ -43,9 +43,12 @@ def owned_pass_purchases(account, provider_id, legacy_user_id):
     )
 
 
+def _is_pass_entry(tx, kind):
+    return tx.tx_type == kind and tx.status == Transaction.Status.SUCCESS and tx.order_id is None
+
+
 def _is_posted(tx, kind):
-    return (tx.tx_type == kind and tx.status == Transaction.Status.SUCCESS and tx.order_id is None
-            and tx.balance_after == tx.balance_before + tx.amount)
+    return _is_pass_entry(tx, kind) and tx.balance_after == tx.balance_before + tx.amount
 
 
 def _original_payment_matches(purchase, account_id):
@@ -72,11 +75,16 @@ def _original_points_match(purchase, account_id):
             and ledger.amount == -redemption.points_hundredths)
 
 
-def _refund_cash_verified(purchase, refund, account_id):
+def _refund_credit_matches(purchase, refund, account_id):
     payment, credit = purchase.transaction, refund.provider_transaction
-    if (refund.account_id != account_id or refund.amount != purchase.paid_amount or credit.reversal_of_id != payment.pk
-            or credit.wallet_id != payment.wallet_id or credit.created_at < payment.created_at
-            or not _is_posted(credit, Transaction.TxType.PASS_PURCHASE)):
+    return (refund.account_id == account_id and refund.amount == purchase.paid_amount and credit.reversal_of_id == payment.pk
+            and credit.wallet_id == payment.wallet_id and credit.created_at >= payment.created_at
+            and _is_pass_entry(credit, Transaction.TxType.PASS_PURCHASE))
+
+
+def _refund_cash_verified(purchase, refund, account_id):
+    credit = refund.provider_transaction
+    if not _refund_credit_matches(purchase, refund, account_id) or credit.balance_after != credit.balance_before + credit.amount:
         return False
     try:
         verify_refund_funding(refund)
@@ -106,23 +114,49 @@ def _refund_verified(purchase, refund, account_id):
 def _original_shop_income_rows(payment):
     return Transaction.objects.filter(
         external_tx_id=payment.tx_no, tx_type=Transaction.TxType.PASS_INCOME,
-        status=Transaction.Status.SUCCESS,
     ).order_by('pk')
 
 
-def _shop_income_verified(purchase, refund, account_id, *, required):
+def _unique_shop_refund_debit(credit, debit):
+    if debit is not None and debit.external_tx_id != credit.tx_no:
+        return False
+    debit_ids = Transaction.objects.filter(external_tx_id=credit.tx_no, tx_type=Transaction.TxType.PASS_INCOME,
+        amount__lt=0, status=Transaction.Status.SUCCESS).values_list('pk', flat=True)[:2]
+    return list(debit_ids) == ([debit.pk] if debit else [])
+
+
+def _known_shop_reversal(purchase, refund, account_id, income):
+    credit, debit = refund.provider_transaction, refund.shop_transaction
+    funded = refund.funded_coin_hundredths
+    if (not _refund_credit_matches(purchase, refund, account_id)
+            or purchase.account_id != account_id or credit.wallet.account_id != account_id
+            or credit.coin_units_per_coin != COIN_HUNDREDTHS or credit.amount <= 0
+            or not funded or debit.coin_units_per_coin != COIN_HUNDREDTHS or debit.amount != -funded
+            or debit.wallet_id != income.wallet_id
+            or debit.created_at < max(income.created_at, credit.created_at)
+            or not _is_posted(debit, Transaction.TxType.PASS_INCOME)):
+        return False
+    return _unique_shop_refund_debit(credit, debit)
+
+
+def _shop_income_verified(purchase, refund, account_id, *, required, allow_unverified_credit=False):
     payment = purchase.transaction
     debit = refund.shop_transaction if refund is not None else None
-    debit_needs_source = debit is not None and (
-        debit.reversal_of_id is not None or _requires_original_income(purchase, refund)
-    )
-    receipts = list(_original_shop_income_rows(payment).select_related('wallet__user')[:2])
+    linked_income_required = _requires_original_income(purchase, refund)
+    debit_needs_source = debit is not None and (debit.reversal_of_id is not None or linked_income_required)
+    if (refund is not None and not linked_income_required and not debit_needs_source
+            and not _unique_shop_refund_debit(refund.provider_transaction, debit)):
+        return False
+    income_rows = _original_shop_income_rows(payment)
+    receipts = list(income_rows.filter(status=Transaction.Status.SUCCESS).select_related('wallet__user')[:2])
     if not receipts:
-        return not required and not debit_needs_source
+        # A legacy receipt can lack an income row, but a failed posting is evidence to review.
+        return not required and not debit_needs_source and not income_rows.exists()
     if len(receipts) != 1:
         return False
     income = receipts[0]
     if not (_is_posted(income, Transaction.TxType.PASS_INCOME) and income.reversal_of_id is None
+            and income.external_tx_id == payment.tx_no
             and income.wallet.account_id is None and income.wallet.user_id is not None
             and income.wallet.user.username == settings.PLATFORM_SYSTEM_USERNAME
             and income.created_at >= payment.created_at and income.coin_units_per_coin == payment.coin_units_per_coin
@@ -130,13 +164,18 @@ def _shop_income_verified(purchase, refund, account_id, *, required):
         return False
     reversals = income.reversals.filter(status=Transaction.Status.SUCCESS)
     if debit_needs_source:
-        if debit.reversal_of_id != income.pk or not _refund_cash_verified(purchase, refund, account_id):
+        if debit.reversal_of_id != income.pk:
+            return False
+        if not (
+            _refund_cash_verified(purchase, refund, account_id)
+            or (allow_unverified_credit and _known_shop_reversal(purchase, refund, account_id, income))
+        ):
             return False
         reversals = reversals.exclude(pk=debit.pk)
     return not reversals.exists()
 
 
-def _purchase_cash_verified(purchase, account_id, refund, *, require_income=True):
+def _purchase_cash_verified(purchase, account_id, refund, *, require_income=True, allow_unverified_credit=False):
     try:
         if not _original_payment_matches(purchase, account_id):
             return False
@@ -148,7 +187,9 @@ def _purchase_cash_verified(purchase, account_id, refund, *, require_income=True
     reversals = payment.reversals.filter(status=Transaction.Status.SUCCESS, amount__gt=0)
     if refund is not None:
         reversals = reversals.exclude(pk=refund.provider_transaction_id)
-    return not reversals.exists() and _shop_income_verified(purchase, refund, account_id, required=require_income)
+    return not reversals.exists() and _shop_income_verified(
+        purchase, refund, account_id, required=require_income, allow_unverified_credit=allow_unverified_credit,
+    )
 
 
 def _requires_original_income(purchase, refund):
@@ -163,7 +204,7 @@ def _requires_original_income(purchase, refund):
 def _refund_sources_clear(payment):
     if payment.wallet.coin_units_per_coin == LEGACY_COIN_UNITS:
         return True
-    receipts = list(_original_shop_income_rows(payment)[:2])
+    receipts = list(_original_shop_income_rows(payment).filter(status=Transaction.Status.SUCCESS)[:2])
     return (len(receipts) == 1 and not has_pass_refund_source_reversal(receipts[0])
             and not has_pass_refund_source_reversal(payment))
 
@@ -174,6 +215,7 @@ def pass_purchase_data(purchase, *, now, units, account_id):
     points_verified = _original_points_match(purchase, account_id)
     paid = points_verified and _purchase_cash_verified(
         purchase, account_id, refund, require_income=_requires_original_income(purchase, refund),
+        allow_unverified_credit=True,
     )
     refunded = paid and refund is not None and _refund_verified(purchase, refund, account_id)
     pending = paid and refund is None and purchase.starts_at > now

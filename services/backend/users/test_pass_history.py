@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.db import connections
+from django.db.models.functions import Collate
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -15,6 +16,7 @@ from club_accounts.tokens import issue_account_tokens
 from engagement.models import PointLedger
 from orders.tests.factories import make_provider
 from stores.context import store_context
+from stores.db import transaction
 from stores.models import Store
 from users.models import ProviderPassPointRedemption, ProviderPassPurchase, ProviderPassRefund
 from users.pass_history import pass_purchase_data
@@ -356,7 +358,8 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
         with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
             valid = read_history(target[1], target[2], cursor)
             neighbor_before = read_history(neighbor[1], neighbor[2])
-            self.assertEqual((valid['refunded_amount'], valid['coin_units_per_coin'], valid['status']), (2000, 100, 'REFUNDED'))
+            self.assertEqual((valid['paid_amount'], valid['refunded_amount'], valid['coin_units_per_coin'],
+                              valid['status']), (2000, 2000, 100, 'REFUNDED'))
             for _, host, token, _ in (target, neighbor):
                 self.assertEqual(read_refund(host, token), {
                     'status': 'COMMITTED', 'operation': 'refund',
@@ -370,18 +373,35 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
             reads = {alias: stack.enter_context(CaptureQueriesContext(connections[alias])) for alias in ALIASES}
             review = read_history(target[1], target[2], cursor)
             self.assertEqual(
-                (review['refunded_amount'], review['coin_units_per_coin'], review['status'],
-                 review['refunded'], review['refundable']),
-                (None, 100, 'REVIEW', False, False),
+                (review['paid_amount'], review['refunded_amount'], review['coin_units_per_coin'], review['status'],
+                 review['refunded'], review['refundable'], review['points_returned']),
+                (2000, None, 100, 'REVIEW', False, False, None),
             )
             self.assertEqual(read_refund(target[1], target[2]), {
                 'status': 'UNKNOWN', 'operation': 'refund', 'client_request_id': refund_payload['client_request_id'],
             })
             self.assertEqual(read_history(neighbor[1], neighbor[2]), neighbor_before)
             self.assertEqual(read_refund(neighbor[1], neighbor[2])['status'], 'COMMITTED')
+            self.assertEqual(self.data(self.resolve(buy_payload))['status'], 'UNKNOWN')
         for alias, captured in reads.items():
             self.assertLessEqual({q['sql'].split()[0].upper() for q in captured},
                                  {'SELECT', 'BEGIN', 'COMMIT', 'SAVEPOINT', 'RELEASE', 'ROLLBACK'}, alias)
+
+        with store_context(self.first), transaction.atomic():
+            ProviderPassPurchase.objects.filter(pk=purchase_id).update(created_at=timezone.now())
+            preview = next(row for row in self.preview() if row['id'] == purchase_id)
+            self.assertEqual((preview['status'], preview['paid_amount'], preview['refunded_amount']),
+                             ('REVIEW', 2000, None))
+            transaction.set_rollback(True)
+
+        with store_context(self.first), transaction.atomic():
+            original_debit = ProviderPassRefund.objects.get(pk=refund_id).shop_transaction
+            Transaction.objects.create(wallet_id=original_debit.wallet_id, tx_type=Transaction.TxType.PASS_INCOME,
+                coin_units_per_coin=100, amount=-1, balance_before=1, balance_after=0,
+                external_tx_id=credit.tx_no)
+            review = read_history(target[1], target[2], cursor)
+            self.assertEqual((review['status'], review['paid_amount'], review['refunded_amount']), ('REVIEW', None, None))
+            transaction.set_rollback(True)
 
         with store_context(self.first):
             Transaction.objects.filter(pk=credit.pk).update(amount=credit.amount, balance_after=credit.balance_after)
@@ -389,6 +409,40 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
             self.assertEqual(read_history(target[1], target[2], cursor), valid)
             self.assertEqual(read_refund(target[1], target[2])['status'], 'COMMITTED')
             self.assertEqual(self.data(self.resolve(buy_payload))['status'], 'COMMITTED')
+
+        with store_context(self.first), transaction.atomic():
+            Transaction.objects.filter(pk=credit.pk).update(balance_after=credit.balance_after - 1)
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                review = read_history(target[1], target[2], cursor)
+                self.assertEqual((review['status'], review['paid_amount'], review['refunded_amount']),
+                                 ('REVIEW', 2000, None))
+                self.assertEqual(read_refund(target[1], target[2])['status'], 'UNKNOWN')
+                self.assertEqual(self.data(self.resolve(buy_payload))['status'], 'UNKNOWN')
+            ProviderPassPurchase.objects.filter(pk=purchase_id).update(created_at=timezone.now())
+            preview = next(row for row in self.preview() if row['id'] == purchase_id)
+            self.assertEqual((preview['status'], preview['paid_amount'], preview['refunded_amount']),
+                             ('REVIEW', 2000, None))
+            transaction.set_rollback(True)
+
+        with store_context(self.first), transaction.atomic(), ExitStack() as stack:
+            income_rows = Transaction.objects.filter(external_tx_id=payment.tx_no, tx_type=Transaction.TxType.PASS_INCOME)
+            income_rows.update(external_tx_id=payment.tx_no.lower())
+            self.assertNotEqual(payment.tx_no, payment.tx_no.lower())
+            if connections[self.first.database_alias].vendor == 'sqlite':
+                # Exercise the case-insensitive candidate selection used by the registered MySQL store.
+                def case_insensitive_income(original):
+                    return Transaction.objects.alias(receipt_key=Collate('external_tx_id', 'nocase')).filter(
+                        receipt_key=original.tx_no, tx_type=Transaction.TxType.PASS_INCOME).order_by('pk')
+
+                stack.enter_context(patch('users.pass_history._original_shop_income_rows', side_effect=case_insensitive_income))
+                income_rows = case_insensitive_income(payment)
+            self.assertEqual(income_rows.count(), 1)
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                review = read_history(target[1], target[2], cursor)
+                self.assertEqual((review['status'], review['paid_amount'], review['refunded_amount']),
+                                 ('REVIEW', None, None))
+                self.assertEqual(read_refund(target[1], target[2])['status'], 'UNKNOWN')
+            transaction.set_rollback(True)
 
         with store_context(self.second):
             neighbor_payment, _ = original_transactions[self.second.pk]
@@ -417,7 +471,8 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
         with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
             self.assertEqual(self.data(self.resolve(buy_payload))['status'], 'UNKNOWN')
             self.assertEqual(read_refund(target[1], target[2])['status'], 'UNKNOWN')
-            self.assertEqual(read_history(target[1], target[2], cursor)['status'], 'REVIEW')
+            review = read_history(target[1], target[2], cursor)
+            self.assertEqual((review['status'], review['paid_amount'], review['refunded_amount']), ('REVIEW', None, None))
             self.assertEqual(read_refund(neighbor[1], neighbor[2])['status'], 'COMMITTED')
         with store_context(self.first):
             Transaction.objects.filter(pk=unlinked_debit.pk).update(status=Transaction.Status.FAILED)
@@ -434,6 +489,8 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
             self.assertEqual(self.data(self.resolve(buy_payload))['status'], 'UNKNOWN')
             self.assertEqual(read_refund(target[1], target[2])['status'], 'UNKNOWN')
             self.assertEqual(read_refund(neighbor[1], neighbor[2])['status'], 'COMMITTED')
+            review = read_history(target[1], target[2], cursor)
+            self.assertEqual((review['status'], review['paid_amount'], review['refunded_amount']), ('REVIEW', None, None))
         with store_context(self.first):
             Transaction.objects.filter(pk=original_debit.pk).update(reversal_of=income)
 
@@ -443,6 +500,7 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
                     Transaction.objects.filter(pk=posting.pk).update(status=Transaction.Status.FAILED)
                 with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
                     self.assertEqual(self.data(self.resolve(buy_payload))['status'], 'UNKNOWN')
+                    self.assertIsNone(read_history(target[1], target[2], cursor)['paid_amount'])
                     self.assertEqual(
                         self.data(self.resolve(buy_payload, host=neighbor[1], token=neighbor[2]))['status'], 'COMMITTED',
                     )
@@ -487,6 +545,7 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
             refund = ProviderPassRefund.objects.get(purchase_id=purchase_id)
             self.assertEqual((refund.provider_transaction.amount, refund.shop_transaction.amount), (200, -200))
             self.assertIsNone(refund.shop_transaction.reversal_of_id)
+            income = Transaction.objects.get(external_tx_id=purchase.transaction.tx_no, tx_type=Transaction.TxType.PASS_INCOME)
             receipt = IdempotencyKey.objects.get(request_id=refund_payload['client_request_id'])
             body = {**receipt.response, 'data': dict(receipt.response['data'])}
             body['data'].pop('points_returned')
@@ -498,6 +557,36 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
                               row['points_returned'], row['status']), (purchase_id, 200, 200, 10, 0, 'REFUNDED'))
             lookup = self.data(self.resolve(refund_payload, operation='refund', purchase_id=purchase_id))
             self.assertEqual(lookup['status'], 'COMMITTED')
+        complete = ('REFUNDED', 200, 200, 'COMMITTED')
+        unverified = ('REVIEW', None, None, 'UNKNOWN')
+
+        def read_original():
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                row = self.data(self.get())['items'][0]
+                lookup = self.data(self.resolve(refund_payload, operation='refund', purchase_id=purchase_id))
+            return (row['status'], row['paid_amount'], row['refunded_amount'], lookup['status'])
+
+        for missing, expected in ((True, complete), (False, unverified)):
+            with self.subTest(missing_original_income=missing), store_context(self.first), transaction.atomic():
+                income_rows = Transaction.objects.filter(pk=income.pk)
+                if missing:
+                    income_rows.delete()
+                else:
+                    income_rows.update(status=Transaction.Status.FAILED)
+                result = read_original()
+                transaction.set_rollback(True)
+                self.assertEqual(result, expected)
+        for original in (income, refund.shop_transaction):
+            for attempt_status, expected in ((Transaction.Status.FAILED, complete), (Transaction.Status.SUCCESS, unverified)):
+                with (self.subTest(duplicate_of=original.pk, attempt_status=attempt_status),
+                      store_context(self.first), transaction.atomic()):
+                    Transaction.objects.create(wallet_id=original.wallet_id, tx_type=Transaction.TxType.PASS_INCOME,
+                        amount=original.amount, coin_units_per_coin=10, external_tx_id=original.external_tx_id,
+                        balance_before=original.balance_before, status=attempt_status,
+                        balance_after=original.balance_after if attempt_status == 'SUCCESS' else original.balance_before)
+                    result = read_original()
+                    transaction.set_rollback(True)
+                    self.assertEqual(result, expected)
         for field, value in (('refunded_amount', 201), ('coin_units_per_coin', 100), ('points_returned', 1)):
             with self.subTest(field=field):
                 with store_context(self.first):
