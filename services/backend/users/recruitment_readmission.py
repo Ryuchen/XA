@@ -25,8 +25,9 @@ from stores.db import transaction
 from wallet.models import IdempotencyKey
 from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize_request_id
 
-from .models import ProviderRegistration, RecruitmentAdmission, RecruitmentPosition, RecruitmentResult
-from .recruitment_models import POSITION_CODE_PATTERN, RecruitmentReentryApplication
+from .models import ProviderRegistration, RecruitmentPosition, RecruitmentResult
+from .recruitment_eligibility import current_readmission_evidence, original_admission_evidence
+from .recruitment_models import IDENTITY_HASH_PATTERN, POSITION_CODE_PATTERN, RecruitmentReentryApplication
 
 
 INTAKE_SCOPE = 'recruitment.reentry-intake'
@@ -55,13 +56,9 @@ def _lock_provider(account_id):
 def _original_and_retirement(account):
     original = ProviderRegistration.objects.select_for_update().filter(account=account,
         status=ProviderRegistration.Status.APPROVED, recruitment_rule__isnull=False).first()
-    if original is None or not re.fullmatch(r'[0-9a-f]{64}', original.id_number_hash):
+    if original is None or not re.fullmatch(IDENTITY_HASH_PATTERN, original.id_number_hash):
         raise AdmissionConflict('原招聘申请或本人身份待核对')
-    first_admission = RecruitmentAdmission.objects.select_for_update().filter(application=original, account=account,
-        admitted_by_id=original.reviewer_id, admitted_at=original.reviewed_at,
-        assessment_result__application=original, assessment_result__position_rule_id=original.recruitment_rule_id,
-        assessment_result__application_revision=original.revision, assessment_result__identity_hash=original.id_number_hash,
-        assessment_result__stage=RecruitmentResult.Stage.ASSESSMENT, assessment_result__passed=True).first()
+    first_admission = original_admission_evidence(original).select_for_update().first()
     retirement = RetirementAudit.objects.select_for_update().filter(account=account,
         business_cycle=account.business_cycle - 2).first()
     snapshot = retirement.snapshot if retirement and isinstance(retirement.snapshot, dict) else {}
@@ -135,7 +132,11 @@ def _application_data(application):
 def _progress(application, *, staff=False):
     if application is None:
         return None
-    data = {**_application_data(application), 'status': application.status}
+    status = application.status
+    if status == ProviderRegistration.Status.APPROVED and not current_readmission_evidence(
+            [application.account_id]).filter(reentry_application=application).exists():
+        raise AdmissionConflict('本期录取凭证待核对')
+    data = {**_application_data(application), 'status': status}
     results = RecruitmentResult.for_current_application(application)
     for stage in RecruitmentResult.Stage:
         result = results.filter(stage=stage).first()

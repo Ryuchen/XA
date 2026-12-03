@@ -1,8 +1,16 @@
+import re
+
 from django.db import models
 from django.db.models import F, OuterRef, Q, Subquery
 
 
 POSITION_CODE_PATTERN = r'[a-z][a-z0-9-]{0,31}'
+IDENTITY_HASH_PATTERN = r'[0-9a-f]{64}'
+
+
+def identity_hash_hex(expression):
+    # HEX encodes the stored bytes as uppercase ASCII on both MySQL and SQLite.
+    return models.Func(expression, function='HEX', output_field=models.CharField())
 
 
 class RecruitmentPosition(models.Model):
@@ -112,9 +120,14 @@ class RecruitmentResult(models.Model):
 
     @classmethod
     def for_current_application(cls, application):
-        return cls.objects.filter(**application_reference(application), application_revision=application.revision,
-                                  position_rule_id=application.recruitment_rule_id,
-                                  identity_hash=application.id_number_hash)
+        digest = application.id_number_hash
+        if not re.fullmatch(IDENTITY_HASH_PATTERN, digest):
+            return cls.objects.none()
+        return cls.objects.alias(evidence_identity_hex=identity_hash_hex('identity_hash')).filter(
+            **application_reference(application), application_revision=application.revision,
+            position_rule_id=application.recruitment_rule_id,
+            evidence_identity_hex=identity_hash_hex(models.Value(digest)),
+        )
 
 
 class RecruitmentAdmission(models.Model):
