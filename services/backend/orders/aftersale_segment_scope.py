@@ -12,7 +12,7 @@ def closed_segments_locked(order):
             previous_segment__attribution__order=order).exists()):
         return _closed_points_segments_locked(order)
     evidence = (OrderTransferNegotiationEvidence.objects.select_for_update().select_related('execution__proposal')
-                .filter(order=order, execution__termination_processed_at__isnull=False).first())
+                .defer('execution__store_card_return').filter(order=order, execution__termination_processed_at__isnull=False).first())
     if not evidence:
         from .ordinary_transfer_followup import applies
         from .models import OrderOriginalShareTransfer
@@ -36,7 +36,8 @@ def closed_segments_locked(order):
         if not closed:
             raise ValidationError('首次零退款终止履约段缺失')
         rounds = OrdinaryTransferFollowupRound.objects.select_for_update().filter(
-            order=order, execution__termination_processed_at__isnull=False).select_related('proposal', 'execution')
+            order=order, execution__termination_processed_at__isnull=False).select_related(
+                'proposal', 'execution').defer('execution__store_card_return')
         for row in rounds:
             if row.execution.refund_id:
                 from .negotiation_execution import verify_execution
@@ -66,7 +67,8 @@ def closed_segments_locked(order):
         segment['id'] for segment in evidence.snapshot.get('segments', [])
         if segment.get('account_id') in evidence.execution.proposal.affected_accounts and segment.get('started_at')}
     rounds = OrdinaryTransferFollowupRound.objects.select_for_update().filter(
-        order=order, execution__termination_processed_at__isnull=False).select_related('proposal')
+        order=order, execution__termination_processed_at__isnull=False).select_related(
+            'proposal', 'execution').defer('execution__store_card_return')
     for row in rounds:
         if row.execution.refund_id:
             verify_execution(row.execution)

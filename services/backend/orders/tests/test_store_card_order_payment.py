@@ -8,7 +8,7 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from django.conf import settings
-from django.db import OperationalError, connections
+from django.db import IntegrityError, OperationalError, connections
 from django.test import TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -147,12 +147,15 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
         staff = self.staff_http(['report:view', 'report:audit', 'order:view', 'order:settle'])
         self.approve_fulfilled_order(order, provider_http, staff)
 
-    def approve_fulfilled_order(self, order, provider_http, staff):
+    def approve_fulfilled_order(self, order, provider_http, staff, *, after_start=None):
+        case_id = None
         for action, field in (('start', 'entry_image'), ('complete', 'completion_image')):
             response = provider_http.post(f'/api/orders/orders/{order.pk}/{action}/',
                                           {field: screenshot(), 'client_request_id': f'card-order-{action}'},
                                           format='multipart')
             self.assertEqual((response.status_code, response.data['code']), (200, 0), response.data)
+            if action == "start" and after_start:
+                case_id = after_start()
         with store_context(self.store):
             report = ProviderReport.objects.get(order=order)
         response = provider_http.post(f'/api/wallet/reports/{report.pk}/images/',
@@ -162,6 +165,235 @@ class StoreCardOrderPaymentTest(StoreCardIssuanceFixtures, TransactionTestCase):
         self.assertEqual(response.data['code'], 0, response.data)
         response = staff.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json')
         self.assertEqual(response.data['code'], 0, response.data)
+
+        return case_id
+
+    @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, NEGOTIATION_REFUND_EXECUTION_ENABLED=True,
+                       PAYROLL_REFUND_ACCOUNTING_ENABLED=True,
+                       ORDER_SETTLEMENT_MODE="REPORT_APPROVAL", REQUIRE_ORDER_EVIDENCE_IMAGES=True)
+    def test_completed_service_first_negotiated_partial_return(self):
+        from orders.models import NegotiationExecution
+
+        change_feature(self.token, tier="BASIC", feature="VIP_GROWTH", mode="FULL")
+        first_store = self.store
+        first_run = self.assert_card_partial_return()
+        with patch.object(self, "store", self.make_store("xinan", "store_b")):
+            self.prepare_card_order_owner()
+            second_run = self.assert_card_partial_return()
+        self.assertEqual(first_run, second_run)
+        with store_context(first_store):
+            self.assertEqual(NegotiationExecution.objects.count(), 1)
+
+    def assert_card_partial_return(self):
+        from engagement.confirmation import aftersale_deadline, process_order
+        from engagement.services import completed_consumption
+        from orders.models import NegotiationExecution
+
+        order = self.card_paid_order()
+        neighbor = self.open_neighbor_card()
+        with store_context(self.store):
+            provider = self.boss_http(bearer="Bearer " + issue_account_tokens(self.provider)[0])
+        staff = self.staff_http(["order:view", "order:refund", "support:edit", "report:view", "report:audit",
+                                 "order:settle"])
+
+        def open_case():
+            result = staff.post("/api/admin/aftersales/open-negotiation/", {
+                "order_id": order.pk, "reason": "实际服务部分退款",
+                "client_request_id": "card37-case", "affected_provider_account_ids": [self.provider.pk],
+            }, format="json")
+            self.assertEqual(result.data["code"], 0, result.data)
+            return result.data["data"]["id"]
+
+        case_id = self.approve_fulfilled_order(order, provider, staff, after_start=open_case)
+        case_url = f"/api/admin/aftersales/{case_id}/"
+        proposal_data = {
+            "request_id": "card37-proposal", "expected_version": 0, "refund_units": 200,
+            "provider_terms": [{"account_id": self.provider.pk, "retained_units": 600}],
+            "explanation": "陪玩本单待结承担20店币",
+        }
+        created = staff.post(case_url + "negotiation-proposal/", proposal_data, format="json")
+        self.assertEqual(created.data["code"], 0, created.data)
+        proposal_id = created.data["data"]["id"]
+        request = {"proposal_id": proposal_id, "client_request_id": "card37-execute"}
+        execution_url = case_url + "negotiation-execution/"
+        not_found = staff.get(execution_url, request)
+        self.assertEqual(not_found.data["data"]["status"], "NOT_FOUND")
+        decision_url = f"/api/orders/orders/{order.pk}/negotiation-proposal/"
+        decision_data = {"proposal_id": proposal_id, "accepted": True}
+        boss_accepted = self.boss_http(bearer=self.bearer).post(decision_url, decision_data, format="json")
+        self.assertEqual(boss_accepted.data["code"], 0, boss_accepted.data)
+        denied = staff.post(execution_url, request, format="json")
+        self.assertGreaterEqual(denied.status_code, 400, denied.data)
+        with store_context(self.store):
+            self.assertFalse(order.refund_records.exists())
+        accepted = provider.post(decision_url, decision_data, format="json")
+        self.assertEqual(accepted.data["code"], 0, accepted.data)
+        with patch("orders.store_card_refund.NegotiationExecution.objects.create",
+                   side_effect=ValueError("test rollback after card posting")):
+            aborted = staff.post(execution_url, request, format="json")
+        self.assertGreaterEqual(aborted.status_code, 400, aborted.data)
+        with store_context(self.store):
+            self.card.refresh_from_db()
+            self.assertEqual(self.card.principal_hundredths, OPENING_FEN * 10 - 10_000)
+            self.assertFalse(StoreCardOrderReturn.objects.exists())
+            self.assertFalse(order.refund_records.exists())
+            self.assertTrue(order.aftersales.filter(status="OPEN").exists())
+        with self.paused_card_wallet_book():
+            blocked = staff.post(execution_url, request, format='json')
+        self.assertEqual((blocked.status_code, blocked.data['errorCode']), (503, 'WALLET_BOOK_WRITE_PAUSED'), blocked.data)
+        posted = staff.post(execution_url, request, format="json")
+        self.assertEqual(posted.data["code"], 0, posted.data)
+        self.assert_card_paused_replay(staff, execution_url, request, posted.data["data"])
+        case_result = self.boss_http().get(f"/api/orders/orders/{order.pk}/aftersale/")
+        self.assertEqual(case_result.status_code, 200, case_result.data)
+        self.assertEqual(case_result.data["data"]["id"], case_id)
+        self.assertEqual(case_result.data["data"]["status"], "PARTIALLY_REFUNDED")
+        self.assertEqual(case_result.data["data"]["confirmed_termination_provider_ids"], [self.provider.pk])
+        self.assertEqual((case_result.data["data"]["refunded_amount"],
+                          case_result.data["data"]["coin_units_per_coin"]), (200, 10))
+        with store_context(self.store):
+            self.assertIsNone(order.providers.get().released_at)
+
+        self.assertEqual(posted.data["data"]["returned_hundredths"], 2_000)
+        wrong_number = staff.post(execution_url, request | {"client_request_id": "card37-other"}, format="json")
+        self.assertGreaterEqual(wrong_number.status_code, 400, wrong_number.data)
+        for replay in (staff.post(execution_url, request, format="json"), staff.get(execution_url, request)):
+            self.assertEqual(replay.data["data"], posted.data["data"])
+        with store_context(self.store):
+            order.refresh_from_db()
+            self.card.refresh_from_db()
+            neighbor.refresh_from_db()
+            debit = order.store_card_payment
+            receipt = NegotiationExecution.objects.get(refund__order=order)
+            returned = receipt.store_card_return
+            self.assertEqual((order.status, order.payment_status, order.amount), ("COMPLETED", "PARTIALLY_REFUNDED", 1000))
+            self.assertEqual((returned.payment_id, returned.refund_id), (debit.pk, receipt.refund_id))
+            self.assertEqual((debit.debited_hundredths, returned.returned_hundredths), (10_000, 2_000))
+            self.assertEqual(self.card.principal_hundredths, OPENING_FEN * 10 - 8_000)
+            self.assertEqual(neighbor.principal_hundredths, OPENING_FEN * 10)
+            self.assertIsNone(receipt.customer_transaction_id)
+            with self.assertRaises(IntegrityError), transaction.atomic():
+                NegotiationExecution.objects.filter(pk=receipt.pk).update(store_card_return=None)
+            self.assertFalse(order.transactions.exists())
+            share = receipt.shares.get()
+            self.assertEqual((share.pending_deduction, share.retained_income, order.shop_income), (200, 600, 200))
+            from django.utils import timezone
+            from datetime import datetime, time
+            from console.dictionary_models import BusinessDictionaryItem
+            from console.payroll_calculation import plan_snapshot
+            from console.payroll_models import SalaryActivity, SalaryAssignment, SalaryPlan
+            from console.payroll_refund_performance import monthly_payment_refund_events
+            from rest_framework.exceptions import ValidationError
+
+            refund = receipt.refund
+            month = timezone.localdate(debit.created_at).replace(day=1)
+            events = monthly_payment_refund_events(month)
+            self.assertEqual([(event['kind'], event['id'], event['account_id'], event['occurred_at'], event['amount_fen'])
+                              for event in events],
+                             [('PAYMENT', debit.pk, None, debit.created_at, 1000),
+                              ('REFUND', receipt.refund_id, None, order.refunded_at, -200)])
+            self.assertEqual(monthly_payment_refund_events(month, period_end=order.refunded_at), events[:1])
+            later = timezone.localtime(refund.created_at).replace(day=28) + timedelta(days=4)
+            next_month = later.date().replace(day=1)
+            midnight = timezone.make_aware(datetime.combine(next_month, time.min))
+            posting_time = midnight + timedelta(seconds=1)
+            with transaction.atomic():
+                OrderRefund.objects.filter(pk=refund.pk).update(created_at=midnight - timedelta(seconds=1))
+                NegotiationExecution.objects.filter(pk=receipt.pk).update(
+                    created_at=midnight, termination_processed_at=posting_time + timedelta(seconds=1))
+                Order.objects.filter(pk=order.pk).update(refunded_at=posting_time)
+                self.assertEqual(monthly_payment_refund_events(month), events[:1])
+                self.assertEqual(monthly_payment_refund_events(next_month),
+                                 [{**events[1], 'occurred_at': posting_time}])
+                transaction.set_rollback(True)
+            with transaction.atomic():
+                Order.objects.filter(pk=order.pk).update(refunded_at=later)
+                for affected in (month, next_month):
+                    with self.assertRaisesRegex(ValidationError, '原返款时点待核对'):
+                        monthly_payment_refund_events(affected)
+                transaction.set_rollback(True)
+            self.assertNotEqual(self.sale.clerk.pk, receipt.operator_id)
+            owner = SalaryActivity.objects.create(kind='DISPATCH', account=self.sale.clerk, order=order,
+                source_key=f'ORDER:{order.pk}', performed_at=debit.created_at,
+                reason='隔离历史派单归属夹具', created_by=self.sale.clerk)
+            self.assertEqual([event['account_id'] for event in monthly_payment_refund_events(month)],
+                             [owner.account_id, owner.account_id])
+            self.assertEqual(monthly_payment_refund_events(month, cutoff=order.refunded_at), events)
+            position = BusinessDictionaryItem.objects.create(type='SALARY_POSITION', code='CARD37_PAYROLL',
+                                                             name='卡实退工资核对')
+            plan = SalaryPlan.objects.create(position=position, name='个人绩效', target_fen=1000,
+                                             performance_fen=500, base_fen=1400)
+            SalaryAssignment.objects.create(month=month, account=owner.account, plan=plan,
+                                            plan_snapshot=plan_snapshot(plan), created_by=owner.account)
+            preview = self.staff_http(['salary:view']).get('/api/admin/payroll/preview/', {'month': month.strftime('%Y-%m')})
+            self.assertEqual(preview.status_code, 200, preview.data)
+            line, = preview.data['data']['lines']
+            self.assertEqual((line['account'], line['performance_basis_fen'], line['total_fen']),
+                             (owner.account_id, 800, 1800))
+            self.assert_wallet_unchanged()
+            ClubOperationConfig.objects.filter(pk=1).update(points_enabled=True)
+            deadline = max(aftersale_deadline(order), order.consumption_ready_at)
+            with settlement_time(deadline - timedelta(seconds=1)):
+                self.assertFalse(process_order(order.pk))
+            self.assertFalse(order.transactions.exists())
+            with settlement_time(deadline):
+                process_order(order.pk)
+                self.assertFalse(process_order(order.pk))
+            self.assertCountEqual(order.transactions.values_list("tx_type", "amount"), [("INCOME", 600), ("SHOP_INCOME", 200)])
+            credit = order.transactions.get(tx_type="INCOME")
+            with self.assertRaises(IntegrityError), transaction.atomic():
+                NegotiationExecution.objects.filter(pk=receipt.pk).update(customer_transaction=credit)
+            confirmation = ConsumptionConfirmation.objects.get(order=order)
+            self.assertEqual((confirmation.amount, confirmation.refunded_amount), (1000, 200))
+            self.assertEqual(completed_consumption(self.account), 800)
+            decision = LicenseRefundVipDecision.objects.get(order=order)
+            self.assertEqual((decision.paid_units, decision.refunded_units, decision.outcome), (1000, 200, "ALLOW"))
+            self.assertFalse(PointLedger.objects.filter(account=self.account).exists())
+            print(f"{self.store.slug} {order.order_no} case={case_id} proposal={proposal_id} "
+                  f"buyer={self.account.pk} provider={self.provider.pk} staff={receipt.operator_id} "
+                  f"payment={debit.request.request_id} refund={request['client_request_id']} "
+                  f"card={returned.payment.card_id} debit={debit.debited_hundredths} returned={returned.returned_hundredths} "
+                  f"card_principal={returned.principal_before_hundredths}->{returned.principal_after_hundredths} "
+                  f"provider={share.original_income}->{share.retained_income} shop={order.shop_income} "
+                  f"net_sale={confirmation.amount - confirmation.refunded_amount} license={decision.outcome}")
+        with override_settings(NEGOTIATION_REFUND_EXECUTION_ENABLED=False):
+            self.assertEqual(staff.get(execution_url, request).data["data"], posted.data["data"])
+        return order.pk, case_id, proposal_id, returned.payment.card_id
+
+    @contextmanager
+    def paused_card_wallet_book(self):
+        from wallet.models import WalletBookWriteGate
+
+        alias = self.store.database_alias
+        with store_context(self.store):
+            WalletBookWriteGate.objects.update_or_create(pk=1,
+                defaults={'paused': True, 'pause_request_id': 'card37-test-pause'})
+        try:
+            # SQLite exercises the real admission decision using a simulated gate lock.
+            lock = (nullcontext() if connections[alias].vendor == 'mysql'
+                    else patch('wallet.book_write_gate.lock_wallet_book_gate', return_value=(True, 'card37-test-pause')))
+            with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True), lock:
+                yield
+        finally:
+            with store_context(self.store):
+                WalletBookWriteGate.objects.filter(pk=1).update(paused=False)
+
+    def assert_card_paused_replay(self, staff, url, request, expected):
+        from django.test.utils import CaptureQueriesContext
+
+        other_staff = self.staff_http(['order:view', 'order:refund'])
+        with self.paused_card_wallet_book():
+            self.assertEqual(staff.get(url, request).data['data'], expected)
+            with CaptureQueriesContext(connections[self.store.database_alias]) as queries:
+                replay = staff.post(url, request, format='json')
+            self.assertEqual(replay.status_code, 200, replay.data)
+            self.assertEqual(replay.data['data'], expected)
+            self.assertFalse(any(query['sql'].lstrip().upper().startswith(('INSERT ', 'UPDATE ', 'DELETE '))
+                                 for query in queries.captured_queries))
+            changed = staff.post(url, request | {'client_request_id': 'changed-card37'}, format='json')
+            self.assertEqual(changed.status_code, 400, changed.data)
+            denied = other_staff.post(url, request, format='json')
+            self.assertEqual(denied.status_code, 400, denied.data)
 
     @override_settings(ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True)
     def test_completed_card_service_posts_original_provider_and_shop_amounts(self):

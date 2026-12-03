@@ -237,7 +237,14 @@ class AfterSaleView(APIView):
                     pk in closed_segments for pk, owner in segments if owner == account))
             else:
                 from .negotiation_aftersale_scope import closed_provider_accounts
-                data['confirmed_termination_provider_ids'] = sorted(closed_provider_accounts(order))
+                closed_accounts = closed_provider_accounts(order)
+                data['confirmed_termination_provider_ids'] = sorted(closed_accounts)
+                if closed_accounts and order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED:
+                    from wallet.store_card_payment import is_card_principal_order
+                    if is_card_principal_order(order):
+                        from wallet.money import LEGACY_COIN_UNITS
+                        from .refunds import refunded_amount
+                        data.update(refunded_amount=refunded_amount(order), coin_units_per_coin=LEGACY_COIN_UNITS)
         return Response({'code': 0, 'data': data})
 
     @protect_open()
@@ -1043,12 +1050,12 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         from . import negotiation_proposals as proposals
         data = request.query_params if request.method == 'GET' else request.data
         enabled = proposals.enabled() and getattr(settings, 'NEGOTIATION_REFUND_EXECUTION_ENABLED', False)
+        missing_execution_fields = []
         legacy_execution_columns = False
-        if not enabled:
-            # Existing operations must remain reconcilable after either switch
-            # is turned off; older stores may not have these tables at all.
-            if request.method != 'GET' or set(data) != {'proposal_id', 'client_request_id'}:
-                return Response({'code':404, 'msg':'协商退款暂未开放'}, status=404)
+        if not enabled and (request.method != 'GET' or set(data) != {'proposal_id', 'client_request_id'}):
+            return Response({'code':404, 'msg':'协商退款暂未开放'}, status=404)
+        if request.method == 'GET' and data:
+            # A store can still reconcile its historical receipts before a schema upgrade.
             from .models import NegotiationDecision, NegotiationExecution, NegotiationExecutionShare, NegotiationProposal
             connection = transaction.get_connection()
             with connection.cursor() as cursor:
@@ -1060,6 +1067,10 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 columns = {item.name for item in connection.introspection.get_table_description(
                     cursor, NegotiationExecution._meta.db_table)}
             legacy_execution_columns = not {'zero_order_id', 'zero_request_id', 'zero_allocation'}.issubset(columns)
+            if legacy_execution_columns:
+                missing_execution_fields.extend(['zero_order', 'zero_request_id', 'zero_allocation'])
+            if 'store_card_return_id' not in columns:
+                missing_execution_fields.append('store_card_return')
         if request.method == 'GET' and not data:
             case = self.get_object()
             _, latest = proposals.latest_for_case(case)
@@ -1148,7 +1159,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if not points_order:
             from .models import OrdinaryTransferFollowupRound
             later_round = OrdinaryTransferFollowupRound.objects.filter(
-                order=initial.order, proposal_id=proposal_id, proposal__case=initial).select_related('execution__refund').first()
+                order=initial.order, proposal_id=proposal_id, proposal__case=initial).select_related(
+                    'execution__refund').defer('execution__store_card_return').first()
             if later_round:
                 from .ordinary_transfer_capability import enabled as ordinary_transfer_enabled
                 if not ordinary_transfer_enabled():
@@ -1195,7 +1207,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             from .ordinary_addon_followup_termination import endpoint_enabled, execute_and_close
             link = NegotiationFollowupLink.objects.filter(order=initial.order, execution__proposal_id=proposal_id,
                                                          execution__proposal__case=initial).first()
-            prior = NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case=initial).first()
+            prior = NegotiationExecution.objects.filter(
+                proposal_id=proposal_id, proposal__case=initial).defer(*missing_execution_fields).first()
             if link and not is_followup(link):
                 raise serializers.ValidationError('追加协商凭证待核对')
             if not prior or link:
@@ -1390,8 +1403,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if not NegotiationProposal.objects.filter(pk=proposal_id, case=case).exists():
                     raise serializers.ValidationError('协商方案不存在，请刷新核对')
                 query = NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case=case)
-                if legacy_execution_columns:
-                    query = query.defer('zero_order', 'zero_request_id', 'zero_allocation')
+                query = query.defer(*missing_execution_fields)
                 receipt = query.first()
                 if not receipt:
                     if (OrderRefund.objects.filter(order=order, client_request_id=request_id).exists()
@@ -1405,8 +1417,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     from .negotiation_execution import _lock_reverse_addon_people
                     _lock_reverse_addon_people(order)
                     query = NegotiationExecution.objects.select_for_update()
-                    if legacy_execution_columns:
-                        query = query.defer('zero_order', 'zero_request_id', 'zero_allocation')
+                    query = query.defer(*missing_execution_fields)
                     receipt = query.get(pk=receipt.pk)
                     from .negotiation_followup_accounting import (marked_followup_id, verify_followup_accounting,
                                                                   verify_followup_termination)

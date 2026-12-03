@@ -56,7 +56,7 @@ def execution_for_order(order, *, lock=False):
             raise SettlementError('订单同时存在多种协商凭证，须先核对')
         if NegotiationExecution.objects.filter(zero_order_id=order.pk).exclude(pk=zero_id).exists():
             raise SettlementError('订单存在未关联的追加协商凭证')
-        query = NegotiationExecution.objects.filter(pk=zero_id, zero_order_id=order.pk)
+        query = NegotiationExecution.objects.filter(pk=zero_id, zero_order_id=order.pk).defer('store_card_return')
         execution = (query.select_for_update() if lock else query).first()
         if not execution:
             raise SettlementError('零退款协商执行凭证缺失')
@@ -76,6 +76,8 @@ def execution_for_order(order, *, lock=False):
             NegotiationExecution.objects.filter(zero_order_id=order.pk).exists()):
         raise SettlementError('订单存在未关联的追加协商凭证')
     query = NegotiationExecution.objects.filter(refund_id=refunds[0].pk)
+    if 'store_card_return_id' not in columns:
+        query = query.defer('store_card_return')
     execution = (query.select_for_update() if lock else query).first()
     if not execution:
         raise SettlementError('协商退款执行凭证缺失')
@@ -594,12 +596,14 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
             or (execution.completed_by_negotiation and order.completed_at != execution.accepted_at)):
         raise SettlementError('协商退款状态或时间凭证待核对')
     precise = execution.proposal.precise_basis is not None
-    if order.refund_records.count() != (0 if is_zero else 1) or (order.funding_terms is None and not precise):
+    card_return = execution.store_card_return_id is not None
+    if order.refund_records.count() != (0 if is_zero else 1) or (
+            order.funding_terms is None and not (precise or card_return)):
         raise SettlementError('协商退款后的历史付款或追加退款待核对')
     # The fallback cannot infer cash from promotional balances. Such orders
     # must use the funded settlement path, which reserves the whole shortfall
     # (including the designated rounding surplus) before paying anyone.
-    if not precise:
+    if not (precise or card_return):
         funding = list(order.funding_allocations.select_for_update().order_by('pk'))
         if (not funding or sum(row.amount for row in funding) != order.amount
                 or any(row.kind in ('GIFT', 'COMPENSATION') and row.amount > row.refunded_amount for row in funding)):
@@ -669,7 +673,21 @@ def settle_due_negotiated(order, execution, *, now=None, operator=None, operator
     reports = {row.provider_account_id: row for row in order.provider_reports.select_for_update().filter(
         provider_account_id__in=[row.provider_account_id for row in rows])}
     posting_clock = clock if team or staff_agreement or (basis or {}).get('ordinary_discount') else None
-    now = clock.at if clock else now or timezone.now()
+    if card_return:
+        from wallet.settlement_clocks import require_clock
+        from wallet.store_card_payment import lock_existing_order_card
+        from .service_settlement import verify_legacy_service_reports
+
+        card_clock = require_clock()
+        if not execution.finalized_at:
+            try:
+                lock_existing_order_card(order)
+            except ValueError as exc:
+                raise SettlementError(str(exc)) from exc
+        verify_legacy_service_reports(order, card_clock, require_approved=True)
+        now = card_clock.at
+    else:
+        now = clock.at if clock else now or timezone.now()
     if now < order.completed_at:
         return []
     from .services import missing_report_evidence, refresh_escort_status

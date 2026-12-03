@@ -56,7 +56,7 @@ class StoreCardOrderPayment(models.Model):
 
 
 class StoreCardOrderReturn(models.Model):
-    """The one complete pre-service return of this original card debit."""
+    """The single principal return to this original card debit."""
 
     objects = models.Manager.from_queryset(OriginalEvidenceQuerySet)()
     payment = models.OneToOneField(StoreCardOrderPayment, on_delete=models.PROTECT, related_name='principal_return')
@@ -214,19 +214,21 @@ def lock_existing_order_card(order):
     return payment, card
 
 
-def return_locked_order_principal(refund, payment, card):
+def return_locked_order_principal(refund, payment, card, *, partial=False):
     returned = convert_coin_units(refund.amount, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
     after = card.principal_hundredths + returned
     if (refund.order_id != payment.order_id or payment.card_id != card.pk
-            or returned != payment.debited_hundredths or card.status != BossCard.Status.ACTIVE
+            or (not 0 < returned < payment.debited_hundredths if partial else returned != payment.debited_hundredths)
+            or card.status != BossCard.Status.ACTIVE
             or after > coin_amount_limit(COIN_HUNDREDTHS)):
         raise ValueError('原卡状态、可退本金或返还金额待核对')
-    StoreCardOrderReturn.objects.create(
+    receipt = StoreCardOrderReturn.objects.create(
         payment=payment, refund=refund, principal_before_hundredths=card.principal_hundredths,
         returned_hundredths=returned, principal_after_hundredths=after,
     )
     card.principal_hundredths = after
     card.save(update_fields=['principal_hundredths'])
+    return receipt
 
 
 def verify_order_card_return(refund, order):
@@ -278,11 +280,23 @@ def verify_card_balance(card, boss_cycle):
     debits = card.order_payments.aggregate(
         total=Sum('debited_hundredths', default=0), count=Count('pk'), committed=Count('pk', filter=matched))
     refunds = StoreCardOrderReturn.objects.filter(payment__card=card)
+    linked = Q(refund__order_id=F('payment__order_id'), refund__customer_transaction__isnull=True,
+               refund__recovered_amount=0, returned_hundredths=F('refund__amount') *
+               (COIN_HUNDREDTHS // LEGACY_COIN_UNITS))
+    full = linked & Q(returned_hundredths=F('payment__debited_hundredths'),
+                      refund__amount=F('payment__order__amount'))
     returns = refunds.aggregate(total=Sum('returned_hundredths', default=0), count=Count('pk'),
-        matched=Count('pk', filter=Q(refund__order_id=F('payment__order_id'),
-                                     refund__amount=F('payment__order__amount'),
-                                     returned_hundredths=F('payment__debited_hundredths'))))
-    if (debits['count'] != debits['committed'] or returns['count'] != returns['matched']
+                                full=Count('pk', filter=full))
+    if returns['full'] != returns['count']:
+        partial = refunds.exclude(full).filter(linked, returned_hundredths__lt=F('payment__debited_hundredths'),
+            refund__negotiation_execution__store_card_return_id=F('pk'),
+            refund__negotiation_execution__customer_transaction__isnull=True,
+            refund__negotiation_execution__proposal__refund_units=F('refund__amount'),
+            refund__negotiation_execution__termination_processed_at__isnull=False,
+            payment__order__payment_status='PARTIALLY_REFUNDED').count()
+        if returns['full'] + partial != returns['count']:
+            raise ValueError('店存卡返款与原扣款不一致，请先核对')
+    if (debits['count'] != debits['committed']
             or card.principal_hundredths != funding['total'] - debits['total'] + returns['total']):
         raise ValueError('店存卡本金流水与余额不一致，请先核对')
 

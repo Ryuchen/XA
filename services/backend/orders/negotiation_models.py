@@ -168,6 +168,8 @@ class NegotiationExecution(models.Model):
                                    related_name='negotiation_execution')
     customer_transaction = models.OneToOneField('wallet.Transaction', on_delete=models.PROTECT, null=True, blank=True,
                                                 related_name='+')
+    store_card_return = models.OneToOneField('wallet.StoreCardOrderReturn', on_delete=models.PROTECT,
+                                             null=True, blank=True, related_name='+')
     zero_order = models.ForeignKey('orders.Order', on_delete=models.PROTECT, null=True, blank=True, related_name='+')
     zero_request_id = models.CharField(max_length=64, null=True, blank=True)
     zero_allocation = models.JSONField(default=list, blank=True)
@@ -193,9 +195,11 @@ class NegotiationExecution(models.Model):
             models.UniqueConstraint(fields=['zero_order', 'zero_request_id'], name='neg_zero_order_request_uniq'),
             models.CheckConstraint(condition=(
                 models.Q(refund__isnull=False, customer_transaction__isnull=False,
-                         zero_order__isnull=True, zero_request_id__isnull=True)
+                         store_card_return__isnull=True, zero_order__isnull=True, zero_request_id__isnull=True)
+                | models.Q(refund__isnull=False, customer_transaction__isnull=True,
+                           store_card_return__isnull=False, zero_order__isnull=True, zero_request_id__isnull=True)
                 | (models.Q(refund__isnull=True, customer_transaction__isnull=True,
-                            zero_order__isnull=False, zero_request_id__isnull=False)
+                            store_card_return__isnull=True, zero_order__isnull=False, zero_request_id__isnull=False)
                    & ~models.Q(zero_request_id=''))), name='neg_exec_money_or_zero'),
         ]
 

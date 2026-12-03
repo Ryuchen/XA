@@ -26,7 +26,7 @@ def derive_late_store_orders(month, cutoff, late_addons):
     for run in runs.values():
         for line in run.snapshot.get('lines', []):
             for source in line.get('late_store_order_sources', []):
-                recognized_orders[(source['payment_id'], source['account_id'])] = source
+                recognized_orders[(source['order_id'], source['account_id'])] = source
             prior_addons.extend(line.get('late_addon_sources', []))
     for rows in late_addons.values():
         prior_addons.extend(rows)
@@ -46,7 +46,7 @@ def derive_late_store_orders(month, cutoff, late_addons):
             plan, account_id = line['plan_snapshot'], line['account']
             if plan['target_scope'] != 'STORE' or not plan['performance_fen']:
                 continue
-            pending = [event for event in new_payments if (event['id'], account_id) not in recognized_orders]
+            pending = [event for event in new_payments if (event['order_id'], account_id) not in recognized_orders]
             if not pending:
                 continue
             # The confirmed run is also the employee's final run when there
@@ -85,8 +85,11 @@ def derive_late_store_orders(month, cutoff, late_addons):
             for event in pending:
                 net = event['amount_fen']
                 amount = _performance(basis + net, plan) - _performance(basis, plan)
-                results[account_id].append({'payment_id': event['id'], 'order_id': event['order_id'],
+                source = {'payment_id': event['id'], 'order_id': event['order_id'],
                     'account_id': account_id, 'original_run_id': original.pk,
-                    'original_period_net_fen': net, 'performance_fen': amount, 'amount_fen': amount})
+                    'original_period_net_fen': net, 'performance_fen': amount, 'amount_fen': amount}
+                if event.get('payment_source'):
+                    source['payment_source'] = event['payment_source']
+                results[account_id].append(source)
                 basis += net
     return results, blocked

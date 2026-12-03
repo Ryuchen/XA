@@ -8,6 +8,10 @@ from .settlement import compute_provider_income
 
 def preview(order, scope, refund_units, *, lock=False):
     """Verified simple unpaid shares only; transfer histories need separate reconciliation."""
+    from wallet.store_card_payment import is_card_principal_order
+    if is_card_principal_order(order):
+        from .store_card_refund import preview as card_preview
+        return card_preview(order, scope, refund_units)
     from . import precise_negotiation
     if precise_negotiation.applies(order):
         return precise_negotiation.preview(order, scope, refund_units, lock=lock)

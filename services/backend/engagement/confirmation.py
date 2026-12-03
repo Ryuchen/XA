@@ -435,6 +435,8 @@ def _process_order(order_id, *, lifecycle=None):
         from .models import ClubOperationConfig
         from .store_card_confirmation import settled_card_payment
 
+        from orders.refunds import refunded_amount
+
         payment = settled_card_payment(order, new_benefit=True)
         terms = payment.request.response['data'].get('card_benefits')
         if terms is None:
@@ -444,7 +446,7 @@ def _process_order(order_id, *, lifecycle=None):
         now = confirmation_now()
         decision = None
         if terms['vip_enabled'] and operation.vip_enabled:
-            decision = record_locked(order, paid_units=order.amount, refunded_units=0,
+            decision = record_locked(order, paid_units=order.amount, refunded_units=refunded_amount(order),
                                      payment_vip=True, confirmation_vip=True, decided_at=now)
         order.funding_benefits_resolved_at = now
         order.save(update_fields=['funding_benefits_resolved_at'])

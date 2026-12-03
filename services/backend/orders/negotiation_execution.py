@@ -229,7 +229,12 @@ def execution_response(receipt):
         'client_request_id':receipt.zero_request_id if zero else receipt.refund.client_request_id}
     from .precise_negotiation import project_amounts
     basis = receipt.proposal.precise_basis
-    if basis is not None:
+    if not zero and not receipt.customer_transaction_id and receipt.store_card_return_id:
+        card_return = receipt.store_card_return
+        result.update(proposal_id=receipt.proposal_id, coin_units_per_coin=LEGACY_COIN_UNITS,
+                      store_card_return_id=card_return.pk, card_id=card_return.payment.card_id,
+                      returned_hundredths=card_return.returned_hundredths)
+    elif basis is not None:
         result.update(proposal_id=receipt.proposal_id, customer_transaction_id=receipt.customer_transaction_id)
     elif not zero:
         from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof
@@ -262,6 +267,9 @@ def verify_execution_request(execution):
 def verify_execution(execution, *, team_period_end=None):
     """Fail closed when persisted refund evidence no longer matches its agreement."""
     from .negotiation_proposals import _decisions, _verified
+    if execution.refund_id and not execution.customer_transaction_id and execution.store_card_return_id:
+        from .store_card_refund import verify_execution as verify_card_execution
+        return verify_card_execution(execution)
     if not execution.refund_id or not execution.customer_transaction_id:
         raise ValidationError('该协商凭证不包含退款')
     proposal, refund = execution.proposal, execution.refund
@@ -497,6 +505,8 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
         operator = current_refund_staff(operator)
     existing = NegotiationExecution.objects.select_for_update().filter(proposal_id=proposal_id, proposal__case=case).first()
     if existing:
+        if existing.store_card_return_id:
+            operator = current_refund_staff(operator)
         if not existing.refund_id or existing.operator_id != operator.pk or existing.refund.client_request_id != request_id:
             raise ValidationError('该方案已处理，请核对原退款记录')
         verify_execution(existing)
@@ -510,6 +520,11 @@ def apply_refund(case_id, proposal_id, *, operator, legacy_operator, request_id)
     if (OrderRefund.objects.filter(order=order, client_request_id=request_id).exists()
             or NegotiationExecution.objects.filter(zero_order=order, zero_request_id=request_id).exists()):
         raise ValidationError('操作凭证已用于其他协商处理')
+    from wallet.store_card_payment import is_card_principal_order
+    if is_card_principal_order(order):
+        from .store_card_refund import post_locked
+        return post_locked(order, case, proposal_id, operator=operator, legacy_operator=legacy_operator,
+                           request_id=request_id)
     plan = prepare_locked(case_id, proposal_id, operator=operator)
     order, proposal = plan['order'], plan['proposal']
     from .negotiation_transfer_preview import agreement_testing_available

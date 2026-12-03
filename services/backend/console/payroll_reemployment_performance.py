@@ -69,6 +69,8 @@ def derive_reemployment_performance(month, cutoff):
                     'account_id': event['account_id'],
                     'occurred_at': event['occurred_at'].isoformat(), 'amount_fen': event['amount_fen'],
                     'waived_separation_id': None, 'waived_reason': ''}
+                if event.get('payment_source'):
+                    source['payment_source'] = event['payment_source']
                 if event['kind'] == 'REFUND':
                     waiver_id = waiver_ids.get((event['origin'], event['id']))
                     if waiver_id is not None:

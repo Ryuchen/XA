@@ -5,13 +5,13 @@ from django.db.models import F, Q
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
 
-from orders.models import OrderAddonPayment, OrderAddonRefund, OrderRefund
+from orders.models import Order, OrderAddonPayment, OrderAddonRefund, OrderRefund
 from wallet.models import Transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .payroll_calculation import raw_to_fen
 from .payroll_models import (PayrollReemploymentPlan, PayrollReemploymentRefundWaiver, PayrollRun,
                              PayrollSeparationSettlement)
-from .payroll_refund_performance import addon_payment_time, refund_event_time
+from .payroll_refund_performance import addon_payment_time, card_payment_for_payroll, refund_event_time
 from .payroll_refund_ledger import _line, _lock
 from stores.db import transaction
 
@@ -22,7 +22,14 @@ def _payment(source):
     origin, source_id = source.get('origin'), source.get('id')
     if type(source_id) is not int or source_id <= 0:
         raise ValidationError('已确认工资的付款来源待核对')
-    if origin == 'ORDER':
+    if origin == 'ORDER' and source.get('payment_source') == 'CARD_PRINCIPAL':
+        order = Order.objects.filter(pk=source.get('order_id'), store_card_payment__pk=source_id).first()
+        if not order:
+            raise ValidationError('已确认工资原卡扣款凭证待核对')
+        payment = card_payment_for_payroll(order)
+        moment, amount = payment.created_at, raw_to_fen(payment.debited_hundredths, COIN_HUNDREDTHS)
+        refunds = OrderRefund.objects.filter(order=order, amount__gt=0)
+    elif origin == 'ORDER':
         tx = Transaction.objects.select_related('order', 'wallet').filter(pk=source_id).first()
         if (not tx or not tx.order_id or tx.order_id != source.get('order_id')
                 or tx.tx_type != 'PAY' or tx.status != 'SUCCESS' or tx.amount >= 0

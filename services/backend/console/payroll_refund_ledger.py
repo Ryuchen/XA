@@ -46,15 +46,13 @@ def _performance_separation(account_id, original_month, refund_at, *, cutoff=Non
 
 def derive_confirmed_refunds(run_id, account_id, *, cutoff=None, period_end=None):
     """Compute stable per-refund effects without mutating a payroll preview."""
-    from .payroll_refund_performance import (verify_addon_refund_wallet_event, verify_refund_wallet_event,
-                                              refund_event_queryset, refund_event_time)
+    from .payroll_refund_performance import refund_event_queryset, refund_event_time
 
     def verify(refund):
         if refund.amount:
-            tx = (verify_addon_refund_wallet_event if isinstance(refund, OrderAddonRefund)
-                  else verify_refund_wallet_event)(refund)
-            if ((cutoff is not None and tx.created_at > cutoff)
-                    or (period_end is not None and tx.created_at >= period_end)):
+            moment = refund_event_time(refund)
+            if ((cutoff is not None and moment > cutoff)
+                    or (period_end is not None and moment >= period_end)):
                 raise ValidationError('退款实际入账跨越工资核算截止时间，请先核对')
 
     run = PayrollRun.objects.get(pk=run_id)

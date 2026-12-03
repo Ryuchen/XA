@@ -65,7 +65,8 @@ def verify_zero_execution(execution, *, _allow_linked_refunds=False):
     if OrderTransferNegotiationEvidence.objects.filter(execution=execution).exists():
         from .ordinary_transfer_first_zero import verify_execution
         return verify_execution(execution)
-    execution = NegotiationExecution.objects.select_for_update().select_related('proposal__case').get(pk=execution.pk)
+    execution = NegotiationExecution.objects.select_for_update().select_related(
+        'proposal__case').defer('store_card_return').get(pk=execution.pk)
     proposal = execution.proposal
     order = Order.objects.select_for_update().filter(pk=execution.zero_order_id).first()
     case = proposal.case

@@ -13,7 +13,7 @@ from .refunds import current_refund_staff
 
 
 def _recover_signed_principal(case_id, proposal_id, request_id, request):
-    """Reconcile an ordinary principal refund funded by original pending earnings."""
+    """Reconcile a principal refund funded by original pending earnings."""
     from .financial_lock import lock_existing_order_money
     from .legacy_negotiation_wallet import supports_original_order
     from .models import NegotiationExecution, NegotiationFollowupLink
@@ -57,7 +57,7 @@ def _recover_signed_principal(case_id, proposal_id, request_id, request):
                 if not staff_team and not ((version in (2, 4) and basis.get('partial_refund'))
                         or (version == 3 and basis.get('commissioned_full_refund'))):
                     raise ValidationError('原混合资金优惠协商退款凭证待核对')
-            legacy = receipt.proposal.precise_basis is None
+            legacy = receipt.proposal.precise_basis is None and not receipt.store_card_return_id
             if legacy and not supports_original_order(order):
                 return None
             refund = receipt.refund

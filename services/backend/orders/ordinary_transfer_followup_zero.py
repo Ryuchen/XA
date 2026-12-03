@@ -11,7 +11,8 @@ from .models import OrdinaryTransferFollowupRound
 def verify_execution(execution, *, lock=True):
     if lock and not transaction.get_connection().in_atomic_block:
         raise RuntimeError('零退款追加协商须在订单事务内核对')
-    rows = OrdinaryTransferFollowupRound.objects.select_related('proposal__case', 'execution')
+    rows = OrdinaryTransferFollowupRound.objects.select_related(
+        'proposal__case', 'execution').defer('execution__store_card_return')
     row = (rows.select_for_update() if lock else rows).filter(execution=execution).first()
     if not row:
         raise ValidationError('零退款逐轮凭证缺失')

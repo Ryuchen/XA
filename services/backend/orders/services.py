@@ -596,6 +596,13 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
         raise SettlementError('订单陪玩抽成和收益仍待分配，暂不能结算')
     from wallet.store_card_payment import is_card_principal_order
     if is_card_principal_order(order):
+        if order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED:
+            from .negotiation_settlement import execution_for_order, settle_due_negotiated
+            execution = execution_for_order(order)
+            if not execution or not execution.store_card_return_id:
+                raise SettlementError('原卡部分退款执行凭证缺失')
+            return settle_due_negotiated(order, execution, operator=operator, operator_account=operator_account,
+                                         trace_id=trace_id)
         from .service_settlement import settle_due_service_shares
         if order.service_clock_version is None:
             raise SettlementError('店存卡订单原履约时限待核对')

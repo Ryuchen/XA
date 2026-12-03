@@ -15,7 +15,7 @@ def verify(order, *, before):
     execution_id = marked_execution_id(order)
     if not execution_id:
         return None
-    event = NegotiationExecution.objects.select_related('proposal__case', 'zero_order').filter(
+    event = NegotiationExecution.objects.select_related('proposal__case', 'zero_order').defer('store_card_return').filter(
         pk=execution_id, zero_order=order).first()
     if not event or not event.termination_processed_at:
         raise ValidationError('零退款协商来源缺失')

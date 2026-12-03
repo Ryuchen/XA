@@ -1,36 +1,92 @@
 """Payment and refund events for period-correct payroll accounting."""
 from collections import defaultdict
 from datetime import timedelta
-from django.db.models import Case, F, When
+from django.db.models import Case, Exists, F, OuterRef, Q, When
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from rest_framework.exceptions import ValidationError
 
-from orders.models import OrderRefund, OrderAddonPayment, OrderAddonRefund
+from orders.models import Order, OrderRefund, OrderAddonPayment, OrderAddonRefund, OrderStatusLog
 from wallet.models import Transaction
-from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from wallet.store_card_payment import is_card_principal_order, verified_original_card_payment, verify_order_card_return
 from stores.db import transaction
 from .payroll_calculation import month_bounds, raw_to_fen, round_ratio
 from .payroll_models import PayrollLock, PayrollRefundPerformanceAdjustment, PayrollRun, SalaryActivity
+
+
+_CARD_ORDER = Q(order__funding_confirmation__source='CARD_PRINCIPAL') | Q(order__store_card_payment__isnull=False)
 
 
 def refund_event_queryset(query, *, addon=False, points_only=None):
     """Select candidates by the actual linked customer credit, then verify it."""
     if addon:
         return query.annotate(payroll_refund_time=F('buyer_transaction__created_at'))
-    credit_times = ('customer_transaction__created_at', 'points_refund__coin_transaction__created_at',
+    credit_times = (Case(When(_CARD_ORDER, then=Coalesce('order__refunded_at', 'created_at'))),
+                    'customer_transaction__created_at', 'points_refund__coin_transaction__created_at',
                     'negotiation_execution__customer_transaction__created_at')
     if points_only is not None:
         credit_times += (Case(When(points_only, then=F('points_refund__points_ledger__created_at'))),)
     return query.annotate(payroll_refund_time=Coalesce(*credit_times, 'created_at'))
 
 
+def card_payment_for_payroll(order):
+    try:
+        payment = verified_original_card_payment(order)
+    except ValueError as exc:
+        raise ValidationError('店存卡原扣款凭证待核对，不能计算月度业绩') from exc
+    if not payment.created_at or timezone.is_naive(payment.created_at):
+        raise ValidationError('店存卡原扣款时点待核对，不能计算月度业绩')
+    return payment
+
+
+def _card_refund_event(refund):
+    order = refund.order
+    execution = getattr(refund, 'negotiation_execution', None)
+    if execution and execution.store_card_return_id:
+        from orders.store_card_refund import verify_execution
+        with transaction.atomic():
+            verify_execution(execution)
+        if execution.operator_id != refund.operator_account_id:
+            raise ValidationError('店存卡原退款经办待核对，不能计算月度业绩')
+        returned = execution.store_card_return
+        moment = _card_refund_time(refund, returned.payment.created_at, execution.termination_processed_at)
+        if (not execution.created_at or timezone.is_naive(execution.created_at)
+                or not refund.created_at <= execution.created_at <= moment):
+            raise ValidationError('店存卡原返款时点待核对，不能计算月度业绩')
+        return moment, raw_to_fen(returned.returned_hundredths, COIN_HUNDREDTHS)
+    try:
+        returned = verify_order_card_return(refund, order)
+    except ValueError as exc:
+        raise ValidationError('店存卡原返款凭证待核对，不能计算月度业绩') from exc
+    approval_times = list(order.status_logs.filter(
+        action=OrderStatusLog.Action.REFUND, from_status=Order.Status.GRABBED, to_status=Order.Status.CANCELLED,
+        operator_id=refund.operator_id, operator_account_id=refund.operator_account_id, reason=refund.reason,
+    ).values_list('created_at', flat=True)[:2])
+    if not refund.operator_account_id or len(approval_times) != 1:
+        raise ValidationError('店存卡原退款经办待核对，不能计算月度业绩')
+    moment = _card_refund_time(refund, returned.payment.created_at, approval_times[0])
+    return moment, raw_to_fen(returned.returned_hundredths, COIN_HUNDREDTHS)
+
+
+def _card_refund_time(refund, payment_at, recorded_at):
+    # Both original-card writers set refunded_at after posting the principal return.
+    created_at, posted_at = refund.created_at, refund.order.refunded_at
+    if (any(not value or timezone.is_naive(value) for value in (payment_at, created_at, posted_at, recorded_at))
+            or not payment_at <= created_at <= posted_at <= recorded_at):
+        raise ValidationError('店存卡原返款时点待核对，不能计算月度业绩')
+    return posted_at
+
+
 def refund_event_time(refund):
     if not refund.amount:
         return refund.created_at
-    return (verify_addon_refund_wallet_event(refund) if isinstance(refund, OrderAddonRefund)
-            else verify_refund_wallet_event(refund)).created_at
+    if isinstance(refund, OrderAddonRefund):
+        return verify_addon_refund_wallet_event(refund).created_at
+    if is_card_principal_order(refund.order):
+        return _card_refund_event(refund)[0]
+    return verify_refund_wallet_event(refund).created_at
 
 
 def addon_payment_time(payment):
@@ -210,11 +266,31 @@ def monthly_payment_refund_events(month, *, cutoff=None, period_end=None):
     payments = Transaction.objects.filter(tx_type='PAY', status='SUCCESS', amount__lt=0,
         order__isnull=False, order__direct_payment__isnull=True, order__is_gift_snapshot=False,
         created_at__gte=start, created_at__lt=end).select_related('order', 'wallet')
+    window = (start, journal_cutoff)
+    # Card orders record this buyer CREATE event after debiting the card in the same transaction.
+    paid_creation_during_period = Exists(OrderStatusLog.objects.filter(
+        order_id=OuterRef('pk'), operator_account_id=OuterRef('customer_account_id'),
+        action=OrderStatusLog.Action.CREATE, reason='下单', from_status=Order.Status.PENDING,
+        to_status=Order.Status.PENDING, created_at__gte=OuterRef('created_at'), created_at__range=window))
+    card_order_ids = set(Order.objects.filter(direct_payment__isnull=True, is_gift_snapshot=False).filter(
+        Q(store_card_payment__created_at__range=window)
+        | (Q(funding_confirmation__source='CARD_PRINCIPAL', store_card_payment__isnull=True,
+             payment_status__in=(Order.PaymentStatus.PAID, Order.PaymentStatus.PARTIALLY_REFUNDED,
+                                 Order.PaymentStatus.REFUNDED))
+           & (Q(created_at__range=window) | Q(paid_creation_during_period)))
+    ).values_list('pk', flat=True))
     # A fully discounted service can produce a zero-value cancellation receipt.
     # It has no returned store coins and is not a negative payroll event.
+    # Keep contradictory card dates visible in every affected period.
+    approval_during_period = Exists(OrderStatusLog.objects.filter(
+        order_id=OuterRef('order_id'), action=OrderStatusLog.Action.REFUND, created_at__range=window))
     refunds = refund_event_queryset(OrderRefund.objects.filter(amount__gt=0,
         order__direct_payment__isnull=True, order__is_gift_snapshot=False)).filter(
-            payroll_refund_time__gte=start, payroll_refund_time__lt=end).select_related('order')
+        Q(payroll_refund_time__range=window)
+        | (_CARD_ORDER & (Q(created_at__range=window) | Q(approval_during_period)
+                          | Q(negotiation_execution__created_at__range=window)
+                          | Q(negotiation_execution__termination_processed_at__range=window)))
+    ).select_related('order')
     addons = OrderAddonPayment.objects.filter(paid_at__gte=start, paid_at__lt=end,
         intent__order__direct_payment__isnull=True, intent__order__is_gift_snapshot=False)
     addons = addons.select_related('intent__order', 'buyer_transaction__wallet')
@@ -222,15 +298,15 @@ def monthly_payment_refund_events(month, *, cutoff=None, period_end=None):
         order__direct_payment__isnull=True, order__is_gift_snapshot=False), addon=True).filter(
             payroll_refund_time__gte=start, payroll_refund_time__lt=end).select_related('payment__intent', 'payment__buyer_transaction__wallet', 'buyer_transaction')
     if cutoff is not None:
-        payments, refunds = payments.filter(created_at__lte=cutoff), refunds.filter(payroll_refund_time__lte=cutoff)
+        payments = payments.filter(created_at__lte=cutoff)
         addons = addons.filter(paid_at__lte=cutoff)
         addon_refunds = addon_refunds.filter(payroll_refund_time__lte=cutoff)
     if period_end is not None:
-        payments, refunds = payments.filter(created_at__lt=period_end), refunds.filter(payroll_refund_time__lt=period_end)
+        payments = payments.filter(created_at__lt=period_end)
         addons = addons.filter(paid_at__lt=period_end)
         addon_refunds = addon_refunds.filter(payroll_refund_time__lt=period_end)
     payments, refunds, addons, addon_refunds = list(payments), list(refunds), list(addons), list(addon_refunds)
-    order_ids = ({row.order_id for row in payments} | {row.order_id for row in refunds}
+    order_ids = (card_order_ids | {row.order_id for row in payments} | {row.order_id for row in refunds}
                  | {row.intent.order_id for row in addons} | {row.order_id for row in addon_refunds})
     original_payments = defaultdict(list)
     for payment in Transaction.objects.filter(order_id__in=order_ids, tx_type='PAY', status='SUCCESS',
@@ -243,8 +319,12 @@ def monthly_payment_refund_events(month, *, cutoff=None, period_end=None):
         # attribution; later payroll can then recognise the actual source.
         owner_rows = owner_rows.filter(created_at__lte=cutoff)
     owners = {row.order_id: row.account_id for row in owner_rows}
-    for order_id in order_ids:
-        originals = original_payments[order_id]
+    card_payments = {}
+    for order in Order.objects.filter(pk__in=order_ids).select_related('store_card_payment'):
+        if is_card_principal_order(order):
+            card_payments[order.pk] = card_payment_for_payroll(order)
+            continue
+        originals = original_payments[order.pk]
         if (len(originals) != 1 or originals[0].wallet.account_id != originals[0].order.customer_account_id
                 or originals[0].amount != -convert_coin_units(
                     originals[0].order.amount, LEGACY_COIN_UNITS, originals[0].coin_units_per_coin)
@@ -257,14 +337,23 @@ def monthly_payment_refund_events(month, *, cutoff=None, period_end=None):
          'occurred_at': item.created_at, 'amount_fen': raw_to_fen(item.order.amount)}
         for item in payments
     ]
+    for order_id in card_order_ids:
+        item = card_payments[order_id]
+        events.append({'kind': 'PAYMENT', 'origin': 'ORDER', 'id': item.pk, 'order_id': order_id,
+                       'payment_source': 'CARD_PRINCIPAL', 'account_id': owners.get(order_id),
+                       'occurred_at': item.created_at, 'amount_fen': raw_to_fen(item.debited_hundredths, COIN_HUNDREDTHS)})
     for item in refunds:
-        tx = verify_refund_wallet_event(item)
-        if ((cutoff is not None and tx.created_at > cutoff)
-                or (period_end is not None and tx.created_at >= period_end)):
+        if item.order_id in card_payments:
+            moment, amount = _card_refund_event(item)
+            if not start <= moment <= journal_cutoff:
+                continue
+        else:
+            moment, amount = verify_refund_wallet_event(item).created_at, raw_to_fen(item.amount)
+        if ((cutoff is not None and moment > cutoff)
+                or (period_end is not None and moment >= period_end)):
             raise ValidationError('主单退款实际入账跨越工资核算截止时间，请先核对')
         events.append({'kind': 'REFUND', 'origin': 'ORDER', 'id': item.pk, 'order_id': item.order_id,
-                       'account_id': owners.get(item.order_id), 'occurred_at': tx.created_at,
-                       'amount_fen': -raw_to_fen(item.amount)})
+                       'account_id': owners.get(item.order_id), 'occurred_at': moment, 'amount_fen': -amount})
     for item in addons:
         paid_at = addon_payment_time(item)
         if cutoff is not None and item.buyer_transaction.created_at > cutoff:

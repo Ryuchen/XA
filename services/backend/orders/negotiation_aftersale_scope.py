@@ -119,6 +119,14 @@ def closed_provider_accounts(order):
             from .negotiation_termination import verify_termination_evidence
             shares = verify_execution(receipt)
             verify_termination_evidence(receipt)
+            if not receipt.customer_transaction_id and receipt.store_card_return_id:
+                from .models import OrderStatusLog
+                completed = order.status_logs.filter(action=OrderStatusLog.Action.COMPLETE,
+                    from_status=order.Status.IN_SERVICE, to_status=order.Status.COMPLETED,
+                    created_at__gte=order.completed_at, created_at__lte=receipt.accepted_at)
+                if completed.count() != 1:
+                    raise ValidationError('原卡订单完成记录待核对')
+                return {share.account_id for share in shares}
             times = {receipt.pk:receipt.accepted_at}
         transferred = bool(receipt.refund_id and isinstance(receipt.refund.benefit_effects, dict)
                            and receipt.refund.benefit_effects.get('ordinary_transfer_negotiation_version') == 1)

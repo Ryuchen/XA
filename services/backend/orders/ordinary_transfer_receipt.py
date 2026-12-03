@@ -90,7 +90,8 @@ def replay_transfer(order, request):
 
 def replay_main_refund(case, proposal_id, *, operator, legacy_operator, request_id):
     execution = NegotiationExecution.objects.filter(proposal_id=proposal_id, proposal__case=case,
-        refund__order_id=case.order_id, termination_processed_at__isnull=False).select_related('refund').first()
+        refund__order_id=case.order_id, termination_processed_at__isnull=False).select_related(
+            'refund').defer('store_card_return').first()
     if not execution:
         return None
     revisions = OrdinaryPostRefundTransferRevision.objects.filter(order_id=case.order_id, source_kind='TRANSFER',
@@ -107,7 +108,8 @@ def replay_main_refund(case, proposal_id, *, operator, legacy_operator, request_
         lock_existing_order_money()
         staff = current_refund_staff(operator)
         execution = NegotiationExecution.objects.select_for_update().filter(pk=execution.pk,
-            proposal__case=locked_case, refund__order=order, termination_processed_at__isnull=False).first()
+            proposal__case=locked_case, refund__order=order, termination_processed_at__isnull=False).defer(
+                'store_card_return').first()
         legacy_id = getattr(legacy_operator, 'pk', None)
         if (not execution or execution.operator_id != staff.pk or execution.refund.client_request_id != request_id
                 or execution.refund.operator_id != legacy_id or (legacy_id is not None

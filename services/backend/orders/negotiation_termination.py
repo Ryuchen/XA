@@ -95,6 +95,11 @@ def verify_termination_evidence(receipt):
     from .models import AfterSale
     order = receipt.refund.order
     case = AfterSale.objects.get(pk=receipt.proposal.case_id)
+    if not receipt.customer_transaction_id and receipt.store_card_return_id:
+        if receipt.completed_by_negotiation:
+            raise ValidationError('原卡部分退款须保留原履约记录')
+        verify_refund_episode_closed(receipt, case)
+        return
     if ((order.funding_terms is None and receipt.proposal.precise_basis is None)
             or needs_integrated_processing(order)):
         raise ValidationError('协商退款的付款来源待核对')
@@ -328,7 +333,8 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
     if needs_integrated_processing(order):
         raise ValidationError('积分抵扣订单的协商退款尚未接通')
     from .precise_negotiation import applies as precise_applies
-    if order.funding_terms is None and not precise_applies(order):
+    from wallet.store_card_payment import is_card_principal_order
+    if order.funding_terms is None and not (is_card_principal_order(order) or precise_applies(order)):
         raise ValidationError('历史付款来源尚未完成核对，不能执行协商退款')
     if OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists():
         from .negotiation_transfer_preview import agreement_testing_available
@@ -530,6 +536,8 @@ def execute_and_terminate(case_id, proposal_id, *, operator, legacy_operator, re
     schedule_aftersale_notices(order, case, resolved=True)
     from wallet.models import Wallet
     from wallet.notifier import notify_wallet_update
+    if receipt.store_card_return_id:
+        return receipt
     wallet_ids = {receipt.customer_transaction.wallet_id}
     wallet_ids.update(Wallet.objects.filter(account_id__in=[share.account_id for share in shares]).values_list('pk', flat=True))
     for wallet in Wallet.objects.filter(pk__in=wallet_ids):

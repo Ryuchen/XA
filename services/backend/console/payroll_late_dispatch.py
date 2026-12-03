@@ -22,6 +22,11 @@ def activity_payroll_month(activity):
 
 
 def payment_for_dispatch(order):
+    from wallet.store_card_payment import is_card_principal_order
+    from .payroll_refund_performance import card_payment_for_payroll
+
+    if is_card_principal_order(order):
+        return card_payment_for_payroll(order)
     payments = list(Transaction.objects.filter(order=order, tx_type='PAY', status='SUCCESS', amount__lte=0)
                     .select_related('wallet'))
     if (len(payments) != 1 or payments[0].amount != -convert_coin_units(
@@ -35,13 +40,13 @@ def payment_for_dispatch(order):
 
 def _verified_refund_total(refunds, *, cutoff=None):
     """Use only returned store coins proved by the customer's wallet entry."""
-    from .payroll_refund_performance import verify_refund_wallet_event
+    from .payroll_refund_performance import refund_event_time
     total = 0
     for refund in refunds:
         if not refund.amount:
             continue
-        tx = verify_refund_wallet_event(refund)
-        if cutoff is not None and tx.created_at > cutoff:
+        moment = refund_event_time(refund)
+        if cutoff is not None and moment > cutoff:
             raise ValidationError('派单退款实际入账晚于工资核算截止时间，请先核对')
         total += refund.amount
     return total
@@ -57,6 +62,7 @@ def reemployment_night_config(reemployment_plan):
 
 
 def initial_terms(run, line, order, performed, *, reemployment_plan_id=None, night_config=None):
+    from wallet.models import StoreCardOrderPayment
     from .payroll_refund_performance import refund_event_queryset
     from .payroll_models import PayrollSeparationSettlement
     plan, config = line['plan_snapshot'], night_config if night_config is not None else run.snapshot['config']
@@ -86,8 +92,9 @@ def initial_terms(run, line, order, performed, *, reemployment_plan_id=None, nig
     group_before = line['dispatch_night_amount_fen' if shift else 'dispatch_day_amount_fen'] + sum(
         item['source_basis_fen'] for item in prior if item['bucket'] == bucket)
     performance_before = line['performance_basis_fen'] + sum(item['source_basis_fen'] for item in prior)
+    payment_key = 'card_payment_id' if isinstance(payment, StoreCardOrderPayment) else 'payment_tx_id'
     return {'source_amount_fen': raw_to_fen(order.amount), 'source_basis_fen': basis,
-            'payment_tx_id': payment.pk, 'paid_at': payment.created_at.isoformat(),
+            payment_key: payment.pk, 'paid_at': payment.created_at.isoformat(),
             'performance_source_basis_fen': 0 if after_closeout and not reemployment_plan_id else basis,
             'original_basis_fen': group_before, 'performance_before_basis_fen': performance_before,
             'rate_bps': rate, 'bucket': bucket, 'original_period_end': period_end.isoformat(),

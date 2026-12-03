@@ -13,10 +13,23 @@ def settled_card_payment(order, *, new_benefit):
         payment = lock_existing_order_card(order)[0] if new_benefit else verified_original_card_payment(order)
     except ValueError as exc:
         raise SettlementError(str(exc)) from exc
-    if (order.status != 'COMPLETED' or order.payment_status != 'PAID' or not order.settled_at
-            or order.refund_records.exists() or hasattr(payment, 'principal_return')
+    refunded = 0
+    provider_income = order.provider_income
+    if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
+        from orders.negotiation_settlement import execution_for_order, verify_finalized
+
+        execution = execution_for_order(order)
+        if not execution or not execution.store_card_return_id:
+            raise SettlementError('原卡部分退款实销须核对协商凭证')
+        verify_finalized(order, execution)
+        refunded = execution.refund.amount
+        provider_income = execution.shares.get().retained_income
+    elif (order.payment_status != order.PaymentStatus.PAID or order.refund_records.exists()
+          or hasattr(payment, 'principal_return')):
+        raise SettlementError('店存卡服务的原扣款、已完成服务和分账待核对')
+    if (order.status != order.Status.COMPLETED or not order.settled_at
             or order.addon_intents.filter(payment__isnull=False).exists()
-            or order.provider_income + order.shop_income != order.amount):
+            or provider_income + order.shop_income != order.amount - refunded):
         raise SettlementError('店存卡服务的原扣款、已完成服务和分账待核对')
     assignments = list(order.providers.select_for_update().order_by('pk'))
     assignment = verified_card_service_assignment(order, payment, assignments)
@@ -24,8 +37,8 @@ def settled_card_payment(order, *, new_benefit):
             order.provider_account_id, order.provider_income, order.settled_at):
         raise SettlementError('店存卡服务的原扣款、已完成服务和分账待核对')
     expected = {}
-    if order.provider_income:
-        expected['INCOME'] = order.provider_income
+    if provider_income:
+        expected['INCOME'] = provider_income
     if order.shop_income:
         expected['SHOP_INCOME'] = order.shop_income
     credits = order.transactions.filter(tx_type__in=('INCOME', 'SHOP_INCOME')).select_related('wallet__user')
@@ -49,9 +62,10 @@ def verify_card_vip_decision(order, decision, *, grant):
         payment = settled_card_payment(order, new_benefit=grant)
     except SettlementError as exc:
         raise ValidationError(str(exc)) from exc
+    from orders.refunds import refunded_amount
     if (payment.created_at > decision.decided_at or order.settled_at > decision.decided_at
             or order.funding_benefits_resolved_at != decision.decided_at
             or payment.request.response['data'].get('card_benefits') != {'vip_enabled': True, 'points_enabled': False}
             or not decision.payment_vip_enabled or not decision.confirmation_vip_enabled
-            or decision.paid_units != order.amount or decision.refunded_units):
+            or decision.paid_units != order.amount or decision.refunded_units != refunded_amount(order)):
         raise ValidationError('店存卡原付款权益与实销核对凭证不一致')

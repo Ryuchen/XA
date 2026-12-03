@@ -45,7 +45,7 @@ def _verified_refund_execution(refund):
     from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
     execution = NegotiationExecution.objects.filter(refund=refund).select_related(
-        'proposal__case__order', 'customer_transaction__wallet').first()
+        'proposal__case__order', 'customer_transaction__wallet').defer('store_card_return').first()
     if not execution or not execution.customer_transaction_id:
         return None
     proposal, tx = execution.proposal, execution.customer_transaction
