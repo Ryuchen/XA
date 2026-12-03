@@ -424,6 +424,95 @@ class PlatformClosureReadinessTests(TransactionTestCase):
         with store_context(self.first):
             self.assertEqual(ClosureReturnOutbox.objects.count(), outboxes)
 
+    @override_settings(PAYROLL_REFUND_ACCOUNTING_ENABLED=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True)
+    def test_payroll_separation_requires_the_original_same_store_payment_audit(self):
+        from contextlib import nullcontext
+
+        from console.models import AdminAuditLog
+        from console.payroll_models import PayrollEventBarrier, PayrollRun, PayrollSeparationSettlement
+        from console.test_payroll_late_activity import LateActivityPayrollTest
+
+        path = '/api/admin/payroll/separation-settlements/'
+        reference = 'TEST-OFFLINE-SALARY-PROOF'
+
+        def settle(store):
+            # The read regression uses the real payroll API and its middleware.
+            # SQLite substitutes only the unavailable payroll row lock.
+            payroll_lock = (patch('console.payroll_event_barrier.lock_payroll_events')
+                            if connections[store.database_alias].vendor == 'sqlite' else nullcontext())
+            with store_context(store), payroll_lock:
+                if connections[store.database_alias].vendor == 'mysql':
+                    self._reset_sequences(store.database_alias)
+                    PayrollEventBarrier.objects.get_or_create(pk=1)
+                salary = LateActivityPayrollTest()
+                salary.setUp()
+                salary.assign(salary.original_text)
+                run = salary.confirm(salary.original_text)
+                salary.worker.is_active = False
+                salary.worker.save(update_fields=['is_active'])
+                payload = {
+                    'run_id': run['run_id'], 'account_id': salary.worker.pk,
+                    'settled_fen': run['lines'][0]['total_fen'], 'all_wages_settled': True,
+                    'reference': reference,
+                }
+                response = salary.client.post(path, payload, format='json')
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertGreater(payload['settled_fen'], 0)
+                audit = AdminAuditLog.objects.get(path=path, method='POST', status_code=200)
+                self.assertEqual(audit.request_body, payload)
+                return response.data['data']['id'], audit
+
+        first_id, first_audit = settle(self.first)
+        second_id, second_audit = settle(self.second)
+        self.assertEqual((first_id, first_audit.operator_account_id, first_audit.request_body),
+                         (second_id, second_audit.operator_account_id, second_audit.request_body))
+        self.enter_settlement(self.first)
+        self.enter_settlement(self.second)
+
+        def snapshot(store):
+            response = self.client.get(self.url(store))
+            self.assertEqual(response.status_code, 200, response.data)
+            data = response.data['data']
+            counts = {row['code']: row['count'] for row in data['obligations']['metrics']}
+            self.assertIsNone(counts['PAYROLL'])
+            self.assertFalse(data['can_finalize'])
+            self.assertNotContains(response, reference)
+            return data
+
+        blocker = {
+            'code': 'PAYROLL_SEPARATION_RECEIPT_REVIEW',
+            'resource': 'payroll_separation',
+            'reference': f'payroll_separation:{second_id}',
+        }
+        first_before = snapshot(self.first)
+        second_before = snapshot(self.second)
+        self.assertNotIn(blocker, first_before['obligations']['blockers'])
+        self.assertNotIn(blocker, second_before['obligations']['blockers'])
+
+        with store_context(self.second):
+            AdminAuditLog.objects.filter(pk=second_audit.pk).update(request_body={
+                **second_audit.request_body, 'settled_fen': second_audit.request_body['settled_fen'] + 1,
+            })
+        second_after = snapshot(self.second)
+        self.assertIn(blocker, second_after['obligations']['blockers'])
+        self.assertNotEqual(second_after['snapshot_sha256'], second_before['snapshot_sha256'])
+        self.assertEqual(snapshot(self.first)['snapshot_sha256'], first_before['snapshot_sha256'])
+
+        with store_context(self.second):
+            AdminAuditLog.objects.filter(pk=second_audit.pk).update(request_body=second_audit.request_body)
+            run = PayrollRun.objects.get(pk=second_audit.request_body['run_id'])
+            PayrollRun.objects.filter(pk=run.pk).update(snapshot={**run.snapshot, 'basis': '隔离测试修改快照'})
+        self.assertIn(blocker, snapshot(self.second)['obligations']['blockers'])
+
+        with store_context(self.second):
+            PayrollRun.objects.filter(pk=run.pk).update(snapshot=run.snapshot)
+            PayrollSeparationSettlement.objects.filter(pk=second_id).update(reference='')
+            AdminAuditLog.objects.filter(pk=second_audit.pk).update(request_body={
+                **second_audit.request_body, 'reference': '',
+            })
+        self.assertIn(blocker, snapshot(self.second)['obligations']['blockers'])
+        self.assertEqual(snapshot(self.first)['snapshot_sha256'], first_before['snapshot_sha256'])
+
     def test_same_account_id_and_changed_clearance_are_isolated_between_stores(self):
         self.enter_settlement(self.first)
         self.enter_settlement(self.second)

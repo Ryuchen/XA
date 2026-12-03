@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
 
 from django.db import DatabaseError, InterfaceError
 from django.db.models import Q
 
-from console.payroll_models import PayrollRun
+from console.models import AdminAuditLog
+from console.payroll_calculation import fingerprint
+from console.payroll_models import PayrollRun, PayrollSeparationSettlement
 from engagement.models import MemberBenefitGrant, MemberTag, PointLedger, RewardClaim, RewardItem
 from orders.models import AfterSale, Order, OrderContinuation, OrderProvider, Reservation
 from wallet.models import (
@@ -232,25 +235,87 @@ def _read_other_rights(store):
     )
 
 
+def _verified_payroll_run_amounts(run):
+    snapshot = run.snapshot
+    if (not isinstance(snapshot, dict) or snapshot.get('month') != run.month.strftime('%Y-%m')
+            or snapshot.get('can_confirm') is not True or snapshot.get('fingerprint') != run.fingerprint
+            or fingerprint({key: value for key, value in snapshot.items() if key != 'fingerprint'}) != run.fingerprint
+            or not isinstance(snapshot.get('lines'), list)):
+        return {}
+    amounts = {}
+    for line in snapshot['lines']:
+        if not isinstance(line, dict):
+            return {}
+        account_id, amount = line.get('account'), line.get('total_fen')
+        if type(account_id) is not int or type(amount) is not int or account_id in amounts:
+            return {}
+        amounts[account_id] = amount
+    return amounts
+
+
+def _payroll_separation_audits(alias, separations):
+    references = Counter(row.reference.strip().casefold() for row in separations)
+    candidates = {
+        (row.confirmed_by_id, str(row.final_run_id), row.account_id): row
+        for row in separations
+        if row.settled_fen > 0 and row.reference.strip() and references[row.reference.strip().casefold()] == 1
+    }
+    if not candidates:
+        return {}
+
+    audits = AdminAuditLog.objects.using(alias).filter(
+        path='/api/admin/payroll/separation-settlements/', method='POST', status_code=200,
+        operator_account_id__in={actor_id for actor_id, _, _ in candidates},
+    ).order_by('pk').values_list('pk', 'operator_account_id', 'request_body', 'created_at')
+    verified, amounts_by_run = {}, {}
+    for pk, actor_id, body, created_at in audits.iterator():
+        if not isinstance(body, dict) or body.get('all_wages_settled') is not True:
+            continue
+        account_id, amount = body.get('account_id'), body.get('settled_fen')
+        reference, note = body.get('reference'), body.get('note', '')
+        if (type(account_id) is not int or type(amount) is not int
+                or not isinstance(reference, str) or not isinstance(note, str)):
+            continue
+        row = candidates.get((actor_id, str(body.get('run_id')), account_id))
+        if (row is None or row.pk in verified or row.settled_fen != amount or row.reference != reference.strip()
+                or row.note != note.strip() or created_at < row.confirmed_at):
+            continue
+        run = row.final_run
+        if run.pk not in amounts_by_run:
+            amounts_by_run[run.pk] = _verified_payroll_run_amounts(run)
+        if run.confirmed_at <= row.confirmed_at and amounts_by_run[run.pk].get(account_id) == amount:
+            verified[row.pk] = pk
+    return verified
+
+
 def _read_payroll(store):
-    # PayrollRun is a confirmed costing snapshot, not proof of actual payment.
+    alias = store.database_alias
     rows = list(
-        PayrollRun.objects.using(store.database_alias)
+        PayrollRun.objects.using(alias)
         .order_by('pk')
         .values_list('pk', 'month', 'fingerprint')
     )
     facts = [
         {
             'id': pk, 'type': 'payroll_run', 'month': month.isoformat(),
-            'fingerprint': fingerprint,
+            'fingerprint': run_fingerprint,
         }
-        for pk, month, fingerprint in rows
+        for pk, month, run_fingerprint in rows
     ]
-    return (
-        None, facts,
-        [_store_blocker(store, 'PAYROLL_UNVERIFIABLE', 'payroll')],
-        'UNVERIFIABLE',
-    )
+    separations = list(PayrollSeparationSettlement.objects.using(alias).prefetch_related('final_run').order_by('pk'))
+    audits = _payroll_separation_audits(alias, separations)
+    blockers = [_store_blocker(store, 'PAYROLL_UNVERIFIABLE', 'payroll')]
+    for row in separations:
+        fact = {'id': row.pk, 'type': 'payroll_separation', 'final_run_id': row.final_run_id,
+                'account_id': row.account_id, 'receipt_state': 'REVIEW'}
+        if row.pk in audits:
+            fact.update(receipt_state='VERIFIED', audit_id=audits[row.pk], settled_fen=row.settled_fen,
+                        reference_sha256=fingerprint(row.reference))
+        else:
+            blockers.append(_record_blocker('PAYROLL_SEPARATION_RECEIPT_REVIEW', 'payroll_separation', row.pk))
+        facts.append(fact)
+    # Store-wide payouts remain unknown after verifying these employee and run receipts.
+    return None, facts, blockers, 'UNVERIFIABLE'
 
 
 def _read_recovery_permits(store):
