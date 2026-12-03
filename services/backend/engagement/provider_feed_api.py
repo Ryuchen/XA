@@ -12,8 +12,11 @@ from wallet.services import DERIVED_KEY_PREFIX
 
 from .db_conflict import api_lock_conflict
 from .provider_feed import _validated_text, get_draft, get_draft_review, request_draft_review, submit_draft, withdraw_draft
-from .models import ProviderFeedEvaluation
+from .models import ProviderFeedEvaluation, ProviderFeedEvaluationGrant
 from .provider_feed_evaluations import submit_evaluation
+from .provider_feed_evaluation_review import (
+    EvaluationKind, evaluation_data, moderate_evaluation, staff_evaluations, visible_evaluations,
+)
 from .provider_feed_favorites import set_favorite, visible_favorites
 from .provider_feed_moderation import (
     GRANT_ACTIONS, Kind, ModerationUnavailable, moderate, publication_data, published_feed, read_grant, review_outcome,
@@ -97,11 +100,18 @@ _ACTION_FIELDS = {
     Kind.PUBLISH: {'draft_version', 'approval_id'},
     Kind.TAKE_DOWN: {'published_version', 'reason'},
 }
+_EVALUATION_GRANTS = (EvaluationKind.GRANT, EvaluationKind.REVOKE)
+_EVALUATION_ACTION_FIELDS = {
+    EvaluationKind.GRANT: _ACTION_FIELDS[Kind.GRANT],
+    EvaluationKind.REVOKE: _ACTION_FIELDS[Kind.REVOKE],
+    EvaluationKind.APPROVE: {'published_version'},
+    EvaluationKind.REJECT: {'published_version', 'reason'},
+    EvaluationKind.TAKE_DOWN: {'published_version', 'approval_id', 'reason'},
+}
 _PAGE_SIZE = 50
 
 
-def _moderation_body(kind, body):
-    fields = _ACTION_FIELDS[kind]
+def _moderation_body(body, fields):
     if not isinstance(body, dict) or set(body) != fields | {'client_request_id'}:
         raise ValidationError('请提交本次动态操作的请求编号及指定字段')
     cleaned = {'client_request_id': _validated_text(body['client_request_id'], field='client_request_id', max_length=64)}
@@ -144,9 +154,12 @@ class ProviderFeedModerationView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
     parser_classes = [JSONParser]
 
+    action_fields = _ACTION_FIELDS
+    perform = staticmethod(moderate)
+
     def post(self, request, target_id, kind):
         try:
-            data = moderate(request, kind, target_id, _moderation_body(kind, request.data))
+            data = self.perform(request, kind, target_id, _moderation_body(request.data, self.action_fields[kind]))
         except (DatabaseError, InterfaceError) as exc:
             raise ModerationUnavailable() from exc
         request._request._business_audit_recorded = True
@@ -235,6 +248,9 @@ class ProviderFeedEvaluationView(APIView):
     permission_classes = [IsBoss]
     parser_classes = [JSONParser]
 
+    def get(self, request, publication_id):
+        return _page(request, visible_evaluations(request.account, publication_id), evaluation_data)
+
     def post(self, request, publication_id):
         body = request.data
         if not isinstance(body, dict) or set(body) != {'order_id', 'content', 'client_request_id'}:
@@ -262,6 +278,32 @@ class ProviderFeedEvaluationView(APIView):
         }})
 
 
+class ProviderFeedEvaluationGrantView(ProviderFeedModerationGrantView):
+    def get(self, request, target_id):
+        data = read_grant(request.account, target_id, grant_model=ProviderFeedEvaluationGrant)
+        return Response({'code': 0, 'data': data})
+
+
+class ProviderFeedEvaluationModerationView(ProviderFeedModerationView):
+    action_fields = _EVALUATION_ACTION_FIELDS
+    perform = staticmethod(moderate_evaluation)
+
+
+@method_decorator(never_cache, name='dispatch')
+class ProviderFeedStaffEvaluationView(APIView):
+    permission_classes = [IsClubAccountAuthenticated]
+
+    def get(self, request, evaluation_id=None):
+        rows = staff_evaluations(request.account)
+        if evaluation_id is None:
+            return _page(request, rows, lambda row: evaluation_data(row, staff=True))
+        evaluation = rows.filter(pk=evaluation_id).first()
+        data = evaluation_data(evaluation, staff=True) if evaluation is not None else None
+        if data is None:
+            raise NotFound('本店动态评价不可见')
+        return Response({'code': 0, 'data': data})
+
+
 admin_provider_feed_patterns = [
     path('grants/<int:target_id>/', ProviderFeedModerationGrantView.as_view()),
     path('review-requests/', ProviderFeedModerationReviewView.as_view()),
@@ -276,4 +318,19 @@ admin_provider_feed_patterns = [
         for kind in (Kind.APPROVE, Kind.REJECT, Kind.PUBLISH)
     ],
     path('publications/<int:target_id>/withdraw/', ProviderFeedModerationView.as_view(), {'kind': Kind.TAKE_DOWN}),
+    path('evaluation-grants/<int:target_id>/', ProviderFeedEvaluationGrantView.as_view()),
+    *[
+        path(f'evaluation-grants/<int:target_id>/{kind.value.lower()}/',
+             ProviderFeedEvaluationModerationView.as_view(), {'kind': kind})
+        for kind in _EVALUATION_GRANTS
+    ],
+    path('evaluations/', ProviderFeedStaffEvaluationView.as_view()),
+    path('evaluations/<int:evaluation_id>/', ProviderFeedStaffEvaluationView.as_view()),
+    *[
+        path(f'evaluations/<int:target_id>/{kind.value.lower()}/',
+             ProviderFeedEvaluationModerationView.as_view(), {'kind': kind})
+        for kind in (EvaluationKind.APPROVE, EvaluationKind.REJECT)
+    ],
+    path('evaluations/<int:target_id>/withdraw/', ProviderFeedEvaluationModerationView.as_view(),
+         {'kind': EvaluationKind.TAKE_DOWN}),
 ]

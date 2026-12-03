@@ -145,7 +145,9 @@ class ProviderFeedEvaluationTests(TestCase):
                               (Transaction, Evaluation, AfterSale, ProviderFeedFavorite)], side_effects_before)
         with store_context(self.b):
             self.assertEqual(ProviderFeedEvaluation.objects.get().content, '乙店的服务评价')
-        self.assertEqual(a_client.get(f'{POSTS_URL}{PUBLICATION}/evaluations/').status_code, 405)
+        pending = a_client.get(f'{POSTS_URL}{PUBLICATION}/evaluations/')
+        self.assertEqual(pending.status_code, 200, pending.content)
+        self.assertEqual(pending.data['data']['list'], [])
         public = a_client.get(f'{POSTS_URL}{PUBLICATION}/')
         self.assertEqual(public.status_code, 200)
         self.assertNotContains(public, first['content'])

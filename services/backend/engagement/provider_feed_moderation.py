@@ -79,10 +79,14 @@ def _require_first_admin(store, actor, member):
         raise PermissionDenied('仅建店登记的首位门店超管可以管理动态授权')
 
 
-def _require_grant(actor, member):
-    grant = ProviderFeedModerationGrant.objects.filter(
+def _active_grant_for(grant_model, actor, member):
+    return grant_model.objects.filter(
         account=actor, account_no=actor.account_no, membership_id=member.pk, is_active=True,
     ).first()
+
+
+def _require_grant(actor, member):
+    grant = _active_grant_for(ProviderFeedModerationGrant, actor, member)
     if grant is None:
         raise PermissionDenied('未获本店动态审核、发布和下架授权')
     return grant
@@ -99,27 +103,27 @@ def _grant_data(target, member, grant):
     }
 
 
-def read_grant(account, target_id):
+def read_grant(account, target_id, *, grant_model=ProviderFeedModerationGrant):
     store, accounts, members = _staff_records(account, target_id=target_id)
     _require_first_admin(store, accounts[account.pk], members[account.pk])
     target = accounts.get(target_id)
     if target is None:
         raise NotFound('本店员工不存在')
-    grant = ProviderFeedModerationGrant.objects.filter(account=target).first()
+    grant = grant_model.objects.filter(account=target).first()
     return _grant_data(target, members.get(target_id), grant)
 
 
-def _change_grant(kind, target, member, expected_version):
+def _change_grant(kind, target, member, expected_version, *, grant_model=ProviderFeedModerationGrant):
     if target is None:
         raise NotFound('本店员工不存在')
-    current = ProviderFeedModerationGrant.objects.filter(account=target).first()
+    current = grant_model.objects.filter(account=target).first()
     before = _grant_data(target, member, current)
     if before['version'] != expected_version:
         raise ModerationConflict('动态授权版本已变化，请刷新后重试')
     if kind == Kind.GRANT:
         if not target.is_active or not target.can_login or not member or not member.is_active:
             raise PermissionDenied('只能授权当前可登录的本店员工')
-        current, _ = ProviderFeedModerationGrant.objects.update_or_create(account=target, defaults={
+        current, _ = grant_model.objects.update_or_create(account=target, defaults={
             'account_no': target.account_no, 'membership_id': member.pk, 'is_active': True,
             'version': expected_version + 1,
         })
@@ -248,11 +252,11 @@ def _take_down(publication_id, published_version, reason):
     return before, after
 
 
-def _record_audit(request, operation, *, store, target_id, grant, before):
+def _record_audit(request, operation, *, store, target_id, grant, before, resource_prefix='provider-feed'):
     AdminAuditLog.objects.create(
         operator=getattr(request, 'legacy_user', None), operator_account=operation.actor,
         operator_name=actor_label_for_account(operation.actor), method=request.method,
-        path=request.path[:255], resource='provider-feed-' + operation.kind.lower().replace('_', '-'),
+        path=request.path[:255], resource=resource_prefix + '-' + operation.kind.lower().replace('_', '-'),
         object_id=str(target_id), status_code=200,
         request_body={'store': store.slug, 'client_request_id': operation.client_request_id,
                       'action_id': operation.pk, 'actor_account_no': operation.actor.account_no,
@@ -356,6 +360,10 @@ def published_feed(account, *, lock_account=False):
     )
     if not (buyers.select_for_update() if lock_account else buyers).exists():
         raise PermissionDenied('本店老板账号不可用')
+    return current_visible_publications()
+
+
+def current_visible_publications():
     return _current_publications().select_related(
         'approval__review__author', 'approval__compliance_receipt',
     ).filter(

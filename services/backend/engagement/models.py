@@ -1025,6 +1025,9 @@ class ProviderFeedEvaluation(models.Model):
     business_cycle = models.PositiveIntegerField()
     publication = models.ForeignKey(ProviderFeedPublication, on_delete=models.PROTECT, related_name='+')
     service_order_id = models.PositiveBigIntegerField(editable=False)
+    decision = models.OneToOneField(
+        'ProviderFeedEvaluationAction', null=True, blank=True, on_delete=models.PROTECT, related_name='+',
+    )
     client_request_id = models.CharField(max_length=MAX_REQUEST_ID_LENGTH)
     content = models.TextField(max_length=MAX_CONTENT_LENGTH)
     content_sha256 = models.CharField(max_length=64, blank=True)
@@ -1036,6 +1039,38 @@ class ProviderFeedEvaluation(models.Model):
         constraints = [
             models.UniqueConstraint(fields=['buyer', 'client_request_id'], name='provider_feed_evaluation_request'),
             models.CheckConstraint(condition=models.Q(business_cycle__gt=0), name='provider_feed_evaluation_cycle'),
+        ]
+
+
+class ProviderFeedEvaluationGrant(models.Model):
+    """Authority to moderate evaluations, independent from authority over posts."""
+
+    account = models.OneToOneField('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    account_no = models.CharField(max_length=32)
+    membership_id = models.PositiveBigIntegerField()
+    is_active = models.BooleanField()
+    version = models.PositiveIntegerField()
+
+
+class ProviderFeedEvaluationAction(models.Model):
+    class Kind(models.TextChoices):
+        GRANT = 'GRANT'
+        REVOKE = 'REVOKE'
+        APPROVE = 'APPROVE'
+        REJECT = 'REJECT'
+        TAKE_DOWN = 'TAKE_DOWN'
+
+    actor = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    evaluation = models.ForeignKey(ProviderFeedEvaluation, null=True, on_delete=models.PROTECT, related_name='+')
+    kind = models.CharField(max_length=12, choices=Kind.choices)
+    client_request_id = models.CharField(max_length=64)
+    request_sha256 = models.CharField(max_length=64)
+    result = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['actor', 'client_request_id'], name='feed_eval_moderation_request'),
         ]
 
 
