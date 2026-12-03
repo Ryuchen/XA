@@ -483,6 +483,136 @@ class WeChatRechargeCheckoutTest(APITestCase):
         self.assertEqual(WeChatRechargeReceipt.objects.get().intent_id, intent.pk)
         self.assertFalse(RechargeRecord.objects.exists())
 
+    def test_owner_status_and_checkout_share_original_posted_funding_limit(self):
+        from django.shortcuts import get_object_or_404
+        from engagement.models import OrderPointAllocation, PointFundingLot, RechargePackage
+        from engagement.services import funding_lot_in_units
+        from orders.tests.factories import make_provider, make_service, make_service_category
+        from stores.db import transaction
+
+        RechargePackage.objects.create(amount=123, gift_amount=20)
+        admin, wallet = self.recharge_operator()
+        self.accept({'prepay_id': 'wx-test-prepay'})
+        with self.real_credentials():
+            self.assertEqual(self.checkout().status_code, 200)
+            intent = WeChatRechargeIntent.objects.get()
+            status_url = f'{self.path}{intent.pk}/status/'
+            self.accept(self.paid_payload(intent))
+            self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').data['data']['status'],
+                             'AWAITING_STAFF')
+            posted = admin.post(f'/api/admin/wallets/wechat-recharge-receipts/{intent.pk}/post/', {})
+            self.assertEqual(posted.status_code, 200, posted.content)
+        record = RechargeRecord.objects.get()
+        lots = PointFundingLot.objects.filter(source_key=f'recharge:{record.pk}')
+        lot = lots.get()
+        self.assertEqual((record.amount, record.gift_amount, lot.remaining), (123, 20, 143))
+
+        def replies():
+            return self.client.post(status_url, HTTP_HOST='sl.esports.club'), self.checkout()
+
+        with override_settings(WECHAT_RECHARGE_CREDENTIALS_FILE=''):
+            self.responses.reset_mock()
+            for changes in ({'business_cycle': self.boss.business_cycle + 1}, {'can_login': False},
+                            {'account_type': 'STAFF'}, {'is_active': False}, {'license_membership_active': False}):
+                with self.subTest(current_buyer=changes), transaction.atomic():
+                    # The token resolved the original account before the original intent query runs.
+                    def lookup_after_buyer_changed(*args, **kwargs):
+                        type(self.boss).objects.filter(pk=self.boss.pk).update(**changes)
+                        return get_object_or_404(*args, **kwargs)
+
+                    with patch('wallet.wechat_recharge_views.get_object_or_404',
+                               side_effect=lookup_after_buyer_changed) as lookup:
+                        rejected = self.client.post(status_url, HTTP_HOST='sl.esports.club')
+                    old_session = self.client.post(status_url, HTTP_HOST='sl.esports.club')
+                    transaction.set_rollback(True)
+                    lookup.assert_called_once()
+                    self.assertEqual(rejected.status_code, 404, rejected.content)
+                    self.assertEqual(old_session.status_code, 401, old_session.content)
+            player = make_provider(is_verified=True)
+            provider = get_or_create_account_for_legacy_user(player)
+            player.escort_profile.account = provider
+            player.escort_profile.save(update_fields=['account'])
+            gift = make_service(price=50, service_category=make_service_category(is_gift=True))
+            paid = self.client.post('/api/orders/gifts/send/', {'gift_service_id': gift.pk, 'provider_id': provider.pk,
+                'quantity': 1, 'expected_amount': 50, 'client_request_id': 'spend-original-recharge'},
+                format='json', HTTP_HOST='sl.esports.club')
+            self.assertEqual(paid.data['code'], 0, paid.content)
+            self.assertTrue(OrderPointAllocation.objects.filter(
+                order_id=paid.data['data']['id'], lot=lot, amount=50).exists())
+            for units, remaining, limit, gift_limit in ((10, 93, 143, 20), (100, 930, 1430, 200)):
+                with self.subTest(coin_units_per_coin=units), transaction.atomic():
+                    lot = lots.get()
+                    if fields := funding_lot_in_units(lot, units):
+                        lot.save(update_fields=fields)
+                    self.assertEqual(lot.remaining, remaining)
+                    status, checkout = replies()
+                    self.assertEqual((status.status_code, checkout.status_code), (200, 200))
+                    self.assertEqual(status.data, checkout.data)
+                    self.assertEqual((status.data['data']['status'], status.data['data']['payment']), ('POSTED', None))
+                    for balance in ({'gift_remaining': None}, {'remaining': 0, 'gift_remaining': 0}):
+                        lots.update(**balance)
+                        status, checkout = replies()
+                        self.assertEqual((status.status_code, checkout.status_code), (200, 200))
+                        self.assertEqual(status.data, checkout.data)
+                        self.assertEqual(status.data['data']['status'], 'POSTED')
+                    for balance in ({'remaining': remaining, 'gift_remaining': gift_limit + 1},
+                                    {'remaining': limit + 1, 'gift_remaining': gift_limit}):
+                        with self.subTest(batch=balance):
+                            lots.update(**balance)
+                            status, checkout = replies()
+                            self.assertEqual((status.status_code, checkout.status_code), (409, 409))
+                            self.assertEqual(status.data, checkout.data)
+                    transaction.set_rollback(True)
+            self.responses.assert_not_called()
+        self.assertEqual(lots.get().remaining, 93)
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, 93)
+        self.assertEqual(RechargeRecord.objects.count(), 1)
+
+    def test_owner_can_read_verified_deferred_gift_in_separate_lot(self):
+        from engagement.models import PointFundingLot, RechargePackage
+
+        RechargePackage.objects.create(amount=123, gift_amount=20)
+        admin, wallet = self.recharge_operator()
+        approver = make_console_user(['recharge:view', 'recharge:gift_approve'])
+        actor = get_or_create_account_for_legacy_user(approver)
+        approver.admin_membership.account = actor
+        approver.admin_membership.save(update_fields=['account'])
+        manager = APIClient(HTTP_HOST='sl.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(actor)[0])
+        self.accept({'prepay_id': 'wx-test-prepay'})
+        with self.real_credentials():
+            self.assertEqual(self.checkout().status_code, 200)
+            intent = WeChatRechargeIntent.objects.get()
+            status_url = f'{self.path}{intent.pk}/status/'
+            paid = self.paid_payload(intent)
+            self.accept(paid)
+            self.assertEqual(self.client.post(status_url, HTTP_HOST='sl.esports.club').data['data']['status'],
+                             'AWAITING_STAFF')
+        manual = admin.post('/api/admin/wallets/recharge/', {
+            'account_id': self.boss.pk, 'amount': 123, 'coin_units_per_coin': 10, 'gift_amount': 21,
+            'trade_no': paid['transaction_id'], 'client_request_id': 'deferred-wechat-gift'}, format='json')
+        self.assertTrue(manual.data['data']['gift_approval_pending'], manual.content)
+        record = RechargeRecord.objects.get()
+        decision = manager.post(f'/api/admin/recharge-records/{record.pk}/gift-decision/',
+                                {'decision': 'REJECTED', 'reason': '按原档位发放'}, format='json')
+        self.assertEqual(decision.status_code, 200, decision.content)
+        posted = admin.post(f'/api/admin/wallets/wechat-recharge-receipts/{intent.pk}/post/', {})
+        self.assertEqual(posted.status_code, 200, posted.content)
+        record.refresh_from_db()
+        wallet.refresh_from_db()
+        principal_lot = PointFundingLot.objects.get(source_key=f'recharge:{record.pk}')
+        gift_lot = PointFundingLot.objects.get(source_key=f'wallet-adjust:{record.gift_tx_id}')
+        self.assertEqual((wallet.balance, principal_lot.remaining, principal_lot.gift_remaining,
+                          gift_lot.kind, gift_lot.remaining), (143, 123, None, PointFundingLot.Kind.GIFT, 20))
+        with override_settings(WECHAT_RECHARGE_CREDENTIALS_FILE=''):
+            self.responses.reset_mock()
+            status = self.client.post(status_url, HTTP_HOST='sl.esports.club')
+            checkout = self.checkout()
+            self.assertEqual((status.status_code, checkout.status_code), (200, 200))
+            self.assertEqual(status.data, checkout.data)
+            self.assertEqual(status.data['data']['status'], 'POSTED')
+            self.responses.assert_not_called()
+
     def test_lost_response_tracks_exposure_and_recovers_original_out_trade_no(self):
         from stores.context import current_store
 

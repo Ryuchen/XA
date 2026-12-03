@@ -1,6 +1,7 @@
 """Store-owned JSAPI checkout, reconciliation and payment notifications."""
 from collections.abc import Mapping
 from datetime import timedelta
+from functools import partial
 from urllib.parse import urlsplit
 
 from django.core.exceptions import RequestDataTooBig
@@ -46,13 +47,15 @@ def _reply(intent, status, *, payment=None):
                     headers={'Cache-Control': 'no-store'})
 
 
-def _receipt_reply(intent):
+def _receipt_reply(intent, *, verify_funding_lot=False):
     receipt = getattr(intent, 'channel_receipt', None)
     if not receipt:
         return _reply(intent, 'PENDING') if verified_refund_observation(intent) else None
     _verify_receipt(receipt)
     if receipt.recharge_id:
-        _verify_posted(receipt.recharge, receipt)
+        record = _verify_posted(receipt.recharge, receipt)
+        if verify_funding_lot:
+            _verify_posted_funding_lot(intent, record)
         return _reply(intent, 'POSTED')
     if getattr(receipt, 'closure_refund', None):
         from stores.context import current_store
@@ -74,6 +77,13 @@ def _receipt_reply(intent):
     return _reply(intent, 'AWAITING_STAFF')
 
 
+def _current_buyer_intents(account):
+    return WeChatRechargeIntent.objects.filter(
+        buyer_id=account.pk, buyer__business_cycle=account.business_cycle,
+        buyer__account_type=ClubAccount.AccountType.BOSS, buyer__is_active=True, buyer__can_login=True,
+        buyer__license_membership_active=True)
+
+
 def _posted_checkout_reply(request):
     account = request.account
     if not isinstance(request.data, Mapping):
@@ -81,36 +91,31 @@ def _posted_checkout_reply(request):
     key = request.data.get('client_request_id')
     if not isinstance(key, str):
         return None
-    intent = WeChatRechargeIntent.objects.select_related('channel_receipt__recharge').filter(
-        buyer_id=account.pk, buyer__business_cycle=account.business_cycle,
-        buyer__account_type=ClubAccount.AccountType.BOSS, buyer__is_active=True, buyer__can_login=True,
-        buyer__license_membership_active=True, client_request_id=key, channel_receipt__recharge__isnull=False).first()
+    intent = _current_buyer_intents(account).select_related('channel_receipt__recharge').filter(
+        client_request_id=key, channel_receipt__recharge__isnull=False).first()
     if intent is None:
         return None
     amount = request.data.get('amount_fen')
     _validate_request(account, intent.appid, intent.mchid, amount, key)
     if (intent.buyer_cycle, intent.amount_fen, intent.client_request_id) != (account.business_cycle, amount, key):
         raise RechargeIntentConflict('充值编号已用于其他金额、收款商户或账号周期')
-    receipt = intent.channel_receipt
-    _verify_receipt(receipt)
-    record = _verify_posted(receipt.recharge, receipt)
-    _verify_checkout_funding_lot(intent, record)
-    return _reply(intent, 'POSTED')
+    return _receipt_reply(intent, verify_funding_lot=True)
 
 
-def _verify_checkout_funding_lot(intent, record):
+def _verify_posted_funding_lot(intent, record):
     lot = PointFundingLot.objects.filter(source_key=f'recharge:{record.pk}', account_id=intent.buyer_id,
-        points_rate=intent.points_rate).values_list('coin_units_per_coin', 'remaining').first()
+        points_rate=intent.points_rate).values_list('coin_units_per_coin', 'remaining', 'gift_remaining').first()
     if lot is None:
         raise RechargeIntentConflict('原微信充值本金批次待核对')
-    units, remaining = lot
+    units, remaining, gift_remaining = lot
     # Approved deferred gifts have their own funding lot.
-    credited = record.amount if getattr(record, 'gift_approval', None) else record.total_amount
+    credited_gift = 0 if getattr(record, 'gift_approval', None) else record.gift_amount
     try:
-        limit = convert_coin_units(credited, record.coin_units_per_coin, units)
+        limit = convert_coin_units(record.amount + credited_gift, record.coin_units_per_coin, units)
+        gift_limit = convert_coin_units(credited_gift, record.coin_units_per_coin, units)
     except ValueError as exc:
         raise RechargeIntentConflict('原微信充值本金批次金额待核对') from exc
-    if remaining > limit:
+    if remaining > limit or (gift_remaining is not None and gift_remaining > gift_limit):
         raise RechargeIntentConflict('原微信充值本金批次金额待核对')
 
 
@@ -301,9 +306,10 @@ class WeChatRechargeCheckoutView(APIView):
             return Response({'code': 409, 'msg': str(error)}, status=409)
 
 
-def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_unposted=False):
+def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_unposted=False, verify_funding_lot=False):
+    receipt_reply = partial(_receipt_reply, verify_funding_lot=verify_funding_lot)
     try:
-        prior = _receipt_reply(intent)
+        prior = receipt_reply(intent)
         if prior and (not refresh_unposted or prior.data['data']['status'] not in ('AWAITING_STAFF', 'PENDING')):
             return prior
         if not prior and (closed := _closed_reply(intent)):
@@ -319,7 +325,7 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_un
             # A local expiry is conclusive only when this original never reserved a send.
             with transaction.atomic():
                 intent = WeChatRechargeIntent.objects.select_for_update().get(pk=intent.pk)
-                if receipt := _receipt_reply(intent) or _closed_reply(intent):
+                if receipt := receipt_reply(intent) or _closed_reply(intent):
                     return receipt
                 if _missing_send_lease(intent):
                     return _reply(intent, 'PENDING')
@@ -337,7 +343,7 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_un
         state = _query_original(intent, gateway)
         if state in ('SUCCESS', 'REFUND'):
             updated = WeChatRechargeIntent.objects.get(pk=intent.pk)
-            return _receipt_reply(updated) or _reply(updated, 'PENDING')
+            return receipt_reply(updated) or _reply(updated, 'PENDING')
         if prior:
             return _reply(intent, 'PENDING')
         now = timezone.now()
@@ -349,10 +355,10 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_un
         if (state in ('CLOSED', 'REVOKED')
                 or (state == 'ABSENT' and not intent.prepay_id and expired_submission(intent, checked_at))):
             updated = record_channel_closure(intent, state=state, checked_at=checked_at, authorize_close=authorize_close)
-            return _receipt_reply(updated) or _closed_reply(updated) or _reply(updated, 'PENDING')
+            return receipt_reply(updated) or _closed_reply(updated) or _reply(updated, 'PENDING')
         if state in ('NOTPAY', 'ABSENT'):
             updated = WeChatRechargeIntent.objects.get(pk=intent.pk)
-            if receipt := _receipt_reply(updated) or _closed_reply(updated):
+            if receipt := receipt_reply(updated) or _closed_reply(updated):
                 return receipt
             if (updated.last_submit_at and updated.last_submit_at == intent.last_submit_at
                     and updated.payment_expires_at and updated.payment_expires_at > now):
@@ -372,10 +378,11 @@ class WeChatRechargeStatusView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
     def post(self, request, pk):
-        if request.account.account_type != ClubAccount.AccountType.BOSS:
+        account = request.account
+        if account.account_type != ClubAccount.AccountType.BOSS:
             raise PermissionDenied('仅充值老板可查询')
-        intent = _owned_intent(request.account, pk)
-        return reconcile_wechat_recharge(intent, request.store)
+        intent = get_object_or_404(_current_buyer_intents(account), pk=pk, buyer_cycle=account.business_cycle)
+        return reconcile_wechat_recharge(intent, request.store, verify_funding_lot=True)
 
 
 @csrf_exempt
