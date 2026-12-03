@@ -19,7 +19,7 @@ from club_accounts.models import ClubAccount
 from common.mysql_test_support import require_disposable_mysql
 from engagement.confirmation import process_order
 from engagement.models import RetirementAudit
-from orders.addon_refund import UserAddonRefundProposalView
+from orders import addon_refund
 from orders.models import GameCategory, Order, OrderAddonPayment, OrderAddonRefund, ServiceAddonConfiguration, ServiceAddonPriceOption
 from orders.tests import test_release_flow as flow
 from orders.tests.factories import make_service
@@ -68,11 +68,15 @@ class AddonRefundRetirementLiveTests(TransactionTestCase):
                 require_disposable_mysql(connections[alias])
         super().setUpClass()
 
-    def create_settled_receipt(self, store, host, amount):
+    def create_settled_receipt(self, store, host, amount, *, original_cycle=1):
         with store_context(store):
             self.client = APIClient(HTTP_HOST=host)
             flow.ReleaseFlowTest.setUp(self)
             buyer, provider = self.accounts[self.boss.pk], self.accounts[self.provider.pk]
+            if original_cycle > 1:
+                ClubAccount.objects.filter(pk__in=[buyer.pk, provider.pk]).update(business_cycle=original_cycle)
+                buyer.refresh_from_db()
+                provider.refresh_from_db()
             profile = self.provider.escort_profile
             profile.deposit_mode, profile.deposit_paid = 'EARNINGS', 0
             profile.save(update_fields=['deposit_mode', 'deposit_paid'])
@@ -225,7 +229,7 @@ class AddonRefundRetirementLiveTests(TransactionTestCase):
         })
         other_store = xinan_store()
         left = self.create_settled_receipt(store, 'sl.esports.club', 500)
-        right = self.create_settled_receipt(other_store, 'xa.esports.club', 600)
+        right = self.create_settled_receipt(other_store, 'xa.esports.club', 600, original_cycle=2)
         self.assertEqual((left.decision_path, left.refund.proposal.case_id), (right.decision_path, right.refund.proposal.case_id))
         account = left.boss if audience == 'boss' else left.provider
         other_account = right.boss if audience == 'boss' else right.provider
@@ -244,30 +248,38 @@ class AddonRefundRetirementLiveTests(TransactionTestCase):
                          (left.refund.payment_id, left.refund.proposal.case_id, 500, True))
         self.assertEqual([row['accepted'] for row in original['decisions']
                           if row['account_id'] == account.pk and row['role'] == account.account_type], [True])
+        order_list = f'/api/orders/orders/{left.refund.order_id}/addons/refund-proposals/'
+        payment_list = left.decision_path.rsplit('/', 2)[0] + '/'
+        list_paths = (order_list, payment_list)
+        summary = [{'payment_id': left.refund.payment_id, 'proposal_id': left.refund.proposal_id,
+                    'status': 'ACCEPTED', 'my_accepted': True}]
+        original_reads = {left.decision_path: original, order_list: summary, payment_list: [original]}
+        for path in list_paths:
+            self.assertEqual(self.ok(self.read_only(left, old, path)), original_reads[path])
         staff_result = self.ok(self.read_only(left, left.staff, left.staff_receipt_path))
         before = (self.ledger(store), self.ledger(other_store))
         ready = Queue()
         resume = Event()
-        read = UserAddonRefundProposalView._read
+        read_response = addon_refund._proposal_read_response
 
-        def hold(view, request, *args, **kwargs):
-            payload = read(view, request, *args, **kwargs)
+        def hold(account, data):
             self.assertFalse(connections[store.database_alias].in_atomic_block)
-            ready.put(payload)
+            ready.put(data)
             self.assertTrue(resume.wait(20), 'Lifecycle did not complete before returning the original decision')
-            return payload
+            return read_response(account, data)
 
-        def inflight():
+        def inflight(path):
+            reader = APIClient(HTTP_HOST=left.host, **old._credentials)
             try:
-                return self.read_only(left, old, left.decision_path)
+                return self.read_only(left, reader, path)
             finally:
                 connections.close_all()
 
         original_cycle = account.business_cycle
-        with patch.object(UserAddonRefundProposalView, '_read', hold), ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(inflight)
+        with patch.object(addon_refund, '_proposal_read_response', hold), ThreadPoolExecutor(max_workers=3) as pool:
+            pending = {path: pool.submit(inflight, path) for path in original_reads}
             try:
-                self.assertEqual(ready.get(timeout=10), original)
+                self.assertCountEqual([ready.get(timeout=10) for _ in pending], list(original_reads.values()))
                 self.assertEqual(self.retire(left, account, audience), original_cycle + 1)
                 with store_context(store):
                     account.refresh_from_db()
@@ -275,6 +287,9 @@ class AddonRefundRetirementLiveTests(TransactionTestCase):
                 self.assertEqual((account.business_cycle, account.license_membership_active), (original_cycle + 1, False))
                 after_retire = self.read_only(left, old, left.decision_path)
                 self.assertEqual(after_retire.status_code, 401, after_retire.data)
+                for path in list_paths:
+                    denied = self.read_only(left, old, path)
+                    self.assertEqual(denied.status_code, 401, denied.data)
                 with patch('django.utils.timezone.now', return_value=check_at + timedelta(seconds=61)):
                     new, new_claim = self.password_session(left.host, account, audience)
                 with store_context(store):
@@ -284,24 +299,37 @@ class AddonRefundRetirementLiveTests(TransactionTestCase):
                 self.assertEqual((old_claim['business_cycle'], new_claim['business_cycle']), (original_cycle, current_cycle))
             finally:
                 resume.set()
-            late = pending.result(timeout=10)
+            late = {path: future.result(timeout=10) for path, future in pending.items()}
 
-        self.assertEqual(late.status_code, 403, late.data)
-        self.assertNotIn('data', late.json())
+        for response in late.values():
+            self.assertEqual(response.status_code, 403, response.data)
+            self.assertNotIn('data', response.json())
         after_resume = self.read_only(left, old, left.decision_path)
         self.assertEqual(after_resume.status_code, 401, after_resume.data)
         fresh = self.read_only(left, new, left.decision_path)
         other = self.read_only(right, other_reader, right.decision_path)
         self.assertEqual((other.status_code, other['X-Store-Slug']), (200, other_store.slug))
         self.assertEqual((other.data['data']['payment_id'], other.data['data']['amount_raw']), (right.refund.payment_id, 600))
+        wrong_host = APIClient(HTTP_HOST=right.host, **new._credentials)
+        for path, expected in zip(list_paths, (summary, [other.data['data']]), strict=True):
+            old_read = self.read_only(left, old, path)
+            self.assertEqual(old_read.status_code, 401, old_read.data)
+            current = self.read_only(left, new, path)
+            self.assertEqual((current.status_code, current.json()), (200, {'code': 0, 'data': []}))
+            local = self.read_only(right, other_reader, path)
+            self.assertEqual((local['X-Store-Slug'], self.ok(local)), (other_store.slug, expected))
+            crossed = self.read_only(right, wrong_host, path)
+            self.assertEqual(crossed.status_code, 401, crossed.data)
         self.assertEqual(self.ok(self.read_only(left, left.staff, left.staff_receipt_path)), staff_result)
         self.assertEqual((self.ledger(store), self.ledger(other_store)), before)
         print(f'{audience} order={left.refund.order_id} payment={left.refund.payment_id} '
               f'case={left.refund.proposal.case_id} proposal={left.refund.proposal_id} refund={left.refund.pk} '
               f'credit={left.refund.buyer_transaction_id} audit={audit.pk} '
               f'cycles={original_cycle}->{original_cycle + 1}->{current_cycle} '
-              f'inflight={late.status_code} old_after_retire={after_retire.status_code} old_after_rejoin={after_resume.status_code} '
-              f'new={fresh.status_code} other={other.status_code} wallet_rows_unchanged={True}', flush=True)
+              f'inflight={late[left.decision_path].status_code} old_after_retire={after_retire.status_code} '
+              f'old_after_rejoin={after_resume.status_code} new={fresh.status_code} other={other.status_code} '
+              f'list_inflight={[late[path].status_code for path in list_paths]} list_new=200_empty '
+              f'list_xinan_cycle={other_account.business_cycle} wallet_rows_unchanged={True}', flush=True)
         self.assertEqual(fresh.status_code, 404, fresh.data)
         self.assertEqual(fresh.json(), {'code': 404, 'msg': '方案不存在'})
 

@@ -739,38 +739,77 @@ class StaffAddonRefundProposalView(APIView):
         return Response({'code': 0, 'data': _data(proposal, account=request.account)})
 
 
+def _matches_original_cycle(proposal, account):
+    if account.business_cycle <= 1:
+        return True
+    intent = proposal.payment.intent
+    if account.account_type == ClubAccount.AccountType.BOSS:
+        order = intent.order
+        return (intent.buyer_id == order.customer_account_id == account.pk
+                and order.business_cycle == account.business_cycle)
+    if account.account_type != ClubAccount.AccountType.PROVIDER:
+        return False
+    shares = proposal.participants.filter(account=account).values_list('share_plan', flat=True).first()
+    if not isinstance(shares, list) or not shares:
+        return False
+    segment_ids = [share.get('segment_id') if isinstance(share, dict) else None for share in shares]
+    if any(type(segment_id) is not int or not 0 < segment_id < 2 ** 63 for segment_id in segment_ids):
+        return False
+    return OrderParticipationSegment.objects.filter(pk__in=segment_ids, attribution__order_id=intent.order_id,
+        provider_account=account, provider_business_cycle=account.business_cycle).count() == len(segment_ids)
+
+
+def _proposal_read_response(account, data):
+    # Check the request's original identity after releasing the read transaction.
+    if account._state.db != current_database() or not ClubAccount.objects.filter(
+            pk=account.pk, account_type=account.account_type, business_cycle=account.business_cycle,
+            is_active=True, can_login=True, license_membership_active=True).exists():
+        return Response({'code': 403, 'msg': '账号状态已变化，请重新登录'}, status=403)
+    if data is None:
+        return Response({'code': 404, 'msg': '方案不存在'}, status=404)
+    return Response({'code': 0, 'data': data})
+
+
 class UserOrderAddonRefundProposalListView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
     def get(self, request, order_id):
+        account = request.account
         if not 0 < order_id <= 9223372036854775807:
-            return Response({'code': 0, 'data': []})
+            return _proposal_read_response(account, [])
 
         from .points_native_addon import requires_refund_history_scope, visible_refund_payments
 
-        rows = OrderAddonRefundDecision.objects.filter(account=request.account, proposal__payment__intent__order_id=order_id)
+        rows = OrderAddonRefundDecision.objects.filter(account=account, proposal__payment__intent__order_id=order_id)
         order = Order.objects.filter(pk=order_id).first()
         if order and requires_refund_history_scope(order):
-            rows = rows.filter(proposal__payment_id__in=visible_refund_payments(order, request.account))
-        decisions = (rows
-            .order_by('-proposal_id')
-            .values_list('proposal__payment_id', 'proposal_id', 'proposal__status', 'accepted')
-        )
-        return Response({'code': 0, 'data': [
-            {'payment_id': payment_id, 'proposal_id': proposal_id, 'status': status, 'my_accepted': accepted}
-            for payment_id, proposal_id, status, accepted in decisions
-        ]})
+            rows = rows.filter(proposal__payment_id__in=visible_refund_payments(order, account))
+        decisions = rows.select_related('proposal__payment__intent__order').only(
+            'accepted', 'proposal__status', 'proposal__payment__intent__buyer_id',
+            'proposal__payment__intent__order__customer_account_id',
+            'proposal__payment__intent__order__business_cycle',
+        ).order_by('-proposal_id')
+        data = [
+            {'payment_id': row.proposal.payment_id, 'proposal_id': row.proposal_id,
+             'status': row.proposal.status, 'my_accepted': row.accepted}
+            for row in decisions if _matches_original_cycle(row.proposal, account)
+        ]
+        return _proposal_read_response(account, data)
 
 
 class UserAddonRefundProposalListView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
 
     @scoped_addon_refund_action
-    def get(self, request, order_id, payment_id):
+    def _read(self, request, order_id, payment_id):
+        account = request.account
         rows = (OrderAddonRefundProposal.objects.select_related('payment__intent')
                 .filter(payment_id=payment_id, payment__intent__order_id=order_id,
-                        decisions__account=request.account).order_by('-pk'))
-        return Response({'code': 0, 'data': [_data(row, account=request.account) for row in rows]})
+                        decisions__account=account).order_by('-pk'))
+        return [_data(row, account=account) for row in rows if _matches_original_cycle(row, account)]
+
+    def get(self, request, order_id, payment_id):
+        return _proposal_read_response(request.account, self._read(request, order_id, payment_id))
 
 
 class UserAddonRefundProposalView(APIView):
@@ -784,41 +823,12 @@ class UserAddonRefundProposalView(APIView):
     @scoped_addon_refund_action
     def _read(self, request, order_id, payment_id, proposal_id):
         proposal = self._visible(request, order_id, payment_id, proposal_id)
-        if not proposal:
+        if not proposal or not _matches_original_cycle(proposal, request.account):
             return None
-        account = request.account
-        if account.business_cycle > 1 and not self._matches_original_cycle(proposal, account):
-            return None
-        return _data(proposal, account=account)
-
-    def _matches_original_cycle(self, proposal, account):
-        intent = proposal.payment.intent
-        if account.account_type == ClubAccount.AccountType.BOSS:
-            order = intent.order
-            return (intent.buyer_id == order.customer_account_id == account.pk
-                    and order.business_cycle == account.business_cycle)
-        if account.account_type != ClubAccount.AccountType.PROVIDER:
-            return False
-        shares = proposal.participants.filter(account=account).values_list('share_plan', flat=True).first()
-        if not isinstance(shares, list) or not shares:
-            return False
-        segment_ids = [share.get('segment_id') if isinstance(share, dict) else None for share in shares]
-        if any(type(segment_id) is not int or not 0 < segment_id < 2 ** 63 for segment_id in segment_ids):
-            return False
-        return OrderParticipationSegment.objects.filter(pk__in=segment_ids, attribution__order_id=intent.order_id,
-            provider_account=account, provider_business_cycle=account.business_cycle).count() == len(segment_ids)
+        return _data(proposal, account=request.account)
 
     def get(self, request, order_id, payment_id, proposal_id):
-        data = self._read(request, order_id, payment_id, proposal_id)
-        # Check the request's original identity after releasing the read transaction.
-        account = request.account
-        if account._state.db != current_database() or not ClubAccount.objects.filter(
-                pk=account.pk, account_type=account.account_type, business_cycle=account.business_cycle,
-                is_active=True, can_login=True, license_membership_active=True).exists():
-            return Response({'code': 403, 'msg': '账号状态已变化，请重新登录'}, status=403)
-        if data is None:
-            return Response({'code': 404, 'msg': '方案不存在'}, status=404)
-        return Response({'code': 0, 'data': data})
+        return _proposal_read_response(request.account, self._read(request, order_id, payment_id, proposal_id))
 
     @transaction.atomic
     @scoped_addon_refund_action
