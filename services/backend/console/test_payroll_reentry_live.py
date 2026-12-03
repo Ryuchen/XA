@@ -180,7 +180,7 @@ class PayrollReentryLiveTest(TransactionTestCase):
         self.assertEqual((debit.amount, debit.coin_units_per_coin), (-amount, 10))
         return order, debit
 
-    def exercise(self, *, live, late_addon=False):
+    def exercise(self, *, live, late_addon=None):
         self.plan.aftersale_fee_fen = 75
         self.plan.save(update_fields=['aftersale_fee_fen'])
         with self.on(self.earliest.replace(day=5)):
@@ -312,7 +312,11 @@ class PayrollReentryLiveTest(TransactionTestCase):
         self.assertEqual(after['refund_deduction_plan']['entries'], [])
 
         if late_addon:
-            return self.exercise_late_addon(run, next_month, colleague)
+            with override_settings(
+                ADDON_PAYMENT_INTERNAL_TESTING=True, ADDON_REFUND_EXECUTION_INTERNAL_TESTING=True,
+                BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=False,
+            ):
+                return late_addon(run, next_month, colleague)
 
         with patch('django.utils.timezone.now', return_value=current_debit.created_at):
             case = AfterSale.objects.create(order=current_order, account=self.orders.account,
@@ -345,10 +349,7 @@ class PayrollReentryLiveTest(TransactionTestCase):
                              (activity['id'], activity['source_key'], confirmed['run_id'], 75, 1075))
             self.assertEqual(self.data(self.confirm(next_month, following)), following)
 
-    @override_settings(ADDON_PAYMENT_INTERNAL_TESTING=True, ADDON_REFUND_EXECUTION_INTERNAL_TESTING=True,
-                       BOSS_FUNDING_SELECTION_ENABLED=False, ORDINARY_SERVICE_FUNDING_ENABLED=False)
-    def exercise_late_addon(self, original, next_month, colleague):
-        from common.mysql_test_support import mysql_settlement_time
+    def post_late_addon_refund(self, original, *, refund_at=None):
         from engagement.models import PointFundingLot
         from orders.models import AfterSale, OrderAddonPayment
         from orders.tests.test_addon_intents import AddonIntentTests
@@ -394,7 +395,7 @@ class PayrollReentryLiveTest(TransactionTestCase):
         self.assertEqual((debit.amount, debit.balance_after - debit.balance_before, debit.coin_units_per_coin),
                          (-amount, -amount, 10))
         self.assertGreater(debit.created_at, original.confirmed_at)
-        with mysql_settlement_time(paid_at + timedelta(minutes=1)):
+        with mysql_settlement_time(refund_at or paid_at + timedelta(minutes=1)):
             staff = staff_client(['order:refund'])
             AfterSale.objects.create(order=addon.order, account=addon.boss, reason='晚核加购实退对账',
                                      affected_provider_account_ids=[addon.provider.pk])
@@ -415,7 +416,13 @@ class PayrollReentryLiveTest(TransactionTestCase):
         self.assertEqual((receipt['refund_id'], refund.amount, credit.amount, credit.coin_units_per_coin,
                           credit.balance_before, credit.balance_after),
                          (refund.pk, 50, 50, 10, debit.balance_after, 3000 - amount + 50))
+        return payment, refund
 
+    def exercise_late_addon(self, original, next_month, colleague):
+        payment, refund = self.post_late_addon_refund(original)
+        debit, credit = payment.buyer_transaction, refund.buyer_transaction
+        wallet, amount = debit.wallet, -debit.amount
+        slug = current_store().slug
         query = {'month': original.month.strftime('%Y-%m')}
         history_url = '/api/admin/payroll/runs/'
         original_replay = self.data(self.confirm(original.month, original.snapshot))
@@ -482,10 +489,10 @@ class PayrollReentryLiveTest(TransactionTestCase):
         primary_client = self.payroll
         confirmation_time = timezone.make_aware(datetime.combine(self.today, time(12))).astimezone(UTC)
         with patch('django.utils.timezone.now', return_value=confirmation_time):
-            primary = self.exercise(live=True, late_addon=True)
+            primary = self.exercise(live=True, late_addon=self.exercise_late_addon)
             with store_context(self.other_store):
                 self.prepare_store('xa.esports.club')
-                secondary = self.exercise(live=True, late_addon=True)
+                secondary = self.exercise(live=True, late_addon=self.exercise_late_addon)
                 denied = primary_client.get('/api/admin/payroll/runs/', HTTP_HOST='xa.esports.club')
                 self.assertEqual(denied.status_code, 401, denied.content)
         for client, slug, confirmed in (
@@ -496,6 +503,82 @@ class PayrollReentryLiveTest(TransactionTestCase):
             self.assertEqual((response['X-Store-Slug'], row['id'], row['fingerprint']),
                              (slug, confirmed['run_id'], confirmed['fingerprint']))
         self.assertNotEqual(primary['fingerprint'], secondary['fingerprint'])
+
+    def exercise_cross_month_addon_roi(self, original, next_month, colleague):
+        def instant(day):
+            return timezone.make_aware(datetime.combine(day, time(12))).astimezone(original.confirmed_at.tzinfo)
+
+        refund_day = next_month.replace(day=2)
+        payment, refund = self.post_late_addon_refund(original, refund_at=instant(refund_day))
+        debit, credit = payment.buyer_transaction, refund.buyer_transaction
+        paid_day = timezone.localdate(debit.created_at)
+        self.assertEqual(paid_day.replace(day=1), original.month)
+        self.assertEqual(timezone.localdate(credit.created_at), refund_day)
+        amount = -debit.amount
+        self.assertEqual((amount, credit.amount), (150 if current_store().slug == 'shenglang' else 180, 50))
+
+        with mysql_settlement_time(instant(next_month.replace(day=5))):
+            self.assign(next_month, account=colleague)
+            preview = self.preview(next_month)
+            self.assertTrue(preview['can_confirm'], preview['warnings'])
+            current = self.data(self.confirm(next_month, preview))
+            line = self.employee_line(current)
+            late, = line['late_addon_sources']
+            self.assertEqual((late['original_run_id'], late['payment_id'], late['performance_fen'],
+                              *self.performance(line)),
+                             (original.pk, payment.pk, amount // 2, -50, 0, 1000 + amount // 2))
+            self.assertFalse(PayrollRefundPerformanceApplication.objects.filter(
+                adjustment__addon_refund=refund).exists())
+            self.assertEqual(self.data(self.confirm(next_month, preview)), current)
+            self.assertEqual(PayrollRun.objects.get(pk=original.pk).snapshot, original.snapshot)
+            self.assertEqual(self.employee_line(original.snapshot)['total_fen'], 1400)
+        wallet = debit.wallet
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, 3000 - amount + 50)
+        self.assertEqual(list(wallet.transactions.filter(order__isnull=True).order_by('pk')
+                              .values_list('pk', flat=True)), [debit.pk, credit.pk])
+        return original.month, next_month, refund_day, amount
+
+    def test_operating_revenue_keeps_late_addon_payment_and_refund_in_their_own_months(self):
+        from datetime import UTC
+
+        if self.other_store is None:
+            self.skipTest('Requires two isolated store databases')
+        if connection.vendor == 'sqlite':
+            # Keep the real API and wallet postings while substituting the MySQL-only event lock and clock.
+            self.enterContext(override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True))
+            self.enterContext(patch('console.payroll_event_barrier._acquire'))
+            self.enterContext(patch(f'{__name__}.mysql_settlement_time', side_effect=lambda instant: patch(
+                'django.utils.timezone.now', return_value=instant)))
+        self.today = self.current.replace(day=10)
+        # Django normalizes stored confirmation timestamps to UTC on reload.
+        confirmation_time = timezone.make_aware(datetime.combine(self.today, time(12))).astimezone(UTC)
+        primary_client = self.payroll
+        with patch('django.utils.timezone.now', return_value=confirmation_time):
+            primary = self.exercise(live=True, late_addon=self.exercise_cross_month_addon_roi)
+            with store_context(self.other_store):
+                self.prepare_store('xa.esports.club')
+                secondary = self.exercise(live=True, late_addon=self.exercise_cross_month_addon_roi)
+
+        url = '/api/admin/operating-roi/'
+        for client, slug, (paid_month, refund_month, refund_day, paid_amount) in (
+            (primary_client, 'shenglang', primary), (self.payroll, 'xinan', secondary),
+        ):
+            following = (refund_month.replace(day=28) + timedelta(days=4)).replace(day=1)
+            with self.subTest(store=slug), self.on(refund_day + timedelta(days=5)):
+                for start, end, expected in (
+                    (paid_month, refund_month - timedelta(days=1), (800 + paid_amount, 200, 600 + paid_amount, 2700)),
+                    (refund_month, following - timedelta(days=1), (0, 50, -50, 2000 + paid_amount)),
+                ):
+                    response = client.get(url, {'start_date': start.isoformat(), 'end_date': end.isoformat()})
+                    self.assertEqual(response['X-Store-Slug'], slug)
+                    operating = self.data(response)['operating']
+                    self.assertEqual(operating['revenue_review_order_ids'], [])
+                    self.assertEqual((operating['paid_consumption_fen'], operating['refunded_consumption_fen'],
+                                      operating['net_consumption_fen'], operating['salary_cost_fen']), expected)
+        self.assertEqual(primary_client.get(url, {
+            'start_date': primary[0].isoformat(), 'end_date': primary[2].isoformat(),
+        }, HTTP_HOST='xa.esports.club').status_code, 401)
 
     def exercise_deferred_waiver(self, *, live):
         colleague, _ = self.staff([])
