@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlsplit
 from django.apps import apps
 from django.conf import settings
 from django.core import signing
+from django.db import DatabaseError, InterfaceError
 from django.http import FileResponse, Http404, HttpResponse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_safe
@@ -19,10 +20,12 @@ from PIL import Image, UnidentifiedImageError
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
 
 from club_accounts.authentication import ClubAccountAuthentication, ClubAccountAuthenticationUnavailable
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
+from club_accounts.tokens import account_for_claims
 from console.permissions import get_account_permissions, is_console_account
 from stores.context import current_store
 from stores.media import media_root, store_slug, with_store_query
@@ -63,7 +66,48 @@ def public_media_path(url):
     return path.startswith(PUBLIC_PREFIXES)
 
 
-def may_read(account, obj):
+def _may_read_application_voice(account, recording, proof):
+    if any(type(proof.get(key)) is not int or proof[key] <= 0 for key in ('id', 'application_id', 'order_id')):
+        return False
+    voice = recording.submissions.filter(pk=proof['id'], application_id=proof['application_id'],
+        application__order_id=proof['order_id'], owner_id=recording.owner_id).select_related(
+        'application__order', 'owner__escort_profile__user').first()
+    if voice is None:
+        return False
+    application, owner = voice.application, voice.owner
+    if owner.pk == application.applicant_id:
+        cycle = application.applicant_business_cycle
+    elif owner.pk == application.partner_id:
+        cycle = application.partner_business_cycle
+    else:
+        return False
+    if account.account_type == ClubAccount.AccountType.PROVIDER:
+        return account.pk == owner.pk
+    if account.account_type == ClubAccount.AccountType.BOSS:
+        if application.order.customer_account_id != account.pk:
+            return False
+    elif not is_console_account(account) or 'order:view' not in get_account_permissions(account):
+        return False
+    if application.status == 'SELECTED':
+        return True
+    if (application.status != 'PENDING' or owner.business_cycle != cycle
+            or owner.account_type != ClubAccount.AccountType.PROVIDER or not owner.is_active
+            or not owner.can_login or not owner.license_membership_active):
+        return False
+    profile = getattr(owner, 'escort_profile', None)
+    if (not profile or not profile.user.is_active or not profile.is_verified
+            or (settings.PROVIDER_WECHAT_GATE_ENABLED and profile.wechat_acceptance_error())):
+        return False
+    from orders.applications import ApplicationError, check_application_intake
+    try:
+        check_application_intake(application.order)
+    except ApplicationError:
+        return False
+    from users.recruitment_eligibility import recruitment_acceptance_error
+    return not recruitment_acceptance_error(owner)
+
+
+def may_read(account, obj, *, application_voice=None):
     if not account or not account.is_active or not account.can_login:
         return False
     if account.account_type in (ClubAccount.AccountType.BOSS, ClubAccount.AccountType.PROVIDER):
@@ -75,12 +119,11 @@ def may_read(account, obj):
         role = message_role(obj.message.room.order, account)
         return role in ('BOSS', 'PROVIDER', 'STAFF') or (role == 'FORMER_PROVIDER' and obj.message.author_id == account.pk)
     if label == 'users.voicerecording':
-        if account.account_type == ClubAccount.AccountType.PROVIDER and obj.owner_id == account.pk:
-            return True
-        submissions = obj.submissions.filter(application__status__in=['PENDING', 'SELECTED'])
-        if account.account_type == ClubAccount.AccountType.BOSS:
-            return submissions.filter(application__order__customer_account_id=account.pk).exists()
-        return is_console_account(account) and 'order:view' in get_account_permissions(account) and submissions.exists()
+        if account.account_type in (ClubAccount.AccountType.BOSS, ClubAccount.AccountType.PROVIDER) and not account.can_view:
+            return False
+        if application_voice is not None:
+            return _may_read_application_voice(account, obj, application_voice)
+        return account.account_type == ClubAccount.AccountType.PROVIDER and obj.owner_id == account.pk
     if label in ('orders.ordersegmentreportimage', 'orders.ordersegmentreportsubmission', 'orders.ordersegmentsubmissionimage'):
         if label == 'orders.ordersegmentreportimage':
             report = obj.report
@@ -146,27 +189,56 @@ def _ticket_matches_account(grant, account):
     return True
 
 
-def _may_read_grant(account, obj, audition_candidate):
-    if audition_candidate is None:
+def _may_read_grant(account, obj, grant):
+    if 'application_voice' in grant:
+        proof = grant['application_voice']
+        if ('audition_candidate' in grant or obj._meta.label_lower != 'users.voicerecording'
+                or not isinstance(proof, dict)):
+            return False
+        return may_read(account, obj, application_voice=proof)
+    if 'audition_candidate' not in grant:
         return may_read(account, obj)
     if (obj._meta.label_lower != 'users.voicerecording' or not account or not account.is_active
             or not account.can_login or not account.license_membership_active):
         return False
     from orders.staff_auditions import can_listen
-    return can_listen(account, obj, audition_candidate)
+    return can_listen(account, obj, grant['audition_candidate'])
 
 
-def private_media_url(request, field, *, audition_candidate=None):
+def _signed_url(request, grant):
+    ticket = signing.dumps(grant, salt=SALT, compress=True)
+    url = with_store_query(f'/api/media/private/{ticket}/')
+    return request.build_absolute_uri(url) if hasattr(request, 'build_absolute_uri') else url
+
+
+def _recheck_application_voice(request, obj, grant):
+    """Recheck the original reader and verified recording after file I/O."""
+    try:
+        if isinstance(getattr(request, 'successful_authenticator', None), ClubAccountAuthentication):
+            account = account_for_claims(request.auth)
+        else:
+            account = ClubAccount.objects.filter(pk=grant['account']).first()
+        if not _ticket_matches_account(grant, account):
+            return False
+        current = type(obj).objects.filter(pk=obj.pk, owner_id=obj.owner_id, audio=obj.audio.name,
+            request_fingerprint=obj.request_fingerprint, title=obj.title, size=obj.size,
+            content_type=obj.content_type).first()
+        return current is not None and _may_read_grant(account, current, grant)
+    except TokenError:
+        return False
+    except (DatabaseError, InterfaceError) as exc:
+        raise ClubAccountAuthenticationUnavailable() from exc
+
+
+def private_media_url(request, field, *, audition_candidate=None, application_voice=None):
     if current_store() is None:
         return ''
     account = getattr(request, 'account', None)
     obj = field.instance
     label = obj._meta.label_lower
-    if field.field.name not in PRIVATE_FIELDS.get(label, ()) or not _may_read_grant(account, obj, audition_candidate):
+    if not account or not obj.pk or not field or field.field.name not in PRIVATE_FIELDS.get(label, ()):
         return ''
-    if not obj.pk or not field:
-        return ''
-    ticket = signing.dumps({
+    grant = {
         'account': account.pk, 'account_type': account.account_type,
         'business_cycle': account.business_cycle if account.account_type in
             (ClubAccount.AccountType.BOSS, ClubAccount.AccountType.PROVIDER) else None,
@@ -174,9 +246,19 @@ def private_media_url(request, field, *, audition_candidate=None):
         'field': field.field.name, 'file': _fingerprint(field),
         'store_slug': store_slug(),
         **({'audition_candidate': audition_candidate} if audition_candidate is not None else {}),
-    }, salt=SALT, compress=True)
-    url = with_store_query(f'/api/media/private/{ticket}/')
-    return request.build_absolute_uri(url) if hasattr(request, 'build_absolute_uri') else url
+    }
+    if application_voice is not None:
+        grant['application_voice'] = {
+            'id': application_voice.pk, 'application_id': application_voice.application_id,
+            'order_id': application_voice.application.order_id,
+        }
+    if not _may_read_grant(account, obj, grant):
+        return ''
+    if application_voice is not None:
+        from users.voice_availability import recording_available
+        if not recording_available(obj, verify_content=True) or not _recheck_application_voice(request, obj, grant):
+            return ''
+    return _signed_url(request, grant)
 
 
 class RenewPrivateMediaView(APIView):
@@ -200,8 +282,7 @@ class RenewPrivateMediaView(APIView):
             if grant['field'] not in PRIVATE_FIELDS.get(grant['model'], ()):
                 raise Http404
             obj = apps.get_model(grant['model']).objects.filter(pk=grant['pk']).first()
-            audition_candidate = grant.get('audition_candidate')
-            if obj is None or not _may_read_grant(request.account, obj, audition_candidate):
+            if obj is None or not _may_read_grant(request.account, obj, grant):
                 raise Http404
             field = getattr(obj, grant['field'])
             if not field or _fingerprint(field) != grant['file']:
@@ -210,8 +291,11 @@ class RenewPrivateMediaView(APIView):
                 from users.voice_availability import recording_available
                 if not recording_available(obj, verify_content=True):
                     raise Http404
-            return Response({'code': 0, 'data': {'url': private_media_url(request, field,
-                                                                         audition_candidate=audition_candidate)}})
+                if 'application_voice' in grant and not _recheck_application_voice(request, obj, grant):
+                    raise Http404
+            url = (private_media_url(request, field, audition_candidate=grant['audition_candidate'])
+                   if 'audition_candidate' in grant else _signed_url(request, grant))
+            return Response({'code': 0, 'data': {'url': url}})
         except (signing.BadSignature, KeyError, TypeError, ValueError, Http404):
             return Response({'code': 404, 'msg': '图片已变更或无查看权限，请刷新列表'}, status=404)
 
@@ -250,7 +334,7 @@ def private_media(request, ticket):
             account = ClubAccount.objects.filter(pk=grant['account']).first()
         obj = apps.get_model(label).objects.filter(pk=grant['pk']).first()
         if (obj is None or not _ticket_matches_account(grant, account)
-                or not _may_read_grant(account, obj, audition_candidate)):
+                or not _may_read_grant(account, obj, grant)):
             raise Http404
         field = getattr(obj, field_name)
         if not field or _fingerprint(field) != grant['file']:
@@ -266,6 +350,8 @@ def private_media(request, ticket):
             if label == 'users.voicerecording':
                 from users.voice_availability import recording_matches
                 if not recording_matches(obj, handle, verify_content=True):
+                    raise Http404
+                if 'application_voice' in grant and not _recheck_application_voice(request, obj, grant):
                     raise Http404
                 handle.seek(0)
                 from .audio_ranges import audio_response

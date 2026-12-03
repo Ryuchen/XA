@@ -584,6 +584,10 @@ class OrderDetailView(APIView):
         if order is None:
             return Response({'code': 404, 'msg': '订单不存在或无权查看'}, status=404)
         data = OrderSerializer(order, context=context).data
+        if (account.account_type == ClubAccount.AccountType.BOSS and order.customer_account_id == account.pk
+                and order.requires_boss_selection):
+            from .applications import selected_audition_applications_data
+            data['selected_audition_applications'] = selected_audition_applications_data(order, request)
         from .early_completion_hours import detail_summary
         if not context.get('_provider_pool_view'):
             data['early_completion_hours'] = detail_summary(

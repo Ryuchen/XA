@@ -114,6 +114,11 @@ def public_order(order):
             with transaction.atomic(), ExitStack() as stack:
                 _enter_assignment_scope(stack, order)
                 return public_order(order)
+    check_application_intake(order)
+
+
+def check_application_intake(order):
+    """Check order state and direct payment evidence without entering an assignment scope."""
     from .direct_payment_models import DirectPaymentIntent
     from .direct_payment_quote import quote_matches_intent
     intent = DirectPaymentIntent.objects.filter(order=order).first()
@@ -179,7 +184,8 @@ def application_data(row,order=None, *, profiles=None, request=None):
             voice = voices.get(member['id'])
             if voice and not recording_available(voice.recording):
                 unavailable.add(member['id'])
-            url = private_media_url(request, voice.recording.audio) if voice and member['id'] not in unavailable else ''
+            url = (private_media_url(request, voice.recording.audio, application_voice=voice)
+                   if voice and member['id'] not in unavailable else '')
             member['recording'] = ({'id': voice.recording_id, 'title': voice.recording.title,
                 'duration_ms': voice.recording.duration_ms, 'audio_url': url} if url else None)
     if audition_recordings_required(order or row.order):
@@ -277,6 +283,17 @@ def participant_acceptance_reason(order, row, account):
 def application_rows(order):
     return order.application_list if hasattr(order,'application_list') else order.applications.select_related(
         'applicant__escort_profile__level', 'partner__escort_profile__level').prefetch_related('voices__recording')
+
+def selected_audition_applications_data(order, request):
+    rows = (order.applications.filter(status=OrderApplication.Status.SELECTED, voices__isnull=False).distinct()
+            .select_related('applicant__escort_profile__level', 'partner__escort_profile__level')
+            .prefetch_related('voices__recording'))
+    result = []
+    for row in rows:
+        data = application_data(row, order, request=request)
+        if any(member.get('recording') for member in data['members']):
+            result.append(data)
+    return result
 
 def applications_data(order, request, *, validate_readiness=False):
     if not request or not getattr(request, 'account', None):

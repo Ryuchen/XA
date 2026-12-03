@@ -152,6 +152,8 @@ class VoiceRecordingApiTests(APITestCase):
         self.assertEqual(head.content, b'')
 
     def test_staff_audition_bytes_require_the_original_boss_login(self):
+        from users.voice_availability import recording_matches
+
         self.auth(self.provider)
         upload = self.client.post('/api/users/recordings/', {
             'audio': audio_file(), 'client_request_id': uuid4().hex,
@@ -166,7 +168,7 @@ class VoiceRecordingApiTests(APITestCase):
             group=group, active_group=group, status=StaffAudition.Status.OPEN, created_at=now,
             expires_at=now + timedelta(minutes=5),
         )
-        StaffAuditionCandidate.objects.create(
+        candidate = StaffAuditionCandidate.objects.create(
             audition=audition, lead=self.provider, lead_cycle=self.provider.business_cycle,
             lead_recording_id=upload.data['data']['id'], created_at=now,
         )
@@ -179,6 +181,27 @@ class VoiceRecordingApiTests(APITestCase):
         self.assertEqual((part.status_code, b''.join(part.streaming_content)), (206, b'RIFF'))
         self.assertIn('no-store', part['Cache-Control'])
         self.assertEqual(self.client.head(path).status_code, 200)
+
+        grant = {'ticket': path.rstrip('/').rsplit('/', 1)[-1]}
+        available = self.client.post('/api/media/renew/', grant, format='json')
+        self.assertEqual(available.status_code, 200, available.data)
+        self.assertTrue(available.data['data']['url'])
+        for row, name, prior in ((candidate, 'withdrawn_at', None), (audition, 'expires_at', audition.expires_at)):
+            def verify_then_invalidate(recording, handle, *, verify_content):
+                matches = recording_matches(recording, handle, verify_content=verify_content)
+                if verify_content:
+                    self.assertTrue(matches)
+                    type(row).objects.filter(pk=row.pk).update(**{name: now})
+                return matches
+
+            with self.subTest(change=name), patch('users.voice_availability.recording_matches',
+                                                   side_effect=verify_then_invalidate) as verify:
+                denied = self.client.post('/api/media/renew/', grant, format='json')
+                self.assertTrue(any(call.kwargs['verify_content'] for call in verify.call_args_list))
+                self.assertEqual(denied.status_code, 200, denied.data)
+                self.assertEqual(denied.data['data']['url'], '')
+                self.assertEqual(self.client.get(path, HTTP_RANGE='bytes=0-3').status_code, 404)
+            type(row).objects.filter(pk=row.pk).update(**{name: prior})
 
         other_boss = get_or_create_account_for_legacy_user(make_user())
         for account in (None, other_boss, self.provider):

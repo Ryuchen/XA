@@ -2,6 +2,7 @@
 import os
 from datetime import timedelta
 from unittest import skipUnless
+from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -10,9 +11,10 @@ from django.utils import timezone
 from rest_framework.test import APITransactionTestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user
-from orders.models import OrderApplication
+from orders.models import Order, OrderApplication
 from orders.tests import test_release_flow as release_flow
 from orders.tests.factories import make_provider, make_user
+from orders.tests.test_reservation_api import LIST_URL, iso, slot
 from users.test_voice_recordings import audio_file
 
 
@@ -199,6 +201,8 @@ class AuditionRecordingTests(APITransactionTestCase):
         for content in (original[:20], replacement):
             with self.subTest(size=len(content)):
                 file_path.write_bytes(content)
+                current = self.ok(self.client.get(f"/api/orders/orders/{order['id']}/"))
+                self.assertIsNone(current['applications'][0]['members'][0]['recording'])
                 self.assertEqual(self.client.get(path).status_code, 404)
                 self.assertEqual(self.client.head(path).status_code, 404)
                 self.assertEqual(self.client.get(path, HTTP_RANGE='bytes=0-43').status_code, 404)
@@ -212,6 +216,265 @@ class AuditionRecordingTests(APITransactionTestCase):
         self.assertEqual(audio.status_code, 206)
         self.assertEqual(b''.join(audio.streaming_content), original[44:54])
         self.ok(self.client.post(select, {}, format='json'))
+
+    @override_settings(PROVIDER_WECHAT_GATE_ENABLED=True)
+    def test_paid_audition_read_and_renew_recheck_current_access_after_reservation(self):
+        provider = self.prepare(self.provider)
+        recording = self.upload(self.provider, '预约前试音')
+        order = self.order()
+        detail = f"/api/orders/orders/{order['id']}/"
+        self.login(self.provider)
+        self.ok(self.client.post(detail + 'grab/', {'recording_id': recording['id']}, format='json'))
+        self.login(self.boss)
+        application = self.ok(self.client.get(detail))['applications'][0]
+        audio = urlsplit(application['members'][0]['recording']['audio_url']).path
+        refresh_audio = {'ticket': audio.rstrip('/').rsplit('/', 1)[-1]}
+        self.ok(self.client.post('/api/media/renew/', refresh_audio, format='json'))
+
+        from console.reservation_deadlines import save_deadlines
+        save_deadlines(30, 60, 0, lambda *_: None)
+        reservation = self.ok(self.client.post(LIST_URL, {
+            'provider_account_id': provider.pk, 'service_id': self.service.pk,
+            'start_time': iso(slot(hour=10)), 'end_time': iso(slot(hour=12)), 'game_rounds': 2,
+        }, format='json'))
+        self.assertEqual(reservation['status'], 'PENDING')
+        self.login(self.provider)
+        self.assertEqual(self.ok(self.client.post(
+            f"{LIST_URL}{reservation['id']}/confirm/", {}, format='json'))['status'], 'CONFIRMED')
+        self.login(self.boss)
+
+        profile = self.provider.escort_profile
+        profile.is_verified = False
+        profile.save(update_fields=['is_verified'])
+        current = self.ok(self.client.get(detail))['applications'][0]
+        self.assertEqual(current['id'], application['id'])
+        self.assertFalse(current['ready'])
+        with self.subTest(revocation='provider qualification'):
+            self.assertEqual((current['members'][0]['recording'] is None,
+                              self.client.post('/api/media/renew/', refresh_audio, format='json').status_code,
+                              self.client.get(audio, HTTP_RANGE='bytes=0-3').status_code), (True, 404, 404))
+        self.login(self.provider)
+        invitation = f"{detail}applications/{application['id']}/mine/"
+        self.assertEqual(self.ok(self.client.get(invitation))['application']['id'], application['id'])
+        provider.can_view = False
+        provider.save(update_fields=['can_view'])
+        invited = self.ok(self.client.get(invitation))['application']
+        self.assertEqual(invited['id'], application['id'])
+        self.assertIsNone(invited['members'][0]['recording'])
+        provider.can_view = True
+        provider.save(update_fields=['can_view'])
+
+        profile.is_verified = True
+        profile.save(update_fields=['is_verified'])
+        self.login(self.boss)
+        provider.is_openid_bound = False
+        provider.save(update_fields=['is_openid_bound'])
+        current = self.ok(self.client.get(detail))['applications'][0]
+        self.assertFalse(current['ready'])
+        self.assertIsNone(current['members'][0]['recording'])
+        self.assertEqual(self.client.post('/api/media/renew/', refresh_audio, format='json').status_code, 404)
+        provider.is_openid_bound = True
+        provider.save(update_fields=['is_openid_bound'])
+        self.ok(self.client.post('/api/media/renew/', refresh_audio, format='json'))
+        boss = self.accounts[self.boss.pk]
+        boss.can_view = False
+        boss.save(update_fields=['can_view'])
+        current = self.ok(self.client.get(detail))['applications'][0]
+        self.assertEqual(current['id'], application['id'])
+        with self.subTest(revocation='buyer view permission'):
+            self.assertEqual((current['members'][0]['recording'] is None,
+                              self.client.post('/api/media/renew/', refresh_audio, format='json').status_code,
+                              self.client.get(audio, HTTP_RANGE='bytes=0-3').status_code), (True, 404, 404))
+        self.assertEqual(OrderApplication.objects.get(pk=application['id']).status, 'PENDING')
+
+    def test_reused_recording_keeps_the_two_application_grants_separate(self):
+        from types import SimpleNamespace
+        from django.core import signing
+
+        from common.private_media import SALT, private_media_url
+        from users.models import ProviderRegistration, RecruitmentAdmission, RecruitmentPosition, RecruitmentResult
+
+        provider = self.prepare(self.provider)
+        recording = self.upload(self.provider, '两单共用试音')
+        selected = self.order()
+        pending = self.ok(self.client.post('/api/orders/create/', {'service_id': self.service.pk,
+            'dispatch_mode': 'BOSS_SELECT', 'support_contact_id': self.card.pk,
+            'client_request_id': 'voice-order-other'}, format='json'))
+        self.login(self.provider)
+        paths = [f"/api/orders/orders/{order['id']}/" for order in (selected, pending)]
+        for path in paths:
+            self.ok(self.client.post(path + 'grab/', {'recording_id': recording['id']}, format='json'))
+        selected_application, pending_application = [OrderApplication.objects.get(order_id=order['id'])
+                                                       for order in (selected, pending)]
+        self.login(self.boss)
+
+        def audio(path):
+            return self.ok(self.client.get(path))['applications'][0]['members'][0]['recording']
+
+        def check_ticket(path, status):
+            ticket = path.rstrip('/').rsplit('/', 1)[-1]
+            renewed = self.client.post('/api/media/renew/', {'ticket': ticket}, format='json')
+            self.assertEqual(renewed.status_code, 200 if status == 206 else status)
+            self.assertEqual(self.client.get(path, HTTP_RANGE='bytes=0-3').status_code, status)
+            if status == 206:
+                renewed_path = urlsplit(renewed.data['data']['url']).path
+                self.assertEqual(self.client.get(renewed_path, HTTP_RANGE='bytes=0-3').status_code, 206)
+
+        chosen_url, pending_url = [urlsplit(audio(path)['audio_url']).path for path in paths]
+        self.ok(self.client.post(f"{paths[0]}applications/{selected_application.pk}/select/", {}, format='json'))
+        profile = self.provider.escort_profile
+        profile.is_verified = False
+        profile.save(update_fields=['is_verified'])
+        check_ticket(chosen_url, 206)
+        self.assertIsNone(audio(paths[1]))
+        check_ticket(pending_url, 404)
+        self.assertNotEqual(chosen_url, pending_url)
+        original_grant = signing.loads(chosen_url.rstrip('/').rsplit('/', 1)[-1], salt=SALT)
+        del original_grant['application_voice']
+        unbound = signing.dumps(original_grant, salt=SALT)
+        check_ticket(f'/api/media/private/{unbound}/', 404)
+        with self.subTest(recovery='selected application from the original order'):
+            selected_rows = self.ok(self.client.get(paths[0]))['selected_audition_applications']
+            self.assertEqual([(row['id'], row['status'], row['ready']) for row in selected_rows],
+                             [(selected_application.pk, 'SELECTED', False)])
+            recovered = selected_rows[0]['members'][0]['recording']
+            self.assertEqual(recovered['id'], recording['id'])
+            check_ticket(urlsplit(recovered['audio_url']).path, 206)
+            self.assertFalse(self.ok(self.client.get(paths[1]))['selected_audition_applications'])
+        self.login(self.provider)
+        invitation = f"{paths[1]}applications/{pending_application.pk}/mine/"
+        owner_audio = self.ok(self.client.get(invitation))['application']['members'][0]['recording']
+        check_ticket(urlsplit(owner_audio['audio_url']).path, 206)
+        profile.is_verified = True
+        profile.save(update_fields=['is_verified'])
+        self.login(self.boss)
+
+        # A scoped ticket cannot follow its application to another order.
+        OrderApplication.objects.filter(pk=pending_application.pk).update(order_id=selected['id'])
+        check_ticket(pending_url, 404)
+        OrderApplication.objects.filter(pk=pending_application.pk).update(order_id=pending['id'])
+        for cycle in (None, provider.business_cycle + 1):
+            OrderApplication.objects.filter(pk=pending_application.pk).update(applicant_business_cycle=cycle)
+            self.assertIsNone(audio(paths[1]))
+            check_ticket(pending_url, 404)
+        OrderApplication.objects.filter(pk=pending_application.pk).update(applicant_business_cycle=provider.business_cycle)
+        check_ticket(pending_url, 206)
+
+        staff = self.accounts[self.admin.pk]
+        rule = RecruitmentPosition.objects.create(code='voice-order-role').rules.create(
+            version=1, title='试音岗位', operator=staff, validity_days=30, accepting=True,
+            training_standard='训练要求', assessment_standard='考核要求')
+        registration = ProviderRegistration.objects.create(username='voice-recruit', phone='13900001014',
+            account=provider, id_number_hash='b' * 64, recruitment_rule=rule,
+            status=ProviderRegistration.Status.APPROVED)
+        facts = {'application': registration, 'position_rule': rule, 'identity_hash': registration.id_number_hash,
+                 'application_revision': 1, 'occurred_at': timezone.now(), 'recorded_by': staff, 'passed': True}
+        training = RecruitmentResult.objects.create(**facts, stage=RecruitmentResult.Stage.TRAINING,
+                                                     source_reference='voice-training')
+        assessment = RecruitmentResult.objects.create(**facts, stage=RecruitmentResult.Stage.ASSESSMENT,
+            source_reference='voice-assessment', training_result=training, valid_until=timezone.now() + timedelta(days=30))
+        admission = RecruitmentAdmission.objects.create(application=registration, account=provider,
+            business_cycle=provider.business_cycle, assessment_result=assessment, admitted_by=staff, admitted_at=timezone.now())
+        check_ticket(pending_url, 206)
+        staff_voice = pending_application.voices.get()
+        staff_url = private_media_url(SimpleNamespace(account=staff), staff_voice.recording.audio,
+                                      application_voice=staff_voice)
+        self.assertTrue(staff_url)
+        self.login(self.admin)
+        check_ticket(urlsplit(staff_url).path, 206)
+        role = self.admin.admin_membership.roles.get()
+        permissions = role.permissions
+        role.permissions = [perm for perm in permissions if perm != 'order:view']
+        role.save(update_fields=['permissions'])
+        check_ticket(urlsplit(staff_url).path, 404)
+        role.permissions = permissions
+        role.save(update_fields=['permissions'])
+        RecruitmentAdmission.objects.filter(pk=admission.pk).update(business_cycle=provider.business_cycle + 1)
+        check_ticket(urlsplit(staff_url).path, 404)
+        self.login(self.boss)
+        self.assertIsNone(audio(paths[1]))
+        check_ticket(pending_url, 404)
+        check_ticket(chosen_url, 206)
+
+    def test_pending_audio_stops_when_its_order_or_legacy_provider_is_disabled(self):
+        self.prepare(self.provider)
+        recording = self.upload(self.provider, '停止报名试音')
+        order = self.order()
+        path = f"/api/orders/orders/{order['id']}/"
+        self.login(self.provider)
+        self.ok(self.client.post(path + 'grab/', {'recording_id': recording['id']}, format='json'))
+        self.login(self.boss)
+        application = self.ok(self.client.get(path))['applications'][0]
+        audio = urlsplit(application['members'][0]['recording']['audio_url']).path
+        grant = {'ticket': audio.rstrip('/').rsplit('/', 1)[-1]}
+
+        def verify_denial():
+            row = self.ok(self.client.get(path))['applications'][0]
+            self.assertEqual(row['id'], application['id'])
+            self.assertEqual((row['members'][0]['recording'] is None,
+                              self.client.post('/api/media/renew/', grant, format='json').status_code,
+                              self.client.get(audio, HTTP_RANGE='bytes=0-3').status_code), (True, 404, 404))
+
+        with self.subTest(change='legacy provider suspended'):
+            self.provider.is_active = False
+            self.provider.save(update_fields=['is_active'])
+            verify_denial()
+        self.provider.is_active = True
+        self.provider.save(update_fields=['is_active'])
+        self.ok(self.client.post('/api/media/renew/', grant, format='json'))
+        original_deadline = Order.objects.get(pk=order['id']).auto_cancel_at
+        Order.objects.filter(pk=order['id']).update(auto_cancel_at=timezone.now() - timedelta(seconds=1))
+        with self.subTest(change='application window elapsed'):
+            verify_denial()
+        Order.objects.filter(pk=order['id']).update(auto_cancel_at=original_deadline)
+        self.ok(self.client.post(path + 'cancel/', {'reason': '停止接收试音'}, format='json'))
+        self.assertEqual(OrderApplication.objects.get(pk=application['id']).status, 'PENDING')
+        with self.subTest(change='original order cancelled'):
+            verify_denial()
+
+    def test_audio_signing_renewal_and_range_recheck_staff_after_verifying_bytes(self):
+        from types import SimpleNamespace
+
+        from common.private_media import private_media_url
+        from users.voice_availability import recording_matches
+
+        self.prepare(self.provider)
+        recording = self.upload(self.provider, '摘要核对撤权')
+        order = self.order()
+        self.login(self.provider)
+        path = f"/api/orders/orders/{order['id']}/"
+        self.ok(self.client.post(path + 'grab/', {'recording_id': recording['id']}, format='json'))
+        voice = OrderApplication.objects.get(order_id=order['id']).voices.get()
+        staff = self.accounts[self.admin.pk]
+        role = self.admin.admin_membership.roles.get()
+        allowed = role.permissions
+        revoked = [permission for permission in allowed if permission != 'order:view']
+
+        def sign():
+            return private_media_url(SimpleNamespace(account=staff), voice.recording.audio, application_voice=voice)
+
+        signed = urlsplit(sign()).path
+        ticket = signed.rstrip('/').rsplit('/', 1)[-1]
+        self.assertTrue(ticket)
+        self.login(self.admin)
+        self.ok(self.client.post('/api/media/renew/', {'ticket': ticket}, format='json'))
+        self.assertEqual(self.client.get(signed, HTTP_RANGE='bytes=0-3').status_code, 206)
+
+        def verify_then_revoke(recording, handle, *, verify_content):
+            readable = recording_matches(recording, handle, verify_content=verify_content)
+            if verify_content:
+                type(role).objects.filter(pk=role.pk).update(permissions=revoked)
+            return readable
+
+        for operation, call, expected in (
+                ('issue', sign, ''),
+                ('renew', lambda: self.client.post('/api/media/renew/', {'ticket': ticket}, format='json').status_code, 404),
+                ('range', lambda: self.client.get(signed, HTTP_RANGE='bytes=0-3').status_code, 404)):
+            with self.subTest(operation=operation), patch('users.voice_availability.recording_matches',
+                                                         side_effect=verify_then_revoke):
+                self.assertEqual(call(), expected)
+            type(role).objects.filter(pk=role.pk).update(permissions=allowed)
+        self.ok(self.client.post('/api/media/renew/', {'ticket': ticket}, format='json'))
 
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 '双陪试音抢单池入池与逐人录音确认属正式契约深水区（18-盘点 试音/抢单池待联调）；最终联调启用')
