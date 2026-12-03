@@ -1087,6 +1087,130 @@ class DualHourlyRefundTest(APITransactionTestCase):
                          (0, 0, 60000))
         self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 60000)
 
+    def test_refund_summary_checks_the_original_seat_return(self):
+        order = self.ready_order(public=True)
+        with flow.settlement_time(self.at + timedelta(seconds=1)):
+            self.ok(self.refund_by_http(order, self.provider))
+        row = order.refund_records.get()
+        payment = order.transactions.get(tx_type=Transaction.TxType.PAY)
+        wallet = row.customer_transaction.wallet
+        book = (list(order.transactions.order_by('pk').values()), wallet.balance)
+        credit = {'transaction_id': row.customer_transaction_id, 'amount': 5000, 'coin_units_per_coin': 10}
+        self.assertEqual((payment.amount, payment.coin_units_per_coin, wallet.balance), (-40000, 10, 65000))
+
+        def summaries():
+            self.login(self.boss)
+            detail = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+            listing = self.ok(self.client.get('/api/orders/orders/'))
+            listed = next(item for item in listing if item['id'] == order.pk)
+            self.login(self.admin)
+            admin = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+            return [item['refund_summary'] for item in (detail, listed, admin)]
+
+        proof = {**row.benefit_effects, 'invalid_fixture_marker': True}
+        for label, records, change in (
+            ('valid', order.refund_records, {}),
+            ('proof', order.refund_records, {'benefit_effects': proof}),
+            ('incorrect zero', order.refund_records, {'amount': 0}),
+            ('order payment status', Order.objects.filter(pk=order.pk), {'payment_status': Order.PaymentStatus.PAID}),
+            ('original payment unit', Transaction.objects.filter(pk=payment.pk), {'coin_units_per_coin': 100}),
+            ('refund unit', Transaction.objects.filter(pk=row.customer_transaction_id), {'coin_units_per_coin': 100}),
+        ):
+            with self.subTest(label=label), transaction.atomic():
+                if change:
+                    records.update(**change)
+                self.login(self.boss)
+                seat = self.client.get(self.early_url(order))
+                self.assertEqual(seat.status_code, 409 if change else 200, seat.data)
+                expected = (None, None, None, None) if change else (5000, 35000, 5000, credit)
+                for endpoint, summary in zip(('detail', 'list', 'admin'), summaries()):
+                    with self.subTest(endpoint=endpoint):
+                        record = summary['records'][0]
+                        self.assertEqual(record['id'], row.pk)
+                        self.assertEqual((summary['amount'], summary['remaining_amount'], record['amount'],
+                                          record.get('wallet_credit')), expected, summary)
+                transaction.set_rollback(True)
+
+        with transaction.atomic():
+            # Inject an unrelated zero-coin record to check that no credit is borrowed from the seat.
+            other = order.refund_records.create(amount=0, reason='隔离的其他退款记录')
+            for summary in summaries():
+                records = {record['id']: record for record in summary['records']}
+                self.assertIsNone(summary['amount'])
+                self.assertIsNone(summary['remaining_amount'])
+                self.assertIsNone(records[row.pk]['amount'])
+                self.assertIsNone(records[row.pk].get('wallet_credit'))
+                self.assertEqual(records[other.pk]['amount'], 0)
+                self.assertIsNone(records[other.pk].get('wallet_credit'))
+            transaction.set_rollback(True)
+        wallet.refresh_from_db()
+        self.assertEqual((list(order.transactions.order_by('pk').values()), wallet.balance), book)
+
+    def test_refund_summary_quarantines_unverified_dual_hourly_effects(self):
+        from django.test.utils import CaptureQueriesContext
+
+        order = self.ready_order(public=True)
+        with flow.settlement_time(self.at + timedelta(seconds=1)):
+            self.ok(self.refund_by_http(order, self.provider))
+        row = order.refund_records.get()
+        receipt = IdempotencyKey.objects.get(scope=hours.DUAL_REFUND_SCOPE,
+                                             account_id=row.operator_account_id, request_id=row.client_request_id)
+        self.assertEqual((receipt.response, receipt.request_fingerprint),
+                         ({'refund_id': row.pk}, row.request_fingerprint))
+        book = (list(Transaction.objects.order_by('pk').values()), list(Wallet.objects.order_by('pk').values()),
+                list(IdempotencyKey.objects.order_by('pk').values()))
+
+        fake = {'gift_naming': True, 'gift_claim_results': ['未经核对'], 'order_coupon_results': ['未经核对']}
+        for label, effects in (
+            ('malformed shared effects', {**row.benefit_effects, **fake}),
+            ('missing marker and agreement link', {}),
+        ):
+            with self.subTest(label=label), transaction.atomic():
+                if not effects:
+                    order.dual_hourly_agreements.filter(refund_id=row.pk).update(refund_id=None)
+                order.refund_records.filter(pk=row.pk).update(benefit_effects=effects)
+                # Report an HTTP 500 as an assertion error without preventing the other probes.
+                self.client.raise_request_exception = False
+                with CaptureQueriesContext(transaction.get_connection()) as reads:
+                    self.login(self.boss)
+                    detail = self.client.get(f'/api/orders/orders/{order.pk}/')
+                    listing = self.client.get('/api/orders/orders/')
+                    self.login(self.admin)
+                    admin = self.client.get(f'/api/admin/orders/{order.pk}/')
+                writes = [query['sql'] for query in reads if query['sql'].lstrip().upper().startswith(
+                    ('INSERT ', 'UPDATE ', 'DELETE ', 'REPLACE '))]
+                self.assertEqual(writes, [])
+                for endpoint, response in (('detail', detail), ('list', listing), ('admin', admin)):
+                    with self.subTest(endpoint=endpoint):
+                        self.assertEqual(response.status_code, 200)
+                        data = self.ok(response)
+                        if endpoint == 'list':
+                            data = next(item for item in data if item['id'] == order.pk)
+                        summary = data['refund_summary']
+                        record = summary['records'][0]
+                        self.assertEqual((record['id'], summary['amount'], summary['remaining_amount'],
+                                          record['amount'], record.get('wallet_credit')),
+                                         (row.pk, None, None, None, None))
+                        for field in ('gift_naming_result', 'gift_claim_results', 'coupon_results'):
+                            self.assertNotIn(field, record)
+                        self.assertIsNone(record.get('benefit_effects'))
+                        self.assertIsNone(summary.get('benefit_effects'))
+                if not effects:
+                    # Even a receipt matching a different row's key and response
+                    # must not identify the row without the original order fingerprint.
+                    unrelated_fingerprint = 'a' * 64
+                    other = order.refund_records.create(amount=35, reason='其他退款',
+                        operator_account_id=row.operator_account_id, client_request_id='other-refund',
+                        request_fingerprint=unrelated_fingerprint)
+                    IdempotencyKey.objects.create(scope=hours.DUAL_REFUND_SCOPE, account_id=row.operator_account_id,
+                        request_id=other.client_request_id, request_fingerprint=unrelated_fingerprint,
+                        response={'refund_id': other.pk})
+                    detail = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))['refund_summary']
+                    self.assertEqual(next(item['amount'] for item in detail['records'] if item['id'] == other.pk), 35)
+                transaction.set_rollback(True)
+        self.assertEqual((list(Transaction.objects.order_by('pk').values()), list(Wallet.objects.order_by('pk').values()),
+                          list(IdempotencyKey.objects.order_by('pk').values())), book)
+
     def test_public_guards_and_original_request_number(self):
         from wallet.models import RechargeRecord, SystemConfig
         from wallet.settlement_clocks import sample

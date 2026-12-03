@@ -1195,16 +1195,76 @@ def prepare_provider_refund_evidence(orders, account):
             }
 
 
+def _unlinked_dual_hourly_refund_ids(order, rows):
+    from wallet.models import IdempotencyKey
+    from .early_completion_hours import DUAL_REFUND_SCOPE
+
+    store = current_store()
+    if not store or order._state.db != store.database_alias:
+        return set()
+    by_id = {row.pk: row for row in rows if row._state.db == store.database_alias
+             and row.order_id == order.pk and row.operator_account_id and row.client_request_id and row.request_fingerprint}
+    if not by_id:
+        return set()
+
+    receipts = list(IdempotencyKey.objects.filter(
+        scope=DUAL_REFUND_SCOPE, account_id__in={row.operator_account_id for row in by_id.values()},
+        request_id__in={row.client_request_id for row in by_id.values()},
+    ))
+    if not receipts:
+        return set()
+    fingerprints = {(actor, hashlib.sha256(f'{order.pk}:{number}:{cycle}'.encode()).hexdigest())
+                    for actor, number, cycle in order.dual_hourly_agreements.filter(seat__number__in=(1, 2))
+                    .values_list('seat__provider_account_id', 'seat__number', 'seat__provider_business_cycle')}
+    found = set()
+    for receipt in receipts:
+        refund_id = receipt.response.get('refund_id') if isinstance(receipt.response, dict) else None
+        row = by_id.get(refund_id) if type(refund_id) is int else None
+        if (row and (receipt.account_id, receipt.request_id, receipt.request_fingerprint)
+                == (row.operator_account_id, row.client_request_id, row.request_fingerprint)
+                and (receipt.account_id, receipt.request_fingerprint) in fingerprints):
+            found.add(row.pk)
+    return found
+
+
+def _dual_hourly_summary_credits(order, rows):
+    from django.core.exceptions import ObjectDoesNotExist
+    from rest_framework.exceptions import ValidationError
+    from .early_completion_hours import DUAL_REFUND_PROOF, HOURLY_UNITS, verify_dual_hourly_refund
+    from .models import DualHourlyAgreement
+
+    # A surviving marker or agreement link identifies the row even when the proof is damaged.
+    candidates = {row.pk for row in rows
+                  if isinstance(row.benefit_effects, dict) and DUAL_REFUND_PROOF in row.benefit_effects}
+    if order.escort_mode == Order.EscortMode.DOUBLE and order.price_unit_snapshot in HOURLY_UNITS:
+        candidates.update(DualHourlyAgreement.objects.filter(refund_id__in=[row.pk for row in rows])
+                          .values_list('refund_id', flat=True))
+        candidates.update(_unlinked_dual_hourly_refund_ids(order, [row for row in rows if row.pk not in candidates]))
+    credits = {}
+    for row in rows:
+        if row.pk not in candidates:
+            continue
+        try:
+            verify_dual_hourly_refund(order, row)
+        except (ObjectDoesNotExist, SettlementError, ValidationError, ValueError):
+            credits[row.pk] = None
+        else:
+            credits[row.pk] = row.customer_transaction
+    return credits
+
+
 def refund_summary(order,*,detailed=False,account=None,customer_owner=False,provider_owner=False,include_coupon_results=False):
     rows = sorted(order.refund_records.all(), key=lambda row: (row.created_at, row.pk), reverse=True)
+    dual_hourly_credits = _dual_hourly_summary_credits(order, rows)
+    unverified_dual = {pk for pk, credit in dual_hourly_credits.items() if credit is None}
     provider = bool(account and account.account_type == 'PROVIDER')
     hidden_scoped_refunds = False
     if provider and not detailed:
         # A scoped negotiation is private to the affected participant.  The
         # other teammate may still see their own service and settlement, but
         # not the customer's refund amount or the other person's reason.
-        marked = [row.pk for row in rows if isinstance(row.benefit_effects, dict)
-                  and row.benefit_effects.get('negotiation_execution_version') == 1]
+        marked = [row.pk for row in rows if row.pk not in unverified_dual
+                  and isinstance(row.benefit_effects, dict) and row.benefit_effects.get('negotiation_execution_version') == 1]
         if marked:
             from .models import NegotiationExecutionShare
             own_refunds = set(NegotiationExecutionShare.objects.filter(
@@ -1231,6 +1291,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             rows = [row for row in rows if row.pk in own]
     if not rows:
         return None
+    shared_rows = [row for row in rows if row.pk not in unverified_dual]
     gift_proof = None
     precise_gift = False
     if order.is_gift_snapshot:
@@ -1248,7 +1309,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         from .models import ReferralRefundFunding
         funding_by_refund = {item.refund_id: item for item in ReferralRefundFunding.objects.filter(refund__in=rows)}
     legacy_provider_ids = set()
-    if provider and any(row.negotiated_allocation for row in rows):
+    if provider and any(row.negotiated_allocation for row in shared_rows):
         from club_accounts.models import LegacyAccountMap
         legacy_provider_ids = set(LegacyAccountMap.objects.filter(account_id=account.pk).values_list('legacy_user_id', flat=True))
     from .legacy_funding_refunds import requires_proof, verify_posted as mixed_return_posted
@@ -1265,7 +1326,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         | Q(proposal__precise_basis__partial_refund__isnull=False)
         | Q(shares__coin_units_per_coin=COIN_HUNDREDTHS)
     ).values_list('refund_id', flat=True))
-    cutover_points_ids = points_cutover_refund_ids(rows) if detailed or customer_owner else set()
+    cutover_points_ids = points_cutover_refund_ids(shared_rows) if detailed or customer_owner else set()
     precise_recovery = False
     gift_history_unavailable = precise_gift and gift_proof is None
     prestart_discount = not order.in_service_at and requires_discount_proof(order, getattr(order, 'precise_settlement', None))
@@ -1275,6 +1336,17 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         deposit = (gift_proof.deposit if gift_proof and gift_proof.deposit
                    and gift_proof.deposit.deficit.refund_id == row.pk else None)
         item = {'id':row.pk,'amount':row.amount,'created_at':row.created_at,'reason':row.reason,'client_request_id':row.client_request_id}
+        if row.pk in unverified_dual:
+            item['amount'] = None
+            if detailed or customer_owner:
+                item['wallet_credit'] = None
+            if detailed:
+                item.update(recovered_amount=None, benefit_effects=None, negotiated_allocation=[],
+                            recovery_lines=[], referral_store_funding=None)
+            elif provider:
+                item.update(recovered_amount=None, referral_recovered_amount=None)
+            records.append(item)
+            continue
         effects = row.benefit_effects if isinstance(row.benefit_effects, dict) else {}
         exact_waiver = PARTIAL_PROOF in effects or DUAL_PROOF in effects
         waiver_credit = read_waiver_credit(row) if exact_waiver and (detailed or customer_owner) else None
@@ -1458,17 +1530,25 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
             if own_allocations:
                 item['negotiated_provider_burden'] = sum(allocation['amount'] for allocation in own_allocations)
                 item['negotiated_provider_retained'] = sum(allocation['retained'] for allocation in own_allocations)
+        if row.pk in dual_hourly_credits:
+            credit = dual_hourly_credits[row.pk]
+            item['amount'] = credit.amount if credit is not None else None
+            if detailed or customer_owner:
+                item['wallet_credit'] = {
+                    'amount': credit.amount, 'coin_units_per_coin': credit.coin_units_per_coin,
+                    'transaction_id': credit.pk,
+                } if credit is not None else None
         records.append(item)
-    total = sum(r.amount for r in rows)
+    total = sum(item['amount'] for item in records) if all(item['amount'] is not None for item in records) else None
     data = {'id':rows[0].pk,'amount':total,'original_amount':order.amount,
-            'remaining_amount':None if hidden_scoped_refunds else max(0,order.amount-total),
+            'remaining_amount':None if hidden_scoped_refunds or total is None else max(0,order.amount-total),
             'refund_count':len(rows),'created_at':rows[0].created_at,'reason':rows[0].reason,'records':records}
     if detailed:
         units = COIN_HUNDREDTHS if precise_recovery else LEGACY_COIN_UNITS
         recovered = (sum(convert_coin_units(item['recovered_amount'],
                          item.get('recovered_coin_units_per_coin', LEGACY_COIN_UNITS), units)
                          for item in records) if all(item['recovered_amount'] is not None for item in records) else None)
-        data.update(recovered_amount=recovered,recovery_lines=all_lines,benefit_effects=rows[0].benefit_effects)
+        data.update(recovered_amount=recovered,recovery_lines=all_lines,benefit_effects=records[0]['benefit_effects'])
         if precise_recovery:
             data['recovered_coin_units_per_coin'] = units
     elif provider and precise_recovery:
@@ -1485,8 +1565,8 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
     elif provider:
         wallets = evidence['wallets'] if evidence is not None else [r for r in Wallet.objects.filter(pk__in=order.transactions.values('wallet_id')) if owner_account_id(r) == account.pk]
         owned = [r.pk for r in wallets]
-        data['recovered_amount'] = sum(r['recovered_amount'] for r in records)
-        data['referral_recovered_amount'] = sum(r['referral_recovered_amount'] for r in records)
+        for key in ('recovered_amount', 'referral_recovered_amount'):
+            data[key] = sum(record[key] for record in records) if all(record[key] is not None for record in records) else None
         own_negotiated = [r for r in records if 'negotiated_provider_burden' in r]
         if own_negotiated:
             data['negotiated_provider_burden'] = sum(r['negotiated_provider_burden'] for r in own_negotiated)
@@ -1504,7 +1584,7 @@ def refund_summary(order,*,detailed=False,account=None,customer_owner=False,prov
         same_inviter = any((order.inviter_account_id and wallet.account_id == order.inviter_account_id) or
                            (order.inviter_id and wallet.user_id == order.inviter_id) for wallet in wallets)
         recorded_referral = sum(tx.amount for tx in income if not tx.reversal_of_id and referral(tx))
-        negotiated_referral = next((item for refund in rows for item in refund.negotiated_allocation
+        negotiated_referral = next((item for refund in shared_rows for item in refund.negotiated_allocation
                                     if item.get('role') == 'INVITER'), None)
         expected_referral = negotiated_referral['retained'] if negotiated_referral else order.inviter_commission
         if same_inviter and expected_referral and recorded_referral != expected_referral:
