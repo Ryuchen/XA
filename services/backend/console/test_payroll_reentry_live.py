@@ -1,4 +1,4 @@
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone as datetime_timezone
 from tempfile import TemporaryDirectory
 from unittest import skipUnless
 from unittest.mock import patch
@@ -13,16 +13,16 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import mysql_settlement_time, require_disposable_mysql
 from console.dictionary_models import BusinessDictionaryItem
-from console.payroll_calculation import fingerprint, plan_snapshot
+from console.payroll_calculation import aftersale_cycles, fingerprint, plan_snapshot
 from console.payroll_models import (
     PayrollEventBarrier, PayrollReemployment, PayrollReemploymentPlan, PayrollReemploymentRefundWaiver,
     PayrollRefundPerformanceAdjustment, PayrollRefundPerformanceApplication,
-    PayrollRun, PayrollSeparationSettlement, SalaryPlan,
+    PayrollRun, PayrollSeparationSettlement, SalaryActivity, SalaryPlan,
 )
 from console.payroll_reemployment_refund_waiver import capture_reemployment_refund_waivers
 from console.payroll_refund_performance import verify_refund_wallet_event
 from console.tasks import recover_separation_performance_waivers
-from orders.models import Order
+from orders.models import AfterSale, Order
 from orders.tests import test_service_funding_api as funding_fixture
 from orders.tests.factories import make_console_user
 from orders.tests.test_addon_configuration import staff_client
@@ -174,6 +174,8 @@ class PayrollReentryLiveTest(TransactionTestCase):
         return order, debit
 
     def exercise(self, *, live):
+        self.plan.aftersale_fee_fen = 75
+        self.plan.save(update_fields=['aftersale_fee_fen'])
         with self.on(self.earliest.replace(day=5)):
             first_run, first_closeout = self.close(self.earliest, live=live)
         with self.on(self.earliest.replace(day=6)):
@@ -191,7 +193,7 @@ class PayrollReentryLiveTest(TransactionTestCase):
         self.assign(self.current)
         colleague, _ = self.staff([])
         self.assign(self.current, account=colleague)
-        _, current_debit = self.pay(800, 'reentry-live-current-pay')
+        current_order, current_debit = self.pay(800, 'reentry-live-current-pay')
         before = self.preview(self.current)
         self.assertEqual(self.performance(self.employee_line(before)), (800, 400, 1400))
 
@@ -255,6 +257,11 @@ class PayrollReentryLiveTest(TransactionTestCase):
             self.assertEqual(self.data(self.confirm(self.current, revised))['run_id'], confirmed['run_id'])
         else:
             self.assertEqual(self.confirm(self.current, revised).status_code, 409)
+            # Only the MySQL event lock is substituted in the SQLite receipt check.
+            self.enterContext(override_settings(PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True))
+            self.enterContext(patch('console.payroll_event_barrier._acquire'))
+            revised = self.preview(self.current)
+            confirmed = self.data(self.confirm(self.current, revised))
         self.assertFalse(PayrollRefundPerformanceApplication.objects.exists())
 
         for previous in (first_run, old_run):
@@ -277,6 +284,37 @@ class PayrollReentryLiveTest(TransactionTestCase):
         self.assertEqual(self.performance(after), (0, 0, 1000))
         self.assertNotIn('performance_refund_waivers', after)
         self.assertEqual(after['refund_deduction_plan']['entries'], [])
+
+        with patch('django.utils.timezone.now', return_value=current_debit.created_at):
+            case = AfterSale.objects.create(order=current_order, account=self.orders.account,
+                reason='另一原单的已完成售后', status='RESOLVED', resolved_at=current_debit.created_at)
+        cycle, = aftersale_cycles(case)
+        payload = {'kind': 'AFTERSALE', 'account': self.employee.pk, 'source_id': case.pk,
+                   'cycle_key': cycle['cycle_key'], 'reason': '迟核原月售后',
+                   'client_request_id': 'reentry-late-aftersale'}
+        activity_url = '/api/admin/salary-activities/'
+        recognition_at = timezone.make_aware(datetime.combine(next_month.replace(day=5), time(12)))
+        with patch('django.utils.timezone.now', return_value=recognition_at.astimezone(datetime_timezone.utc)):
+            activity = self.data(self.payroll.post(activity_url, payload, format='json'), 201)
+            self.assertEqual(self.data(self.payroll.post(activity_url, payload, format='json')), activity)
+            self.assertEqual(self.payroll.post(activity_url, {
+                **payload, 'client_request_id': 'reentry-late-aftersale-again',
+            }, format='json').status_code, 409)
+            self.assertEqual(SalaryActivity.objects.filter(aftersale=case).count(), 1)
+
+            run_count = PayrollRun.objects.count()
+            self.assertEqual(self.data(self.confirm(self.current, revised)), confirmed)
+            self.assertEqual(PayrollRun.objects.count(), run_count)
+            self.assertEqual(PayrollRun.objects.get(pk=confirmed['run_id']).snapshot, revised)
+            self.assertFalse(PayrollRefundPerformanceApplication.objects.exists())
+
+            following = self.data(self.confirm(next_month, self.preview(next_month)))
+            following_line = self.employee_line(following)
+            adjustment, = following_line['late_adjustments']
+            self.assertEqual((adjustment['activity_id'], adjustment['source_key'], adjustment['original_run_id'],
+                              adjustment['amount_fen'], following_line['total_fen']),
+                             (activity['id'], activity['source_key'], confirmed['run_id'], 75, 1075))
+            self.assertEqual(self.data(self.confirm(next_month, following)), following)
 
     def exercise_deferred_waiver(self, *, live):
         colleague, _ = self.staff([])
