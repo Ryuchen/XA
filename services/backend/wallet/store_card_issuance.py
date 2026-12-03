@@ -229,8 +229,14 @@ def _locked_card_purchase(account, *, boss, product, product_version, policy_ver
                 if posting:
                     lock_order_money()
             lock = request_key is None
+            proof = _read_by_number(trade_no, lock=False)
+            if lock and proof.bank_entry_id:
+                from wallet.store_card_bank import lock_bank_staff
+
+                lock_bank_staff(account.pk, proof.registered_by_id)
             _require_verifier(account, lock=lock)
-            proof = _read_by_number(trade_no, lock=lock)
+            if lock:
+                proof = _read_by_number(trade_no, lock=True)
             current = proof.status == StoreCardCashProof.Status.VERIFIED and proof.version == receipt_version
             historical = (request_key is not None and proof.status == StoreCardCashProof.Status.REVERSED
                           and proof.version == receipt_version + 1)

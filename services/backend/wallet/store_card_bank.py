@@ -12,6 +12,7 @@ from django.db.models import Sum
 from django.utils import timezone
 
 from club_accounts.models import ClubAccount
+from console.models import AdminMembership, AdminRole
 from console.store_roles import CARD_BANK_REGISTRAR, CARD_BANK_VERIFIER
 from stores.closure import assert_new_activity_allowed
 from stores.context import current_database, current_store, store_context
@@ -147,10 +148,22 @@ def lock_store_card_directory():
         yield locked
 
 
+def lock_bank_staff(*account_ids):
+    # Use the same account → membership → role order as payroll before checking either grant.
+    list(ClubAccount.objects.select_for_update().filter(pk__in=account_ids).order_by('pk').values_list('pk', flat=True))
+    member_ids = list(AdminMembership.objects.select_for_update().filter(account_id__in=account_ids)
+                      .order_by('account_id').values_list('pk', flat=True))
+    role_ids = list(AdminRole.objects.filter(members__pk__in=member_ids).values_list('pk', flat=True))
+    list(AdminRole.objects.select_for_update().filter(pk__in=role_ids).order_by('pk').values_list('pk', flat=True))
+
+
 @contextmanager
-def _bank_action(account, role):
+def _bank_action(account, role, *, trade_no=None):
     _require_role(account, role)
     with lock_store_card_directory() as locked, store_context(locked), transaction.atomic():
+        if trade_no is not None:
+            entry = _bank_entry(trade_no)
+            lock_bank_staff(account.pk, entry.recorded_by_id)
         _require_role(account, role, lock=True)
         yield locked
 
@@ -330,7 +343,8 @@ def verify_store_card_bank_entry(account, *, trade_no, order_no, expected_versio
                                  paid_fen, recipient_ref, settled_at):
     """A different authorized clerk matches one original bank entry to one original card order."""
     order_no = _original_number(order_no)
-    with _bank_action(account, CARD_BANK_VERIFIER) as store:
+    trade_no = _original_number(trade_no)
+    with _bank_action(account, CARD_BANK_VERIFIER, trade_no=trade_no) as store:
         entry = _bank_entry(trade_no, lock=True)
         if entry.settlement != StoreCardBankEntry.Settlement.RECEIVED or entry.reversals.exists():
             raise ValueError('银行到账已有冲正或待核，不可用于入账')
@@ -369,7 +383,8 @@ def verify_store_card_bank_entry(account, *, trade_no, order_no, expected_versio
 
 def verify_store_card_bank_reversal(account, *, trade_no, expected_version, content_sha256, paid_fen,
                                     recipient_ref, settled_at):
-    with _bank_action(account, CARD_BANK_VERIFIER):
+    trade_no = _original_number(trade_no)
+    with _bank_action(account, CARD_BANK_VERIFIER, trade_no=trade_no):
         entry = _bank_entry(trade_no, lock=True)
         if entry.settlement != StoreCardBankEntry.Settlement.REVERSED:
             raise ValueError('请选择银行原冲正流水')

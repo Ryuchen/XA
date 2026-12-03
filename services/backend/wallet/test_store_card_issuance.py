@@ -821,6 +821,79 @@ class StoreCardIssuanceTest(StoreCardIssuanceFixtures, TestCase):
 
 @store_card_test_settings
 class StoreCardFundingCommitTest(StoreCardIssuanceFixtures, TransactionTestCase):
+    @skipUnless(connections['default'].vendor == 'mysql', 'Requires same-store MySQL row locks')
+    def test_bank_verification_and_posting_take_two_staff_accounts_in_payroll_order(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from queue import Queue
+        from time import monotonic, sleep
+
+        from common.mysql_test_support import mysql_locking_sessions
+
+        self.set_feature_mode('FULL')
+        self.configure()
+        sale = self.seed_opening(self.store, bank=True, verify=False)
+        with store_context(self.store):
+            higher = admin('pc05-higher-bank-verifier')
+            higher.admin_membership.roles.add(sale.clerk.admin_membership.roles.get(code=VERIFIER_ROLE))
+            sale.clerk = higher
+            wallets = list(Wallet.objects.order_by('pk').values())
+            transactions = list(Transaction.objects.order_by('pk').values())
+            low_id, high_id = sale.registrar.pk, higher.pk
+            self.assertLess(low_id, high_id)
+            database = connections[self.store.database_alias]
+
+            for branch, operation in (
+                    ('verify', lambda: self.verify_bank(sale)),
+                    ('post', lambda: self.credit(sale, 'bank-staff-ascending-original'))):
+                with self.subTest(branch=branch):
+                    session = Queue()
+
+                    def bank_request():
+                        try:
+                            with store_context(self.store):
+                                with connections[self.store.database_alias].cursor() as cursor:
+                                    cursor.execute('SELECT CONNECTION_ID()')
+                                    session.put(cursor.fetchone()[0])
+                                return operation()
+                        finally:
+                            connections.close_all()
+
+                    with ThreadPoolExecutor(max_workers=1) as workers:
+                        with transaction.atomic():
+                            ClubAccount.objects.select_for_update().get(pk=low_id)
+                            task = workers.submit(bank_request)
+                            waiter = session.get(timeout=10)
+                            deadline = monotonic() + 8
+                            table = ClubAccount._meta.db_table
+                            while not mysql_locking_sessions(database, table, session_id=waiter):
+                                if task.done() or monotonic() >= deadline:
+                                    self.fail(f'{branch} did not wait for registrar {low_id}')
+                                sleep(0.05)
+                            # Probe the next account in payroll's actual ascending order without creating a deadlock.
+                            with database.cursor() as cursor:
+                                cursor.execute('SELECT CONNECTION_ID()')
+                                holder = cursor.fetchone()[0]
+                                try:
+                                    cursor.execute(f'SELECT id FROM {database.ops.quote_name(table)} '
+                                                   'WHERE id = %s FOR UPDATE NOWAIT', [high_id])
+                                except DatabaseError as exc:
+                                    self.fail(f'{branch}: session {waiter} waits on low {low_id} while holding high '
+                                              f'{high_id}; payroll-order session {holder} NOWAIT: {exc}')
+                                self.assertEqual(cursor.fetchone()[0], high_id)
+                            print(f'{branch}: session {waiter} waits on registrar {low_id}; '
+                                  f'payroll-order session {holder} acquires verifier {high_id}', flush=True)
+                        result = task.result(timeout=10)
+                    if branch == 'verify':
+                        sale.proof = result
+                        self.assertEqual((result.registered_by_id, result.verified_by_id), (low_id, high_id))
+                        self.assertFalse(StoreCardCredit.objects.exists())
+                    else:
+                        self.assertEqual(result.receipt.operator_id, high_id)
+                        self.assertEqual(self.credit(sale, 'bank-staff-ascending-original').pk, result.pk)
+                        self.assertEqual(StoreCardCredit.objects.count(), 1)
+            self.assertEqual(list(Wallet.objects.order_by('pk').values()), wallets)
+            self.assertEqual(list(Transaction.objects.order_by('pk').values()), transactions)
+
     def test_bank_registration_and_match_audit_failure_roll_back_without_funds(self):
         self.set_feature_mode('FULL')
         self.configure()
