@@ -1,0 +1,43 @@
+.boss-wallet-layout > :is(.boss-page-skeleton, .boss-updating, .boss-state-error, .boss-empty-surface),
+.boss-wallet-layout:not(:has(> .boss-wallet-transactions)) > .boss-wallet-aside {
+  grid-column: 1 / -1;
+}
+
+.boss-wallet-aside > .boss-store-cards { padding: 20px; }
+.boss-store-cards > h2 { margin: 0; font-size: 16px; }
+.boss-store-card-list, .boss-store-card-payments { margin: 0; padding: 0; list-style: none; }
+
+.boss-store-card {
+  border-top: 1px solid var(--border);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+
+.boss-store-card-heading, .boss-store-card-actions, .boss-store-card-payments li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.boss-store-card-heading h3, .boss-store-card-detail h4 { margin: 0; font-size: 14px; font-weight: 600; }
+.boss-store-card-actions { margin-top: 8px; }
+.boss-store-card-actions > div > span { display: block; color: var(--muted-foreground); font-size: 12px; }
+.boss-store-card-actions strong { display: block; font-size: 16px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.boss-store-card-actions > div { min-width: 0; }
+.boss-wallet-aside .boss-store-card-actions > .boss-store-card-toggle { min-height: 44px; width: auto; margin: 0; }
+.boss-store-card-detail { padding-top: 12px; }
+.boss-store-card-detail h4 { margin-block: 4px 8px; }
+.boss-store-card-detail .boss-info { gap: 6px; margin-bottom: 12px; font-size: 13px; }
+.boss-store-card-detail .boss-info > div { grid-template-columns: minmax(0, 96px) minmax(0, 1fr); gap: 8px; }
+.boss-store-card-detail p { margin: 0; }
+.boss-store-card-payments { border-top: 1px solid var(--border); }
+.boss-store-card-payments li { padding-top: 8px; font-size: 13px; }
+.boss-store-card-payments strong { font-variant-numeric: tabular-nums; }
+.boss-store-cards .boss-empty-surface { border: 0; box-shadow: none; margin: 0; padding: 20px 4px 4px; }
+.boss-store-cards .boss-empty-surface h2, .boss-store-cards .boss-empty-surface p { margin: 0; }
+
+@media (max-width: 767px) {
+  .boss-wallet-aside > .boss-store-cards { padding: 16px; }
+}

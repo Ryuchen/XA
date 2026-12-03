@@ -1347,3 +1347,4 @@ from .wechat_recharge_models import (  # noqa: E402,F401
     WeChatRechargeClosureRefund, WeChatRechargeExternalRefund, WeChatRechargeIntent, WeChatRechargeReceipt,
 )
 from .wechat_recharge_models import WeChatRechargeRefundRequest  # noqa: E402,F401
+from .store_card_models import BossCard, PrepaidCardProduct, StoreCardReceipt, StoreReceiptClaim  # noqa: E402,F401

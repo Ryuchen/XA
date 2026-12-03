@@ -1,6 +1,7 @@
 import { coinText, coinUnit } from "@xa/shared"
 import { useBossBrand } from "./h5-module"
 import { WalletRecharge } from "./wallet-recharge"
+import { WalletStoreCards } from "./wallet-store-cards"
 import { useCurrentStore, getStoreSlug, useH5Auth } from "@xa/shared"
 import { useEffect, useRef, useState } from "react"
 import { Link, useNavigate } from "react-router"
@@ -709,6 +710,7 @@ function WalletTransactionIcon({ type, positive }: { type: string; positive: boo
 
 export function WalletPage() {
   const query = useQuery(),
+    session = useSession("boss"),
     filterNav = useRef<HTMLElement | null>(null),
     [filter, setFilter] = useState(query.get("tx_type") || ""),
     [page, setPage] = useState(1),
@@ -750,9 +752,9 @@ export function WalletPage() {
         title="我的钱包"
         description="每一笔资金变动，都有记录可查"
       />
-      <State {...load} errorAction={page > 1 ? <Button variant="outline" onClick={() => setPage(value => value - 1)}>返回上一页</Button> : undefined}>
-        {load.data && (
-          <div className="boss-wallet-layout">
+      <div className="boss-wallet-layout">
+        <State {...load} errorAction={page > 1 ? <Button variant="outline" onClick={() => setPage(value => value - 1)}>返回上一页</Button> : undefined}>
+          {load.data && <>
             <Panel className="boss-wallet-balance">
               <div className="boss-wallet-balance-main">
                 <div className="boss-wallet-available"><p>可用余额</p><strong>{money(load.data.balance, load.data.coin_units_per_coin)}<small>{coinUnit()}</small></strong></div>
@@ -821,13 +823,16 @@ export function WalletPage() {
                 </Button>
               </div>}
             </Panel>
-            <aside className="boss-wallet-aside">
-              <WalletRecharge />
-              <Explanation title="钱包与流水说明" returnLabel="返回钱包">可用余额与冻结金额分开显示。每笔流水包含变动金额、业务备注、发生时间和变动后余额。微信付款结果待核对时，请查询原充值。</Explanation>
-            </aside>
-          </div>
-        )}
-      </State>
+          </>}
+        </State>
+        {(session.token || load.data) && <aside className="boss-wallet-aside">
+          {session.token && <WalletStoreCards key={`${getStoreSlug()}:${session.revision}`} />}
+          {load.data && <>
+            <WalletRecharge />
+            <Explanation title="钱包与流水说明" returnLabel="返回钱包">可用余额与冻结金额分开显示。每笔流水包含变动金额、业务备注、发生时间和变动后余额。微信付款结果待核对时，请查询原充值。</Explanation>
+          </>}
+        </aside>}
+      </div>
     </>
   )
 }
