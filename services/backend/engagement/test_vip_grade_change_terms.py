@@ -154,12 +154,12 @@ class VipGiftRefundTermsTest(APITestCase):
         profile = self.provider.escort_profile
         profile.deposit_paid = 40000
         profile.save(update_fields=['deposit_paid'])
-        for wallet, balance in ((self.wallet, 30000), (get_wallet(account=self.recipient), 0),
+        for wallet, balance in ((self.wallet, 40000), (get_wallet(account=self.recipient), 0),
                                 (get_platform_wallet(), 1000)):
             wallet.balance, wallet.coin_units_per_coin = balance, 100
             wallet.save(update_fields=['balance', 'coin_units_per_coin'])
         principal = PointFundingLot.objects.create(account=self.account, kind='PREPAID',
-            source_key='cross-month-gift-voucher-principal', remaining=30000, coin_units_per_coin=100)
+            source_key='cross-month-gift-voucher-principal', remaining=40000, coin_units_per_coin=100)
         config()
         regular = make_service(price=1000, commission_rate=60, commission_override=True)
         regular_price = convert_coin_units(regular.price, LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
@@ -224,7 +224,7 @@ class VipGiftRefundTermsTest(APITestCase):
             self.account.refresh_from_db()
             self.wallet.refresh_from_db()
             refund = OrderRefund.objects.select_related('customer_transaction').get(order_id=order_id)
-            self.assertEqual((refund.customer_transaction.amount, self.wallet.balance), (500, 10430))
+            self.assertEqual((refund.customer_transaction.amount, self.wallet.balance), (500, 20430))
             self.assertIsNone(self.account.boss_type_id)
 
             revised = ok(admin.patch(f'/api/admin/vip-tiers/{tier.pk}/', {
@@ -278,7 +278,7 @@ class VipGiftRefundTermsTest(APITestCase):
         self.wallet.refresh_from_db()
         principal.refresh_from_db()
         january.refresh_from_db()
-        self.assertEqual((self.wallet.balance, principal.remaining), (430, 430))
+        self.assertEqual((self.wallet.balance, principal.remaining), (10430, 10430))
         self.assertEqual((january.status, january.order_id, january.used_at), ('UNUSED', None, None))
         self.assertEqual(Order.objects.filter(customer_account=self.account).count(), 3)
         self.assertEqual(monthly.count(), 2)
@@ -295,14 +295,42 @@ class VipGiftRefundTermsTest(APITestCase):
             self.assertEqual(self.account.boss_type_id, tier.boss_type_id)
             march_grant = VipMonthlyCouponGrant.objects.get(account=self.account, month=date(2027, 3, 1))
             self.assertEqual((march_grant.issued_count, march_grant.issued_discount), (2, 90))
-            march = monthly.exclude(pk__in=[january.pk, february.pk]).select_related('coupon').order_by('pk')
-            self.assertEqual([row.coupon.discount_rate for row in march], [90, 90])
-            march_option = next(option for option in discount_options(regular) if option['coupon_id'] == march[0].pk)
+            chosen, spare = monthly.exclude(pk__in=[january.pk, february.pk]).select_related('coupon').order_by('pk')
+            self.assertEqual((chosen.coupon.discount_rate, spare.coupon.discount_rate), (90, 90))
+            march_option = next(option for option in discount_options(regular) if option['coupon_id'] == chosen.pk)
             march_amount = regular_price * march_grant.issued_discount // 100
-            quote = ok(buyer.post('/api/orders/quote/',
-                checkout(regular, march_option, 'quote-revised-monthly', march_amount), format='json'))
-            self.assertEqual((quote['amount'], quote['user_coupon_id']), (march_amount, march[0].pk))
+            payload = checkout(regular, march_option, 'use-revised-monthly', march_amount)
+            quote = ok(buyer.post('/api/orders/quote/', payload, format='json'))
+            self.assertEqual((quote['amount'], quote['user_coupon_id']), (march_amount, chosen.pk))
 
+            wallet_entries = Transaction.objects.filter(wallet=self.wallet).order_by('pk')
+            entry_fields = ('pk', 'order_id', 'amount', 'coin_units_per_coin', 'balance_before', 'balance_after')
+            prior_entries = list(wallet_entries.values_list(*entry_fields))
+            paid = ok(buyer.post(create, payload, format='json'))
+            with patch('django.utils.timezone.now', return_value=next_month + timedelta(seconds=1)):
+                replay = buyer.post(create, payload, format='json')
+            self.assertEqual((replay.data['code'], replay.data.get('errorCode')),
+                             (409, 'FUND_ALREADY_PROCESSED'), replay.data)
+            recovered = replay.data['fundResult']['data']
+            self.assertEqual((recovered['id'], recovered['order_no']), (paid['id'], paid['order_no']))
+
+            chosen.refresh_from_db()
+            spare.refresh_from_db()
+            self.assertEqual((chosen.status, chosen.order_id, chosen.used_at), ('USED', paid['id'], next_month))
+            self.assertEqual((spare.status, spare.order_id, spare.used_at), ('UNUSED', None, None))
+            self.assertIn(spare.pk, {option['coupon_id'] for option in discount_options(regular)})
+            payment = wallet_entries.get(order_id=paid['id'], tx_type='PAY')
+            self.assertEqual((payment.amount, payment.coin_units_per_coin, payment.balance_before, payment.balance_after),
+                             (-9000, 100, 10230, 1230))
+            self.assertEqual(list(wallet_entries.exclude(pk=payment.pk).values_list(*entry_fields)), prior_entries)
+            self.wallet.refresh_from_db()
+            principal.refresh_from_db()
+            self.assertEqual((self.wallet.balance, principal.remaining), (1230, 1230))
+
+        old_monthly = monthly.get(pk=february.pk)
+        self.assertEqual((old_monthly.status, old_monthly.order_id, old_monthly.used_at, old_monthly.coupon.discount_rate),
+                         ('USED', february.order_id, refunded_at, 70))
+        self.assertEqual(Order.objects.filter(customer_account=self.account).count(), 5)
         original_gift = ConsumptionConfirmation.objects.get(order_id=order_id)
         new_gift = ConsumptionConfirmation.objects.get(order_id=sent['id'])
         self.assertEqual((original_gift.amount, original_gift.refunded_amount, new_gift.amount), (2007, 50, 20))
@@ -311,6 +339,7 @@ class VipGiftRefundTermsTest(APITestCase):
             account=self.account, coupon__grant_key__startswith='vip-upgrade:')
         self.assertEqual((retained.pk, retained.status, retained.coupon.service_ids, retained.coupon.limit_units),
                          (upgrade.pk, 'USED', [companion.pk], 1))
+        self.assertEqual((retained.order_id, retained.used_at), (upgrade.order_id, refunded_at))
 
     def test_gift_payment_and_refund_keep_pre_downgrade_terms(self):
         low = VipTier.objects.create(level=2, boss_type=make_boss_type(), recharge_threshold=100,

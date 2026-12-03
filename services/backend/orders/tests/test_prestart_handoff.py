@@ -231,6 +231,80 @@ class PrestartHandoffTest(APITransactionTestCase):
         self.assertEqual(count_capacity_orders(self.accounts[new.pk]), 1)
         self.assertEqual(Order.objects.get(pk=order_id).provider_account_id, self.accounts[new.pk].pk)
 
+    @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
+                       SEGMENT_STANDARD_TRANSFER_ENABLED=True, PRESTART_SCOPE_SNAPSHOT_ENABLED=True)
+    def test_paid_reservation_reassignment_and_service_transfer_share_one_seat_limit(self):
+        from orders.models import OrderOriginalShareTransfer, OrderTransferSeat, Reservation
+
+        replacement = self.replacement()
+        original_account = self.accounts[self.provider.pk]
+        replacement_account = self.accounts[replacement.pk]
+        buyer = self.accounts[self.boss.pk]
+        self.service.price_unit = '小时'
+        self.service.save(update_fields=['price_unit'])
+        self.ok(self.recharge())
+        start = (timezone.now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+        booking_id, order_id = self.book(self.provider, start, 'reservation-seat-limit-payment')
+        order = Order.objects.get(pk=order_id)
+        booking = Reservation.objects.get(pk=booking_id)
+        original_slot = (booking.start_time, booking.end_time, booking.duration_minutes, booking.provider_account_id)
+        self.assertEqual(original_slot, (start, start + timedelta(hours=1), 60, original_account.pk))
+        paid = (order.amount, order.payment_status)
+        payment = order.transactions.get(tx_type='PAY')
+        initial_balance = Wallet.objects.get(account=buyer).balance
+
+        self.ok(self.transfer(order_id, self.provider, replacement))
+        handoff = order.prestart_handoffs.get()
+        self.login(replacement)
+        self.ok(self.client.post(f'/api/orders/orders/{order_id}/start/',
+                                 {'entry_image': flow.screenshot()}, format='multipart'))
+        self.ok(self.transfer(order_id, replacement, self.provider, original_share={
+            'retained': 4000, 'transferred': 6000, 'agreement': '双方同意原价份额',
+        }))
+        service_transfer = OrderOriginalShareTransfer.objects.get(previous_segment__attribution__order=order)
+        self.login(self.provider)
+        self.ok(self.client.post(f'/api/orders/orders/{order_id}/participation-start/', {
+            'segment_id': service_transfer.next_segment_id, 'entry_image': flow.screenshot(),
+        }, format='multipart'))
+        seat = OrderTransferSeat.objects.get(order=order)
+        self.assertEqual((seat.slot, seat.transfer_count, seat.current_account_id), (1, 2, original_account.pk))
+        events = [(1, original_account.pk, replacement_account.pk), (2, replacement_account.pk, original_account.pk)]
+        self.assertEqual((service_transfer.previous_segment.slot, service_transfer.next_segment.slot), (1, 1))
+        order.refresh_from_db()
+        original_service_start = order.in_service_at
+        assignments = list(order.providers.order_by('pk').values())
+        segments = list(order.original_attribution.segments.order_by('pk').values())
+        wallets = list(Wallet.objects.filter(account_id__in=[buyer.pk, original_account.pk, replacement_account.pk])
+                       .order_by('pk').values_list('pk', 'balance'))
+
+        denied = self.transfer(order_id, self.provider, replacement, original_share={
+            'retained': 3000, 'transferred': 3000, 'agreement': '双方同意再次接替的原价份额',
+        })
+        self.assertEqual(denied.data['code'], 400, denied.data)
+        self.assertIn('两次', denied.data['msg'])
+        seat.refresh_from_db()
+        self.assertEqual((seat.transfer_count, seat.current_account_id), (2, original_account.pk))
+        self.assertEqual(list(seat.events.order_by('sequence')
+                              .values_list('sequence', 'old_account_id', 'new_account_id')), events)
+        booking.refresh_from_db()
+        order.refresh_from_db()
+        self.assertEqual((booking.status, booking.order_id), ('CONVERTED', order.pk))
+        self.assertEqual((booking.start_time, booking.end_time, booking.duration_minutes, booking.provider_account_id),
+                         original_slot)
+        self.assertEqual((order.status, order.provider_account_id, order.in_service_at),
+                         ('IN_SERVICE', original_account.pk, original_service_start))
+        self.assertEqual((order.amount, order.payment_status), paid)
+        self.assertEqual(order.prestart_handoffs.get().pk, handoff.pk)
+        self.assertEqual(OrderOriginalShareTransfer.objects.get(previous_segment__attribution__order=order).pk,
+                         service_transfer.pk)
+        self.assertEqual(list(order.providers.order_by('pk').values()), assignments)
+        self.assertEqual(list(order.original_attribution.segments.order_by('pk').values()), segments)
+        self.assertEqual(list(order.transactions.values_list('pk', 'tx_type', 'amount', 'coin_units_per_coin')),
+                         [(payment.pk, 'PAY', payment.amount, payment.coin_units_per_coin)])
+        self.assertEqual(Wallet.objects.get(account=buyer).balance, initial_balance)
+        self.assertEqual(list(Wallet.objects.filter(account_id__in=[buyer.pk, original_account.pk, replacement_account.pk])
+                              .order_by('pk').values_list('pk', 'balance')), wallets)
+
     def test_prestart_handoff_rejects_earnings_or_penalty_and_missing_reason(self):
         new = self.replacement(); order = self.new_order()
         denied = self.transfer(order.pk, self.provider, new, split_value=10)
