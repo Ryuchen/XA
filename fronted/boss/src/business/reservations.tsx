@@ -16,17 +16,19 @@ import {
   reservationRequestActionLabel,
   reservationRequestNotice,
   reservationRequestStorageKey,
+  SAAS_CAPABILITIES,
   serviceFundingSelection,
   serviceQuoteUnits,
   useCurrentStore,
   type CoinUnitsPerCoin,
   type ReservationRequestIntent,
   type ReservationRequestSnapshot,
+  type StoreInfo,
 } from "@xa/shared"
 import { formatProviderName, ProviderName } from "./provider-name"
 import { ReservationReplacementPanel } from "./reservation-replacement"
 import { requiredAccountFields, validateAccountFields } from "./account-fields"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Link, useNavigate } from "react-router"
 import { toast } from "sonner"
 import { CalendarClock, ChevronRight, Gamepad2, WalletCards, ShieldCheck, Check, Copy, CalendarCheck2 } from "lucide-react"
@@ -44,7 +46,6 @@ import {
   label,
   money,
   Panel,
-  Pending,
   queryUrl,
   readIntent,
   requestId,
@@ -53,10 +54,10 @@ import {
   StatusBadge,
   BackLink,
   storeIntent,
-  submitIntent,
   Title,
   useAction,
   useConfirm,
+  useExpiryReload,
   useLoad,
   useQuery,
   type Intent,
@@ -65,6 +66,78 @@ import {
 
 const reservationStatus = (value: string) =>
   value === "PENDING" ? "待陪玩确认" : label(value)
+
+function samePaymentRequest(a: Intent | null, b: Intent | null) {
+  return a?.id === b?.id && a?.path === b?.path &&
+    a?.attempted === b?.attempted && JSON.stringify(a?.payload) === JSON.stringify(b?.payload)
+}
+
+async function postReservationPayment(original: Intent): Promise<Row> {
+  try {
+    return await api.post<Row>(original.path, { ...original.payload, client_request_id: original.id })
+  } catch (error) {
+    if (error instanceof ApiError && error.errorCode === "FUND_ALREADY_PROCESSED" && error.fundResult?.code === 0)
+      return error.fundResult.data
+    throw error
+  }
+}
+
+const unavailableOrdering = "暂时无法核验本店预约权限"
+
+function reservationOrderingIssue(store: StoreInfo) {
+  const entitlement = store.boss_h5?.entitlement
+  if (!store.boss_h5 && !store.capabilities?.includes(SAAS_CAPABILITIES.modules)) return ""
+  if (entitlement?.can_create_order === true) return ""
+  if (entitlement?.status === "EXPIRED") return "本店 H5 年度服务已到期"
+  return entitlement ? "本店暂未开放自主预约" : unavailableOrdering
+}
+
+function refreshStoreOrdering() {
+  window.dispatchEvent(new Event("xa:store-updated"))
+}
+
+function useReservationOrdering(store: StoreInfo) {
+  const [checked, setChecked] = useState<{ source: StoreInfo; issue: string }>()
+  const issue = checked?.source === store ? checked.issue : reservationOrderingIssue(store)
+  useExpiryReload([issue ? null : store.boss_h5?.entitlement?.ends_at], refreshStoreOrdering)
+
+  async function checkBeforeSubmit() {
+    let issue: string
+    try {
+      const current = await api.get<StoreInfo>("/stores/current/")
+      issue = current.slug === store.slug && (!store.boss_h5 || current.boss_h5)
+        ? reservationOrderingIssue(current)
+        : unavailableOrdering
+    } catch {
+      issue = unavailableOrdering
+    }
+    setChecked({ source: store, issue })
+    if (issue) throw new Error(issue)
+  }
+
+  function showDenial(error: unknown) {
+    if (!(error instanceof ApiError)) return
+    if (error.errorCode === "H5_ORDER_NOT_ALLOWED" || error.errorCode === "H5_ENTITLEMENT_UNAVAILABLE") {
+      setChecked({ source: store, issue: error.message })
+      refreshStoreOrdering()
+    }
+  }
+
+  return { issue, checkBeforeSubmit, showDenial }
+}
+
+function ReservationOrderingNotice({ issue }: { issue: string }) {
+  return (
+    <div className="boss-feedback" role="status">
+      <strong>{issue}</strong>
+      <p>新预约和未付预约的成单付款暂不可提交。</p>
+      <div className="boss-actions">
+        <Button asChild variant="outline"><Link to="/reservations">查看我的预约</Link></Button>
+        <Button asChild variant="ghost"><Link to="/support">联系客服</Link></Button>
+      </div>
+    </div>
+  )
+}
 
 function ReservationRequestRecovery({
   snapshot,
@@ -91,7 +164,9 @@ function ReservationRequestRecovery({
       {summary && <p>{summary}</p>}
       <p>{snapshot.error || (blocked
         ? "原请求已保留，不能换号或修改决定。请刷新预约记录或联系客服核对。"
-        : "原请求已保留，可同号重试；刷新或回包丢失不会改变原决定。")}</p>
+        : retry
+          ? "原请求已保留，可同号重试；刷新或回包丢失不会改变原决定。"
+          : "原请求已保留，请先核对已有预约记录。")}</p>
       <div className="boss-actions">
         {original && !blocked && retry && <Button disabled={busy} onClick={retry}>同号重试原请求</Button>}
         {refresh && <Button variant="outline" disabled={busy} onClick={refresh}>刷新预约记录</Button>}
@@ -154,16 +229,21 @@ export function ReservationsPage() {
 
 export function ReservationPage() {
   const store = useCurrentStore()
+  const ordering = useReservationOrdering(store)
   const query = useQuery(),
     id = query.get("id"),
     reservationId = Number(id),
-    owner = getSession("boss").user?.id,
+    session = getSession("boss"),
+    owner = session.user?.id,
     navigate = useNavigate(),
+    paymentScope = "reservation-convert-" + id,
+    paidScope = paymentScope + "-paid",
+    paymentPath = `/orders/reservations/${id}/convert/`,
     cancelRequestKey = reservationRequestStorageKey("boss", owner, reservationId || "create"),
     load = useLoad(() => {
       if (!id) throw new Error("缺少预约编号，请返回预约列表")
       return api.get<any>(`/orders/reservations/${id}/`)
-    }, [id]),
+    }, [id, owner]),
     [quote, setQuote] = useState<Row | null>(null),
     [fundingUnits, setFundingUnits] = useState<CoinUnitsPerCoin>(),
     [quoteLoading, setQuoteLoading] = useState(false),
@@ -173,10 +253,10 @@ export function ReservationPage() {
     [giftBalance, setGiftBalance] = useState(""),
     [compensationBalance, setCompensationBalance] = useState(""),
     quoteScope = useRef(id),
+    mounted = useRef(false),
     [reason, setReason] = useState(""),
-    [intent, setIntent] = useState<Intent | null>(() =>
-      readIntent("reservation-convert-" + id),
-    ),
+    [intent, setIntent] = useState<Intent | null>(() => readIntent(paymentScope)),
+    [paidIntent, setPaidIntent] = useState<Intent | null>(() => readIntent(paidScope)),
     [cancelSnapshot, setCancelSnapshot] = useState<ReservationRequestSnapshot>(() =>
       owner && reservationId ? readReservationRequest(localStorage, cancelRequestKey) : { intent: null, error: "" },
     ),
@@ -185,14 +265,41 @@ export function ReservationPage() {
     { confirm, dialog } = useConfirm()
   const reservation = load.data,
     allowed = reservation?.allowed_actions || [],
-    operationPending = !!intent || !!cancelSnapshot.intent || !!cancelSnapshot.error
+    confirmedDescription = ordering.issue ? "陪玩已确认时段，当前无法提交成单付款。" : "陪玩已确认时段，核对实时报价后即可成单。",
+    submittedPayment = intent?.attempted === true && intent.path === paymentPath && intent.id
+      ? intent : null,
+    priorPayment = reservation?.status === "CONVERTED" && reservation.order &&
+      paidIntent?.attempted === true && paidIntent.path === paymentPath && paidIntent.id &&
+      !samePaymentRequest(paidIntent, submittedPayment) ? paidIntent : null,
+    operationPending = !!submittedPayment || !!intent?.blocked || !!cancelSnapshot.intent || !!cancelSnapshot.error
   quoteScope.current = id
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   useEffect(() => {
     setQuote(null); setQuoteLoading(false); resetQuoteFunding(); setDiscountOptions([]); setDiscountSelection("")
-    setIntent(readIntent("reservation-convert-" + id))
+    setIntent(readIntent(paymentScope))
+    setPaidIntent(readIntent(paidScope))
     setCancelSnapshot(owner && reservationId ? readReservationRequest(localStorage, cancelRequestKey) : { intent: null, error: "" })
     setOperationNotice("")
-  }, [id, cancelRequestKey])
+  }, [id, paymentScope, paidScope, cancelRequestKey])
+
+  function paymentSessionIsCurrent() {
+    const current = getSession("boss")
+    return !!owner && current.user?.id === owner && current.revision === session.revision && getStoreSlug() === store.slug
+  }
+  function paymentPageIsCurrent() {
+    return mounted.current && quoteScope.current === id && paymentSessionIsCurrent()
+  }
+  function checkPaymentScope() {
+    if (!paymentPageIsCurrent())
+      throw new Error("登录账号或预约已变化，请重新打开预约核对")
+  }
+  function refreshPayments() {
+    setIntent(readIntent(paymentScope))
+    setPaidIntent(readIntent(paidScope))
+  }
   function resetQuoteFunding() {
     setFundingUnits(undefined)
     setFundingEnabled(false)
@@ -237,35 +344,91 @@ export function ReservationPage() {
       if (quoteScope.current === id) setQuoteLoading(false)
     }
   }
-  async function convert(original: Intent) {
-    const originalWithDecision = {
-      ...original,
-      payload: {
-        ...original.payload,
-        decision_key: typeof original.payload.decision_key === "string"
-          ? original.payload.decision_key
-          : original.id,
-      },
+  function finishPayment(original: Intent, orderId: number, scope = paymentScope, pending: Intent | null = original) {
+    if (!paymentSessionIsCurrent()) return
+    const current = readIntent(paymentScope)
+    if (paymentPageIsCurrent() && samePaymentRequest(readIntent(scope), original) &&
+      samePaymentRequest(current, pending)) {
+      storeIntent(scope, null)
+      if (scope === paymentScope && samePaymentRequest(readIntent(paidScope), original)) storeIntent(paidScope, null)
+      refreshPayments()
+      navigate("/order-detail?id=" + orderId)
+      return
     }
+    // Keep a verified payment available after the current request or page changes.
+    if (!samePaymentRequest(current, original)) storeIntent(paidScope, original)
+    if (paymentPageIsCurrent()) refreshPayments()
+  }
+
+  async function recoverPayment(request: Intent, scope = paymentScope) {
+    checkPaymentScope()
+    const original = readIntent(scope)
+    const pending = readIntent(paymentScope)
+    if (!original || !samePaymentRequest(original, request) || original.path !== paymentPath || original.attempted !== true)
+      throw new Error("原付款请求已变化，请刷新预约后核对")
+    const latest = await api.get<Row>(`/orders/reservations/${id}/`)
+    checkPaymentScope()
+    load.setData(latest)
+    // CONVERTED is terminal. Only replay on an already paid booking.
+    if (latest.id !== reservationId || latest.status !== "CONVERTED" || !latest.order)
+      throw new Error("预约尚无可核对的已付款订单，请保留原请求编号")
+    if (!samePaymentRequest(readIntent(scope), original) || !samePaymentRequest(readIntent(paymentScope), pending))
+      throw new Error("原付款请求已变化，请刷新预约后核对")
+    const result = await postReservationPayment(original)
+    if (!matchesReservationPayment(result, reservationId, original.payload) || result.order.id !== latest.order)
+      throw new Error("原付款回执仍待核对，请保留请求编号")
+    finishPayment(original, latest.order, scope, pending)
+  }
+
+  async function convert(original: Intent, pending: Intent | null) {
+    checkPaymentScope()
+    if (original.path !== paymentPath) throw new Error("原付款请求与当前预约不一致")
+    if (!samePaymentRequest(readIntent(paymentScope), pending)) {
+      refreshPayments()
+      throw new Error("原付款请求已变化，请刷新预约后核对")
+    }
+    const attempted = { ...original, attempted: true }
+    storeIntent(paymentScope, attempted)
     try {
-      const result = await submitIntent("reservation-convert-" + id, originalWithDecision,
-        data => matchesReservationPayment(data, Number(id), original.payload))
-      setOperationNotice("")
-      if (result.order?.id) navigate("/order-detail?id=" + result.order.id)
-      else load.reload()
+      const result = await postReservationPayment(attempted)
+      if (!matchesReservationPayment(result, reservationId, attempted.payload))
+        throw new Error("原付款回执待核对，请保留请求编号。")
+      finishPayment(attempted, result.order.id)
     } catch (error) {
       const notice = reservationRequestNotice(error)
-      if (error instanceof ApiError && error.errorCode === "WALLET_UNIT_CHANGED") resetQuoteFunding()
-      if (notice.kind === "expired" || ["WALLET_UNIT_CHANGED", "PRICE_CHANGED", "SERVICE_CHANGED"]
-        .includes((error as { errorCode?: string })?.errorCode || ""))
-        storeIntent("reservation-convert-" + id, null)
-      setOperationNotice(`${notice.title}：${notice.detail}`)
-      throw error
+      const apiError = error instanceof ApiError ? error : null
+      const errorCode = apiError?.errorCode || ""
+      if (paymentSessionIsCurrent() && samePaymentRequest(readIntent(paymentScope), attempted)) {
+        const code = typeof apiError?.code === "number" ? apiError.code : apiError?.status ?? 0
+        const definite = apiError?.status !== 0 &&
+          code >= 400 && code < 500 && ![409, 429].includes(code)
+        if (notice.kind === "expired" || (!original.attempted && definite) ||
+          ["WALLET_UNIT_CHANGED", "PRICE_CHANGED", "SERVICE_CHANGED"].includes(errorCode))
+          storeIntent(paymentScope, null)
+        else if (definite || ["REQUEST_ID_CONFLICT", "FUND_RESULT_UNAVAILABLE"].includes(errorCode))
+          storeIntent(paymentScope, { ...attempted, blocked: true })
+      }
+      if (paymentPageIsCurrent()) {
+        ordering.showDenial(error)
+        if (errorCode === "WALLET_UNIT_CHANGED") resetQuoteFunding()
+        setOperationNotice(`${notice.title}：${notice.detail}`)
+        throw error
+      }
     } finally {
-      setIntent(readIntent("reservation-convert-" + id))
-      setQuote(null)
-      load.reload()
+      if (paymentPageIsCurrent()) {
+        refreshPayments()
+        setQuote(null)
+        load.reload()
+      }
     }
+  }
+  async function retryPayment(request: Intent) {
+    await ordering.checkBeforeSubmit()
+    checkPaymentScope()
+    const original = readIntent(paymentScope)
+    if (!original || !samePaymentRequest(original, request) || original.blocked)
+      throw new Error("原付款请求已变化，请刷新预约后核对")
+    await convert(original, original)
   }
   async function cancelReservation(original?: ReservationRequestIntent) {
     if (!owner || !reservationId) throw new Error("请先登录并重新读取预约")
@@ -303,7 +466,7 @@ export function ReservationPage() {
     return latest
   }
   function prepareConvert() {
-    if (!quote || !reservation) return
+    if (ordering.issue || !quote || !reservation) return
     const approved = quote
     confirm({
       title: "确认预约成单",
@@ -321,6 +484,11 @@ export function ReservationPage() {
       ),
       confirm: "确认成单",
       action: async () => {
+        const pending = readIntent(paymentScope)
+        if (pending?.attempted || pending?.blocked)
+          throw new Error("原付款请求已变化，请刷新预约后核对")
+        await ordering.checkBeforeSubmit()
+        checkPaymentScope()
         const current = await api.get<any>(quoteUrl(approved.funding_selection_enabled ? approved.selected : undefined,
           approved.discount_selection_token || "")).catch(error => {
           if (error instanceof ApiError && error.errorCode === "WALLET_UNIT_CHANGED") {
@@ -340,10 +508,11 @@ export function ReservationPage() {
           setQuote(null)
           throw new Error("预约报价或套餐内容已变化，请重新获取报价")
         }
+        checkPaymentScope()
         const originalId = requestId("reservation")
         const original = {
           id: originalId,
-          path: `/orders/reservations/${id}/convert/`,
+          path: paymentPath,
           payload: {
             expected_amount: approved.amount,
             ...(approved.coin_units_per_coin === HUNDREDTH_COIN_UNIT
@@ -354,9 +523,7 @@ export function ReservationPage() {
             ...(approved.funding_selection_enabled ? approved.selected : {}),
           },
         }
-        storeIntent("reservation-convert-" + id, original)
-        setIntent(original)
-        await convert(original)
+        await convert(original, pending)
       },
     })
   }
@@ -367,13 +534,30 @@ export function ReservationPage() {
         title="预约详情"
         description={reservation?.reservation_no}
       />
-      <Pending
-        busy={busy}
-        intent={intent}
-        retry={() => {
-          if (intent) void run(() => convert(intent), "").catch(() => {})
-        }}
-      />
+      {(submittedPayment || priorPayment) && reservation?.id === reservationId && !load.error && <div className="boss-feedback boss-pending-operation" role="alert">
+        <strong>预约付款核对</strong>
+        {submittedPayment && <>
+          <p className="break-all">原付款请求编号 {submittedPayment.id}</p>
+          <div className="boss-actions">
+            <Button disabled={busy} onClick={() => void run(() => recoverPayment(submittedPayment), "").catch(() => {})}>
+              核对原付款
+            </Button>
+            {!ordering.issue && allowed.includes("convert") && !submittedPayment.blocked &&
+              <Button variant="outline" disabled={busy} onClick={() => void run(() => retryPayment(submittedPayment), "").catch(() => {})}>
+                重试原付款
+              </Button>}
+          </div>
+        </>}
+        {priorPayment && <>
+          <p className="break-all">已付原请求编号 {priorPayment.id}</p>
+          <Button variant="outline" disabled={busy} onClick={() => void run(() => recoverPayment(priorPayment, paidScope), "").catch(() => {})}>
+            核对已付原号
+          </Button>
+        </>}
+      </div>}
+      {intent?.blocked && !submittedPayment && <p className="boss-feedback" role="alert">
+        原付款凭证暂不可读取，请联系本店客服核对。
+      </p>}
       {operationNotice && <div className="boss-feedback" role={/^(预约已取消|已邀请)/.test(operationNotice) ? "status" : "alert"}><p>{operationNotice}</p></div>}
       {cancelSnapshot.intent?.action !== "replace_provider" && <ReservationRequestRecovery
         snapshot={cancelSnapshot}
@@ -404,7 +588,7 @@ export function ReservationPage() {
         {reservation && (
           <div className="boss-reservation-detail-layout">
             <div>
-              <section className="boss-reservation-status"><div className="boss-section-heading"><StatusBadge status={reservation.status}>{reservationStatus(reservation.status)}</StatusBadge><span>预约不扣款</span></div><h2>{reservation.service?.name}</h2><div className="boss-reservation-provider"><Image src={reservation.provider?.avatar} alt={reservation.provider?.nickname || "预约陪玩"} className="boss-avatar" /><span>{reservation.status === "CONVERTED" ? "原预约：" : ""}<ProviderName value={reservation.provider?.nickname || reservation.provider?.display_name || reservation.provider?.name} /></span><small>· {reservation.game_rounds} 份服务</small></div>{reservation.status === "CONVERTED" && reservation.current_providers?.length > 0 && <p>当前履约：{reservation.current_providers.map((person: Row) => formatProviderName(person.name, store.provider_name_prefix)).join("、")}</p>}<p>{reservation.status === "CONFIRMED" ? "陪玩已确认时段，核对实时报价后即可成单。" : reservation.status === "PENDING" ? "正在等待陪玩确认，当前不会扣款。" : reservation.status === "CONVERTED" ? "预约已转为订单，后续服务进度在订单详情查看。" : reservation.status === "EXPIRED" ? "这个时段已结束，请重新安排服务。" : "查看预约处理记录"}</p>{reservation.reservation_no && <div className="boss-reservation-copy-row"><div><p>预约编号</p><strong>{reservation.reservation_no}</strong></div><Button variant="ghost" onClick={() => void navigator.clipboard.writeText(reservation.reservation_no).then(() => toast.success("预约编号已复制")).catch(() => toast.error("复制失败，请手动复制预约编号"))}><Copy size={16} />复制</Button></div>}</section>
+              <section className="boss-reservation-status"><div className="boss-section-heading"><StatusBadge status={reservation.status}>{reservationStatus(reservation.status)}</StatusBadge><span>预约不扣款</span></div><h2>{reservation.service?.name}</h2><div className="boss-reservation-provider"><Image src={reservation.provider?.avatar} alt={reservation.provider?.nickname || "预约陪玩"} className="boss-avatar" /><span>{reservation.status === "CONVERTED" ? "原预约：" : ""}<ProviderName value={reservation.provider?.nickname || reservation.provider?.display_name || reservation.provider?.name} /></span><small>· {reservation.game_rounds} 份服务</small></div>{reservation.status === "CONVERTED" && reservation.current_providers?.length > 0 && <p>当前履约：{reservation.current_providers.map((person: Row) => formatProviderName(person.name, store.provider_name_prefix)).join("、")}</p>}<p>{reservation.status === "CONFIRMED" ? confirmedDescription : reservation.status === "PENDING" ? "正在等待陪玩确认，当前不会扣款。" : reservation.status === "CONVERTED" ? "预约已转为订单，后续服务进度在订单详情查看。" : reservation.status === "EXPIRED" ? "这个时段已结束，请重新安排服务。" : "查看预约处理记录"}</p>{reservation.reservation_no && <div className="boss-reservation-copy-row"><div><p>预约编号</p><strong>{reservation.reservation_no}</strong></div><Button variant="ghost" onClick={() => void navigator.clipboard.writeText(reservation.reservation_no).then(() => toast.success("预约编号已复制")).catch(() => toast.error("复制失败，请手动复制预约编号"))}><Copy size={16} />复制</Button></div>}</section>
               <Panel icon={CalendarClock} title="预约安排"><div className="boss-reservation-time-grid"><div><p>开始时间</p><strong>{date(reservation.start_time)}</strong></div><div><p>预计结束</p><strong>{date(reservation.end_time)}</strong></div></div><div className="boss-reservation-estimate"><span>预约时预估</span><strong>{money(reservation.estimated_amount, reservation.estimated_amount_coin_units_per_coin)}<small>{coinUnit()}</small></strong></div><p className="boss-reservation-estimate-note">预估仅供参考，陪玩确认后以实时报价成单。</p></Panel>
               <Panel icon={Gamepad2} title="游戏与备注"><Info entries={[["游戏大区", reservation.game_region], ["游戏昵称", reservation.game_nickname], ["游戏 UID", reservation.game_uid], ["备注", reservation.remark], ["拒绝原因", reservation.reject_reason], ["取消原因", reservation.cancel_reason]]} /></Panel>
               <Panel title="预约操作">
@@ -450,7 +634,7 @@ export function ReservationPage() {
                     取消预约
                   </Button>
                 )}
-                {reservation.status === "EXPIRED" && (
+                {reservation.status === "EXPIRED" && !ordering.issue && (
                   <Button asChild variant="outline">
                     <Link to={reservationRebookTarget(reservation)}>
                       重新预约
@@ -476,7 +660,7 @@ export function ReservationPage() {
               </Panel>
             </div>
             <aside>
-            {allowed.includes("convert") && (
+            {allowed.includes("convert") && (ordering.issue ? <ReservationOrderingNotice issue={ordering.issue} /> : (
               <Panel icon={WalletCards} title="实时报价" className="boss-reservation-quote">
                 {discountOptions.length > 0 && <label className="boss-field">优惠组合
                   <select autoComplete="off" name="优惠组合" aria-label="优惠组合" value={discountSelection} disabled={quoteLoading}
@@ -542,7 +726,7 @@ export function ReservationPage() {
                   </div>
                 )}
               </Panel>
-            )}
+            ))}
             </aside>
           </div>
         )}
@@ -554,6 +738,7 @@ export function ReservationPage() {
 
 export function ReservationCreatePage() {
   const store = useCurrentStore()
+  const ordering = useReservationOrdering(store)
   const query = useQuery(),
     navigate = useNavigate(),
     providerId = query.get("provider_id"),
@@ -587,6 +772,7 @@ export function ReservationCreatePage() {
   }, [pendingKey, requestKey])
   const load = useLoad(
     async () => {
+      if (ordering.issue) return null
       if (!serviceId || !providerId)
         throw new Error("请先在服务详情选择要预约的陪玩")
       const [service, provider, profile] = await Promise.all([
@@ -596,7 +782,7 @@ export function ReservationCreatePage() {
       ])
       return { service, provider, profile }
     },
-    [serviceId, providerId],
+    [serviceId, providerId, ordering.issue],
     false,
   )
   function createSummary(intent: ReservationRequestIntent) {
@@ -607,6 +793,9 @@ export function ReservationCreatePage() {
       : "原预约时段无法读取，请先核对预约记录"
   }
   async function sendCreate(request: ReservationRequestIntent, summary: string) {
+    await ordering.checkBeforeSubmit()
+    if (!owner || getSession("boss").user?.id !== owner || getStoreSlug() !== store.slug)
+      throw new Error("登录账号已变化，请重新打开预约")
     sessionStorage.setItem(pendingKey, summary)
     setPending(summary)
     try {
@@ -623,6 +812,7 @@ export function ReservationCreatePage() {
       setRequestNotice("")
       navigate("/reservation-detail?id=" + result.id, { replace: true })
     } catch (error) {
+      ordering.showDenial(error)
       const latest = readReservationRequest(localStorage, requestKey)
       setRequestSnapshot(latest)
       if (!latest.intent && !latest.error) {
@@ -649,7 +839,7 @@ export function ReservationCreatePage() {
     })
   }
   async function submit() {
-    if (!load.data || hasPending) return
+    if (ordering.issue || !load.data || hasPending) return
     validateAccountFields(load.data.service, { game_region: String(form.region), game_nickname: String(form.nickname), game_uid: String(form.uid) })
     const dateValue = new Date(start + ":00+08:00"),
       roundsValue = Number(form.rounds)
@@ -706,17 +896,20 @@ export function ReservationCreatePage() {
   return (
     <>
       <BackLink to="/companions">陪玩列表</BackLink>
-      <Title title="预约陪玩" description="先锁定时间，陪玩确认后再核对价格。" /><nav className="boss-reservation-steps" aria-label="预约流程：选择时间、等待确认、转成订单">{["选择时间", "等待确认", "转成订单"].map((text, index) => <div key={text} aria-current={index === 0 ? "step" : undefined}><span>{index === 0 ? <Check size={14} /> : index + 1}</span>{text}</div>)}</nav>
+      <Title title="预约陪玩" description={ordering.issue ? undefined : "先锁定时间，陪玩确认后再核对价格。"} />
+      {ordering.issue
+        ? <ReservationOrderingNotice issue={ordering.issue} />
+        : <nav className="boss-reservation-steps" aria-label="预约流程：选择时间、等待确认、转成订单">{["选择时间", "等待确认", "转成订单"].map((text, index) => <div key={text} aria-current={index === 0 ? "step" : undefined}><span>{index === 0 ? <Check size={14} /> : index + 1}</span>{text}</div>)}</nav>}
       {requestNotice && <div className="boss-feedback" role="alert"><p>{requestNotice}</p></div>}
       <ReservationRequestRecovery
         snapshot={requestSnapshot}
         busy={busy}
         summary={requestSnapshot.intent ? createSummary(requestSnapshot.intent) : pending}
-        retry={() => {
+        retry={ordering.issue ? undefined : () => {
           const original = requestSnapshot.intent
           if (original) void run(() => sendCreate(original, createSummary(original)), "").catch(() => {})
         }}
-        discard={confirmDiscardPending}
+        discard={ordering.issue ? undefined : confirmDiscardPending}
       />
       {pending && !requestSnapshot.intent && !requestSnapshot.error && (
         <div className="boss-feedback" role="alert">
@@ -724,11 +917,11 @@ export function ReservationCreatePage() {
           <p>{pending}。请先查看预约列表，避免重复提交。</p>
           <div className="boss-actions">
             <Button asChild><Link to="/reservations">核对预约列表</Link></Button>
-            <Button variant="outline" onClick={confirmDiscardPending}>我已完成核对</Button>
+            {!ordering.issue && <Button variant="outline" onClick={confirmDiscardPending}>我已完成核对</Button>}
           </div>
         </div>
       )}
-      <State {...load}>
+      {!ordering.issue && <State {...load}>
         {load.data && (
             <form
               id="boss-reservation-create-form"
@@ -819,8 +1012,8 @@ export function ReservationCreatePage() {
 <Button asChild variant="outline"><Link to="/reservations">查看我的预约</Link></Button></div></Panel></aside>
             </form>
         )}
-      </State>
-      {load.data && !load.loading && !load.error && !hasPending && <div className="boss-reservation-mobile-submit"><LinkButton variant="outline" disabled={busy} to="/reservations">我的预约</LinkButton><Button type="submit" form="boss-reservation-create-form" disabled={busy || hasPending}><CalendarCheck2 size={16} />{busy ? "正在提交…" : "提交预约"}</Button></div>}
+      </State>}
+      {!ordering.issue && load.data && !load.loading && !load.error && !hasPending && <div className="boss-reservation-mobile-submit"><LinkButton variant="outline" disabled={busy} to="/reservations">我的预约</LinkButton><Button type="submit" form="boss-reservation-create-form" disabled={busy || hasPending}><CalendarCheck2 size={16} />{busy ? "正在提交…" : "提交预约"}</Button></div>}
       {dialog}
     </>
   )

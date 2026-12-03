@@ -316,7 +316,7 @@ function BossApp() {
             />
             <Route
               path="/reservation-create"
-              element={guarded(<H5OrderGate><ReservationCreatePage /></H5OrderGate>)}
+              element={guarded(<ReservationCreatePage />)}
             />
             <Route path="/mine" element={guarded(<MinePage />)} />
             <Route path="/profile" element={guarded(<ProfilePage />)} />

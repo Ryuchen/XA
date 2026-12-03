@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { Link } from "react-router"
 import { toast } from "sonner"
 import {
@@ -53,16 +53,31 @@ function AuditionStatus({ value }: { value: StaffAuditionStatus }) {
   return <Status value={value} label={statusNames[value]} tone={value === "EXECUTED" ? "success" : undefined} />
 }
 
+function isAccessDenied(cause: unknown): cause is ApiError {
+  return cause instanceof ApiError && [401, 403, 404].includes(cause.status)
+}
+
 function useAuditionRead<T>(read: () => Promise<T>, dependencies: unknown[] = []) {
-  const { data, error, loading, reload } = useLoad(async () => {
+  const { data, error, loading, reload, setData } = useLoad(async () => {
     try {
       return { snapshot: await read() }
     } catch (cause) {
-      if (!(cause instanceof ApiError) || ![401, 403, 404].includes(cause.status)) throw cause
+      if (!isAccessDenied(cause)) throw cause
       return { denied: errorMessage(cause) }
     }
   }, dependencies)
-  return { data: data?.snapshot ?? null, error: error || data?.denied || "", loading, reload }
+  return { data: data?.snapshot ?? null, error: error || data?.denied || "", loading, reload, discard: () => setData(null) }
+}
+
+function useAuditionRefresh(reload: () => Promise<unknown>) {
+  useLiveReload(reload, true, deskEvents)
+  useEffect(() => {
+    function onFocus() {
+      if (!document.hidden) void reload()
+    }
+    window.addEventListener("focus", onFocus)
+    return () => window.removeEventListener("focus", onFocus)
+  }, [reload])
 }
 
 export default function StaffAuditionDesk({ staffId }: { staffId: number | string }) {
@@ -85,17 +100,26 @@ function AuditionBoard({ staffId, close }: { staffId: number | string; close: ()
   const auth = useAdminAuth()
   const list = useAuditionRead(async () => (await request<StaffAuditionRow[]>({ url: staffAuditionsPath })).data)
   const groups = useAuditionRead(async () => (await request<Group[]>({ url: groupsPath })).data)
-  useLiveReload(() => Promise.all([list.reload(), groups.reload()]), true, deskEvents)
+  const reloadBoard = useCallback(() => Promise.all([list.reload(), groups.reload()]), [list.reload, groups.reload])
+  useAuditionRefresh(reloadBoard)
+  const [actionDenial, setActionDenial] = useState("")
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const selected = list.data?.find(row => row.id === selectedId)
+
+  function discardBoard(message: string) {
+    list.discard()
+    groups.discard()
+    setActionDenial(message)
+  }
+
   const auditions = (
     <div className="grid gap-6 grid-cols-[250px_minmax(0,1fr)]">
       <section aria-label="委托列表" className="space-y-3">
         <div className="flex items-center justify-between gap-2">
           <h3 className="font-semibold">委托列表</h3>
-          <Button type="button" size="sm" variant="ghost" disabled={list.loading} onClick={() => void list.reload()}>刷新列表</Button>
+          <Button type="button" size="sm" variant="ghost" disabled={list.loading} onClick={() => { setActionDenial(""); void reloadBoard() }}>刷新列表</Button>
         </div>
-        <Feedback message={list.error} retry={list.reload} />
+        <Feedback message={list.error || actionDenial} retry={list.error ? reloadBoard : undefined} />
         {list.loading && !list.data && <Skeleton className="h-24" aria-label="正在读取委托" />}
         {!list.loading && !list.error && list.data?.length === 0 && <p className="text-muted-foreground">暂无可查看的站内委托。</p>}
         <div className="max-h-[56vh] space-y-1 overflow-y-auto">
@@ -107,7 +131,7 @@ function AuditionBoard({ staffId, close }: { staffId: number | string; close: ()
               variant={row.id === selectedId ? "secondary" : "ghost"}
               className="h-auto min-h-14 w-full items-start justify-between gap-2 p-2 text-left"
               aria-pressed={row.id === selectedId}
-              onClick={() => setSelectedId(row.id)}
+              onClick={() => { setSelectedId(row.id); setActionDenial("") }}
             >
               <span className="min-w-0">
                 <span className="block truncate">{row.service.name}</span>
@@ -118,7 +142,8 @@ function AuditionBoard({ staffId, close }: { staffId: number | string; close: ()
           ))}
         </div>
       </section>
-      {selected ? <AuditionDetail key={selected.id} row={selected} staffId={staffId} groups={groups} close={close} refreshList={list.reload} />
+      {selected ? <AuditionDetail key={selected.id} row={selected} staffId={staffId} groups={groups} close={close}
+        refreshList={list.reload} discardBoard={discardBoard} />
         : <p className="border-l pl-6 pt-2 text-muted-foreground">{selectedId ? "该委托已不在可查看的列表中。" : "选择一笔委托查看详情。"}</p>}
     </div>
   )
@@ -214,12 +239,13 @@ function DispatchGroups({ groups, canRegister }: { groups: GroupRead; canRegiste
   )
 }
 
-function AuditionDetail({ row, staffId, groups, close, refreshList }: {
+function AuditionDetail({ row, staffId, groups, close, refreshList, discardBoard }: {
   row: StaffAuditionRow
   staffId: number | string
   groups: GroupRead
   close: () => void
   refreshList: () => Promise<void>
+  discardBoard: (message: string) => void
 }) {
   const path = `${staffAuditionsPath}${row.id}/`
   const executionPath = `${path}execute/`
@@ -234,7 +260,7 @@ function AuditionDetail({ row, staffId, groups, close, refreshList }: {
     return { item: item.data, chat: chat.data }
   }
   const detail = useAuditionRead(loadDetail, [row.session_id])
-  useLiveReload(detail.reload, true, deskEvents)
+  useAuditionRefresh(detail.reload)
   const pending = useLoad(() => listCoordinatedPendingFundRequests("admin", candidate => candidate === executionPath))
   const [groupId, setGroupId] = useState("")
   const [reviewed, setReviewed] = useState<StaffAuditionReview | null>(null)
@@ -280,7 +306,15 @@ function AuditionDetail({ row, staffId, groups, close, refreshList }: {
     try {
       await work(active)
     } catch (cause) {
-      if (active()) setError(errorMessage(cause))
+      if (active()) {
+        const message = errorMessage(cause)
+        if (isAccessDenied(cause)) {
+          detail.discard()
+          setReceipt(null)
+          if (cause.status !== 404) discardBoard(message)
+        }
+        setError(message)
+      }
     } finally {
       inFlight.current = false
       if (active()) {
@@ -329,7 +363,7 @@ function AuditionDetail({ row, staffId, groups, close, refreshList }: {
         <h3 className="font-semibold">委托 #{row.id}</h3>
         <Button type="button" size="sm" variant="ghost" disabled={busy || detail.loading} onClick={refresh}>刷新详情</Button>
       </div>
-      <Feedback message={detail.error} retry={detail.reload} />
+      <Feedback message={detail.error || (!item ? error : "")} retry={detail.error ? detail.reload : undefined} />
       {detail.loading && !item && <Skeleton className="h-32" aria-label="正在读取委托详情" />}
       {!detail.error && item && chat && <>
         <div className="flex flex-wrap items-center gap-2">
