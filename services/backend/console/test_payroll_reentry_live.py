@@ -537,7 +537,7 @@ class PayrollReentryLiveTest(TransactionTestCase):
         self.assertEqual(wallet.balance, 3000 - amount + 50)
         self.assertEqual(list(wallet.transactions.filter(order__isnull=True).order_by('pk')
                               .values_list('pk', flat=True)), [debit.pk, credit.pk])
-        return original.month, next_month, refund_day, amount
+        return original, current, payment, refund
 
     def test_operating_revenue_keeps_late_addon_payment_and_refund_in_their_own_months(self):
         from datetime import UTC
@@ -560,24 +560,66 @@ class PayrollReentryLiveTest(TransactionTestCase):
                 self.prepare_store('xa.esports.club')
                 secondary = self.exercise(live=True, late_addon=self.exercise_cross_month_addon_roi)
 
-        url = '/api/admin/operating-roi/'
-        for client, slug, (paid_month, refund_month, refund_day, paid_amount) in (
-            (primary_client, 'shenglang', primary), (self.payroll, 'xinan', secondary),
-        ):
+        roi_url = '/api/admin/operating-roi/'
+
+        def read_periods(client, slug, fixture):
+            original, _, _, refund = fixture
+            refund_day = timezone.localdate(refund.buyer_transaction.created_at)
+            refund_month = refund_day.replace(day=1)
             following = (refund_month.replace(day=28) + timedelta(days=4)).replace(day=1)
-            with self.subTest(store=slug), self.on(refund_day + timedelta(days=5)):
-                for start, end, expected in (
-                    (paid_month, refund_month - timedelta(days=1), (800 + paid_amount, 200, 600 + paid_amount, 2700)),
-                    (refund_month, following - timedelta(days=1), (0, 50, -50, 2000 + paid_amount)),
-                ):
-                    response = client.get(url, {'start_date': start.isoformat(), 'end_date': end.isoformat()})
+            periods = ((original.month, refund_month - timedelta(days=1)),
+                       (refund_month, following - timedelta(days=1)))
+            with self.on(refund_day + timedelta(days=5)):
+                rows = []
+                for start, end in periods:
+                    response = client.get(roi_url, {'start_date': start.isoformat(), 'end_date': end.isoformat()})
                     self.assertEqual(response['X-Store-Slug'], slug)
-                    operating = self.data(response)['operating']
-                    self.assertEqual(operating['revenue_review_order_ids'], [])
-                    self.assertEqual((operating['paid_consumption_fen'], operating['refunded_consumption_fen'],
-                                      operating['net_consumption_fen'], operating['salary_cost_fen']), expected)
-        self.assertEqual(primary_client.get(url, {
-            'start_date': primary[0].isoformat(), 'end_date': primary[2].isoformat(),
+                    result = self.data(response)['operating']
+                    rows.append((result['paid_consumption_fen'], result['refunded_consumption_fen'],
+                                 result['net_consumption_fen'], result['salary_cost_fen'],
+                                 result['revenue_review_order_ids']))
+                return rows
+
+        def replay(client, fixture, original_receipt):
+            original, confirmed, _, _ = fixture
+            for receipt in (original_receipt, confirmed):
+                query = {'month': receipt['month']}
+                response = client.post(self.confirm_url, {**query, 'fingerprint': receipt['fingerprint']},
+                                       format='json')
+                self.assertEqual(self.data(response), receipt)
+                row, = self.data(client.get('/api/admin/payroll/runs/', query))['list']
+                self.assertEqual((row['id'], row['fingerprint']),
+                                 (receipt['run_id'], receipt['fingerprint']))
+                if row['id'] == original.pk:
+                    self.assertEqual(row['snapshot'], original.snapshot)
+
+        original, _, payment, refund = primary
+        original_receipt = self.data(primary_client.post(self.confirm_url, {
+            'month': original.month.strftime('%Y-%m'), 'fingerprint': original.fingerprint,
+        }, format='json'))
+        primary_reports = [(950, 200, 750, 2700, []), (0, 50, -50, 2150, [])]
+        secondary_reports = [(980, 200, 780, 2700, []), (0, 50, -50, 2180, [])]
+        self.assertEqual(read_periods(primary_client, 'shenglang', primary), primary_reports)
+        self.assertEqual(read_periods(self.payroll, 'xinan', secondary), secondary_reports)
+        debit = payment.buyer_transaction
+        order_id = payment.intent.order_id
+        run_count = PayrollRun.objects.count()
+        with transaction.atomic():
+            Transaction.objects.filter(pk=debit.pk).update(balance_after=debit.balance_after + 1)
+            self.assertEqual(read_periods(primary_client, 'shenglang', primary),
+                             [(None, None, None, 2700, [order_id]), (None, None, None, 2150, [order_id])])
+            replay(primary_client, primary, original_receipt)
+            self.assertEqual(read_periods(self.payroll, 'xinan', secondary), secondary_reports)
+            transaction.set_rollback(True)
+
+        self.assertEqual(read_periods(primary_client, 'shenglang', primary), primary_reports)
+        replay(primary_client, primary, original_receipt)
+        self.assertEqual(PayrollRun.objects.count(), run_count)
+        self.assertEqual(list(debit.wallet.transactions.filter(order__isnull=True).order_by('pk')
+                              .values_list('pk', flat=True)), [debit.pk, refund.buyer_transaction_id])
+        self.assertEqual(primary_client.get(roi_url, {
+            'start_date': original.month.isoformat(),
+            'end_date': timezone.localdate(refund.buyer_transaction.created_at).isoformat(),
         }, HTTP_HOST='xa.esports.club').status_code, 401)
 
     def exercise_deferred_waiver(self, *, live):
