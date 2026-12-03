@@ -1,15 +1,19 @@
 """Store APIs for SA05. Each write is scoped to the authenticated role."""
 from hashlib import sha256
 
+from django.db import DatabaseError, InterfaceError
 from django.db.models import Q
 from rest_framework import serializers
 from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
 
 from chat.models import ChatSession
+from club_accounts.authentication import ClubAccountAuthentication, ClubAccountAuthenticationUnavailable
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
+from club_accounts.tokens import account_for_claims
 from console.permissions import get_account_permissions
 from stores.db import transaction
 from wallet.services import DERIVED_KEY_PREFIX
@@ -482,8 +486,24 @@ class StaffAuditionActionView(StoreAuditionView):
                     paused = exc
             audition, group = locked_audition(audition_id, group_id=data.get('group_id'))
             session = locked_session(audition)
+            replaying = action == 'execute' and audition.status == StaffAudition.Status.EXECUTED
+            if replaying:
+                # The session or staff membership can change while this request waits for the group lock.
+                try:
+                    if isinstance(request.successful_authenticator, ClubAccountAuthentication):
+                        current = account_for_claims(request.auth)
+                    else:
+                        current = ClubAccount.objects.filter(pk=account.pk).first()
+                except TokenError as exc:
+                    raise PermissionDenied('账号状态已变化，请重新登录') from exc
+                except (DatabaseError, InterfaceError) as exc:
+                    raise ClubAccountAuthenticationUnavailable() from exc
+                if (not current or current.pk != account.pk or current.business_cycle != account.business_cycle
+                        or not current.license_membership_active):
+                    raise PermissionDenied('账号状态已变化，请重新登录')
+                account = current
             check_staff(account, session, group, for_write=True)
-            if action == 'execute' and audition.status == 'EXECUTED':
+            if replaying:
                 confirmation = latest(audition)
                 if confirmation is None or (audition.execution_request_id, confirmation.pk) != (
                         data['client_request_id'], data['confirmation_id']):

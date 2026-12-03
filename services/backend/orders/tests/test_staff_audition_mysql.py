@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from django.conf import settings
-from django.db import connections
+from django.db import DatabaseError, InterfaceError, connections
 from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -26,6 +26,7 @@ from site_messages.models import Message
 from stores.context import current_store, resolve_store, store_context
 from stores.db import transaction
 from stores.models import Store
+from users.models import PasswordLoginChallenge
 from wallet.models import Transaction, Wallet
 
 
@@ -110,6 +111,19 @@ class StaffAuditionMySQLTest(TransactionTestCase):
     def api(self, account):
         return APIClient(HTTP_HOST=self.client.defaults['HTTP_HOST'],
                          HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
+
+    def sms_console(self, slug, account, phone):
+        login = APIClient(HTTP_HOST='admin.esports.club')
+        path = '/api/admin/auth/password-login'
+        credentials = {'username': f'{slug}/{account.username}', 'password': 'pass1234'}
+        with patch('users.password_login.send_verification_code') as send:
+            challenge = self.ok(login.post(path, credentials, format='json'))['smsChallenge']
+        send.assert_called_once()
+        sent_phone, code = send.call_args.args
+        self.assertEqual(sent_phone, phone)
+        token = self.ok(login.post(path, {**credentials, 'smsChallenge': challenge, 'smsCode': code},
+                                   format='json'))['token']
+        return APIClient(HTTP_HOST=self.client.defaults['HTTP_HOST'], HTTP_AUTHORIZATION='Bearer ' + token)
 
     def group_for_receivers(self, count):
         role = self.admin.admin_membership.roles.get()
@@ -240,7 +254,9 @@ class StaffAuditionMySQLTest(TransactionTestCase):
             while_waiting=lambda: manager.patch(role_url, {'permissions': reduced}, format='json'))
         self.assertEqual(blocked.status_code, 403, blocked.data)
         self.assertEqual(receiver.get(work).status_code, 403)
-        self.assertEqual(self.ok(manager.get(work)), before)
+        self.assertIsNone(before['execution_request_id'])
+        supervisor_detail = {key: value for key, value in before.items() if key != 'execution_request_id'}
+        self.assertEqual(self.ok(manager.get(work)), supervisor_detail)
         self.assertEqual(self.ok(self.client.get(detail))['confirmation'], confirmation)
         self.assertEqual(self.ok(self.post(f'{detail}confirm/', authorized))['confirmation'], confirmation)
         self.assertFalse(Order.objects.exists())
@@ -321,6 +337,39 @@ class StaffAuditionMySQLTest(TransactionTestCase):
         for mismatch in ({**execution, 'client_request_id': 'unrelated'}, {**execution, 'confirmation_id': 999999}):
             self.assertEqual(reader.post(f'{work}execute/', mismatch, format='json').status_code, 409)
 
+        manager_role = self.admin.admin_membership.roles.get()
+        manager_role.permissions = [*manager_role.permissions, 'admin:edit']
+        manager_role.save(update_fields=['permissions'])
+        membership_url = f'/api/admin/admins/{final_staff.admin_membership.pk}/'
+        (revoked,), waiting = self.while_group_locked(
+            group_id, [lambda: reader.post(f'{work}execute/', execution, format='json')],
+            while_waiting=lambda: manager.patch(membership_url, {'is_active': False}, format='json'))
+        self.assertEqual(revoked.status_code, 403, revoked.data)
+        self.assertEqual(reader.get(work).status_code, 403)
+        self.ok(manager.patch(membership_url, {'is_active': True}, format='json'))
+        self.assertEqual(self.ok(reader.post(f'{work}execute/', execution, format='json')), paid)
+
+        old_phone, new_phone = '13800001123', '13800001124'
+        self.ok(manager.patch(membership_url, {'phone': old_phone}, format='json'))
+        old_session = self.sms_console(slug, final_staff, old_phone)
+        self.assertEqual(self.ok(old_session.get(work)), recovered)
+        (stale,), phone_waiting = self.while_group_locked(
+            group_id, [lambda: old_session.post(f'{work}execute/', execution, format='json')],
+            while_waiting=lambda: manager.patch(membership_url, {'phone': new_phone}, format='json'))
+        self.assertEqual(stale.status_code, 403, stale.data)
+        self.assertEqual(old_session.get(work).status_code, 401)
+        PasswordLoginChallenge.objects.filter(account=final_staff).update(
+            sms_sent_at=timezone.now() - timedelta(seconds=61))
+        reader = self.sms_console(slug, final_staff, new_phone)
+        self.assertEqual(self.ok(reader.get(work)), recovered)
+        for error in (DatabaseError, InterfaceError):
+            with patch('orders.staff_audition_views.account_for_claims', side_effect=error):
+                unavailable = reader.post(f'{work}execute/', execution, format='json')
+            self.assertEqual(unavailable.status_code, 503, unavailable.data)
+            self.assertEqual(unavailable.data['msg'], '门店账号服务暂不可用，请稍后重试')
+        self.assertEqual(self.ok(reader.post(f'{work}execute/', execution, format='json')), paid)
+        self.assertEqual(old_session.post(f'{work}execute/', execution, format='json').status_code, 401)
+
         self.ok(manager.post(f'{STAFF}groups/', {
             'name': StaffAuditionGroup.objects.get(pk=group_id).name,
             'member_ids': [next_staff.pk],
@@ -338,7 +387,8 @@ class StaffAuditionMySQLTest(TransactionTestCase):
         self.assertEqual(wallet.balance, balance)
         self.assertEqual(list(wallet.transactions.order_by('pk').values_list(*ledger_fields)), ledger)
         print(f'SA05 {slug} audition={entry["id"]} confirmation={authorization["id"]} '
-              f'original_request={execution["client_request_id"]} order={paid["order_id"]} pay=1', flush=True)
+              f'original_request={execution["client_request_id"]} order={paid["order_id"]} pay=1 '
+              f'replay_waiting={waiting} revoked=403 phone_waiting={phone_waiting} stale_session=403', flush=True)
 
     def post_concurrently(self, paths, payload, staff):
         store = current_store()
