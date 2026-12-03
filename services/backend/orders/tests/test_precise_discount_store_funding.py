@@ -438,6 +438,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
 
     def test_mixed_addon_funding_rejects_early_credit_for_the_payment_that_only_contributed_earnings(self):
         from orders.precise_addon_store_funding import group_share
+        from orders.tests.factories import make_order, make_service, make_user
         from users.models import PassReceiptUsageEvent
 
         neighbor_request = {**self.data, 'request_id': str(uuid4()), 'amount': 60,
@@ -472,14 +473,50 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             allocation = order.service_funding_allocations.get()
             self.assertEqual((release.allocated_before, release.required_amount, release.released_amount), (518, 218, 300))
             self.assertEqual((release.releases.get().allocation_id, release.releases.get().amount), (allocation.pk, 300))
-            self.assertEqual(list(PassReceiptUsageEvent.objects.filter(state_id=allocation.receipt_id)
-                                  .order_by('version').values_list('kind', 'allocation_key', 'amount')),
-                             [('ORDER_100', f'order:{allocation.pk}', 518), ('RELEASE_100', f'order:{allocation.pk}', 300)])
+            events = PassReceiptUsageEvent.objects.filter(state_id=allocation.receipt_id).order_by('version')
+            original_uses = [('ORDER_100', f'order:{allocation.pk}', 518), ('RELEASE_100', f'order:{allocation.pk}', 300)]
+            self.assertEqual(list(events.values_list('kind', 'allocation_key', 'amount')), original_uses)
             income = supporting.settlements.get().income_transaction
             self.assertEqual((income.tx_type, income.status, income.amount, income.wallet.account_id),
                              ('INCOME', 'SUCCESS', 918, supporting.intent.provider_id))
             self.assertGreater(income.pk, refund.buyer_transaction_id)
             self.assertGreaterEqual(income.created_at, refund.buyer_transaction.created_at)
+
+            operation = PlatformPointsFundingOperation.objects.get(pk=allocation.request_key.removeprefix('points:'))
+            auth = {'HTTP_AUTHORIZATION': 'Bearer ' + self.token}
+            allocation_url = f'/api/admin/platform/pass-refund-repayments/xinan/{operation.claim_id}/service-allocation'
+            reconciliation_url = '/api/admin/platform/pass-refund-repayments/xinan/reconciliation'
+
+            def receipt_usage():
+                result = self.ok(self.client.get(reconciliation_url, **auth))
+                self.assertEqual(result['status'], 'OK', result)
+                receipt = next(row['receipt'] for row in result['claims'] if row['claim_id'] == str(operation.claim_id))
+                return receipt['allocated_coin_hundredths'], receipt['unallocated_coin_hundredths']
+
+            self.assertEqual(receipt_usage(), (218, 382))
+            self.service = make_service(name='另单补资', price=550, commission_rate=17, commission_override=True)
+            self.coupon = UserCoupon.objects.create(account=self.account, coupon=Coupon.objects.create(
+                name='另单满53减1', discount_type='THRESHOLD', threshold=530, amount=10))
+            self.promo = make_promotion(discount_rate=95)
+            next_order_id = self.create_discount_order(gift=700, funding_required=365)
+            self.assertNotEqual(next_order_id, order.pk)
+            with store_context(self.first):
+                neighbor_order = make_order(make_user(), pk=next_order_id)
+                neighbor_order_before = Order.objects.values().get(pk=neighbor_order.pk)
+
+            request = {'request_id': str(uuid4()), 'order_id': next_order_id, 'amount': 300, 'coin_units_per_coin': 100}
+            wrong_store = self.client.post(allocation_url.replace('/xinan/', '/shenglang/'), request, format='json', **auth)
+            self.assertEqual((wrong_store.status_code, wrong_store.data.get('errorCode')), (404, 'REPAYMENT_NOT_FOUND'))
+            reused = self.ok(self.client.post(allocation_url, request, format='json', **auth))
+            self.assertEqual(self.ok(self.client.post(allocation_url, request, format='json', **auth)), reused)
+            repeated = self.client.post(allocation_url, {**request, 'request_id': str(uuid4())}, format='json', **auth)
+            self.assertGreaterEqual(repeated.status_code, 400, repeated.data)
+            assigned = OrderPointsFundingAllocation.objects.get(service_order_id=next_order_id)
+            self.assertEqual((assigned.pk, assigned.receipt_id, assigned.amount, assigned.coin_units_per_coin),
+                             (reused['allocation_id'], allocation.receipt_id, 300, 100))
+            self.assertEqual(receipt_usage(), (518, 82))
+            self.assertEqual(list(events.values_list('kind', 'allocation_key', 'amount')),
+                             original_uses + [('ORDER_100', f'order:{assigned.pk}', 300)])
             for url, receipt in payment_replays:
                 self.assertEqual(self.ok(self.boss.post(url, {}, format='json')), receipt)
             self.assertEqual(self.ok(self.admin.post(execute, {}, format='json'))['execution_receipt'], execution_receipt)
@@ -487,6 +524,8 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.assertEqual(order.addon_refunds.count(), 1)
             self.assertEqual(PassReceiptUsageEvent.objects.filter(state_id=allocation.receipt_id, kind='RELEASE_100').count(), 1)
         with store_context(self.first):
+            self.assertEqual(Order.objects.values().get(pk=next_order_id), neighbor_order_before)
+            self.assertFalse(OrderPointsFundingAllocation.objects.filter(service_order_id=next_order_id).exists())
             self.assertEqual(PassRefundRepaymentReceipt.objects.values().get(), neighbor_receipt)
             self.assertEqual(list(PassReceiptUsageEvent.objects.order_by('pk').values()), neighbor_events)
 
