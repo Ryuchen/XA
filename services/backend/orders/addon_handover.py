@@ -1121,9 +1121,14 @@ def _eligible(order, payment, *, affected_accounts=()):
         raise ValidationError('受影响陪玩仍有未结售后，请先处理')
 
 
-def _data(handover, *, account, units=None):
-    decisions = list(handover.decisions.order_by('pk'))
-    shares = handover.shares.select_related('segment').order_by('position')
+def _data(handover, *, account, units=None, own_segment_id=None, verified_shares=None):
+    decisions = handover.decisions.order_by('pk')
+    if own_segment_id is not None:
+        decisions = decisions.filter(account=account)
+    shares = (handover.shares.select_related('segment').order_by('position')
+              if verified_shares is None else verified_shares)
+    if own_segment_id is not None:
+        shares = (row for row in shares if row.segment_id == own_segment_id)
     if units is None:
         units = handover.request_coin_units_per_coin or LEGACY_COIN_UNITS
     scale = convert_coin_units(1, LEGACY_COIN_UNITS, units)
@@ -1438,11 +1443,44 @@ class UserAddonHandoverListView(APIView):
                       | Q(target_segment__provider_account=account, target_segment__provider_business_cycle=account.business_cycle))
         else:
             return Response({'code': 0, 'data': []})
-        rows = OrderAddonHandover.objects.select_related('source_segment', 'target_segment').filter(
+        rows = OrderAddonHandover.objects.select_related('source_segment__original_transfer_out',
+            'source_segment__attribution', 'target_segment', 'payment__intent__order',
+            'payment__buyer_transaction').filter(
             origin, payment_id=payment_id, payment__intent__order_id=order_id,
             decisions__account=account, decisions__role=account.account_type).order_by('-version')
         units = order_amount_units()
-        return Response({'code': 0, 'data': [_data(row, account=account, units=units) for row in rows]})
+        from .addon_payment import _verify_intent
+        from .points_service_payment import needs_integrated_processing
+
+        result = []
+        for row in rows:
+            own_segment_id, verified_shares = None, None
+            source, target = row.source_segment, row.target_segment
+            payment = row.payment
+            order = payment.intent.order
+            # A missing transfer or damaged debit must not turn a same-seat ticket into a cross-seat read.
+            if (row.status == 'ACCEPTED' and row.kind == OrderAddonHandover.Kind.STANDARD
+                    and source.slot == target.slot
+                    and not needs_integrated_processing(order)
+                    and not order.refund_records.filter(created_at__lte=row.accepted_at or row.created_at).exists()):
+                boundary = source.released_at
+                if (source.attribution.order_id != order.pk or source.attribution_id != target.attribution_id
+                        or not boundary or target.accepted_at != boundary
+                        or not source.accepted_at < boundary < row.created_at):
+                    raise ValidationError('加购接替对应的原履约段和交接时点待核对')
+                transfer = getattr(source, 'original_transfer_out', None)
+                if not transfer or transfer.next_segment_id != target.pk or transfer.created_at != boundary:
+                    raise ValidationError('加购接替对应的原转单凭证待核对')
+                if (payment.coin_units_per_coin not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
+                        or not payment.matches_buyer_debit_amount() or payment.paid_at > boundary):
+                    raise ValidationError('加购接替对应的原实扣和付款单位待核对')
+                _verify_intent(payment.intent, order)
+                verified_shares = verify_handover(payment, row)
+                if account.account_type == 'PROVIDER':
+                    own_segment_id = source.pk if source.provider_account_id == account.pk else target.pk
+            result.append(_data(row, account=account, units=units, own_segment_id=own_segment_id,
+                                verified_shares=verified_shares))
+        return Response({'code': 0, 'data': result})
 
 
 class UserAddonHandoverDecisionView(APIView):

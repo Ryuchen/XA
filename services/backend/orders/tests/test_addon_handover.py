@@ -1,16 +1,21 @@
 import os
+from datetime import timedelta
 from unittest import skipUnless
+
+from django.db import connection, transaction
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from engagement.models import PointFundingLot
-from orders.models import (AfterSale, Order, OrderAddonHandover, OrderAddonSettlement, OrderParticipationSegment, OrderProvider,
+from orders.models import (AfterSale, Order, OrderAddonHandover, OrderAddonIntent, OrderAddonPayment,
+                           OrderAddonSettlement, OrderOriginalShareTransfer, OrderParticipationSegment, OrderProvider,
                            OrderSegmentFinancialSnapshot)
 from orders.tests import test_addon_intents
 from orders.tests.factories import make_provider
 from orders.tests.test_addon_configuration import staff_client
 from orders.tests.test_addon_offers import authenticated
-from wallet.models import SystemConfig, WALLET_COIN_UNITS_KEY
+from wallet.models import SystemConfig, Transaction, WALLET_COIN_UNITS_KEY
+from wallet.money import COIN_HUNDREDTHS
 from wallet.services import get_wallet
 
 
@@ -100,6 +105,66 @@ class AddonHandoverTests(TestCase):
             self.assertEqual((item['id'], item['coin_units_per_coin'], item['retained_basis_raw']), (original['id'], 10, 600))
         row = OrderAddonHandover.objects.get(pk=original['id'])
         self.assertEqual((row.retained_basis, row.transferred_basis, row.status), (600, 900, 'ACCEPTED'))
+
+    def test_same_seat_accepted_handover_requires_original_read_evidence(self):
+        proposal = self.create()
+        participants = (self.fixture.client, self.fixture.provider_client, self.second_client)
+        for vote in self.agree(proposal['id'], participants):
+            self.assertEqual(vote.status_code, 200, vote.data)
+        ticket = OrderAddonHandover.objects.get(pk=proposal['id'])
+
+        # Model the independent participation facts left by an ordinary service transfer.
+        source, target = self.fixture.segment, self.second_segment
+        boundary = ticket.created_at - timedelta(microseconds=1)
+        source.released_at = target.accepted_at = boundary
+        target.started_at = boundary
+        target.slot = source.slot
+        source.save(update_fields=['released_at'])
+        target.save(update_fields=['accepted_at', 'started_at', 'slot'])
+        original_transfer = OrderOriginalShareTransfer.objects.create(
+            previous_segment=source, next_segment=target, original_share_before=10000,
+            retained_share=5000, transferred_share=5000, operator=ticket.created_by,
+            agreement='原席分账', created_at=boundary)
+        valid = self.fixture.provider_client.get(self.user_url)
+        self.assertEqual(valid.status_code, 200, valid.data)
+        self.assertEqual([share['segment_id'] for share in valid.data['data'][0]['shares']], [source.pk])
+
+        wrong_seat = OrderParticipationSegment.objects.create(
+            attribution=source.attribution, provider_account=target.provider_account,
+            provider_business_cycle=target.provider_business_cycle, slot=2,
+            original_share=5000, accepted_at=boundary)
+        transfers = OrderOriginalShareTransfer.objects.filter(pk=original_transfer.pk)
+        payments = OrderAddonPayment.objects.filter(pk=ticket.payment_id)
+        intents = OrderAddonIntent.objects.filter(pk=ticket.payment.intent_id)
+        debits = Transaction.objects.filter(pk=ticket.payment.buyer_transaction_id)
+
+        def snapshot():
+            return (list(transfers.values()), list(payments.values()), list(intents.values()), list(debits.values()),
+                    list(ticket.shares.order_by('pk').values()), list(ticket.decisions.order_by('pk').values()))
+
+        def read_only(execute, sql, params, many, context):
+            self.assertNotIn(sql.lstrip().split(maxsplit=1)[0].upper(), {'INSERT', 'UPDATE', 'DELETE', 'REPLACE'})
+            return execute(sql, params, many, context)
+
+        original = snapshot()
+        corruptions = (
+            ('missing transfer', transfers.delete),
+            ('transfer target differs', lambda: transfers.update(next_segment=wrong_seat)),
+            ('payment unit differs', lambda: intents.update(confirmation_coin_units_per_coin=COIN_HUNDREDTHS)),
+        )
+        for label, corrupt in corruptions:
+            with self.subTest(evidence=label), transaction.atomic():
+                corrupt()
+                before = snapshot()
+                for client in participants:
+                    with connection.execute_wrapper(read_only):
+                        response = client.get(self.user_url)
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertIn('待核对', str(response.data))
+                    self.assertNotIn('data', response.data)
+                self.assertEqual(snapshot(), before)
+                transaction.set_rollback(True)
+        self.assertEqual(snapshot(), original)
 
     def test_only_original_buyer_and_participation_cycles_can_list_proposal(self):
         from club_accounts.tokens import issue_account_tokens
