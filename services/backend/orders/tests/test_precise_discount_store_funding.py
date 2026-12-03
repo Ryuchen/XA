@@ -437,7 +437,58 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
         self._exercise_two_mixed_addons(full=True, cross_pending='cash')
 
     def test_mixed_addon_funding_rejects_early_credit_for_the_payment_that_only_contributed_earnings(self):
-        self._exercise_two_mixed_addons(full=True, cross_pending='inbound')
+        from orders.precise_addon_store_funding import group_share
+        from users.models import PassReceiptUsageEvent
+
+        neighbor_request = {**self.data, 'request_id': str(uuid4()), 'amount': 60,
+                            'external_reference': 'PRECISE-CROSS-ADDON-NEIGHBOR'}
+        neighbor_claim = self.ok(self.post(self.first.slug, neighbor_request))['claim_id']
+        self.ok(self.action(neighbor_claim, 'verify', {'request_id': str(uuid4())}, slug=self.first.slug))
+        with store_context(self.first):
+            neighbor_receipt = PassRefundRepaymentReceipt.objects.values().get()
+            neighbor_events = list(PassReceiptUsageEvent.objects.order_by('pk').values())
+
+        order, payment_replays, [(execute, execution_receipt)] = self._exercise_two_mixed_addons(
+            full=True, cross_pending='inbound')
+        with store_context(self.second):
+            refund = order.addon_refunds.get()
+            target = refund.payment
+            supporting = order.addon_intents.exclude(payment=target).get().payment
+            self.assertEqual(refund.operator_id, self.staff.pk)
+            self.assertEqual(refund.proposal.created_by_id, self.staff.pk)
+            self.assertEqual((supporting.intent.provider_id, supporting.intent.segment_id),
+                             (target.intent.provider_id, target.intent.segment_id))
+            for payment, price, income, sources in (
+                (target, 1500, 1395, {'PREPAID': (1200, 1200), 'GIFT': (200, 200), 'COMPENSATION': (100, 100)}),
+                (supporting, 1000, 930, {'PREPAID': (600, 0), 'GIFT': (300, 0), 'COMPENSATION': (100, 0)}),
+            ):
+                original = group_share(payment)
+                self.assertEqual((payment.intent.config_version, original['price'], original['income']), (1, price, income))
+                self.assertEqual((payment.buyer_transaction.amount, payment.buyer_transaction.wallet_id),
+                                 (-price, refund.buyer_transaction.wallet_id))
+                self.assertEqual({row.kind: (row.amount, row.refunded_amount) for row in payment.allocations.all()}, sources)
+            self.assertEqual(refund.proposal.precise_pending_plan['version'], 6)
+            release = refund.funding_release_run
+            allocation = order.service_funding_allocations.get()
+            self.assertEqual((release.allocated_before, release.required_amount, release.released_amount), (518, 218, 300))
+            self.assertEqual((release.releases.get().allocation_id, release.releases.get().amount), (allocation.pk, 300))
+            self.assertEqual(list(PassReceiptUsageEvent.objects.filter(state_id=allocation.receipt_id)
+                                  .order_by('version').values_list('kind', 'allocation_key', 'amount')),
+                             [('ORDER_100', f'order:{allocation.pk}', 518), ('RELEASE_100', f'order:{allocation.pk}', 300)])
+            income = supporting.settlements.get().income_transaction
+            self.assertEqual((income.tx_type, income.status, income.amount, income.wallet.account_id),
+                             ('INCOME', 'SUCCESS', 918, supporting.intent.provider_id))
+            self.assertGreater(income.pk, refund.buyer_transaction_id)
+            self.assertGreaterEqual(income.created_at, refund.buyer_transaction.created_at)
+            for url, receipt in payment_replays:
+                self.assertEqual(self.ok(self.boss.post(url, {}, format='json')), receipt)
+            self.assertEqual(self.ok(self.admin.post(execute, {}, format='json'))['execution_receipt'], execution_receipt)
+            self.assertEqual(order.addon_intents.filter(payment__isnull=False).count(), 2)
+            self.assertEqual(order.addon_refunds.count(), 1)
+            self.assertEqual(PassReceiptUsageEvent.objects.filter(state_id=allocation.receipt_id, kind='RELEASE_100').count(), 1)
+        with store_context(self.first):
+            self.assertEqual(PassRefundRepaymentReceipt.objects.values().get(), neighbor_receipt)
+            self.assertEqual(list(PassReceiptUsageEvent.objects.order_by('pk').values()), neighbor_events)
 
     def test_mixed_addon_after_contributing_earnings_can_complete_its_own_refund_from_wallet(self):
         self._exercise_two_mixed_addons(full=True, cross_pending='wallet')
@@ -858,6 +909,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.ok(player.post(order_url + 'start/', {'entry_image': screenshot()}, format='multipart'))
             addon_url = order_url + 'addons/'
             payments = []
+            payment_replays = []
             options = ((1000, 300), (1500, 200)) if full else ((1000, 300), (2000, 300))
             for price, gift in options:
                 addon = make_service(name=f'隔离加购{price}', game_category=game, is_addon=True)
@@ -883,6 +935,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                 paid = self.ok(self.boss.post(url, {}, format='json'))
                 self.assertEqual(self.ok(self.boss.post(url, {}, format='json')), paid)
                 payments.append(OrderAddonPayment.objects.get(pk=paid['payment_id']))
+                payment_replays.append((url, paid))
                 if full and not cross_pending and len(payments) == 1:
                     self.ok(self.client.post(allocation_url, {'request_id': str(uuid4()), 'order_id': order_id,
                         'amount': 225, 'coin_units_per_coin': 100}, format='json', **auth))
@@ -1120,6 +1173,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                         verify_allocations_for_read(receipt)
                     self.assertEqual(fee_period(month)['status'], 'REVIEW')
                     transaction.set_rollback(True)
+            return order, payment_replays, replays
 
     @override_settings(DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=False)
     def _exercise_mixed_addon_order_funding(self, *, refund=None, allocate_before_refund=True, cash_tail=False):
