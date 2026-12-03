@@ -112,7 +112,7 @@ class MemberView(APIView):
 
 
 class HomeFeedView(APIView):
-    permission_classes = [IsClubAccountAuthenticated]
+    permission_classes = [IsBoss]
     def get(self, request):
         now = timezone.now()
         qs = Broadcast.objects.filter(is_visible=True, published_at__isnull=False, starts_at__lte=now, expires_at__gt=now).order_by('-id')
