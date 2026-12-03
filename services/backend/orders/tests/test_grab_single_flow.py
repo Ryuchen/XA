@@ -180,11 +180,11 @@ class GrabSingleFlowTest(APITransactionTestCase):
         self.assertEqual(self.wallet.balance, 100000)
         self.assertFalse(Order.objects.exists())
 
-    def prepare(self):
+    def prepare(self, *, window_seconds=1):
         self.enterContext(patch('orders.grab_single_flow.enqueue'))
         self.service.game_category = None
         self.service.save(update_fields=['game_category'])
-        save_grab_window(1, 0, lambda *args: None)
+        save_grab_window(window_seconds, 0, lambda *args: None)
         save_capacity(3, 0, lambda *args: None)
         for tier in ('BLACK', 'GOLD', 'SILVER', 'BRONZE', 'NONE'):
             SystemConfig.objects.update_or_create(key='provider_pass_delay_seconds_' + tier,
@@ -418,6 +418,40 @@ class GrabSingleFlowTest(APITransactionTestCase):
         self.assertEqual((share.settlement.payment_id, share.provider_account_id, share.provider_income),
                          (order.transactions.get(tx_type='PAY').pk, self.accounts[1].pk, 1395))
         self.assertEqual(list(order.transactions.values_list('tx_type', flat=True)), ['PAY'])
+
+    def test_paid_order_rank_preview_is_stable_when_candidate_metrics_match(self):
+        from orders.grab_receipt_probe import record_intent
+        from orders.models import OrderGrabReceiptProbe
+        from orders.tests.test_grab_bound_ranking import rank
+
+        self.prepare(window_seconds=30)
+        self.providers[0].escort_profile.pass_tier = 'BLACK'
+        self.providers[0].escort_profile.save(update_fields=['pass_tier'])
+        purchase = self.create(dispatch_mode='AUTO_GRAB')
+        self.assertEqual(purchase.data['code'], 0, purchase.data)
+        order = Order.objects.get(pk=purchase.data['data']['id'])
+        self.assertEqual(order.payment_status, 'PAID')
+        self.assertEqual(order.transactions.get(tx_type='PAY').amount, -order.amount)
+        round_ = OrderGrabRound.objects.get(pool__order=order)
+
+        time.sleep(0.02)
+        first = record_intent(round_.pk, self.accounts[1].pk, 'SINGLE', 'rank-first', {}).receipt_id
+        time.sleep(0.02)
+        second = record_intent(round_.pk, self.accounts[0].pk, 'SINGLE', 'rank-second', {}).receipt_id
+        result = rank(round_, [second, first])
+        self.assertEqual(result, rank(round_, [first, second]))
+        self.assertEqual([row.priority for row in result.candidates], [(4, 0, 0), (4, 0, 0)])
+        self.assertEqual((result.status, result.winner_id), ('POTENTIAL_WINNER', first))
+
+        earlier_receipt = OrderGrabReceiptProbe.objects.get(pk=first)
+        OrderGrabReceiptProbe.objects.filter(pk=second).update(
+            lower_at=earlier_receipt.lower_at, upper_observed_at=earlier_receipt.upper_observed_at)
+        result = rank(round_, [second, first])
+        self.assertEqual(result, rank(round_, [first, second]))
+        self.assertEqual((result.status, result.winner_id, result.review_candidate_ids),
+                         ('REVIEW', None, (first, second)))
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.provider_account_id), ('PENDING', None))
 
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 '抢单单流程陪玩生命周期核验/窗口决议/双陪自动派单/玩法报价/双小时CONSULT定价属正式契约深水区（18-盘点 抢单池/陪玩生命周期/CONSULT待联调）；最终联调启用')
