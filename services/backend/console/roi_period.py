@@ -473,10 +473,11 @@ def period_revenue(start, end):
             'invalid_points_order_ids': sorted(invalid_points)}
 
 
-def main_order_waiver_cost(refund, start, end):
+def main_order_waiver_cost(refunds, start, end):
     """Keep the original payable share and recognize the verified burden on refund."""
-    from orders.main_order_waiver import read_waiver_credit, waiver_evidence
+    from orders.main_order_waiver import PARTIAL_PROOF, read_waiver_credit, waiver_evidence
 
+    refund = refunds[0]
     credit = read_waiver_credit(refund)
     if credit is None:
         return None
@@ -484,9 +485,12 @@ def main_order_waiver_cost(refund, start, end):
     paid_at = Transaction.objects.values_list('created_at', flat=True).filter(pk=proof['payment_id']).first()
     if paid_at is None:
         return None
-    provider_cost = proof['pending_deduction'] if start <= paid_at < end else 0
-    if start <= credit.created_at < end:
-        provider_cost -= proof['pending_deduction'] + proof['wallet_deduction'] + proof['deposit_deduction']
+    original_income = proof.get('pending_before') if PARTIAL_PROOF in refund.benefit_effects else proof['pending_deduction']
+    provider_cost = original_income if start <= paid_at < end else 0
+    for row in refunds:
+        if start <= row.customer_transaction.created_at < end:
+            terms = waiver_evidence(row)
+            provider_cost -= terms['pending_deduction'] + terms['wallet_deduction'] + terms['deposit_deduction']
     return {'provider': provider_cost, 'referral': 0, 'gift_compensation': 0,
             'coin_units_per_coin': credit.coin_units_per_coin}
 

@@ -402,7 +402,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
         fields = {'order_id', 'refund_amount', 'coin_units_per_coin', 'reason', 'client_request_id'}
         if not isinstance(request.data, Mapping) or set(request.data) != fields:
-            raise serializers.ValidationError('请提交原主单、全额免单金额及操作编号')
+            raise serializers.ValidationError('请提交原主单、免单金额及操作编号')
         order_id = serializers.IntegerField(min_value=1).run_validation(request.data['order_id'])
         amount = serializers.IntegerField(min_value=1).run_validation(request.data['refund_amount'])
         key = serializers.CharField(min_length=1, max_length=64, trim_whitespace=False).run_validation(
@@ -1961,7 +1961,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if row.status != 'OPEN':
             raise serializers.ValidationError('该售后已处理')
         if has_pending_waiver(order):
-            raise WaiverConflict('原全额免单待补款，请沿原审批办理')
+            raise WaiverConflict('原免单待补款，请沿原审批办理')
         if row.addon_payment_id is not None and row.addon_payment.refund_proposals.filter(
                 case=row, case_opened_at=row.created_at, case_request_id=row.client_request_id,
                 status__in=('PENDING', 'ACCEPTED'), refund__isnull=True).exists():

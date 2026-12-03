@@ -96,6 +96,11 @@ def primary_cash_basis(payment, settled_at, gross, refunds, *, team_period_end=N
     team_credits = {}
     if team_fee_proof_required(order, payment):
         if refunds:
+            if (len(refunds) == 1 and payment.coin_units_per_coin == LEGACY_COIN_UNITS
+                    and hasattr(refunds[0], 'dual_hourly_completion')):
+                from .early_completion_hours import dual_hourly_fee_basis
+
+                return dual_hourly_fee_basis(payment, settled_at, gross, refunds[0])
             team_credits = _verified_team_refund_credits(order, payment, settled_at, refunds)
         elif not verify_team_fee_settlement(order, payment, settled_at, team_period_end=team_period_end):
             raise ValueError('双陪原分账待核对')

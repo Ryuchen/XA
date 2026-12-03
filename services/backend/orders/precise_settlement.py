@@ -233,10 +233,19 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     paid = convert_coin_units(order.amount, LEGACY_COIN_UNITS, units)
     payment = plan.payment
     from .early_completion_returns import posted_return
+    from .main_order_waiver import has_partial_waivers, verify_partial_waivers
     from .reservation_pricing import HOURLY_UNITS
     completion = posted_return(order) if order.refund_records.exists() else None
+    waiver = None
+    if has_partial_waivers(order):
+        from django.core.exceptions import ObjectDoesNotExist, MultipleObjectsReturned
+        try:
+            waiver = verify_partial_waivers(order)
+        except (ValueError, ValidationError, ObjectDoesNotExist, MultipleObjectsReturned) as exc:
+            raise SettlementError('百分位分账的主单部分免单待核对') from exc
     returned = completion[1]['refund_amount'] if completion else 0
-    refund_credit_at = order.refund_records.values_list('customer_transaction__created_at', flat=True).get() if returned else None
+    refund_credit_at = (waiver.refunds[-1].customer_transaction.created_at if waiver else
+                        order.refund_records.values_list('customer_transaction__created_at', flat=True).get() if returned else None)
     zero_refund_id = completion[1].get('refund_id') if completion and returned == paid else None
     commissioned_completion = bool(completion and completion[0].assignment.commission_rate)
     commissioned_hourly = commissioned_completion and order.price_unit_snapshot in HOURLY_UNITS
@@ -247,7 +256,9 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
             or not _ordinary_service(order, original_price_discount=vip_discount or discounted)
             or (discounted and (vip_discount or completion or plan.finalized_handoff_id))
             or (recorded(order) and not discounted)
-            or (not completion and (order.refund_records.exists() or order.payment_status != order.PaymentStatus.PAID))
+            or (waiver and (completion or discounted or vip_discount or waiver.payment.pk != payment.pk))
+            or (not completion and not waiver and (
+                order.refund_records.exists() or order.payment_status != order.PaymentStatus.PAID))
             or not _valid_credit(payment, order_id=order.pk, amount=-paid, kind=Transaction.TxType.PAY, units=units)
             or order.transactions.filter(tx_type=Transaction.TxType.PAY).exclude(pk=payment.pk).exists()
             or payment.wallet.account_id != order.customer_account_id or payment.wallet.user_id != order.customer_id):
@@ -255,7 +266,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     movements = order.transactions.filter(status=Transaction.Status.SUCCESS)
     if team_period_end is not None:
         movements = movements.filter(created_at__lt=team_period_end)
-    if not completion and movements.filter(Q(tx_type=Transaction.TxType.REFUND) | Q(reversal_of__isnull=False)).exists():
+    if not completion and (movements.filter(reversal_of__isnull=False).exists()
+            or (not waiver and movements.filter(tx_type=Transaction.TxType.REFUND).exists())):
         raise SettlementError('百分位分账存在未核对退款或冲正')
     price_terms = None
     if vip_discount:
@@ -362,7 +374,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
             verify_rule(order, row, share, payment)
             if returned or main_deduction or plan.shop_income != fixed:
                 raise SettlementError('固定抽成百分位分账的原店铺应收待核对')
-            if order.funding_terms is None:
+            if order.funding_terms is None and not waiver:
                 verify_default_sources(order, payment)
         if not in_scope:
             continue
@@ -375,6 +387,12 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
                 raise SettlementError('百分位分账时间早于原付款、实际退款、售后期限或报单成熟时间')
             verify_clock(order, 'PRECISE_SHARE', share.pk, 'PERSON', share.posted_at, clock)
         share._verified_completion_refund = returned
+        if waiver:
+            share._verified_waiver_pending_deduction = waiver.deducted_pending
+        zero_waiver_id = waiver.zero_income_refund.pk if (
+            waiver and waiver.zero_income_refund and share.posted_at) else None
+        if share.zero_waiver_refund_id != zero_waiver_id:
+            raise SettlementError('部分免单后的零收益结算缺少原退款凭证')
         if share.zero_completion_refund_id != (zero_refund_id if share.posted_at else None):
             raise SettlementError('退清后的零收益结算缺少原退款凭证')
         if share.zero_addon_refund_id != (zero_addon_refund_id if share.posted_at else None):
@@ -388,7 +406,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
                     or tx.wallet.account_id != share.provider_account_id or tx.wallet.user_id != share.provider_id):
                 raise SettlementError('已入账陪玩收益流水待核对')
             income_cycles[tx.pk] = share.provider_business_cycle
-            if (commissioned_completion or discounted) and tx.created_at < share.posted_at:
+            if (commissioned_completion or discounted or waiver) and tx.created_at < share.posted_at:
                 raise SettlementError('陪玩收益实际到账早于成熟时点')
             if fixed_order:
                 from wallet.models import PreciseEarningsDeposit, RefundDepositIncomeApplication
@@ -413,7 +431,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
                 later_addon_debits = _mixed_deposit_debits().filter(order_id=order.pk, created_at__gt=mixed_refund_cutoff
                     ).exclude(pk__in=verified_addon_debits).values('pk')
     try:
-        verify_order_deposits(order, income_cycles=income_cycles, verified_addon_debits=verified_addon_debits,
+        refund_debits = verified_addon_debits | (waiver.deposit_debit_ids if waiver else set())
+        verify_order_deposits(order, income_cycles=income_cycles, verified_addon_debits=refund_debits,
                               later_addon_debits=later_addon_debits, before=team_period_end)
     except ValueError as exc:
         raise SettlementError(str(exc)) from exc
@@ -423,7 +442,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     if marked(order):
         shortfall = verified_shortfall(order, plan, shares=shares.values(), principal=principal)
     if (sum(share.current_income for share in shares.values()) + retained_shop + returned
-            != principal + shortfall):
+            + (waiver.refunded if waiver else 0) != principal + shortfall + (waiver.recovered if waiver else 0)):
         raise SettlementError('百分位陪玩及门店分账与原付款不一致')
     shop_income = retained_shop + (addon.main_shop_credit if addon else 0)
     credits = set(income_cycles)
@@ -449,7 +468,7 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     if finalized_at and shop_income:
         if (not _valid_credit(tx, order_id=order.pk, amount=shop_income, kind=Transaction.TxType.SHOP_INCOME, units=units)
                 or tx.wallet.account_id or not tx.wallet.user_id or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
-                or ((fixed_order or commissioned_completion or discounted) and tx.created_at < plan.finalized_at)):
+                or ((fixed_order or commissioned_completion or discounted or waiver) and tx.created_at < plan.finalized_at)):
             raise SettlementError('已入账门店收益流水待核对')
         credits.add(tx.pk)
     elif tx:
@@ -463,8 +482,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     observed = set(income.values_list('pk', flat=True))
     if observed != credits:
         raise SettlementError('百分位分账存在未核对收益流水')
-    if fixed_order and set(order.transactions.filter(status=Transaction.Status.SUCCESS).values_list(
-            'pk', flat=True)) != {payment.pk, *credits}:
+    if fixed_order and set(order.transactions.filter(status=Transaction.Status.SUCCESS).values_list('pk', flat=True)) != (
+            {payment.pk, *credits} | (waiver.transaction_ids if waiver else set())):
         raise SettlementError('固定抽成订单存在未核对流水')
     return shares
 
@@ -511,7 +530,7 @@ def _verified_zero_addon_deposit(addon, share, profile, wallet, gaps, *, clock):
     return True
 
 
-def lock_recipients(plan, shares, profiles, *, clock, allow_cash_recovery=False, addon=None):
+def lock_recipients(plan, shares, profiles, *, clock, allow_cash_recovery=False, addon=None, waiver=None):
     from wallet.models import RefundDepositRecoveryPermit
     from wallet.refund_deposit import enabled as deficit_enabled
     from wallet.refund_recovery_order import tracking_enabled
@@ -536,6 +555,17 @@ def lock_recipients(plan, shares, profiles, *, clock, allow_cash_recovery=False,
         gaps = RefundDepositDeficit.objects.filter(Q(account=account) | Q(profile=profile), remaining__gt=0)
         if gaps.exists():
             current_gaps = list(gaps.select_for_update().order_by('created_at', 'pk'))
+            if (waiver and waiver.zero_income_refund and share.current_income == 0
+                    and profile.deposit_mode == 'CASH'
+                    and all((gap.profile_id, gap.account_id, gap.account_business_cycle)
+                            == (profile.pk, share.provider_account_id, share.provider_business_cycle)
+                            and gap.source_store_transaction_id in waiver.deposit_debit_ids for gap in current_gaps)):
+                from wallet.cash_deposits import verify_cash_deposit_balance
+                try:
+                    verify_cash_deposit_balance(profile, wallet, get_platform_wallet(for_update=True), now=clock.at)
+                except ValueError as exc:
+                    raise SettlementError(str(exc)) from exc
+                continue  # The original waiver proof shows no remaining income to recover.
             if _verified_zero_addon_deposit(addon, share, profile, wallet, current_gaps, clock=clock):
                 recovery_accounts.add(account.pk)
                 continue  # This order has no earnings to consume a recovery permit.

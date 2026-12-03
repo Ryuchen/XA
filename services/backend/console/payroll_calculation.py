@@ -735,8 +735,10 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
     event_costs = {}
     invalid_events = set(revenue['invalid_order_ids']) | set(revenue['invalid_points_order_ids'])
     from orders.main_order_waiver import WAIVER_REFUND_QUERY
-    waiver_refunds = {row.order_id: row for row in OrderRefund.objects.filter(
-        WAIVER_REFUND_QUERY, order_id__in=candidates).select_related('order', 'customer_transaction__wallet')}
+    waiver_refunds = defaultdict(list)
+    for row in OrderRefund.objects.filter(
+            WAIVER_REFUND_QUERY, order_id__in=candidates).select_related('order', 'customer_transaction__wallet').order_by('pk'):
+        waiver_refunds[row.order_id].append(row)
     refunded_candidates = set(OrderRefund.objects.filter(order_id__in=candidates).values_list('order_id', flat=True))
     points_candidates = set(OrderPointsRedemption.objects.filter(order_id__in=candidates)
                             .values_list('order_id', flat=True))

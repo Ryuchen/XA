@@ -500,6 +500,10 @@ class AdminOrderProviderSerializer(EntityNumberModelSerializer):
 
     def to_representation(self, obj):
         data = super().to_representation(obj)
+        dual = self._dual_hourly_income(obj)
+        if dual is not None:
+            data.update(expected_income=dual.expected_income,
+                        settled_at=self.fields['settled_at'].to_representation(dual.posted_at) if dual.posted_at else None)
         from orders.segment_financial_capture import transfer_income_pending
         if transfer_income_pending(obj.order, obj.provider_account_id):
             for field in ('provider_income', 'expected_income', 'transferable_income'):
@@ -510,8 +514,16 @@ class AdminOrderProviderSerializer(EntityNumberModelSerializer):
         from wallet.reporting import assignment_expected_income
         return assignment_expected_income(obj)
 
+    def _dual_hourly_income(self, obj):
+        from wallet.dual_hourly_display import for_order as dual_hourly_display
+        dual = dual_hourly_display(obj.order)
+        return dual.person(obj.provider_account_id, obj.provider_id) if dual else None
+
     def get_precise_income(self, obj):
         from wallet.settlement_display import precise_provider_income
+        dual = self._dual_hourly_income(obj)
+        if dual is not None:
+            return dual.amounts()
         return precise_provider_income(obj.order, obj.provider_account_id, obj.provider_id, include_addons=False)
 
     def get_transferable_income(self, obj):
@@ -741,7 +753,11 @@ class AdminOrderSerializer(EntityNumberModelSerializer):
         return legacy_customer_settlement_reason(obj)
 
     def get_settlement_status(self, obj):
+        from wallet.dual_hourly_display import for_order as dual_hourly_display
         from wallet.settlement_display import order_settlement_status
+        dual = dual_hourly_display(obj)
+        if dual is not None:
+            return dual.status
         return order_settlement_status(obj)
     can_aftersale = serializers.SerializerMethodField()
     service_action_block_reason = serializers.SerializerMethodField()
@@ -1301,12 +1317,13 @@ def report_order_approval_block_reason(obj, *, formal_fields=None):
 def pending_report_order_block_q(base_queryset=None, *, verify_formal_points=True):
     """Classify order state, verified negotiations, and transfer review."""
     from django.db.models import Exists, OuterRef, Q
+    from orders.main_order_waiver import PARTIAL_PROOF
     from orders.models import OrderRefund
     blocked = (Q(status=ProviderReport.Status.PENDING, order__isnull=False)
                & (~Q(order__status=Order.Status.COMPLETED) | ~Q(order__payment_status=Order.PaymentStatus.PAID)))
     queryset = base_queryset if base_queryset is not None else ProviderReport.objects.all()
-    marked = OrderRefund.objects.filter(order_id=OuterRef('order_id'),
-        benefit_effects__negotiation_execution_version=1)
+    marked = OrderRefund.objects.filter(order_id=OuterRef('order_id')).filter(
+        Q(benefit_effects__negotiation_execution_version=1) | Q(benefit_effects__has_key=PARTIAL_PROOF))
     candidates = queryset.filter(status=ProviderReport.Status.PENDING, order__status=Order.Status.COMPLETED,
         order__payment_status__in=[Order.PaymentStatus.REFUNDED, Order.PaymentStatus.PARTIALLY_REFUNDED]
     ).annotate(_negotiation_marker=Exists(marked)).filter(_negotiation_marker=True).select_related('order')

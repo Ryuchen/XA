@@ -299,6 +299,10 @@ class OrderSerializer(EntityNumberModelSerializer):
         data = super().to_representation(instance)
         request = self.context.get('request')
         account = getattr(request, 'account', None)
+        if account and account.account_type == ClubAccount.AccountType.PROVIDER:
+            dual = self._dual_hourly_income(instance)
+            if dual is not None:
+                data['settled_at'] = self.fields['settled_at'].to_representation(dual.posted_at) if dual.posted_at else None
         from .ownership import owns_order_party
         visible = self.context.get('_staff_order_view') or (
             account and account.account_type == ClubAccount.AccountType.BOSS
@@ -477,10 +481,14 @@ class OrderSerializer(EntityNumberModelSerializer):
         return cache[key]
 
     def get_settlement_status(self, obj):
+        from wallet.dual_hourly_display import for_order as dual_hourly_display
         from wallet.settlement_display import order_settlement_status
         from .segment_financial_capture import transfer_income_pending
         account = getattr(self.context.get('request'), 'account', None)
         account_id = account.pk if account and account.account_type == ClubAccount.AccountType.PROVIDER else None
+        dual = dual_hourly_display(obj)
+        if dual is not None:
+            return self._dual_hourly_income(obj).status if account_id else dual.status
         segmented, amount = self._verified_person_credit(obj, account_id)
         if segmented:
             return 'SETTLED' if amount is not None else 'REVIEW'
@@ -1170,6 +1178,16 @@ class OrderSerializer(EntityNumberModelSerializer):
             return provider_id == self.context['_income_legacy_user_id']
         return provider_account_id == account.pk
 
+    def _dual_hourly_income(self, obj):
+        from wallet.dual_hourly_display import UNKNOWN_SEAT, for_order as dual_hourly_display
+        dual = dual_hourly_display(obj)
+        if dual is None:
+            return None
+        assignment = self._requester_assignment(obj)
+        if assignment is None or not self._income_identity_matches(assignment.provider_id, assignment.provider_account_id):
+            return UNKNOWN_SEAT
+        return dual.person(assignment.provider_account_id, assignment.provider_id)
+
     def get_precise_income(self, obj):
         if obj.is_gift_snapshot:
             account = getattr(self.context.get('request'), 'account', None)
@@ -1183,6 +1201,11 @@ class OrderSerializer(EntityNumberModelSerializer):
             amount = convert_coin_units(proof.provider_net, proof.income.coin_units_per_coin, COIN_HUNDREDTHS) if proof else None
             return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount, 'posted_income': amount,
                     'posted_at': obj.settled_at if proof else None}
+        account = getattr(self.context.get('request'), 'account', None)
+        if account and account.account_type == ClubAccount.AccountType.PROVIDER:
+            dual = self._dual_hourly_income(obj)
+            if dual is not None:
+                return dual.amounts()
         assignment = self._requester_assignment(obj)
         if assignment is None or not self._income_identity_matches(assignment.provider_id, assignment.provider_account_id):
             return None
@@ -1212,6 +1235,10 @@ class OrderSerializer(EntityNumberModelSerializer):
         request = self.context.get('request')
         if request and getattr(request, 'account', None):
             account_id = request.account.pk if request.account.account_type == ClubAccount.AccountType.PROVIDER else None
+            if account_id:
+                dual = self._dual_hourly_income(obj)
+                if dual is not None:
+                    return dual.expected_income
             segmented, amount = self._verified_person_credit(obj, account_id)
             if segmented:
                 return amount

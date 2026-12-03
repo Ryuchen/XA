@@ -602,6 +602,7 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
     from engagement.selected_funding_precision import uses_precise_funding
     from .early_completion_returns import has_posted_return
     from .legacy_negotiation_wallet import has_cutover_refund
+    from .main_order_waiver import has_partial_waivers
     precise_funding = uses_precise_funding(order)
     if precise_funding:
         from .segment_native_wallet import requires_transfer_proof
@@ -618,7 +619,8 @@ def _settle_order(order, *, operator=None, operator_account=None, trace_id=None)
             return settle_due_negotiated(order, execution, operator=operator, operator_account=operator_account,
                                          trace_id=trace_id)
     if precise_funding or (order.payment_status in (Order.PaymentStatus.PARTIALLY_REFUNDED, Order.PaymentStatus.REFUNDED)
-                           and has_posted_return(order)):
+                           and (has_posted_return(order)
+                                or (order.required_provider_count == 1 and has_partial_waivers(order)))):
         from .service_settlement import settle_due_service_shares
         return settle_due_service_shares(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
     if order.required_provider_count == 2 and order.refund_records.filter(

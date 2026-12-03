@@ -90,13 +90,41 @@ def report_allowed(order, report):
     """
     if not report.provider_account_id or not report.provider_id:
         return False
+    if order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED:
+        from .main_order_waiver import has_partial_waivers, verify_partial_waivers
+        if has_partial_waivers(order):
+            from django.core.exceptions import ObjectDoesNotExist, MultipleObjectsReturned
+            from .models import Order
+
+            with transaction.atomic():
+                order = Order.objects.select_for_update().get(pk=order.pk)
+                lock_existing_order_money()
+                try:
+                    verify_partial_waivers(order)
+                    assignment = order.providers.get()
+                except (ValueError, ValidationError, ObjectDoesNotExist, MultipleObjectsReturned) as exc:
+                    raise SettlementError('主单部分免单的原报单待核对') from exc
+                return (report.provider_account_id, report.provider_id, report.amount, report.commission_rate) == (
+                    assignment.provider_account_id, assignment.provider_id, assignment.settlement_base,
+                    assignment.commission_rate)
     if order.payment_status in (order.PaymentStatus.PARTIALLY_REFUNDED, order.PaymentStatus.REFUNDED):
+        from .early_completion_hours import applied_dual_hourly_refund, verify_dual_hourly_refund
         from .early_completion_returns import has_posted_return, posted_return
-        if has_posted_return(order):
+        dual_refund = order.status == order.Status.COMPLETED and applied_dual_hourly_refund(order)
+        if dual_refund or has_posted_return(order):
             from .models import Order
             with transaction.atomic():
                 order = Order.objects.select_for_update().get(pk=order.pk)
                 lock_existing_order_money()
+                if dual_refund:
+                    refund = applied_dual_hourly_refund(order)
+                    if not refund or order.status != Order.Status.COMPLETED:
+                        return False
+                    verify_dual_hourly_refund(order, refund)
+                    return (report.order_id == order.pk and report._state.db == order._state.db
+                            and order.providers.filter(provider_account_id=report.provider_account_id,
+                                provider_id=report.provider_id, settlement_base=report.amount,
+                                commission_rate=report.commission_rate).exists())
                 completion = posted_return(order)
                 if not completion or not completion[1]['refund_amount']:
                     raise SettlementError('提前完成退款凭证待核对')

@@ -274,6 +274,14 @@ def _precise_direct_subsidy(order):
 
 
 def precise_order_income(order):
+    from .dual_hourly_display import for_order as dual_hourly_display
+    dual = dual_hourly_display(order)
+    if dual is not None:
+        known = dual.status != REVIEW
+        return {'coin_units_per_coin': LEGACY_COIN_UNITS,
+                'provider_income': sum(seat.expected_income for seat in dual.seats.values()) if known else None,
+                'shop_income': dual.shop_income if known else None}
+
     from orders.models import OrderSegmentSettlementManifest
     from orders.segment_native_wallet import has_transfer
     from orders.segment_wallet_cutover import POINTS_ADDON_CUTOVER
@@ -408,6 +416,10 @@ def precise_report_income(report, *, include_addons=True):
         amount = credit.amount if credit else None
         return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount, 'posted_income': amount,
                 'posted_at': credit.created_at if credit else None}
+    from .dual_hourly_display import for_report as dual_hourly_display
+    dual = dual_hourly_display(report)
+    if dual is not None:
+        return dual.amounts()
     if not report.provider_account_id:
         return None
     return precise_provider_income(report.order, report.provider_account_id, report.provider_id, report=report,

@@ -81,6 +81,11 @@ def project_order_amounts(data, context):
 
 def project_report_amounts(data, context, report):
     if order_amount_units(context) != COIN_HUNDREDTHS:
+        from wallet.dual_hourly_display import for_report as dual_hourly_display
+        dual = dual_hourly_display(report)
+        if dual is not None:
+            data['expected_income'] = dual.expected_income
+            data['payout_amount'] = dual.expected_income if data['status'] == 'APPROVED' else None
         return data
 
     _project_fields(data, ('amount', 'commission_fixed', 'platform_subsidy_income'))

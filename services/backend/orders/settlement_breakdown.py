@@ -619,14 +619,17 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
     if len(assignments) != 1:
         unknowns.append(_unknown('ORDINARY_ASSIGNMENT_INVALID', '本人普通订单履约记录缺失或重复'))
     assignment = assignments[0] if len(assignments) == 1 else None
+    from wallet.dual_hourly_display import for_order as dual_hourly_display
     from wallet.settlement_display import precise_provider_income
-    precise = precise_provider_income(order, account.pk, assignment.provider_id if assignment else None)
+    dual = dual_hourly_display(order)
+    seat = dual.person(account.pk, assignment.provider_id if assignment else None) if dual else None
+    precise = precise_provider_income(order, account.pk, assignment.provider_id if assignment else None) if seat is None else None
     units = precise['coin_units_per_coin'] if precise is not None else LEGACY_COIN_UNITS
     paid_addons = OrderAddonPayment.objects.filter(intent__order=order, intent__provider=account,
         paid_at__isnull=False).exists()
     from .early_completion_returns import has_posted_return
     hourly_refund = precise is not None and has_posted_return(order)
-    unsupported = bool((not hourly_refund and order.refund_records.exists()) or paid_addons or order.is_gift_snapshot
+    unsupported = bool((seat is None and not hourly_refund and order.refund_records.exists()) or paid_addons or order.is_gift_snapshot
         or hasattr(order, 'platform_subsidy') or len(segments) > 1)
     if unsupported:
         unknowns.append(_unknown('ORDINARY_BREAKDOWN_UNSUPPORTED',
@@ -638,7 +641,14 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
             '百分位分账的原付款或本人收益凭证待核对'))
     tx = None
     posted = None
-    if assignment and assignment.settled_at and not unsupported:
+    if seat is not None and not unsupported:
+        amount = seat.expected_income
+        if amount is None:
+            unknowns.append(_unknown('ORDINARY_INCOME_TRANSACTION_INVALID', '本人收益及原退款凭证待核对'))
+        else:
+            posted = seat.posted_income if seat.posted_at else 0
+            tx = seat.credit
+    elif assignment and assignment.settled_at and not unsupported:
         incomes = list(Transaction.objects.select_related('wallet').filter(order=order,
             wallet__account=account, tx_type=Transaction.TxType.INCOME,
             status=Transaction.Status.SUCCESS, reversal_of__isnull=True))
@@ -677,6 +687,7 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
             hold_unknowns.append(_unknown('INCOME_HOLD_AMOUNT_INVALID', '收益冻结金额与原分账单位待核对'))
     unknowns.extend(hold_unknowns)
     refs = ([_transaction_ref(tx, 'MAIN')] if tx else []) + hold_refs
+    waiting_for_zero = seat is not None and seat.status == 'WAITING' and net == 0
     line_segments = segments or [None]
     lines = []
     for segment in line_segments:
@@ -694,11 +705,13 @@ def _ordinary_main(order, account, segments, legacy_user, unknowns):
         hold = IncomeHold.objects.filter(income_transaction=tx).first() if tx else None
         line['freeze_until'] = _iso(hold.release_at) \
             if hold and frozen is not None and not hold.released_at and not hold.cancelled_at else None
+        if waiting_for_zero and line['settlement_status'] == 'POSTED':
+            line['settlement_status'] = 'PENDING'
         lines.append(line)
         unknowns.extend(line['unknown_items'])
     return {'main_net': net, 'pending': pending, 'frozen': frozen, 'posted': posted,
             'coin_units_per_coin': units,
-            'transactions': refs, 'lines': lines}
+            'transactions': refs, 'lines': lines, 'waiting_for_zero': waiting_for_zero}
 
 
 def _ordinary_income_matches(tx, order, account_id, amount, units, participants):
@@ -835,6 +848,8 @@ def build_settlement_breakdown(order, account, *, legacy_user=None):
             if ref and ref['tx_type'] == Transaction.TxType.INCOME), None)
     status = _status(totals['net_income_raw'], totals['pending_income_raw'],
         totals['frozen_income_raw'], totals['posted_income_raw'], unknowns)
+    if main.get('waiting_for_zero') and status == 'POSTED':
+        status = 'PENDING'
     store = current_store()
     data = {
         'order_id': order.pk,

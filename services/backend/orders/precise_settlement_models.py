@@ -84,6 +84,8 @@ class OrderPreciseSettlementShare(models.Model):
                                                   null=True, editable=False, related_name='+')
     zero_addon_refund = models.OneToOneField('orders.OrderAddonRefund', on_delete=models.PROTECT,
                                             null=True, editable=False, related_name='+')
+    zero_waiver_refund = models.OneToOneField('orders.OrderRefund', on_delete=models.PROTECT,
+                                              null=True, editable=False, related_name='+')
     posted_at = models.DateTimeField(null=True, blank=True)
 
     @property
@@ -92,8 +94,9 @@ class OrderPreciseSettlementShare(models.Model):
 
     @property
     def current_income(self):
+        waiver_deduction = getattr(self, '_verified_waiver_pending_deduction', 0)
         if self.current_settlement_base == self.settlement_base:
-            return self.provider_income
+            return self.provider_income - waiver_deduction
         from .settlement import compute_provider_income
         return compute_provider_income(self.current_settlement_base, self.commission_type, self.commission_rate,
                                        self.commission_fixed)
@@ -111,7 +114,8 @@ class OrderPreciseSettlementShare(models.Model):
                 | models.Q(commission_type='FIXED', commission_rate=0, fixed_rule__isnull=False, version=0,
                            commission_fixed__lte=models.F('settlement_base')),
                 name='precise_settlement_share_commission_rule'),
-            models.CheckConstraint(condition=models.Q(posted_at__isnull=True, income_transaction__isnull=True,
+            models.CheckConstraint(condition=(models.Q(zero_waiver_refund__isnull=True) & (
+                models.Q(posted_at__isnull=True, income_transaction__isnull=True,
                                                         zero_completion_refund__isnull=True, zero_addon_refund__isnull=True)
                 | models.Q(posted_at__isnull=False, provider_income=0, income_transaction__isnull=True,
                            zero_addon_refund__isnull=True)
@@ -120,6 +124,8 @@ class OrderPreciseSettlementShare(models.Model):
                 | models.Q(posted_at__isnull=False, provider_income__gt=0, income_transaction__isnull=True,
                            zero_completion_refund__isnull=True, zero_addon_refund__isnull=False)
                 | models.Q(posted_at__isnull=False, provider_income__gt=0, income_transaction__isnull=False,
-                           zero_completion_refund__isnull=True, zero_addon_refund__isnull=True),
+                           zero_completion_refund__isnull=True, zero_addon_refund__isnull=True)))
+                | models.Q(posted_at__isnull=False, provider_income__gt=0, income_transaction__isnull=True,
+                           zero_completion_refund__isnull=True, zero_addon_refund__isnull=True, zero_waiver_refund__isnull=False),
                 name='precise_settlement_share_posting'),
         ]

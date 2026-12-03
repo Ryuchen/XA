@@ -53,6 +53,7 @@ from .traffic_views import TrafficStatusView, NetworkReportView
 from .aftersale import AfterSaleView
 from .early_completion_rounds import EarlyCompletionRoundsView
 from .early_completion_hours import EarlyCompletionHoursView
+from .dual_hourly_completion_views import DualHourlyConfirmationView, DualHourlyRefundView
 from .negotiation_proposals import UserNegotiationProposalView
 from .participation_entry import TransferParticipationStartView, TransferParticipationCompletionEvidenceView
 from .segment_reports import SegmentReportActionView
@@ -106,6 +107,10 @@ urlpatterns = [
     path('orders/<int:order_id>/aftersale/', AfterSaleView.as_view()),
     path('orders/<int:order_id>/early-completion/rounds/', EarlyCompletionRoundsView.as_view()),
     path('orders/<int:order_id>/early-completion/hours/', EarlyCompletionHoursView.as_view()),
+    path('orders/<int:order_id>/early-completion/hours/seats/<int:seat_number>/',
+         DualHourlyConfirmationView.as_view(), name='dual-hourly-seat-confirmation'),
+    path('orders/<int:order_id>/early-completion/hours/seats/<int:seat_number>/refund/',
+         DualHourlyRefundView.as_view(), name='dual-hourly-seat-refund'),
     path('orders/<int:order_id>/room/', OrderRoomView.as_view()),
     path('orders/<int:order_id>/room/objections/', RoomObjectionView.as_view()),
     path('orders/<int:order_id>/room/messages/', OrderRoomMessageView.as_view()),
