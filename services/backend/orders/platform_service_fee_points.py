@@ -38,8 +38,9 @@ def _basis(order, redemption, settled_at):
         raise ValueError('积分计费实退流水待核对')
 
     effects = refunds[0].refund.benefit_effects if len(refunds) == 1 else None
-    full_waiver = isinstance(effects, dict) and POINTS_PROOF in effects
-    if full_waiver:
+    waiver = isinstance(effects, dict) and POINTS_PROOF in effects
+    full_waiver = waiver and refunds[0].is_final
+    if waiver:
         from .main_order_waiver import verify_posted_waiver
 
         verify_posted_waiver(refunds[0].refund)

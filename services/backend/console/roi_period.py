@@ -3,7 +3,8 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 from fractions import Fraction
 
-from django.db.models import F, Q
+from django.core.exceptions import MultipleObjectsReturned, ObjectDoesNotExist
+from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
 from orders.models import Order, OrderAddonPayment, OrderAddonRefund, OrderPointsRedemption, OrderPointsRefund, OrderRefund
@@ -160,7 +161,8 @@ def period_revenue(start, end):
         status='SUCCESS', reversal_of__isnull=True, amount__lt=0, created_at__gte=start, created_at__lt=end)
         .select_related('order', 'wallet'))
     from .payroll_refund_performance import refund_event_queryset
-    from orders.main_order_waiver import WAIVER_REFUND_QUERY, is_waiver_refund, read_waiver_credit
+    from orders.main_order_waiver import WAIVER_REFUND_QUERY, is_waiver_refund, read_waiver_credit, verify_posted_waiver
+    from orders.points_main_order_waiver import POINTS_PROOF, partial_waiver_proof
     from orders.points_native_transfer_refund import applies as native_points_transfer, refund_evidence_query
     points_only = Q(amount=0) & refund_evidence_query()
     # The original record anchors the integrity check even if the points
@@ -254,7 +256,14 @@ def period_revenue(start, end):
             except SettlementError:
                 invalid.add(row.order_id)
         if is_waiver_refund(row):
-            if read_waiver_credit(row) is None:
+            if partial_waiver_proof(row):
+                try:
+                    verify_posted_waiver(row)
+                    verified_points_refunds.add(row.points_refund.pk)
+                except (ValidationError, ValueError, ObjectDoesNotExist, MultipleObjectsReturned):
+                    invalid.add(row.order_id)
+                    invalid_waivers.add(row.order_id)
+            elif read_waiver_credit(row) is None:
                 invalid.add(row.order_id)
                 invalid_waivers.add(row.order_id)
         elif row.pk in cutover_points_ids:
@@ -440,17 +449,20 @@ def period_revenue(start, end):
     points_value = 0
     for row in points_refunds:
         order, ledger = row.redemption.order, row.points_ledger
+        effects = row.refund.benefit_effects
+        waiver_partial = bool(partial_waiver_proof(row.refund)) or (
+            not row.is_final and isinstance(effects, dict) and POINTS_PROOF in effects)
         native = native_points_transfer(order)
         if (row.refund.order_id != order.pk or row.refund.amount != row.coin_units
                 or row.equivalent_units < row.coin_units
-                or (native and row.pk not in verified_points_refunds)
+                or ((native or waiver_partial) and row.pk not in verified_points_refunds)
                 or (row.points_hundredths and (not ledger or ledger.order_id != order.pk
                     or ledger.account_id != order.customer_account_id or ledger.kind != 'ORDER_POINTS_RETURN'
                     or not (start <= ledger.created_at < end)
                     or ledger.event_key != f'order:{order.pk}:points-return:{row.refund_id}'
                     or ledger.amount != row.points_hundredths or ledger.operator_id != row.refund.operator_account_id))):
             invalid_points.add(order.pk)
-        elif native:
+        elif native or waiver_partial:
             # Value only the actual points. Coin rounding can leave part of
             # the requested equivalent amount unreturned.
             points_value += Fraction(row.points_hundredths * row.redemption.group_coin_units,
@@ -473,26 +485,80 @@ def period_revenue(start, end):
             'invalid_points_order_ids': sorted(invalid_points)}
 
 
+def unverified_points_waiver_arrivals(start, end):
+    """Find suspect waiver credits even when payment and refund are outside this period."""
+    from django.db.models import CharField
+    from django.db.models.fields.json import KT
+    from django.db.models.functions import Cast
+    from rest_framework.exceptions import ValidationError
+    from orders.main_order_waiver import AUDIT_RESOURCE, SOURCE, verify_posted_waiver
+    from orders.points_main_order_waiver import PARTIAL_EQUIVALENT, POINTS_PROOF
+    from .models import AdminAuditLog
+
+    movements = Transaction.objects.filter(order_id=OuterRef('order_id'), created_at__gte=start, created_at__lt=end,
+        tx_type__in=(Transaction.TxType.INCOME, Transaction.TxType.SHOP_INCOME))
+    approval = AdminAuditLog.objects.filter(resource=AUDIT_RESOURCE,
+        object_id=Cast(OuterRef('order_id'), CharField()), operator_account_id=OuterRef('operator_account_id'),
+        operator_id=OuterRef('operator_id'), request_body__has_key=PARTIAL_EQUIVALENT,
+    ).alias(approved_request=KT('request_body__request_id')).filter(approved_request=OuterRef('client_request_id'))
+    # Look up the original source or approval independently of the refund's proof key.
+    linked_points_only = Q(
+        amount=0, customer_transaction__isnull=True, points_refund__coin_units=0,
+        points_refund__is_final=False, points_refund__points_ledger__isnull=False,
+        order__points_settlement__redemption_id=F('points_refund__redemption_id'),
+    ) & (Q(benefit_effects__source=SOURCE) | Q(Exists(approval)))
+    candidates = OrderRefund.objects.filter(
+        Q(**{f'benefit_effects__{POINTS_PROOF}__has_key': PARTIAL_EQUIVALENT})
+        | Q(benefit_effects__has_key=POINTS_PROOF, points_refund__is_final=False)
+        | linked_points_only,
+        order__direct_payment__isnull=True,
+    ).filter(
+        Q(Exists(movements))
+        | Q(order__settled_at__gte=start, order__settled_at__lt=end)
+        | Q(order__points_settlement__finalized_at__gte=start, order__points_settlement__finalized_at__lt=end)
+        | Q(order__points_settlement__store_transaction__created_at__gte=start,
+            order__points_settlement__store_transaction__created_at__lt=end)
+        | Q(order__points_settlement__persons__income_transaction__created_at__gte=start,
+            order__points_settlement__persons__income_transaction__created_at__lt=end),
+    ).select_related('order').distinct()
+    invalid = set()
+    for refund in candidates:
+        try:
+            verify_posted_waiver(refund)
+        except (ValidationError, ValueError, ObjectDoesNotExist, MultipleObjectsReturned):
+            invalid.add(refund.order_id)
+    return invalid
+
+
 def main_order_waiver_cost(refunds, start, end):
     """Keep the original payable share and recognize the verified burden on refund."""
-    from orders.main_order_waiver import PARTIAL_PROOF, read_waiver_credit, waiver_evidence
+    from rest_framework.exceptions import ValidationError
+    from orders.main_order_waiver import PARTIAL_PROOF, read_waiver_credit, verify_posted_waiver, waiver_evidence
+    from orders.points_main_order_waiver import partial_waiver_proof
 
     refund = refunds[0]
-    credit = read_waiver_credit(refund)
-    if credit is None:
-        return None
     proof = waiver_evidence(refund)
+    points_partial = bool(partial_waiver_proof(refund))
+    if points_partial:
+        try:
+            verify_posted_waiver(refund)
+        except (ValidationError, ValueError, ObjectDoesNotExist, MultipleObjectsReturned):
+            return None
+    elif read_waiver_credit(refund) is None:
+        return None
     paid_at = Transaction.objects.values_list('created_at', flat=True).filter(pk=proof['payment_id']).first()
     if paid_at is None:
         return None
-    original_income = proof.get('pending_before') if PARTIAL_PROOF in refund.benefit_effects else proof['pending_deduction']
+    original_income = (proof['pending_before'] if points_partial or PARTIAL_PROOF in refund.benefit_effects
+                       else proof['pending_deduction'])
     provider_cost = original_income if start <= paid_at < end else 0
     for row in refunds:
-        if start <= row.customer_transaction.created_at < end:
+        refund_at = row.created_at if points_partial else row.customer_transaction.created_at
+        if start <= refund_at < end:
             terms = waiver_evidence(row)
             provider_cost -= terms['pending_deduction'] + terms['wallet_deduction'] + terms['deposit_deduction']
     return {'provider': provider_cost, 'referral': 0, 'gift_compensation': 0,
-            'coin_units_per_coin': credit.coin_units_per_coin}
+            'coin_units_per_coin': proof['coin_units_per_coin']}
 
 
 def precise_staff_team_refund_cost(payment, receipts, start, end):

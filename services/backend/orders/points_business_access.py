@@ -40,10 +40,12 @@ def formal_service_read_scope_locked(order, *, phase):
     """Reenter the applicable service capability after locking the tenant order."""
     from .addon_settlement import has_paid_addons
     from .models import Order, OrderOriginalShareTransfer
+    from .points_main_order_waiver import zero_coin_candidates
     from .points_service_payment import uses_native_payment
     addon = has_paid_addons(order)
     if (not configured() or not formal_service_read_candidate(order, phase=phase)
-            or order.payment_status != Order.PaymentStatus.PAID or order.refund_records.exists()
+            or ((order.payment_status != Order.PaymentStatus.PAID or order.refund_records.exists())
+                and not (not addon and zero_coin_candidates(order).exists()))
             or (addon and not uses_native_payment(order))
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).exists()):
         yield False
@@ -1273,7 +1275,9 @@ def service_order(order_id, *, phase, addon=False, combined=False, extra_receipt
                         raise ValidationError('同单资金版本早于实际事件')
                     verify_run(run)
                     previous_run_at = run.created_at
-        if phase in ('report', 'settlement') and order.refund_records.exists():
+        from .points_main_order_waiver import verified_zero_coin_waiver
+        zero_waiver = phase in ('report', 'settlement') and not addon and not transfers and verified_zero_coin_waiver(order)
+        if phase in ('report', 'settlement') and order.refund_records.exists() and not zero_waiver:
             from .models import PointsNegotiationPosting, OrderPointsFundingReleaseEvidence
             from .points_negotiation_termination import verify_termination_locked
             from .points_funding_release import verify_release_locked

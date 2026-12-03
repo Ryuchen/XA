@@ -392,23 +392,27 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
     @action(detail=False, methods=['post'])
     def waive(self, request):
-        """refund_amount 是本次实退店币。积分首次全免另交同单位的全笔成交等值。"""
+        """refund_amount 是本次实退店币。积分首次免单另交同单位的本次成交等值。"""
         from collections.abc import Mapping
 
         from club_accounts.provider_lifecycle import ProviderLifecycleError
         from wallet.money import submitted_coin_units
         from wallet.settlement_clocks import ClockConflict, ClockUnavailable
         from .main_order_waiver import approve_waiver
-        from .points_main_order_waiver import FULL_EQUIVALENT, POINTS_BASIS
+        from .points_main_order_waiver import FULL_EQUIVALENT, PARTIAL_EQUIVALENT, POINTS_BASIS
         from .settlement import SettlementError
 
         fields = {'order_id', 'refund_amount', 'coin_units_per_coin', 'reason', 'client_request_id'}
-        if not isinstance(request.data, Mapping) or set(request.data) not in (fields, fields | {FULL_EQUIVALENT}):
+        if not isinstance(request.data, Mapping) or set(request.data) not in (
+                fields, fields | {FULL_EQUIVALENT}, fields | {PARTIAL_EQUIVALENT}):
             raise serializers.ValidationError('请提交原主单、免单金额及操作编号')
         full_equivalent = (serializers.IntegerField(min_value=1).run_validation(request.data[FULL_EQUIVALENT])
                            if FULL_EQUIVALENT in request.data else None)
+        partial_equivalent = (serializers.IntegerField(min_value=1).run_validation(request.data[PARTIAL_EQUIVALENT])
+                              if PARTIAL_EQUIVALENT in request.data else None)
         order_id = serializers.IntegerField(min_value=1).run_validation(request.data['order_id'])
-        amount = serializers.IntegerField(min_value=1).run_validation(request.data['refund_amount'])
+        amount = serializers.IntegerField(min_value=0 if partial_equivalent is not None else 1).run_validation(
+            request.data['refund_amount'])
         key = serializers.CharField(min_length=1, max_length=64, trim_whitespace=False).run_validation(
             request.data['client_request_id'])
         if key != key.strip() or key.startswith('auto:'):
@@ -417,7 +421,8 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         try:
             units = submitted_coin_units(request.data['coin_units_per_coin'])
             result = approve_waiver(request, order_id=order_id, refund_amount=amount, input_units=units,
-                                   reason=reason, request_id=key, full_equivalent=full_equivalent)
+                                   reason=reason, request_id=key, full_equivalent=full_equivalent,
+                                   partial_equivalent=partial_equivalent)
         except ClockUnavailable as exc:
             return Response({'code': 503, 'msg': str(exc)}, status=503)
         except (ClockConflict, ProviderLifecycleError) as exc:

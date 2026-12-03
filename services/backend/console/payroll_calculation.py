@@ -688,6 +688,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
         }
     from .roi_period import (
         main_order_waiver_cost, ordinary_negotiation_cost, period_revenue, points_negotiation_cost, service_payment_cost,
+        unverified_points_waiver_arrivals,
     )
     revenue = period_revenue(start, end)
     net_consumption = raw_to_fen(revenue['net_units']) if revenue['net_units'] is not None else None
@@ -924,8 +925,9 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
         month = month + timedelta(days=calendar.monthrange(month.year, month.month)[1])
     verified_shop_ids = {row.get('gift_refund_rounding_credit_id') for row in event_costs.values()}
     invalid_rounding_income = bool(pending_shop_credits.keys() - verified_shop_ids)
+    invalid_waiver_arrivals = unverified_points_waiver_arrivals(start, end)
     shop_income = None
-    if not invalid_rounding_income and not revenue['invalid_waiver_order_ids']:
+    if not (invalid_rounding_income or revenue['invalid_waiver_order_ids'] or invalid_waiver_arrivals):
         shop_totals = shop_transactions.order_by().values('coin_units_per_coin').annotate(total=Sum('amount'))
         shop_income = raw_to_fen(sum(convert_coin_units(row['total'], row['coin_units_per_coin'], COIN_HUNDREDTHS)
                                      for row in shop_totals), COIN_HUNDREDTHS)
@@ -940,7 +942,7 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
     continuation_units, invalid_continuation_rewards = continuation_reward_cost(start, end)
     continuation_cost = raw_to_fen(continuation_units)
     complete = (net_consumption is not None and fee_cost is not None and not cost_review and not unknown and not unknown_referral
-                and not unknown_subsidy and not invalid_continuation_rewards and not unconfirmed
+                and not unknown_subsidy and not invalid_continuation_rewards and not invalid_waiver_arrivals and not unconfirmed
                 and not invalid_salary and not missing_ad_dates)
     total_cost = (provider_cost + referral_cost + subsidy_cost + gift_compensation_cost + continuation_cost
                   + salary_cost + ad_spend + other_cost + fee_cost) if complete else None
@@ -950,6 +952,8 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
         warnings.append('部分礼物退款取整流水待核对，实际门店收入暂不可用')
     if revenue['invalid_waiver_order_ids']:
         warnings.append('部分免单的原付款、审批或承担凭证待核对，实际门店收入暂不可用')
+    if invalid_waiver_arrivals:
+        warnings.append('部分积分免单的到账凭证待核对，期间实际门店收入暂不可用')
     if revenue['invalid_order_ids']:
         warnings.append('部分订单的付款或退款流水待核对，期间净消费暂不可用')
     if revenue['invalid_points_order_ids']:
@@ -975,7 +979,8 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
     if ad_spend == 0:
         warnings.append('投流成本为0，净消费/投流指标不计算比值')
     provisional_complete = (net_consumption is not None and fee_cost is not None and not cost_review and not unknown and not unknown_referral
-                            and not unknown_subsidy and not invalid_continuation_rewards and not invalid_salary and not missing_ad_dates)
+                            and not unknown_subsidy and not invalid_continuation_rewards and not invalid_waiver_arrivals
+                            and not invalid_salary and not missing_ad_dates)
     provisional_total = (provider_cost + referral_cost + subsidy_cost + gift_compensation_cost + continuation_cost
                          + estimated_salary_cost + ad_spend + other_cost + fee_cost) if provisional_complete else None
     provisional_profit = net_consumption + gift_rounding_income - provisional_total if provisional_total is not None else None
@@ -1033,7 +1038,8 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
                           'ad_spend_fen': ad_spend, 'other_cost_fen': other_cost, 'total_cost_fen': total_cost,
                           'profit_fen': profit, 'roi': profit / total_cost if total_cost else None,
                           'realized_shop_income_fen': shop_income, 'order_count': len(revenue['order_ids']),
-                          'unknown_cost_order_ids': sorted(set(unknown + unknown_referral + unknown_subsidy) | cost_review),
+                          'unknown_cost_order_ids': sorted(set(unknown + unknown_referral + unknown_subsidy)
+                                                           | cost_review | invalid_waiver_arrivals),
                           'revenue_review_order_ids': revenue['invalid_order_ids'],
                           'points_refund_review_order_ids': revenue['invalid_points_order_ids'],
                           'unknown_referral_order_ids': unknown_referral, 'salary_unconfirmed_months': unconfirmed,

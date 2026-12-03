@@ -263,7 +263,7 @@ def _plan(order, current_refund_id, equivalent_units, *, history_only=False, loc
         credit_units = LEGACY_COIN_UNITS
         if POINTS_PROOF in effects:
             if len(previous) != 1 or current_refund_id is not None:
-                raise ValidationError('积分全额免单仅有一笔实际退款')
+                raise ValidationError('积分首次免单仅有一笔实际退款')
             verify_asset_link(order, receipt, row)
             credit_units = units
         elif row.refund_id in cutover_ids:
@@ -412,7 +412,8 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
         waiver_clock = require_clock(waiver_clock)
         if cutover_transfer or wallet_cutover_basis is not None:
             raise ValidationError('积分免单原办理凭证范围待核对')
-        credit_units = posting_units(refund, order, receipt, wallet, plan, sources, clock=waiver_clock)
+        credit_units = posting_units(refund, order, receipt, wallet, plan, sources,
+                                    equivalent=equivalent_units, clock=waiver_clock)
     elif cutover_transfer:
         from . import points_transfer_wallet_refund
         from .points_native_transfer_refund import signed as native_transfer_signed
@@ -455,7 +456,7 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
                                     verified_precise_wallet=(wallet_cutover_basis is not None or precise_waiver
                                                              or (native_transfer and plan.is_final)),
                                     legacy_signed_principal=cutover_transfer and not native_transfer,
-                                    native_points_partial=native_transfer and not plan.is_final)
+                                    native_points_partial=(native_transfer or precise_waiver) and not plan.is_final)
         before = wallet.balance
         wallet.balance += credit_amount
         wallet.save(update_fields=['balance'])
@@ -478,7 +479,7 @@ def refund_assets_locked(*, order_id, refund_id, equivalent_units, wallet_cutove
         gift_units=sources.gift_units, compensation_units=sources.compensation_units, is_final=plan.is_final)
     if waiver_clock is not None:
         # Both new credit records belong to the same attested store posting.
-        for row in (coin_tx, ledger, posted):
+        for row in (item for item in (coin_tx, ledger, posted) if item is not None):
             type(row).objects.filter(pk=row.pk).update(created_at=waiver_clock.at)
             row.created_at = waiver_clock.at
     from engagement.license_points_review import reverse_reviewed_points

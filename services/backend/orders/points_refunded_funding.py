@@ -4,7 +4,7 @@ from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
-from .models import Order, OrderOriginalShareTransfer, PointsNegotiationPosting
+from .models import Order, OrderOriginalShareTransfer, OrderRefund, PointsNegotiationPosting
 from .points_checkout_test import require_isolated_checkout
 from .points_funding_plan import PointsFundingPlanError
 
@@ -73,6 +73,34 @@ def later_addon_runs(order, posting, *, before=None, _verified_first_release=Non
 
 def plan_refunded_order(order_id, *, allow_finalized=False):
     """Return verified post-refund cash needs, not an allocation or payout."""
+    from .points_main_order_waiver import PARTIAL_EQUIVALENT, POINTS_PROOF
+
+    waivers = OrderRefund.objects.filter(**{f'benefit_effects__{POINTS_PROOF}__has_key': PARTIAL_EQUIVALENT})
+    if (transaction.get_connection().in_atomic_block and type(order_id) is int and order_id > 0
+            and waivers.filter(order_id=order_id).exists()):
+        from .financial_lock import lock_order_money
+        from .main_order_waiver import verify_posted_waiver, waiver_evidence
+        from .points_negotiation_preview import funding_after_refund
+        from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+
+        order = Order.objects.select_for_update().get(pk=order_id)
+        lock_order_money()
+        try:
+            refund = waivers.get(order=order)
+            verify_posted_waiver(refund)
+            data = waiver_evidence(refund)
+            assets = refund.points_refund
+            units = data['coin_units_per_coin']
+            return funding_after_refund(
+                principal_units=assets.redemption.paid_units, gift_units=0, compensation_units=0,
+                returned_prepaid_units=assets.prepaid_units, returned_gift_units=0, returned_compensation_units=0,
+                provider_income_units=convert_coin_units(data['pending_before'], units, LEGACY_COIN_UNITS),
+                pending_deduction_units=convert_coin_units(data['pending_deduction'], units, LEGACY_COIN_UNITS),
+                provider_external_units=convert_coin_units(refund.recovered_amount, units, LEGACY_COIN_UNITS),
+                inviter_rate=0, allocated_units=0,
+                rounding_reserved_units=convert_coin_units(data['rounding_to_store'], units, LEGACY_COIN_UNITS))
+        except (ValidationError, ValueError, OrderRefund.DoesNotExist, OrderRefund.MultipleObjectsReturned) as exc:
+            raise PointsFundingPlanError('积分部分免单的原审批或剩余资金待核对') from exc
     plan, _, _ = first_refund_funding_basis(order_id, allow_finalized=allow_finalized)
     return plan
 

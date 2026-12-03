@@ -1,8 +1,11 @@
-from datetime import timedelta
+from datetime import datetime, time, timedelta
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.conf import settings
+from django.db import connections
 from django.test import override_settings
+from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APITransactionTestCase
 
@@ -21,7 +24,7 @@ from orders.tests import test_release_flow as flow
 from orders.tests.test_points_recharge_closure import POINTS_RECHARGE_SETTINGS
 from stores.context import store_context
 from stores.db import transaction
-from wallet.models import IdempotencyKey, Wallet, WalletBookWriteGate
+from wallet.models import IdempotencyKey, Transaction, Wallet, WalletBookWriteGate
 
 
 POINTS_WAIVER_SETTINGS = {
@@ -104,6 +107,286 @@ class PointsMainOrderWaiverTest(waiver.WaiverFixture, APITransactionTestCase):
                 list(order.aftersales.values_list('pk', 'status')),
                 list(AdminAuditLog.objects.filter(resource=AUDIT_RESOURCE).values_list('pk', flat=True)),
                 list(IdempotencyKey.objects.filter(scope=SCOPE).values_list('request_id', flat=True)))
+
+    @skipUnless(settings.ISOLATED_CONTROL_PLANE and connections['default'].vendor == 'mysql',
+                'Requires registered native MySQL wallets in two isolated stores')
+    def test_t236_first_partial_waiver_both_stores(self):
+        from orders.points_refunded_funding import plan_refunded_order
+
+        foreign = None
+        identities = []
+        for slug, host, alias, equivalent, coins, points in (
+                ('shenglang', 'sl.esports.club', waiver.STORE_ALIAS, 1, 0, 200),
+                ('xinan', 'xa.esports.club', 'store_b', 3, 2, 600)):
+            with store_context(waiver.waiver_store(slug, alias)):
+                order, unit = self.paid_order(host)
+                payment = order.points_redemption
+                self.assertEqual((payment.payment.amount, payment.ledger.amount), (-80 * unit, -20000))
+                body = self.payload(order, refund_amount=coins * unit, coin_units_per_coin=unit,
+                                    partial_waiver_equivalent_amount=equivalent * unit,
+                                    reason='门店批准积分主单部分免单',
+                                    client_request_id='t236-partial-original')
+                before = self.books(order)
+                if foreign:
+                    self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + foreign)
+                    self.assertEqual(self.client.post(self.route, body, format='json').status_code, 401)
+                    self.login(self.admin)
+                for invalid in ({**body, 'refund_amount': (coins + 1) * unit},
+                                {**body, 'partial_waiver_equivalent_amount': 100 * unit}):
+                    self.assertEqual(self.client.post(self.route, invalid, format='json').status_code, 400)
+                self.assertEqual(self.books(order), before)
+                posted = self.ok(self.client.post(self.route, body, format='json'))
+                assets = order.refund_records.get().points_refund
+                self.assertEqual((assets.redemption_id, assets.equivalent_units, assets.coin_units,
+                                  assets.points_ledger.amount, assets.prepaid_units, assets.is_final),
+                                 (payment.pk, equivalent * 10, coins * 10, points, coins * 10, False))
+                self.assertEqual(assets.coin_transaction.amount if assets.coin_transaction else None,
+                                 coins * unit if coins else None)
+                self.assertEqual((posted['pending_deduction'], posted['wallet_deduction'],
+                                  posted['deposit_deduction'], posted['rounding_to_store']), (coins * unit, 0, 0, 0))
+                self.assertEqual(Wallet.objects.get(account=self.buyer).balance, (420 + coins) * unit)
+                self.assertEqual(Wallet.objects.get(pk=self.provider_wallet.pk).balance, 6 * unit)
+                self.profile.refresh_from_db()
+                self.assertEqual(self.profile.deposit_paid_hundredths, 1000)
+                self.assertEqual(order.funding_allocations.get().refunded_amount, coins * unit)
+                self.assertEqual(MemberProfile.objects.get(account=self.buyer).points_balance, points)
+                case = order.aftersales.get()
+                approval = AdminAuditLog.objects.get(pk=posted['approval_id'])
+                self.assertEqual((approval.request_body['approved_amount'],
+                                  approval.request_body['partial_waiver_equivalent_amount'],
+                                  approval.operator_account_id, case.status, case.resolved_at),
+                                 (coins * unit, equivalent * unit, self.accounts[self.admin.pk].pk,
+                                  'PARTIALLY_REFUNDED', assets.created_at))
+                order.refresh_from_db()
+                self.assertEqual((order.status, order.payment_status, order.settled_at),
+                                 ('COMPLETED', 'PARTIALLY_REFUNDED', None))
+                with transaction.atomic():
+                    cash = plan_refunded_order(order.pk)
+                    self.assertEqual((cash.net_principal_units, cash.provider_income_units,
+                                      cash.store_income_units, cash.remaining_units),
+                                     ((80 - coins) * 10, (70 - coins) * 10, 100, 0))
+                after = self.books(order)
+                self.assertEqual(self.ok(self.client.post(self.route, body, format='json')), posted)
+                for field in ('refund_amount', 'partial_waiver_equivalent_amount'):
+                    self.assertEqual(self.client.post(self.route, {**body, field: body[field] + unit},
+                                                      format='json').status_code, 409)
+                self.assertEqual(self.client.post(self.route, {**body, 'client_request_id': 't236-second-waiver'},
+                                                  format='json').status_code, 400)
+                read = self.ok(self.read(body))
+                self.assertEqual((read['refund_amount'], read['partial_waiver_equivalent_amount'],
+                                  read['returned_points_hundredths'], read['refund_id']),
+                                 (coins * unit, equivalent * unit, points, assets.refund_id))
+                self.assertEqual(self.books(order), after)
+                self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount')),
+                                 [('PAY', -80 * unit)] + ([('REFUND', coins * unit)] if coins else []))
+                foreign = issue_account_tokens(self.accounts[self.admin.pk])[0]
+                identities.append((order.pk, payment.pk, payment.payment_id, assets.refund_id))
+                day = timezone.localdate(assets.created_at).isoformat()
+                roi = self.operating_roi(day, day)
+                self.assertEqual((roi['paid_consumption_fen'], roi['refunded_consumption_fen'],
+                                  roi['net_consumption_fen'], roi['refunded_points_hundredths'],
+                                  roi['refunded_points_value_fen'], roi['provider_cost_fen'],
+                                  roi['realized_shop_income_fen']),
+                                 (800, coins * 10, 800 - coins * 10, points, points // 100,
+                                  700 - coins * 10, 0))
+                if coins:
+                    with flow.settlement_time(aftersale_deadline(order) + timedelta(days=1)):
+                        with self.assertRaisesMessage(ValidationError, '积分退款结案凭证待核对'):
+                            process_order(order.pk)
+                    self.assertEqual(self.books(order), after)
+                self.login(self.boss)
+                rows = self.ok(self.client.get('/api/orders/orders/'))
+                self.assertFalse(next(row for row in rows if row['id'] == order.pk)['fully_waived'])
+                self.login(self.provider)
+                self.assertEqual(self.ok(self.client.get('/api/users/provider-stats/'))['total_completed'], 1)
+                self.login(self.admin)
+                PointLedger.objects.filter(pk=assets.points_ledger_id).update(amount=points - 1)
+                damaged = self.books(order)
+                self.assertEqual(self.read(body).status_code, 409)
+                self.assertEqual(self.client.post(self.route, body, format='json').status_code, 409)
+                self.assertEqual(self.books(order), damaged)
+                print(f'T236 partial {slug} {order.order_no} payment={payment.payment_id} refund={assets.refund_id} '
+                      f'request={body["client_request_id"]} units={unit} equivalent={equivalent * unit} '
+                      f'coin_credit={assets.coin_transaction_id} points_credit={assets.points_ledger_id} '
+                      f'points_hundredths={points} approval={approval.pk} case={case.pk}', flush=True)
+        self.assertEqual(identities[0], identities[1])
+
+    @skipUnless(settings.ISOLATED_CONTROL_PLANE and connections['default'].vendor == 'mysql',
+                'Requires registered native MySQL wallets in two isolated stores')
+    @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+    def test_t236_points_only_waiver_matures_and_replays_in_both_stores(self):
+        from console.payroll_refund_performance import monthly_payment_refund_events
+        from engagement.models import ConsumptionConfirmation
+        from engagement.services import locked_profile
+        from engagement.tasks import confirm_due_consumption
+        from orders.points_main_order_waiver import POINTS_PROOF
+        from orders.points_settlement_test import verified_order_settlement_display
+        from orders.services import _credit_wallet
+        from stores.db import connection
+        from wallet.settlement_display import precise_report_income
+
+        for slug, host, alias in (
+                ('shenglang', 'sl.esports.club', waiver.STORE_ALIAS),
+                ('xinan', 'xa.esports.club', 'store_b')):
+            with store_context(waiver.waiver_store(slug, alias)):
+                order, units = self.paid_order(host)
+                prior_points = 125 if slug == 'xinan' else 0
+                if prior_points:
+                    with transaction.atomic():
+                        change_points(locked_profile(self.buyer), prior_points, 't236-other-points',
+                                      'TEST_AWARD', '退款前独立积分事件')
+                body = self.payload(order, refund_amount=0, coin_units_per_coin=units,
+                                    partial_waiver_equivalent_amount=units, reason='核对仅返还积分的免单',
+                                    client_request_id='t236-points-only-maturity')
+                posted = self.ok(self.client.post(self.route, body, format='json'))
+                assets = order.refund_records.get().points_refund
+                before = self.books(order)
+                with flow.settlement_time(aftersale_deadline(order) - timedelta(seconds=1)):
+                    process_order(order.pk)
+                self.assertEqual(before, self.books(order))
+                self.assertFalse(PlatformServiceFeeAccrual.objects.filter(order=order).exists())
+                with flow.settlement_time(aftersale_deadline(order) + timedelta(seconds=1)):
+                    process_order(order.pk)
+                self.assertFalse(hasattr(Order.objects.get(pk=order.pk), 'points_settlement'))
+                self.assertEqual(before, self.books(order))
+                report = order.provider_reports.get()
+                self.login(self.provider)
+                self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/images/',
+                                          {'kind': 'RESULT', 'image': flow.screenshot()}, format='multipart'))
+                self.ok(self.client.post(f'/api/wallet/reports/{report.pk}/submit/', {'commission_rate': 0}))
+                self.login(self.admin)
+                self.ok(self.client.post(f'/api/admin/reports/{report.pk}/approve/'))
+                maturity_day = timezone.localdate(aftersale_deadline(order) + timedelta(days=1))
+                maturity = timezone.make_aware(datetime.combine(maturity_day, time(23, 59, 59)))
+                provider_at, shop_at = maturity + timedelta(seconds=2), maturity + timedelta(seconds=3)
+
+                def post_across_midnight(**kwargs):
+                    credit = _credit_wallet(**kwargs)
+                    instant = shop_at if kwargs.get('platform') else provider_at
+                    timestamp = int(instant.timestamp())
+                    with connection.cursor() as cursor:
+                        cursor.execute('SET SESSION timestamp = %s', [timestamp])
+                    return credit
+
+                with flow.settlement_time(maturity):
+                    with transaction.atomic():
+                        PointLedger.objects.filter(pk=assets.points_ledger_id).update(amount=199)
+                        with self.assertRaises(ValidationError):
+                            process_order(order.pk)
+                        transaction.set_rollback(True)
+                    self.assertEqual(before, self.books(order))
+                    for anomaly in ('balance', 'consumption_points', 'consumption_receipt'):
+                        with self.subTest(store=slug, anomaly=anomaly), transaction.atomic():
+                            if anomaly == 'balance':
+                                PointLedger.objects.filter(pk=assets.points_ledger_id).update(balance_after=prior_points + 201)
+                            elif anomaly == 'consumption_points':
+                                change_points(locked_profile(self.buyer), 100, f'{body["client_request_id"]}:stray',
+                                              'CONSUMPTION', '孤立实销积分测试', order=order)
+                            else:
+                                ConsumptionConfirmation.objects.create(order=order, account=self.buyer,
+                                    business_cycle=order.business_cycle, amount=order.amount)
+                            disputed_books = self.books(order)
+                            self.assertEqual(self.client.post(self.route, body, format='json').status_code, 409)
+                            with self.assertRaises(ValidationError):
+                                process_order(order.pk)
+                            self.assertEqual(disputed_books, self.books(order))
+                            transaction.set_rollback(True)
+                    self.assertEqual(before, self.books(order))
+                    with patch('orders.services._credit_wallet', side_effect=post_across_midnight):
+                        confirm_due_consumption()
+                    after = self.books(order)
+                    process_order(order.pk)
+                    self.assertEqual(after, self.books(order))
+                    order.refresh_from_db()
+                    settlement = order.points_settlement
+                    income = settlement.persons.get().income_transaction
+                    shop = settlement.store_transaction
+                    self.assertEqual((order.status, order.payment_status, order.refunded_at, order.settled_at),
+                                     ('COMPLETED', 'PARTIALLY_REFUNDED', assets.created_at, shop_at))
+                    self.assertEqual((income.amount, shop.amount, income.created_at, shop.created_at),
+                                     (7000, 1000, provider_at, shop_at))
+                    self.assertEqual(Wallet.objects.get(pk=self.provider_wallet.pk).balance, 7600)
+                    self.assertEqual(Wallet.objects.get(account=self.buyer).balance, 42000)
+                    self.assertEqual(MemberProfile.objects.get(account=self.buyer).points_balance, prior_points + 200)
+                    self.assertEqual(list(order.transactions.order_by('pk').values_list('tx_type', 'amount')),
+                                     [('PAY', -8000), ('INCOME', 7000), ('SHOP_INCOME', 1000)])
+                    self.assertEqual(verified_order_settlement_display(order), 'SETTLED')
+                    self.assertEqual(precise_report_income(order.provider_reports.get()),
+                                     {'coin_units_per_coin': 100, 'expected_income': 7000,
+                                      'posted_income': 7000, 'posted_at': provider_at})
+                    fee = order.platform_service_fees.get()
+                    self.assertEqual((fee.original_coin_hundredths, fee.net_original_coin_hundredths), (10000, 9980))
+                    self.assertEqual(fee_for_settled_points(fee), (None, 'LICENSE_UNCONFIRMED'))
+                    self.assertEqual(self.ok(self.client.post(self.route, body, format='json')), posted)
+                    read = self.ok(self.read(body))
+                    self.assertEqual((read['refund_amount'], read['partial_waiver_equivalent_amount'],
+                                      read['returned_points_hundredths'], read['refund_id']), (0, 100, 200, assets.refund_id))
+                    day, end = (timezone.localdate(at).isoformat() for at in (assets.created_at, shop_at))
+                    original_period = self.operating_roi(day, day)
+                    full_period = self.operating_roi(day, end)
+                    self.assertEqual(original_period['realized_shop_income_fen'], 0)
+                    self.assertEqual(self.operating_roi(maturity_day.isoformat(), maturity_day.isoformat())[
+                        'realized_shop_income_fen'], 0)
+                    self.assertEqual(self.operating_roi(end, end)['realized_shop_income_fen'], 100)
+                    self.assertEqual((full_period['paid_consumption_fen'], full_period['refunded_consumption_fen'],
+                                      full_period['net_consumption_fen'], full_period['refunded_points_hundredths'],
+                                      full_period['refunded_points_value_fen'], full_period['provider_cost_fen'],
+                                      full_period['realized_shop_income_fen']), (800, 0, 800, 200, 2, 700, 100))
+                    pay_month = timezone.localdate(assets.redemption.payment.created_at).replace(day=1)
+                    salary_events = monthly_payment_refund_events(pay_month)
+                    self.assertEqual([(event['kind'], event['amount_fen']) for event in salary_events
+                                      if event['order_id'] == order.pk], [('PAYMENT', 800)])
+                    self.assertEqual(after, self.books(order))
+                    print(f'T236 settled store={slug} order={order.order_no} request={body["client_request_id"]} '
+                          f'payment={assets.redemption.payment_id} approval={posted["approval_id"]} '
+                          f'refund={assets.refund_id} points_credit={assets.points_ledger_id} '
+                          f'income={income.pk} shop={shop.pk} refund_at={assets.created_at} settled_at={order.settled_at}',
+                          flush=True)
+                    for credit in (income, shop):
+                        moved = credit.created_at + timedelta(days=1)
+                        moved_day = timezone.localdate(moved).isoformat()
+                        with self.subTest(store=slug, moved_credit=credit.tx_type):
+                            Transaction.objects.filter(pk=credit.pk).update(created_at=moved)
+                            try:
+                                self.assertEqual(self.read(body).status_code, 409)
+                                self.assertEqual(self.client.post(self.route, body, format='json').status_code, 409)
+                                self.assertEqual(verified_order_settlement_display(order), 'REVIEW')
+                                for payout_day in (end, moved_day):
+                                    disputed_day = self.operating_roi(payout_day, payout_day)
+                                    self.assertIsNone(disputed_day['realized_shop_income_fen'])
+                                    self.assertIn(order.pk, disputed_day['unknown_cost_order_ids'])
+                            finally:
+                                Transaction.objects.filter(pk=credit.pk).update(created_at=credit.created_at)
+                    original_effects = assets.refund.benefit_effects
+                    missing_proof = {key: value for key, value in original_effects.items() if key != POINTS_PROOF}
+                    with self.subTest(store=slug, missing_proof=True):
+                        order.refund_records.filter(pk=assets.refund_id).update(benefit_effects=missing_proof)
+                        try:
+                            self.assertEqual(self.read(body).status_code, 409)
+                            self.assertEqual(self.client.post(self.route, body, format='json').status_code, 409)
+                            self.assertEqual(verified_order_settlement_display(order), 'REVIEW')
+                            payout_day = self.operating_roi(end, end)
+                            self.assertIsNone(payout_day['realized_shop_income_fen'])
+                            self.assertIn(order.pk, payout_day['unknown_cost_order_ids'])
+                        finally:
+                            order.refund_records.filter(pk=assets.refund_id).update(benefit_effects=original_effects)
+                    self.assertEqual(after, self.books(order))
+                    self.assertEqual(self.operating_roi(end, end)['realized_shop_income_fen'], 100)
+                    Transaction.objects.filter(pk=shop.pk).update(amount=999)
+                    damaged = self.books(order)
+                    self.assertEqual(self.read(body).status_code, 409)
+                    self.assertEqual(self.client.post(self.route, body, format='json').status_code, 409)
+                    self.assertEqual(verified_order_settlement_display(order), 'REVIEW')
+                    disputed = self.operating_roi(day, end)
+                    for field in ('net_consumption_fen', 'refunded_points_value_fen', 'provider_cost_fen',
+                                  'realized_shop_income_fen'):
+                        self.assertIsNone(disputed[field])
+                    payout_day = self.operating_roi(end, end)
+                    self.assertIsNone(payout_day['realized_shop_income_fen'])
+                    self.assertEqual(payout_day['net_consumption_fen'], 0)
+                    self.assertEqual(payout_day['known_provider_cost_fen'], 0)
+                    self.assertIn(order.pk, payout_day['unknown_cost_order_ids'])
+                    self.assertEqual(damaged, self.books(order))
 
     @override_settings(ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
     def test_t236_first_full_waiver_and_original_number_in_both_stores(self):

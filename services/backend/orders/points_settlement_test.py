@@ -101,6 +101,17 @@ def settle_points_order(order, *, operator=None, operator_account=None, trace_id
     return _settle_points_order(order, operator=operator, operator_account=operator_account, trace_id=trace_id)
 
 
+def _waiver_posted_at(credit):
+    from wallet.settlement_clocks import sample
+
+    at = sample(fresh=True).at
+    if credit:
+        # The credit is still private to the same posting transaction.
+        credit.created_at = at
+        Transaction.objects.filter(pk=credit.pk).update(created_at=at)
+    return at
+
+
 def _settle_points_order(order, *, operator=None, operator_account=None, trace_id=None):
     """Pay mature individuals only after every funding source is verified.
 
@@ -128,8 +139,10 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
         if not settlement:
             raise SettlementError('积分订单结算记录待核对')
         return []
-    from engagement.confirmation import aftersale_wait_elapsed
-    if order.status != Order.Status.COMPLETED or order.payment_status != Order.PaymentStatus.PAID:
+    from engagement.confirmation import aftersale_wait_elapsed, service_reports_mature, settlement_ready
+    from .points_main_order_waiver import verified_zero_coin_waiver, zero_coin_candidates
+    zero_waiver = is_points and zero_coin_candidates(order).exists()
+    if order.status != Order.Status.COMPLETED or (order.payment_status != Order.PaymentStatus.PAID and not zero_waiver):
         return []
     if not aftersale_wait_elapsed(order):
         return []
@@ -137,6 +150,8 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
             or order.service_deposit_percent is None or not 0 <= order.service_deposit_percent <= 100
             or not order.customer_account_id):
         raise SettlementError('订单结算时限、账号或押金快照待核对')
+    if zero_waiver and (not settlement_ready(order) or not service_reports_mature(order)):
+        return []
     from club_accounts.models import ClubAccount
     from wallet.services import get_wallet
     from .financial_lock import lock_order_money
@@ -309,10 +324,11 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
             tx_type=Transaction.TxType.INCOME, coin_units_per_coin=units,
             remark=f'订单收入：{order.order_no}', event='order.points_settle.provider', trace_id=trace_id,
             user_id=assignment.provider_id, account_id=assignment.provider_account_id, log_after_commit=bool(addon) or native)
+        posted_at = _waiver_posted_at(income) if zero_waiver else now
         hold_provider_income(income, profile=profile, hold_hours=0, deposit_percent=order.service_deposit_percent,
                              apply_without_hold=True, allow_precise_earnings_deposit=native)
         person = OrderPointsSettlementPerson.objects.create(settlement=settlement, segment=snapshot.segment, report=report,
-            income_transaction=income, amount=amount, settled_at=now)
+            income_transaction=income, amount=amount, settled_at=posted_at)
         if addon:
             from .addon_settlement import settle_person_addons
             settle_person_addons(order, settlement, addon.addon_parts, snapshot=snapshot, assignment=assignment,
@@ -362,13 +378,16 @@ def _settle_points_order(order, *, operator=None, operator_account=None, trace_i
                 tx_type=Transaction.TxType.SHOP_INCOME, remark=f'加购退款取整差额：{order.order_no}（退款 {refund.pk}）',
                 event='order.ordinary_addon_settle.rounding', trace_id=trace_id, platform=True, log_after_commit=True)
             refund.save(update_fields=['rounding_transaction'])
-        settlement.finalized_at = now
+        finalized_at = _waiver_posted_at(settlement.store_transaction) if zero_waiver else now
+        settlement.finalized_at = finalized_at
         settlement.save(update_fields=['inviter_transaction', 'store_transaction', 'finalized_at'])
         order.settlement_store_funding = facts[5]
         order.settlement_addon_contribution = (max(0, addon.addon_principal_units + addon.addon_provider_recovery_units
             - addon.addon_provider_income_units - addon.addon_inviter_income_units) if addon else 0)
-        order.settled_at = now
+        order.settled_at = finalized_at
         order.save(update_fields=['settlement_store_funding', 'settlement_addon_contribution', 'settled_at'])
+        if zero_waiver:
+            verified_zero_coin_waiver(order)
         if is_points:
             from .platform_service_fee_points import record_points_at_settlement
             record_points_at_settlement(order, redemption)
@@ -426,7 +445,9 @@ def verified_person_settlement_display(report):
                     and OrderOrdinaryRefundAddonSettlementEvidence.objects.filter(settlement__order=order).exists()):
                 from .negotiation_settlement import report_settlement_snapshot
                 return report_settlement_snapshot(report) or ('REVIEW', None)
-            if is_points and order.refund_records.exists():
+            from .points_main_order_waiver import zero_coin_candidates
+            zero_waiver = is_points and zero_coin_candidates(order).exists()
+            if is_points and order.refund_records.exists() and not zero_waiver:
                 if order.refund_records.count() == 2:
                     from .points_followup_settlement import enabled as followup_enabled, verified_person_display
                     if followup_enabled():
@@ -576,7 +597,10 @@ def verified_person_settlement_display(report):
             if actual != set(destinations):
                 return 'REVIEW', None
             mine = next((person for person in people if person.report_id == report.pk), None)
-            return ('SETTLED', mine.settled_at) if mine else ('REVIEW' if final else 'WAITING', None)
+            if mine:
+                posted_at = mine.income_transaction.created_at if zero_waiver and mine.income_transaction_id else mine.settled_at
+                return 'SETTLED', posted_at
+            return ('REVIEW' if final else 'WAITING'), None
     except (PointsFundingPlanError, SettlementError, DatabaseError, ValidationError, Order.DoesNotExist):
         return 'REVIEW', None
 
@@ -618,15 +642,18 @@ def native_provider_income_display(order, account_id, user_id, *, report=None, i
     from rest_framework.exceptions import ValidationError
     from .financial_lock import lock_existing_order_money
     from .points_native_addon import verified_purchases
+    from .points_main_order_waiver import zero_coin_candidates
 
     data = {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': None, 'posted_income': None, 'posted_at': None}
     try:
-        with transaction.atomic():
+        with transaction.atomic(), ExitStack() as scopes:
             locked = Order.objects.select_for_update().get(pk=order.pk)
             if ((locked.provider_account_id, locked.provider_id) != (account_id, user_id)
                     or not LegacyAccountMap.objects.filter(account_id=account_id, legacy_user_id=user_id).exists()):
                 return data
             lock_existing_order_money()
+            if not settlement_enabled() and zero_coin_candidates(locked).exists():
+                scopes.enter_context(formal_service_read_scope_locked(locked, phase='settlement'))
             plan = plan_verified_order(locked.pk, allow_finalized=True)
             current = ProviderReport.objects.select_for_update().filter(
                 order=locked, provider_account_id=account_id, provider_id=user_id).first()

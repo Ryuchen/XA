@@ -16,10 +16,13 @@ from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
 
 from .main_order_waiver import (
     AUDIT_RESOURCE, PARTIAL_STEP, SCOPE, WaiverConflict, _approval, _dual_basis, _dual_case_scope,
-    _partial_pending_at_payment, current_waiver_staff, read_waiver_credit, verify_partial_waivers, waiver_evidence, waiver_fingerprint,
+    _partial_pending_at_payment, current_waiver_staff, verify_partial_waivers, verify_posted_waiver, waiver_evidence,
+    waiver_fingerprint,
 )
 from .models import Order
-from .points_main_order_waiver import FULL_EQUIVALENT, POINTS_BASIS, initial_basis, verify_case_scope, verify_full_equivalent
+from .points_main_order_waiver import (
+    FULL_EQUIVALENT, PARTIAL_EQUIVALENT, POINTS_BASIS, initial_basis, verify_case_scope, verify_equivalent,
+)
 from .refund_math import paid_coin_refund_burden
 
 
@@ -106,13 +109,19 @@ def _verify_pending(order, case, terms, result, *, partial):
         raise WaiverConflict()
 
     if points:
-        basis = initial_basis(order, share, lock=False)
+        equivalent = verify_equivalent(order.points_redemption.deal_units, terms, result)
+        basis, assets = initial_basis(order, share, equivalent=equivalent, lock=False)
         verify_case_scope(case, share, basis)
-        verify_full_equivalent(basis, terms, result)
-        if (partial or history or basis != terms.get(POINTS_BASIS) or basis != result.get(POINTS_BASIS)
-                or units != payment.coin_units_per_coin or result['refund_amount'] != -payment.amount
-                or pending != basis['pending_income'] or 'returned_points_hundredths' in result
+        amount = convert_coin_units(assets.coin_units, LEGACY_COIN_UNITS, units)
+        if (partial or history or rounding or basis != terms.get(POINTS_BASIS) or basis != result.get(POINTS_BASIS)
+                or units != payment.coin_units_per_coin or result['refund_amount'] != amount
+                or pending != min(basis['pending_income'], amount + rounding) or 'returned_points_hundredths' in result
                 or 'points_refund_id' in result):
+            raise WaiverConflict()
+        if not assets.is_final and (
+                result.get('pending_before') != basis['pending_income']
+                or result.get('pending_remaining') != basis['pending_income'] - pending
+                or result.get('remaining_refundable') != -payment.amount - amount):
             raise WaiverConflict()
     elif partial:
         if (units != payment.coin_units_per_coin or rounding
@@ -144,9 +153,9 @@ def _verify_posted(order, approval, receipt, result):
     if (not proof or (refund.operator_id, refund.operator_account_id, refund.client_request_id,
                       refund.request_fingerprint) != (approval.operator_id, approval.operator_account_id,
                                                       receipt.request_id, receipt.request_fingerprint)
-            or result != {**proof, 'status': 'POSTED', 'refund_id': refund.pk}
-            or not read_waiver_credit(refund)):
+            or result != {**proof, 'status': 'POSTED', 'refund_id': refund.pk}):
         raise WaiverConflict()
+    verify_posted_waiver(refund)
 
 
 def _receipt_data(order_id, path, actor, legacy_user, request_id):
@@ -168,20 +177,23 @@ def _receipt_data(order_id, path, actor, legacy_user, request_id):
     key = terms.get('request_id')
     if request_id is not None and request_id != key:
         return None
-    partial = 'refund_order_units' in terms
+    points_partial = PARTIAL_EQUIVALENT in terms
+    partial = 'refund_order_units' in terms and not points_partial
     amount, units = terms.get('approved_amount'), terms.get('approved_coin_units_per_coin')
-    if ((partial and request_id is None) or approval.path != path or approval.method != 'POST' or approval.status_code != 200
+    if (((partial or points_partial) and request_id is None)
+            or approval.path != path or approval.method != 'POST' or approval.status_code != 200
             or type(terms.get('actor_cycle')) is not int or terms['actor_cycle'] != actor.business_cycle
             or not isinstance(key, str) or not key or normalize_request_id(key) != key or key.startswith(DERIVED_KEY_PREFIX)
             or type(amount) is not int or type(units) is not int or not isinstance(terms.get('reason'), str)):
         raise WaiverConflict()
     receipt = IdempotencyKey.objects.get(account=actor, request_id=key, scope=SCOPE)
     fingerprint = waiver_fingerprint(path, order_id, amount, units, terms['reason'], actor.business_cycle,
-                                    terms.get(FULL_EQUIVALENT))
+                                    terms.get(FULL_EQUIVALENT), terms.get(PARTIAL_EQUIVALENT))
     result = receipt.response
     if (key != receipt.request_id or fingerprint != receipt.request_fingerprint
             or not isinstance(result, dict) or result.get('status') not in ('PENDING_FUNDS', 'POSTED')
-            or any(type(result.get(field)) is not int or result[field] <= 0 for field in RECEIPT_FIELDS)
+            or any(type(result.get(field)) is not int or result[field] < (
+                0 if points_partial and field == 'refund_amount' else 1) for field in RECEIPT_FIELDS)
             or (result['approval_id'], result['payment_id']) != (approval.pk, terms.get('payment_id'))):
         raise WaiverConflict()
 
@@ -189,6 +201,10 @@ def _receipt_data(order_id, path, actor, legacy_user, request_id):
     approved_order_units = terms.get('refund_order_units', order.amount)
     if partial and (type(approved_order_units) is not int or not 0 < approved_order_units < order.amount
                     or approved_order_units % PARTIAL_STEP):
+        raise WaiverConflict()
+    if points_partial and (POINTS_BASIS not in terms or 'refund_order_units' not in terms
+                           or type(approved_order_units) is not int or not 0 <= approved_order_units < order.amount
+                           or approved_order_units % PARTIAL_STEP):
         raise WaiverConflict()
     case = order.aftersales.first()
     if (_approval(order, case, receipt).pk != approval.pk or result['case_id'] != case.pk
@@ -208,7 +224,7 @@ def _receipt_data(order_id, path, actor, legacy_user, request_id):
         outcome = 'refund_id'
     fields = (*RECEIPT_FIELDS, outcome)
     if POINTS_BASIS in terms:
-        fields += (FULL_EQUIVALENT,)
+        fields += (PARTIAL_EQUIVALENT if points_partial else FULL_EQUIVALENT,)
         if outcome == 'refund_id':
             fields += ('returned_points_hundredths',)
     return {'order_id': order_id, 'client_request_id': key, 'status': result['status'],

@@ -106,22 +106,29 @@ def plan_verified_order(order_id, *, allow_finalized=False):
     """Recompute an untransferred points order from locked, persisted facts.
 
     This is a read-only funding plan, not an allocation or payout. Caller must
-    hold a tenant transaction and keep it open through any later use. Orders
-    with refunds, transfers or previously released shares need their own
-    full reconciliation and are refused rather than estimated.
+    hold a tenant transaction and keep it open through any later use.
+    A verified points-only waiver leaves the cash funding and shares intact.
     """
     from rest_framework.exceptions import ValidationError
     from stores.db import transaction
     from .models import (Order, OrderOriginalAttribution, OrderOriginalShareTransfer,
                          OrderPointsRedemption, OrderProvider, OrderSegmentFinancialCoverage,
                          OrderSegmentFinancialSnapshot)
-    from .segment_financial_capture import _points_shares
+    from .segment_financial_capture import _points_shares, verified_points_shares
+    from .points_business_access import permits
+    from .points_main_order_waiver import verified_zero_coin_waiver
     from .team_rules import required_team_size
     if not transaction.get_connection().in_atomic_block:
         raise PointsFundingPlanError('补资测算必须在门店事务内执行')
     order = Order.objects.select_for_update().filter(pk=order_id).first()
+    try:
+        zero_waiver = (order and any(permits(order, phase=phase, kind='service') for phase in ('report', 'settlement'))
+                       and verified_zero_coin_waiver(order))
+    except ValidationError as exc:
+        raise PointsFundingPlanError('积分部分免单的原支付与实退凭证待核对') from exc
     if (not order or order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE, Order.Status.COMPLETED)
-            or order.payment_status != Order.PaymentStatus.PAID or (order.settled_at and not allow_finalized)):
+            or (order.payment_status != Order.PaymentStatus.PAID and not zero_waiver)
+            or (order.settled_at and not allow_finalized)):
         raise PointsFundingPlanError('订单状态不支持补资测算')
     if order.settled_at:
         from .models import OrderPointsSettlement
@@ -130,7 +137,7 @@ def plan_verified_order(order_id, *, allow_finalized=False):
     attribution = OrderOriginalAttribution.objects.select_for_update().filter(order=order).first()
     coverage = OrderSegmentFinancialCoverage.objects.select_for_update().filter(attribution=attribution).first() if attribution else None
     if (not attribution or attribution.status != 'ACTIVE' or not coverage or coverage.status != 'ACTIVE'
-            or coverage.source != 'WALLET_POINTS' or order.refund_records.exists()
+            or coverage.source != 'WALLET_POINTS' or (order.refund_records.exists() and not zero_waiver)
             or OrderOriginalShareTransfer.objects.filter(previous_segment__attribution=attribution).exists()):
         raise PointsFundingPlanError('订单履约或退款记录尚待核对')
     from .models import OrderPrestartHandoff
@@ -145,8 +152,12 @@ def plan_verified_order(order_id, *, allow_finalized=False):
             or {segment.provider_account_id for segment in segments} != {row.provider_account_id for row in assignments}):
         raise PointsFundingPlanError('订单陪玩及份额待核对')
     try:
-        shares = _points_shares(order, coverage, assignments, segments)
-    except (ValueError, TypeError, ValidationError, KeyError) as exc:
+        if zero_waiver:
+            receipt = OrderPointsRedemption.objects.select_for_update().get(order=order)
+            shares = verified_points_shares(order, assignments, segments, receipt)
+        else:
+            shares = _points_shares(order, coverage, assignments, segments)
+    except (ValueError, TypeError, ValidationError, KeyError, OrderPointsRedemption.DoesNotExist) as exc:
         raise PointsFundingPlanError('积分付款或陪玩抽成待核对') from exc
     snapshots = {row.segment_id: row for row in OrderSegmentFinancialSnapshot.objects.select_for_update()
                  .filter(segment__attribution=attribution)}
@@ -164,7 +175,8 @@ def plan_verified_order(order_id, *, allow_finalized=False):
                 or snapshot.commission_source != order.commission_source
                 or snapshot.fixed_rule_total != (order.commission_fixed if share.commission_type == 'FIXED' else None)):
             raise PointsFundingPlanError('陪玩收益快照不一致')
-    receipt = OrderPointsRedemption.objects.get(order=order)
+    if not zero_waiver:
+        receipt = OrderPointsRedemption.objects.get(order=order)
     rate = order.inviter_commission_rate_snapshot if order.inviter_id or order.inviter_account_id else 0
     from django.db.models import Sum
     sources = {row['kind']: row['total'] for row in order.funding_allocations.values('kind').annotate(total=Sum('amount'))}
