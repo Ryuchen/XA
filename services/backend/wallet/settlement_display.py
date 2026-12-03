@@ -416,6 +416,11 @@ def precise_report_income(report, *, include_addons=True):
         amount = credit.amount if credit else None
         return {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': amount, 'posted_income': amount,
                 'posted_at': credit.created_at if credit else None}
+    from orders.negotiation_settlement import mixed_waiver_income
+
+    mixed = mixed_waiver_income(report.order, report.provider_account_id, report.provider_id, report=report)
+    if mixed is not None:
+        return mixed
     from .dual_hourly_display import for_report as dual_hourly_display
     dual = dual_hourly_display(report)
     if dual is not None:
@@ -450,6 +455,11 @@ def precise_provider_income(order, account_id, user_id, *, report=None, include_
         if report is not None and not report_has_valid_order_share(report):
             return {**data, 'expected_income': None, 'posted_income': None, 'posted_at': None}
         return data
+    from orders.negotiation_settlement import mixed_waiver_income
+
+    mixed = mixed_waiver_income(order, account_id, user_id, report=report)
+    if mixed is not None:
+        return mixed
     refunded = _precise_refunded_share(order)
     previous = getattr(refunded, '_verified_previous_share', None)
     both = getattr(refunded, '_verified_team_shares', None)

@@ -111,7 +111,7 @@ class WaiverFixture:
         self.accounts[user.pk] = account
         return user
 
-    def completed_order(self, *, available=200):
+    def paid_order(self, *, available=200):
         self.fund_provider(available, 'waiver-provider-funds')
         units = self.provider_wallet.coin_units_per_coin
         self.ok(self.client.post(f'/api/admin/escorts/{self.profile.pk}/deposit-topups/', {
@@ -129,7 +129,10 @@ class WaiverFixture:
             'support_contact_id': self.card.pk, 'client_request_id': 'waiver-original-pay',
             'expected_amount': self.service.price * units // 10, 'coin_units_per_coin': units,
         }, format='json'))
-        order = Order.objects.get(pk=result['id'])
+        return Order.objects.get(pk=result['id'])
+
+    def completed_order(self, *, available=200):
+        order = self.paid_order(available=available)
         flow.ReleaseFlowTest.finish(self, order)
         order.refresh_from_db()
         self.assertEqual((order.status, order.payment_status, order.amount, order.provider_income),

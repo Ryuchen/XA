@@ -15,7 +15,7 @@ from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
 
 from .main_order_waiver import (
-    AUDIT_RESOURCE, PARTIAL_STEP, SCOPE, WaiverConflict, _approval, _dual_basis, _dual_case_scope,
+    AUDIT_RESOURCE, PARTIAL_STEP, PRIOR_NEGOTIATION, SCOPE, WaiverConflict, _approval, _dual_basis, _dual_case_scope,
     _partial_pending_at_payment, current_waiver_staff, verify_partial_waivers, verify_posted_waiver, waiver_evidence,
     waiver_fingerprint,
 )
@@ -77,7 +77,7 @@ def _verify_pending(order, case, terms, result, *, partial):
 
     history = None
     if partial and order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED:
-        history = verify_partial_waivers(order)
+        history = verify_partial_waivers(order, read_only=True)
     elif order.payment_status != Order.PaymentStatus.PAID or order.refunded_at or order.refund_records.exists():
         raise WaiverConflict()
 
@@ -124,7 +124,9 @@ def _verify_pending(order, case, terms, result, *, partial):
                 or result.get('remaining_refundable') != -payment.amount - amount):
             raise WaiverConflict()
     elif partial:
+        prior_id = history.prior_execution_id if history else None
         if (units != payment.coin_units_per_coin or rounding
+                or terms.get(PRIOR_NEGOTIATION) != prior_id or result.get(PRIOR_NEGOTIATION) != prior_id
                 or terms.get('case_request_id') != case.client_request_id):
             raise WaiverConflict()
         pending_before = _partial_pending_at_payment(order, share, payment)
@@ -132,7 +134,8 @@ def _verify_pending(order, case, terms, result, *, partial):
         if history:
             pending_before -= history.deducted_pending
             remaining -= history.refunded
-            if any(waiver_evidence(refund)['approval_id'] == result['approval_id'] for refund in history.refunds):
+            if any((waiver_evidence(refund) or {}).get('approval_id') == result['approval_id']
+                   for refund in history.refunds):
                 raise WaiverConflict()
         amount = result['refund_amount']
         saved = (result.get('pending_before'), result.get('pending_remaining'), result.get('remaining_refundable'))
@@ -155,7 +158,7 @@ def _verify_posted(order, approval, receipt, result):
                                                       receipt.request_id, receipt.request_fingerprint)
             or result != {**proof, 'status': 'POSTED', 'refund_id': refund.pk}):
         raise WaiverConflict()
-    verify_posted_waiver(refund)
+    verify_posted_waiver(refund, read_only=True)
 
 
 def _receipt_data(order_id, path, actor, legacy_user, request_id):

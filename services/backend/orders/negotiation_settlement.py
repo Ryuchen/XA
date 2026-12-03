@@ -202,6 +202,35 @@ def report_allowed(order, report):
                                       provider_account_id=report.provider_account_id).exists()
 
 
+def mixed_waiver_income(order, account_id, user_id, *, report=None):
+    """Project the verified net service income in the original wallet unit."""
+    from .main_order_waiver import mixed_waiver_candidate, mixed_waiver_history
+
+    if not mixed_waiver_candidate(order):
+        return None
+    unknown = {'coin_units_per_coin': COIN_HUNDREDTHS, 'expected_income': None,
+               'posted_income': None, 'posted_at': None}
+    try:
+        history = mixed_waiver_history(order, read_only=True)
+        assignment = order.providers.filter(provider_account_id=account_id, provider_id=user_id).first()
+        if not history or not assignment:
+            return unknown
+        if report is not None:
+            from wallet.reporting import report_has_valid_order_share
+
+            if (not report_has_valid_order_share(report)
+                    or (report.amount, report.commission_rate) != (assignment.settlement_base, assignment.commission_rate)):
+                return unknown
+        # History verification reconciles any final provider credit with this
+        # amount and the original settlement time before it can be displayed.
+        posted_at = (assignment.settled_at if order.settled_at
+                     and order.payment_status == order.PaymentStatus.PARTIALLY_REFUNDED else None)
+        return {'coin_units_per_coin': history.payment.coin_units_per_coin, 'expected_income': history.pending_income,
+                'posted_income': history.pending_income if posted_at else None, 'posted_at': posted_at}
+    except (SettlementError, ValidationError, ValueError):
+        return unknown
+
+
 def report_income(report, *, display_only=False):
     """Return the negotiated entitlement, without presenting the original as net."""
     from django.conf import settings
@@ -220,6 +249,13 @@ def _report_income(report, *, display_only=False):
     if not report.order_id:
         return False, None
     order = report.order
+    mixed = mixed_waiver_income(order, report.provider_account_id, report.provider_id, report=report)
+    if mixed is not None:
+        income = mixed['expected_income']
+        try:
+            return True, convert_coin_units(income, mixed['coin_units_per_coin'], LEGACY_COIN_UNITS) if income is not None else None
+        except ValueError:
+            return True, None
     from .points_service_payment import display_has_points, needs_integrated_processing
     points_order = display_has_points(order) if display_only else needs_integrated_processing(order)
     if points_order and order.refund_records.exists():

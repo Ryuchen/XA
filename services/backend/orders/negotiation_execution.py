@@ -264,7 +264,7 @@ def verify_execution_request(execution):
         raise ValidationError('协商退款凭证不一致，请联系管理员核对')
 
 
-def verify_execution(execution, *, team_period_end=None):
+def verify_execution(execution, *, team_period_end=None, waiver_receipt_read=False):
     """Fail closed when persisted refund evidence no longer matches its agreement."""
     from .negotiation_proposals import _decisions, _verified
     if execution.refund_id and not execution.customer_transaction_id and execution.store_card_return_id:
@@ -274,6 +274,11 @@ def verify_execution(execution, *, team_period_end=None):
         raise ValidationError('该协商凭证不包含退款')
     proposal, refund = execution.proposal, execution.refund
     case, tx = proposal.case, execution.customer_transaction
+    if waiver_receipt_read:
+        from .main_order_waiver import _ordinary_refund_prefix
+
+        if _ordinary_refund_prefix(refund.order, refund).pk != execution.pk:
+            raise ValidationError('续免原退款轮次待核对')
     # After this refund, the same AfterSale row can be reopened for a later
     # episode. Verify against the proposal's recorded episode, not mutable
     # current case timestamps or request ID.
@@ -281,14 +286,14 @@ def verify_execution(execution, *, team_period_end=None):
     episode = copy(case)
     episode.created_at, episode.client_request_id = proposal.case_opened_at, proposal.case_request_id
     _verified(episode, proposal)
-    _decisions(episode, proposal, lock=True)
+    _decisions(episode, proposal, lock=not waiver_receipt_read)
     from .legacy_negotiation_wallet import requires_proof as requires_cutover_proof, verify_credit
     cutover = requires_cutover_proof(refund, execution=execution)
     if proposal.precise_basis is not None:
         if cutover:
             raise ValidationError('协商原付款单位待核对')
         from .precise_negotiation import verify_refund
-        verify_refund(execution, team_period_end=team_period_end)
+        verify_refund(execution, team_period_end=team_period_end, lock_sources=not waiver_receipt_read)
     elif cutover:
         verify_credit(execution)
     verify_execution_request(execution)
@@ -341,7 +346,10 @@ def verify_execution(execution, *, team_period_end=None):
         if any(row.refunded_amount < expected[row.pk] for row in allocations):
             raise ValidationError('协商退款的原资金来源记录异常')
     mixed_full = is_mixed_full_refund(proposal.precise_basis)
-    shares = execution.shares.select_for_update().order_by('account_id')
+    shares = execution.shares.order_by('account_id')
+    if not waiver_receipt_read:
+        shares = shares.select_for_update()
+
     if not mixed_full:
         shares = shares.select_related('assignment', 'wallet_transaction__wallet', 'deposit_deficit')
     rows = list(shares)

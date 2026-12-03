@@ -226,7 +226,8 @@ def _before_cutoff(cutoff, *times):
     return any(at is not None and at < cutoff for at in times)
 
 
-def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=None, team_period_end=None):
+def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=None, team_period_end=None,
+                _checked_mixed_waiver=None):
     """Verify ownership, original terms and every issued credit before paying another seat."""
     units = plan.coin_units_per_coin
     count = order.required_provider_count
@@ -236,8 +237,10 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
     from .main_order_waiver import has_partial_waivers, verify_partial_waivers
     from .reservation_pricing import HOURLY_UNITS
     completion = posted_return(order) if order.refund_records.exists() else None
-    waiver = None
-    if has_partial_waivers(order):
+    # The original negotiated refund checks its own historical prefix after
+    # verifying the subsequent waiver receipts. Do not re-enter that check here.
+    waiver = _checked_mixed_waiver
+    if waiver is None and has_partial_waivers(order):
         from django.core.exceptions import ObjectDoesNotExist, MultipleObjectsReturned
         try:
             waiver = verify_partial_waivers(order)
@@ -406,6 +409,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
                     or tx.wallet.account_id != share.provider_account_id or tx.wallet.user_id != share.provider_id):
                 raise SettlementError('已入账陪玩收益流水待核对')
             income_cycles[tx.pk] = share.provider_business_cycle
+            if waiver and waiver.prior_execution_id and tx.created_at != share.posted_at:
+                raise SettlementError('普通退款续免后的陪玩到账时间与原结算时钟不符')
             if (commissioned_completion or discounted or waiver) and tx.created_at < share.posted_at:
                 raise SettlementError('陪玩收益实际到账早于成熟时点')
             if fixed_order:
@@ -470,6 +475,8 @@ def verify_plan(order, plan, assignments, *, clock=None, mixed_refund_cutoff=Non
                 or tx.wallet.account_id or not tx.wallet.user_id or tx.wallet.user.username != settings.PLATFORM_SYSTEM_USERNAME
                 or ((fixed_order or commissioned_completion or discounted or waiver) and tx.created_at < plan.finalized_at)):
             raise SettlementError('已入账门店收益流水待核对')
+        if waiver and waiver.prior_execution_id and tx.created_at != finalized_at:
+            raise SettlementError('普通退款续免后的门店到账时间与原结算时钟不符')
         credits.add(tx.pk)
     elif tx:
         raise SettlementError('未入账或零额门店收益不应关联流水')

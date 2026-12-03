@@ -202,15 +202,22 @@ def _primary_credit(refund, payment, *, basis_key=None, settled_at=None):
         raise ValueError('退款缺少原返款关联')
     execution = getattr(refund, 'negotiation_execution', None)
     if execution and execution.proposal.precise_basis is not None:
+        from .main_order_waiver import mixed_waiver_history
         from .precise_negotiation import settled_refund_evidence
 
-        share = settled_refund_evidence(refund.order)
-        if not share or share.execution.refund_id != refund.pk:
-            raise ValueError('原协商返款凭证待核对')
-        if basis_key and (not share.execution.proposal.precise_basis.get(basis_key)
-                          or share.execution.finalized_at != settled_at):
-            raise ValueError('优惠订单的原协商结算待核对')
-        credit = share.execution.customer_transaction
+        mixed = mixed_waiver_history(refund.order, read_only=True) if not basis_key else None
+        if mixed:
+            if mixed.prior_execution_id != execution.pk or mixed.payment.pk != payment.pk:
+                raise ValueError('普通退款续免的原返款凭证待核对')
+            credit = execution.customer_transaction
+        else:
+            share = settled_refund_evidence(refund.order)
+            if not share or share.execution.refund_id != refund.pk:
+                raise ValueError('原协商返款凭证待核对')
+            if basis_key and (not share.execution.proposal.precise_basis.get(basis_key)
+                              or share.execution.finalized_at != settled_at):
+                raise ValueError('优惠订单的原协商结算待核对')
+            credit = share.execution.customer_transaction
     else:
         if basis_key:
             raise ValueError('优惠订单缺少原协商结算')

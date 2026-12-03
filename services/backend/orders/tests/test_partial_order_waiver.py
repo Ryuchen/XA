@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from django.test import override_settings
 from django.utils import timezone
-from rest_framework.test import APITestCase
+from rest_framework.test import APITestCase, APITransactionTestCase
 
 from console.payroll_refund_performance import monthly_payment_refund_events
 from engagement.confirmation import aftersale_deadline, process_order
@@ -11,6 +11,7 @@ from engagement.models import DefaultPaymentSource
 from orders.precise_settlement_models import OrderPreciseSettlementShare
 from orders.tests import test_main_order_waiver as fixture
 from stores.context import store_context
+from stores.db import transaction
 from wallet.models import IdempotencyKey, ProviderReport, Wallet, get_platform_wallet
 
 
@@ -295,3 +296,292 @@ class PartialMainOrderWaiverTest(fixture.WaiverFixture, APITestCase):
                          (2, 50 * source.get('coin_units_per_coin', 10)))
         self.assertEqual([(row['wallet_credit']['amount'], row['wallet_credit']['coin_units_per_coin'])
                           for row in source['records']], [(2000, 100), (3000, 100)])
+
+
+@override_settings(**fixture.WAIVER_SETTINGS, NEGOTIATION_PROPOSAL_ENABLED=True,
+                   NEGOTIATION_REFUND_EXECUTION_ENABLED=True, ORDER_PLATFORM_SERVICE_FEE_ENABLED=True)
+class MixedPartialMainOrderWaiverTest(fixture.WaiverFixture, APITransactionTestCase):
+    reset_sequences = True
+    use_hundredth_wallets = PartialMainOrderWaiverTest.use_hundredth_wallets
+    request_body = PartialMainOrderWaiverTest.request_body
+    approve_original_report = PartialMainOrderWaiverTest.approve_original_report
+    mature = PartialMainOrderWaiverTest.mature
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(store_context(fixture.waiver_store('shenglang', fixture.STORE_ALIAS)))
+        self.prepare_store('sl.esports.club')
+
+    def ordinary_refunded_order(self, *, old_proposals=False):
+        self.use_hundredth_wallets()
+        retained = self.service.price * 10 * (100 - self.service.commission_rate) // 100 - 4000
+        order = self.paid_order(available=190)
+        provider_path = f'/api/orders/orders/{order.pk}/'
+        self.login(self.provider)
+        self.ok(self.client.post(provider_path + 'start/', {'entry_image': fixture.flow.screenshot()}, format='multipart'))
+        self.login(self.admin)
+        role = self.admin.admin_membership.roles.get()
+        role.permissions = [*role.permissions, 'support:edit']
+        role.save(update_fields=['permissions'])
+        case = self.ok(self.client.post('/api/admin/aftersales/open-negotiation/', {
+            'order_id': order.pk, 'affected_provider_account_ids': [self.escort.pk],
+            'reason': '原订单普通售后部分退款', 'client_request_id': 'ordinary-waiver-case',
+        }, format='json'))
+        case_path = f"/api/admin/aftersales/{case['id']}/"
+        def propose(key, version):
+            return self.ok(self.client.post(case_path + 'negotiation-proposal/', {
+                'request_id': key, 'expected_version': version,
+                'refund_units': 4000, 'coin_units_per_coin': 100,
+                'provider_terms': [{'account_id': self.escort.pk, 'retained_units': retained}],
+                'explanation': '原服务部分退款，保留本人剩余待结收益',
+            }, format='json'))
+
+        version = 0
+        if old_proposals:
+            propose('superseded-proposal', 0)
+            rejected = propose('rejected-proposal', 1)
+            self.login(self.boss)
+            self.ok(self.client.post(provider_path + 'negotiation-proposal/', {
+                'proposal_id': rejected['id'], 'accepted': False,
+            }, format='json'))
+            self.login(self.admin)
+            version = 2
+        proposal = propose('ordinary-waiver-proposal', version)
+        for user in (self.boss, self.provider):
+            self.login(user)
+            self.ok(self.client.post(provider_path + 'negotiation-proposal/', {
+                'proposal_id': proposal['id'], 'accepted': True,
+            }, format='json'))
+        self.login(self.provider)
+        self.ok(self.client.post(provider_path + 'complete/', {'completion_image': fixture.flow.screenshot()},
+                                 format='multipart'))
+        self.login(self.admin)
+        execution_path = case_path + 'negotiation-execution/'
+        execution_key = {'proposal_id': proposal['id'], 'client_request_id': 'ordinary-refund-before-waiver'}
+        result = self.ok(self.client.post(execution_path, execution_key, format='json'))
+        self.assertEqual(result['status'], 'COMPLETED')
+        self.assertEqual(self.ok(self.client.get(execution_path, execution_key))['execution_id'], result['execution_id'])
+        order.refresh_from_db()
+        prior = order.refund_records.get()
+        self.assertEqual((order.status, order.payment_status, order.settled_at, prior.amount),
+                         ('COMPLETED', 'PARTIALLY_REFUNDED', None, 400))
+        self.assertEqual(order.aftersales.get(pk=case['id']).status, 'PARTIALLY_REFUNDED')
+        source = DefaultPaymentSource.objects.get(snapshot__order=order)
+        payment = order.transactions.get(tx_type='PAY')
+        self.assertEqual((payment.amount, prior.customer_transaction.amount,
+                          prior.customer_transaction.wallet_id, source.amount - source.refunded_amount),
+                         (-self.service.price * 10, 4000, payment.wallet_id, self.service.price * 10 - 4000))
+        burden = prior.negotiation_execution.shares.get()
+        self.assertEqual((burden.account_id, burden.pending_deduction, burden.retained_income),
+                         (self.escort.pk, 4000, retained))
+        self.assertLess(timezone.now(), aftersale_deadline(order))
+        return order, prior, execution_path, execution_key, result['execution_id']
+
+    def test_ordinary_partial_refund_then_waiver_can_refund_remaining_principal(self):
+        order, prior, execution_path, execution_key, execution_id = self.ordinary_refunded_order()
+        self.approve_original_report(order)
+        denied = self.client.post(self.route, self.request_body(order, 61, key='over-remaining'), format='json')
+        self.assertEqual(denied.status_code, 400, denied.data)
+        self.assertEqual(order.refund_records.count(), 1)
+        body = self.request_body(order, 60, key='waive-original-remainder')
+        pending = self.ok(self.client.post(self.route, body, format='json'))
+        self.assertEqual((pending['status'], pending['shortfall']), ('PENDING_FUNDS', 100))
+        self.assertEqual(order.refund_records.count(), 1)
+        waiver_key = {'order_id': order.pk, 'client_request_id': body['client_request_id']}
+        with patch('django.db.models.query.QuerySet.select_for_update', side_effect=AssertionError('receipt read locked')):
+            self.assertEqual(self.ok(self.client.get(self.route, waiver_key))['approval_id'], pending['approval_id'])
+        self.fund_provider(10, 'ordinary-waiver-supplement')
+        self.login(self.admin)
+        posted = self.ok(self.client.post(self.route, body, format='json'))
+        self.assertEqual((posted['status'], posted['approval_id'], posted['pending_deduction'],
+                          posted['wallet_deduction'], posted['deposit_deduction'], posted['remaining_refundable']),
+                         ('POSTED', pending['approval_id'], 3000, 2000, 1000, 0))
+        self.assertEqual(self.ok(self.client.post(self.route, body, format='json')), posted)
+        with patch('django.db.models.query.QuerySet.select_for_update', side_effect=AssertionError('receipt read locked')):
+            self.assertEqual(self.ok(self.client.get(self.route, waiver_key))['refund_id'], posted['refund_id'])
+        self.assertEqual(list(order.refund_records.order_by('pk').values_list('pk', 'amount')),
+                         [(prior.pk, 400), (posted['refund_id'], 600)])
+        self.assertEqual(self.ok(self.client.get(execution_path, execution_key))['execution_id'], execution_id)
+        self.assertEqual(self.ok(self.client.post(execution_path, execution_key, format='json'))['execution_id'],
+                         execution_id)
+        self.assert_report_income(order, 0)
+        self.assert_order_income(order, 0)
+        self.assertEqual(list(order.transactions.filter(wallet_id=prior.customer_transaction.wallet_id,
+                                                       tx_type='REFUND').order_by('pk').values_list('amount', flat=True)),
+                         [4000, 6000])
+        self.assertEqual(DefaultPaymentSource.objects.get(snapshot__order=order).refunded_amount, 10000)
+        fee = order.platform_service_fees.get()
+        self.assertEqual((fee.status, fee.net_original_coin_hundredths, fee.fee_coin_hundredths), ('NOT_DUE', 0, 0))
+        self.login(self.boss)
+        details = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+        self.assertEqual((details['payment_status'], details['fully_waived']), ('REFUNDED', False))
+        self.login(self.provider)
+        self.assertEqual(self.ok(self.client.get('/api/users/provider-stats/'))['total_completed'], 1)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.completed_order_count, 1)
+
+    def test_mixed_partial_waiver_settles_only_the_remaining_personal_income_in_neighbor_store(self):
+        first_order, first_refund, *_ = self.ordinary_refunded_order()
+        first_client = self.client
+        with store_context(fixture.waiver_store('xinan', 'store_b')):
+            self.prepare_store('xa.esports.club')
+            order, prior, execution_path, execution_key, execution_id = self.ordinary_refunded_order()
+            self.assertEqual((order._state.db, order.pk), ('store_b', first_order.pk))
+            body = self.request_body(order, 10, key='waive-original-remainder')
+            crossed = first_client.post(self.route, body, format='json', HTTP_HOST='xa.esports.club')
+            self.assertEqual(crossed.status_code, 401, crossed.data)
+            with transaction.atomic():
+                # Removal of authentic closure history must fail before posting.
+                order.aftersales.update(history=[])
+                rejected = self.client.post(self.route, body, format='json')
+                self.assertIn(rejected.status_code, (400, 409), rejected.data)
+                self.assertFalse(IdempotencyKey.objects.filter(request_id=body['client_request_id']).exists())
+                self.assertEqual(order.refund_records.count(), 1)
+                transaction.set_rollback(True)
+            posted = self.ok(self.client.post(self.route, body, format='json'))
+            self.assertEqual((posted['remaining_refundable'], posted['pending_remaining']), (5000, 2000))
+            self.approve_original_report(order)
+            self.assert_report_income(order, 2000)
+            self.assert_order_income(order, 2000)
+            refund = order.refund_records.get(pk=posted['refund_id'])
+            with transaction.atomic():
+                terms = refund.benefit_effects
+                from orders.main_order_waiver import PARTIAL_PROOF, PRIOR_NEGOTIATION
+                terms[PARTIAL_PROOF][PRIOR_NEGOTIATION] = execution_id + 1
+                refund.save(update_fields=['benefit_effects'])
+                rejected = self.client.get(execution_path, execution_key)
+                self.assertIn(rejected.status_code, (400, 409), rejected.data)
+                from orders.settlement import SettlementError
+                with self.assertRaises(SettlementError):
+                    process_order(order.pk)
+                self.assertFalse(order.transactions.filter(tx_type__in=['INCOME', 'SHOP_INCOME']).exists())
+                transaction.set_rollback(True)
+            settled_at = self.settle_approved(order)
+            self.assertCountEqual(order.transactions.values_list('tx_type', 'amount'),
+                                  [('PAY', -10000), ('REFUND', 4000), ('REFUND', 1000),
+                                   ('INCOME', 2000), ('SHOP_INCOME', 3000)])
+            self.assertEqual(Wallet.objects.get(pk=self.provider_wallet.pk).balance, 3900)
+            fee = order.platform_service_fees.get()
+            self.assertEqual((fee.net_original_coin_hundredths, fee.review_reason), (5000, 'LICENSE_UNCONFIRMED'))
+            self.login(self.admin)
+            with fixture.flow.settlement_time(settled_at + timedelta(seconds=2)):
+                self.assertEqual(self.ok(self.client.post(self.route, body, format='json')), posted)
+                self.assertEqual(self.ok(self.client.get(execution_path, execution_key))['execution_id'], execution_id)
+                self.assert_report_income(order, 2000, posted=2000)
+                self.assert_order_income(order, 2000, posted=2000)
+            self.assertEqual(order.refund_records.order_by('pk').first().pk, prior.pk)
+        self.assertEqual(list(first_order.refund_records.values_list('pk', 'amount')), [(first_refund.pk, 400)])
+
+    def settle_approved(self, order):
+        when = max(timezone.now(), aftersale_deadline(order)) + timedelta(days=4)
+        with fixture.flow.settlement_time(when):
+            process_order(order.pk)
+        order.refresh_from_db()
+        self.assertIsNotNone(order.settled_at)
+
+        return when
+
+    def assert_report_income(self, order, expected, *, posted=None):
+        self.login(self.admin)
+        report = ProviderReport.objects.get(order=order)
+        shown = self.ok(self.client.get(f'/api/admin/reports/{report.pk}/'))
+        precise = shown['precise_income']
+        self.assertEqual((precise['expected_income'], precise['posted_income']), (expected, posted), precise)
+
+    def assert_order_income(self, order, expected, *, posted=None):
+        self.login(self.provider)
+        user = self.ok(self.client.get(f'/api/orders/orders/{order.pk}/'))
+        self.login(self.admin)
+        staff = self.ok(self.client.get(f'/api/admin/orders/{order.pk}/'))
+        self.assertEqual(len(staff['providers']), 1)
+        for view, income in (('provider', user['precise_income']),
+                             ('staff', staff['providers'][0]['precise_income'])):
+            with self.subTest(view=view, expected=expected, posted=posted):
+                self.assertEqual((income['coin_units_per_coin'], income['expected_income'], income['posted_income']),
+                                 (100, expected, posted), income)
+                self.assertEqual(bool(income['posted_at']), posted is not None)
+
+    def test_precise_remaining_report_and_old_unused_proposals(self):
+        self.service.price, self.service.commission_rate = 1010, 33
+        self.service.save(update_fields=['price', 'commission_rate'])
+        order, prior, execution_path, execution_key, execution_id = self.ordinary_refunded_order(old_proposals=True)
+        self.assertCountEqual(order.aftersales.get().negotiation_proposals.values_list('status', flat=True),
+                              ['ACCEPTED', 'REJECTED', 'SUPERSEDED'])
+        self.assert_order_income(order, 2767)
+        body = self.request_body(order, 10, key='precise-partial-waiver')
+        posted = self.ok(self.client.post(self.route, body, format='json'))
+        self.assertEqual(posted['pending_remaining'], 1767)
+        self.approve_original_report(order)
+        self.assert_report_income(order, 1767)
+        self.assert_order_income(order, 1767)
+        settled_at = self.settle_approved(order)
+        with fixture.flow.settlement_time(settled_at + timedelta(seconds=2)):
+            waiver_key = {'order_id': order.pk, 'client_request_id': body['client_request_id']}
+            for _ in range(2):
+                self.assertEqual(self.ok(self.client.get(execution_path, execution_key))['execution_id'], execution_id)
+                with patch('django.db.models.query.QuerySet.select_for_update',
+                           side_effect=AssertionError('waiver receipt read locked')):
+                    self.assertEqual(self.ok(self.client.get(self.route, waiver_key))['refund_id'], posted['refund_id'])
+                self.assertEqual(self.ok(self.client.post(execution_path, execution_key, format='json'))['execution_id'],
+                                 execution_id)
+                self.assertEqual(self.ok(self.client.post(self.route, body, format='json')), posted)
+            self.assert_report_income(order, 1767, posted=1767)
+            self.assert_order_income(order, 1767, posted=1767)
+            # Link an obsolete proposal to the second *already posted* credit.
+            # No additional balance movement is fabricated by this corruption check.
+            with transaction.atomic():
+                from orders.negotiation_models import NegotiationExecution
+
+                second = order.refund_records.get(pk=posted['refund_id'])
+                original = prior.negotiation_execution
+                NegotiationExecution.objects.create(
+                    proposal=original.proposal.case.negotiation_proposals.get(status='REJECTED'),
+                    refund=second, customer_transaction=second.customer_transaction, operator=original.operator,
+                    terms_hash=original.terms_hash, allocation_hash=original.allocation_hash,
+                    accepted_at=original.accepted_at,
+                )
+                self.assertIn(self.client.get(execution_path, execution_key).status_code, (400, 409))
+                self.assertIn(self.client.post(self.route, body, format='json').status_code, (400, 409))
+                self.assert_report_income(order, None)
+                self.assert_order_income(order, None)
+                transaction.set_rollback(True)
+        self.assertEqual(order.transactions.get(tx_type='INCOME').amount, 1767)
+        self.assertEqual(order.refund_records.count(), 2)
+
+    def test_late_income_must_match_original_wallet_cycle_amount_and_clock(self):
+        order, prior, execution_path, execution_key, execution_id = self.ordinary_refunded_order()
+        body = self.request_body(order, 10, key='settled-partial-waiver')
+        self.ok(self.client.post(self.route, body, format='json'))
+        self.approve_original_report(order)
+        settled_at = self.settle_approved(order)
+        self.enterContext(fixture.flow.settlement_time(settled_at + timedelta(seconds=2)))
+        self.login(self.admin)
+        self.assertEqual(self.ok(self.client.get(execution_path, execution_key))['execution_id'], execution_id)
+        self.assert_report_income(order, 2000, posted=2000)
+        income = order.transactions.get(tx_type='INCOME')
+        for change in (
+            {'wallet_id': order.transactions.get(tx_type='PAY').wallet_id},
+            {'amount': income.amount + 1, 'balance_after': income.balance_after + 1},
+            {'created_at': income.created_at + timedelta(seconds=1)},
+            {'reversal_of_id': order.transactions.get(tx_type='PAY').pk},
+        ):
+            with self.subTest(change=change), transaction.atomic():
+                order.transactions.filter(pk=income.pk).update(**change)
+                self.assertIn(self.client.get(execution_path, execution_key).status_code, (400, 409))
+                self.assert_report_income(order, None)
+                self.assert_order_income(order, None)
+                transaction.set_rollback(True)
+        with transaction.atomic():
+            share = order.precise_settlement.shares.get()
+            order.providers.filter(pk=share.assignment_id).update(provider_business_cycle=share.provider_business_cycle + 1)
+            self.assertIn(self.client.get(execution_path, execution_key).status_code, (400, 409))
+            transaction.set_rollback(True)
+
+        with transaction.atomic():
+            from orders.negotiation_models import NegotiationExecution
+
+            NegotiationExecution.objects.filter(pk=prior.negotiation_execution.pk).update(terms_hash='corrupt')
+            self.assertIn(self.client.get(execution_path, execution_key).status_code, (400, 409))
+            self.assertIn(self.client.post(self.route, body, format='json').status_code, (400, 409))
+            self.assert_report_income(order, None)
+            transaction.set_rollback(True)

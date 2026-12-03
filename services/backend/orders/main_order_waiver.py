@@ -40,6 +40,7 @@ AUDIT_RESOURCE = 'main-order-waiver-approval'
 WAIVER_REFUND_QUERY = (Q(benefit_effects__source=SOURCE) | Q(benefit_effects__has_key=PROOF)
                       | Q(benefit_effects__has_key=PARTIAL_PROOF) | Q(benefit_effects__has_key=DUAL_PROOF)
                       | Q(benefit_effects__has_key=POINTS_PROOF))
+PRIOR_NEGOTIATION = 'prior_negotiation_id'
 PARTIAL_STEP = LEGACY_COIN_UNITS  # SA07 specifies 0.1 yuan, or one store coin.
 
 
@@ -53,6 +54,12 @@ class PartialWaiverHistory:
     transaction_ids: frozenset[int]
     deposit_debit_ids: frozenset[int]
     zero_income_refund: OrderRefund | None
+    original_pending_income: int
+    prior_execution_id: int | None = None
+
+    @property
+    def pending_income(self):
+        return self.original_pending_income - self.deducted_pending
 
 
 class WaiverConflict(APIException):
@@ -591,11 +598,86 @@ def _verify_closed_case(refund, case, *, partial=False):
         raise ValueError('免单原审批或结案凭证待核对')
 
 
-def verify_partial_waivers(order):
+def mixed_waiver_candidate(order):
+    return (order.required_provider_count == 1 and order.funding_terms is None
+            and not hasattr(order, 'points_redemption') and has_partial_waivers(order)
+            and order.refund_records.filter(Q(negotiation_execution__isnull=False) | Q(**{
+                f'benefit_effects__{PARTIAL_PROOF}__has_key': PRIOR_NEGOTIATION,
+            })).exists())
+
+
+def mixed_waiver_history(order, *, read_only=False):
+    """Recognize only the wallet principal mix, then verify every return."""
+    if mixed_waiver_candidate(order):
+        from .settlement import SettlementError
+
+        try:
+            return verify_partial_waivers(order, read_only=read_only)
+        except (ValueError, ValidationError, ObjectDoesNotExist, MultipleObjectsReturned) as exc:
+            raise SettlementError('主单普通退款及续免待结凭证待核对') from exc
+    return None
+
+
+def _ordinary_refund_prefix(order, refund):
+    """Bind the one ordinary refund to its original service and unpaid share."""
+    from .models import NegotiationExecution
+
+    execution = NegotiationExecution.objects.filter(refund=refund, proposal__case__order=order).select_related(
+        'proposal__case', 'customer_transaction__wallet').first()
+    basis = execution.proposal.precise_basis if execution else None
+    if (not execution or not isinstance(basis, dict)
+            or order.escort_mode != Order.EscortMode.SINGLE or order.dispatch_route != Order.DispatchRoute.PUBLIC
+            or order.requires_boss_selection or order.source_order_id or order.inviter_account_id
+            or order.inviter_id or order.inviter_commission or order.promotion_id
+            or hasattr(order, 'points_redemption') or hasattr(order, 'direct_payment')
+            or hasattr(order, 'store_card_payment') or hasattr(order, 'reservation') or hasattr(order, 'platform_subsidy')
+            or set(basis) != {'coin_units_per_coin', 'plan_id', 'share_id', 'scope', 'payment_id', 'wallet_id',
+                              'started_at', 'snapshot_id', 'sources', 'partial_refund'}
+            or execution.completed_by_negotiation or not execution.termination_processed_at
+            or execution.finalized_at or execution.shop_transaction_id
+            or execution.proposal.case.negotiation_proposals.exclude(pk=execution.proposal_id).filter(
+                Q(execution__isnull=False) | ~Q(status__in=('REJECTED', 'SUPERSEDED'))).exists()
+            or list(order.aftersales.values_list('pk', flat=True)) != [execution.proposal.case_id]
+            or refund.recovered_amount or refund.deposit_deficits.exists() or refund.recovery_lines.exists()
+            or not isinstance(refund.benefit_effects, dict)
+            or refund.benefit_effects.get('negotiation_execution_version') != 1
+            or any(key in refund.benefit_effects for key in ('ordinary_transfer_negotiation_version',
+                                                             'ordinary_transfer_followup_version'))
+            or not 0 < refund.amount < order.amount or refund.amount % PARTIAL_STEP
+            or not order.completed_at <= refund.created_at <= execution.termination_processed_at):
+        raise ValueError('续免须核对原普通部分退款和结案凭证')
+    return execution
+
+
+def _verify_ordinary_refund_prefix(execution, *, read_only):
+    from .negotiation_execution import verify_execution
+    from .negotiation_termination import verify_termination_evidence
+
+    verify_execution(execution, waiver_receipt_read=read_only)
+    verify_termination_evidence(execution)
+
+
+def verify_partial_waivers(order, *, checking_execution=None, read_only=False):
     """Read each approval and the ordered returns against one original debit."""
     store = current_store()
+    if not store or order._state.db != store.database_alias:
+        raise ValueError('主单部分免单的所属门店待核对')
+    if checking_execution is None and order.refund_records.filter(negotiation_execution__isnull=False).exists():
+        if read_only:
+            order = Order.objects.get(pk=order.pk)
+        else:
+            from .financial_lock import lock_existing_order_money
+
+            with transaction.atomic():
+                order = Order.objects.select_for_update().get(pk=order.pk)
+                lock_existing_order_money()
+                return _verify_partial_waivers(order, checking_execution=None, read_only=False)
+    return _verify_partial_waivers(order, checking_execution=checking_execution, read_only=read_only)
+
+
+def _verify_partial_waivers(order, *, checking_execution, read_only):
     fully_refunded = order.payment_status == Order.PaymentStatus.REFUNDED
-    if (not store or order._state.db != store.database_alias or order.status != Order.Status.COMPLETED
+    if (order.status != Order.Status.COMPLETED or not order.completed_at
             or order.payment_status not in (Order.PaymentStatus.PARTIALLY_REFUNDED, Order.PaymentStatus.REFUNDED)
             or order.required_provider_count != 1
             or order.funding_terms is not None or not order.in_service_at
@@ -620,7 +702,34 @@ def verify_partial_waivers(order):
     refunded = pending = recovered = 0
     zero_income_refund = None
     previous_at = payment.created_at
-    for refund in refunds:
+    prior_execution = None
+    if not is_waiver_refund(refunds[0]):
+        prior = refunds[0]
+        prior_execution = _ordinary_refund_prefix(order, prior)
+        charge = prior_execution.shares.get()
+        credit = prior.customer_transaction
+        if (units != COIN_HUNDREDTHS or charge.assignment_id != assignments[0].pk
+                or charge.original_income != original_income or charge.pending_deduction != charge.burden
+                or charge.coin_units_per_coin != units or charge.wallet_deduction or charge.deposit_deduction
+                or charge.wallet_transaction_id or charge.deposit_deficit_id
+                or credit is None or credit.pk != prior_execution.customer_transaction_id
+                or credit.wallet_id != payment.wallet_id or credit.pk <= payment.pk
+                or credit.amount != convert_coin_units(prior.amount, LEGACY_COIN_UNITS, units)
+                or charge.burden != credit.amount or charge.retained_income != original_income - credit.amount
+                or credit.created_at < previous_at):
+            raise ValueError('续免须核对原付款、原返款和本人待结收益')
+        _ledger_row(credit, prior, Transaction.TxType.REFUND, credit.amount, units)
+        movements.add(credit.pk)
+        refund_ids.add(credit.pk)
+        refunded = pending = credit.amount
+        previous_at = credit.created_at
+    prior_id = prior_execution.pk if prior_execution else None
+    later_refunds = refunds[1:] if prior_execution else refunds
+    if (checking_execution is not None and checking_execution != prior_id
+            or order.refund_records.filter(pk__in=[row.pk for row in later_refunds],
+                                           negotiation_execution__isnull=False).exists()):
+        raise ValueError('续免原退款轮次待核对')
+    for refund in later_refunds:
         data = waiver_evidence(refund)
         if not data or PARTIAL_PROOF not in refund.benefit_effects or refund.amount <= 0 or refund.amount % PARTIAL_STEP:
             raise ValueError('主单部分免单的原金额或来源待核对')
@@ -628,6 +737,10 @@ def verify_partial_waivers(order):
         credit = refund.customer_transaction
         remaining = paid - refunded - credit.amount
         if (terms.get('payment_id') != payment.pk or data.get('payment_id') != payment.pk
+                or terms.get(PRIOR_NEGOTIATION) != prior_id or data.get(PRIOR_NEGOTIATION) != prior_id
+                or (prior_id and (type(terms[PRIOR_NEGOTIATION]) is not int
+                                  or type(data[PRIOR_NEGOTIATION]) is not int))
+                or (prior_execution and refund.created_at <= prior_execution.termination_processed_at)
                 or data['coin_units_per_coin'] != units or credit.wallet_id != payment.wallet_id
                 or credit.pk <= max(movements) or credit.created_at < previous_at
                 or (share.provider_id, share.provider_account_id) != (order.provider_id, order.provider_account_id)
@@ -669,8 +782,11 @@ def verify_partial_waivers(order):
         if row.kind != 'PREPAID' or row.refunded_amount != min(row.amount, max(0, refunded - restored)):
             raise ValueError('主单部分免单的原本金批次顺序待核对')
         restored += row.amount
+    refund_time_ok = (previous_at <= order.refunded_at <= prior_execution.termination_processed_at
+                      if prior_execution and len(refunds) == 1 and order.refunded_at else
+                      order.refunded_at == previous_at)
     if (not 0 < refunded <= paid or (refunded == paid) != fully_refunded or refunded != pending + recovered
-            or order.refunded_at != previous_at
+            or not refund_time_ok
             or (fully_refunded and (order.settled_at != previous_at or pending != original_income))
             or set(order.transactions.filter(tx_type=Transaction.TxType.REFUND, status=Transaction.Status.SUCCESS)
                    .values_list('pk', flat=True)) != refund_ids
@@ -678,17 +794,19 @@ def verify_partial_waivers(order):
                 and set(order.transactions.filter(status=Transaction.Status.SUCCESS)
                         .values_list('pk', flat=True)) != movements)):
         raise ValueError('主单部分免单的原批次或实际退款不一致')
+    if prior_execution and checking_execution is None:
+        _verify_ordinary_refund_prefix(prior_execution, read_only=read_only)
     return PartialWaiverHistory(refunds, payment, refunded, pending, recovered, frozenset(movements),
-                                frozenset(deposits), zero_income_refund)
+                                frozenset(deposits), zero_income_refund, original_income, prior_id)
 
 
-def verify_posted_waiver(refund):
+def verify_posted_waiver(refund, *, read_only=False):
     """Reconcile the approved operation with its actual original-source refund."""
     store = current_store()
     data = waiver_evidence(refund)
     order, credit = refund.order, refund.customer_transaction
     if data and PARTIAL_PROOF in refund.benefit_effects:
-        history = verify_partial_waivers(order)
+        history = verify_partial_waivers(order, read_only=read_only)
         if any(row.pk == refund.pk for row in history.refunds):
             return credit
     points_partial = data and POINTS_PROOF in refund.benefit_effects and PARTIAL_EQUIVALENT in data
@@ -764,7 +882,7 @@ def verify_posted_waiver(refund):
 
 def read_waiver_credit(refund):
     try:
-        return verify_posted_waiver(refund)
+        return verify_posted_waiver(refund, read_only=True)
     except (ValueError, ValidationError, ObjectDoesNotExist, MultipleObjectsReturned):
         return None
 
@@ -774,7 +892,7 @@ def verified_waiver_order_ids(order_ids):
         order__status=Order.Status.COMPLETED, order__payment_status=Order.PaymentStatus.REFUNDED,
         order__required_provider_count=1, order__refunded_at=F('created_at'),
         benefit_effects__source=SOURCE, **{f'benefit_effects__{PARTIAL_PROOF}__remaining_refundable': 0},
-    )
+    ).exclude(**{f'benefit_effects__{PARTIAL_PROOF}__has_key': PRIOR_NEGOTIATION})
     refunds = (posted_waivers() | closed_partial_waivers).filter(order_id__in=order_ids).select_related(
         'order', 'customer_transaction__wallet',
     )
@@ -880,6 +998,11 @@ def _post(order, case, refund, payment, plan, buyer, recipients, shop, clock, ac
     case.save(update_fields=['status', 'resolution', 'operator', 'resolved_at', 'history'])
     log_only(order, action='REFUND', operator=legacy_operator, operator_account=actor, reason=refund.reason)
     verify_posted_waiver(refund)
+    if closes_order and history and history.prior_execution_id:
+        # Ordinary cumulative refunds retain the completed service count even
+        # when closing the last refund also closes the unpaid income.
+        profile = recipients[0][1]
+        EscortProfile.objects.filter(pk=profile.pk).update(completed_order_count=F('completed_order_count') + 1)
     if closes_order and settings.ORDER_PLATFORM_SERVICE_FEE_ENABLED:
         if points:
             from .platform_service_fee_points import record_points_at_settlement
@@ -987,7 +1110,7 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
         except (ValueError, ValidationError, ObjectDoesNotExist, MultipleObjectsReturned) as exc:
             raise WaiverConflict('免单原返款凭证待核对') from exc
         request._request._business_audit_recorded = True
-        return receipt.response
+        return {key: value for key, value in receipt.response.items() if key != PRIOR_NEGOTIATION}
     if pause:
         raise pause
     if lifecycle is not None:
@@ -1004,13 +1127,15 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
     if (points != (full_equivalent is not None or points_partial)
             or (points_partial and full_equivalent is not None)):
         raise ValidationError('积分主单首次免单须同时提交本次成交等值和实退店币')
-    history = verify_partial_waivers(order) if not (points or dual) and has_partial_waivers(order) else None
+    history = (verify_partial_waivers(order) if not (points or dual)
+               and order.payment_status == Order.PaymentStatus.PARTIALLY_REFUNDED else None)
     shares = _original_shares(order, history, dual=dual, points=points)
     share = shares[0]
     allowed_case_statuses = ('OPEN', 'PARTIALLY_REFUNDED') if history and not receipt else ('OPEN',)
     if (case and (case.account_id != order.customer_account_id or case.status not in allowed_case_statuses
                   or case.addon_payment_id
-                  or case.negotiation_proposals.exists() or case.withdrawal_holds.exists()
+                  or (case.negotiation_proposals.exists() and not (history and history.prior_execution_id))
+                  or case.withdrawal_holds.exists()
                   or case.income_adjustments.exists()
                   or (not dual and ((case.affected_segment_ids and not points)
                       or case.affected_provider_account_ids not in (None, [], [share.provider_account_id]))))):
@@ -1085,6 +1210,8 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
         raise ValidationError('入账金额超过钱包余额上限')
 
     approval_basis.update(payment_id=payment.pk, order_amount=order.amount)
+    if history and history.prior_execution_id:
+        approval_basis[PRIOR_NEGOTIATION] = history.prior_execution_id
     if points_partial:
         approval_basis['refund_order_units'] = requested
     actor = current_waiver_staff(actor, request.legacy_user)
@@ -1132,6 +1259,8 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
     if partial or points_partial:
         plan.update(pending_before=pending_before, pending_remaining=pending_before - totals['pending_deduction'],
                     remaining_refundable=remaining - returned)
+    if history and history.prior_execution_id:
+        plan[PRIOR_NEGOTIATION] = history.prior_execution_id
     if points:
         plan[POINTS_BASIS] = points_basis
         plan[field] = convert_coin_units(equivalent, LEGACY_COIN_UNITS, units)
@@ -1149,4 +1278,4 @@ def approve_waiver(request, *, order_id, refund_amount, input_units, reason, req
     receipt.response = result
     receipt.save(update_fields=['response', 'request_fingerprint'])
     request._request._business_audit_recorded = True
-    return result
+    return {key: value for key, value in result.items() if key != PRIOR_NEGOTIATION}

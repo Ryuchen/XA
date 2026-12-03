@@ -243,6 +243,11 @@ def _process_order(order_id, *, lifecycle=None):
     if order.payment_status in ('PAID', 'PARTIALLY_REFUNDED', 'REFUNDED'):
         from orders.negotiation_settlement import execution_for_order
         negotiated = execution_for_order(order)
+        if negotiated:
+            from orders.main_order_waiver import mixed_waiver_history
+
+            if mixed_waiver_history(order):
+                negotiated = None  # The verified combined history follows ordinary service settlement.
     if order.payment_status not in ('PAID', 'PARTIALLY_REFUNDED') and not (negotiated or completion_return):
         return False
     # Direct payment has no trusted settlement/benefit accounting yet. Even
