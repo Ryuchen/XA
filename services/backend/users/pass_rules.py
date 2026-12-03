@@ -42,6 +42,10 @@ def lock_pass_config():
     return SystemConfig.objects.select_for_update().get(key=key)
 
 
+def has_pass_refund_source_reversal(source):
+    return bool(source.reversal_of_id) or source.reversals.exists()
+
+
 def pass_purchase_block_reason(profile, *, now=None):
     now = now or timezone.now()
     if profile.pass_expires_at and profile.pass_expires_at > now:

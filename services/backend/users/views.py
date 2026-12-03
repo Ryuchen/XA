@@ -54,7 +54,7 @@ from .models import (
     CustomerGameProfile, EscortProfile, EscortSchedule, ProviderPassPurchase, ProviderQualification,
     WechatPhoneLock,
 )
-from .pass_history import pass_purchase_data
+from .pass_history import HISTORY_LINKS, owned_pass_purchases, pass_purchase_data
 
 User = get_user_model()
 
@@ -811,12 +811,9 @@ class ProviderPassView(APIView):
             return None
         return EscortProfile.objects.filter(account=request.account).prefetch_related('qualifications__game_category').first()
 
-    def _data(self, request, profile, *, wallet=None):
+    def _data(self, request, profile, *, wallet):
         from .pass_rules import pass_purchase_block_reason
         from .pass_points import available as points_payment_available
-        if wallet is None:
-            lookup = read_addressed_wallet if settings.WALLET_BOOK_WRITE_GATE_ENABLED else get_wallet
-            wallet = lookup(account=request.account, user=request.legacy_user)
         units = wallet.coin_units_per_coin
         products = []
         for tier, label in EscortProfile.PassTier.choices:
@@ -825,8 +822,8 @@ class ProviderPassView(APIView):
                 'daily_price': convert_coin_units(get_pass_daily_price(tier), LEGACY_COIN_UNITS, units),
                 'delay_seconds': get_pass_delay_seconds(tier),
             })
-        owner = Q(account=request.account) | Q(account__isnull=True, provider_id=profile.user_id)
-        history_qs = ProviderPassPurchase.objects.filter(owner).select_related('refund', 'point_redemption')
+        history_qs = (owned_pass_purchases(request.account, profile.user_id, getattr(request.legacy_user, 'pk', None))
+                      .select_related(*HISTORY_LINKS).order_by('-created_at', '-pk'))
         # Keep every historical queued purchase reachable even when more than
         # twenty later purchases are present in the normal history page.
         recent = list(history_qs[:20])
@@ -854,7 +851,8 @@ class ProviderPassView(APIView):
                 else '门店授权暂不允许购买通行证，请联系平台' if license_status != 'ALLOW'
                 else pass_purchase_block_reason(profile)),
             'products': products,
-            'history': [pass_purchase_data(item, now=now, units=units) for item in history],
+            'history': [pass_purchase_data(item, now=now, units=units, account_id=request.account.pk)
+                        for item in history],
         }
 
     @wallet_book_read
@@ -862,7 +860,12 @@ class ProviderPassView(APIView):
         profile = self._profile(request)
         if profile is None:
             return Response({'code': 403, 'msg': '仅陪玩可购买通行证'})
-        return Response({'code': 0, 'data': self._data(request, profile)})
+        try:
+            wallet = read_addressed_wallet(account=request.account, user=request.legacy_user)
+        except WalletAddressingError:
+            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
+                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+        return Response({'code': 0, 'data': self._data(request, profile, wallet=wallet)})
 
     @recover_fund_result('provider.pass')
     def post(self, request):

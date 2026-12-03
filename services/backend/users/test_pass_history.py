@@ -18,7 +18,7 @@ from stores.context import store_context
 from stores.models import Store
 from users.models import ProviderPassPointRedemption, ProviderPassPurchase, ProviderPassRefund
 from users.pass_history import pass_purchase_data
-from wallet.models import IdempotencyKey, Transaction, get_platform_wallet
+from wallet.models import IdempotencyKey, Transaction, WalletBookWriteGate, get_platform_wallet
 from wallet.services import get_wallet
 
 
@@ -79,6 +79,10 @@ class PassHistoryFixtures:
             pk=tx_id, wallet=wallet, tx_type=Transaction.TxType.PASS_PURCHASE, coin_units_per_coin=units,
             amount=-amount, balance_before=20_000 + amount, balance_after=20_000,
         )
+        Transaction.objects.create(
+            wallet=get_platform_wallet(), tx_type=Transaction.TxType.PASS_INCOME, coin_units_per_coin=units,
+            amount=amount, balance_before=0, balance_after=amount, external_tx_id=payment.tx_no,
+        )
         starts_at = starts_at or created_at
         purchase = ProviderPassPurchase.objects.create(
             pk=pk, provider=wallet.user, account=wallet.account, business_cycle=wallet.account.business_cycle,
@@ -91,7 +95,7 @@ class PassHistoryFixtures:
         return purchase
 
     @staticmethod
-    def record_refund(wallet, purchase):
+    def record_points(wallet, purchase):
         points = PointLedger.objects.create(
             account=wallet.account, event_key=f'pass:{purchase.pk}:points', kind='PASS_POINTS',
             amount=-20_000, balance_after=10_000,
@@ -101,6 +105,10 @@ class PassHistoryFixtures:
             group_points_hundredths=10_000, group_coin_units=10, max_ratio_basis_points=5_000,
             config_version=1, groups=2,
         )
+
+    @classmethod
+    def record_refund(cls, wallet, purchase):
+        cls.record_points(wallet, purchase)
         returned = PointLedger.objects.create(
             account=wallet.account, event_key=f'pass:{purchase.pk}:points-refund', kind='PASS_POINTS_RETURN',
             amount=20_000, balance_after=30_000,
@@ -131,6 +139,12 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
     def get(self, *, token=None, host='sl.pass.test', **params):
         return self.client.get(self.url, params, HTTP_HOST=host,
                                HTTP_AUTHORIZATION='Bearer ' + (self.token if token is None else token))
+
+    def preview(self, *, token=None, host='sl.pass.test'):
+        response = self.client.get('/api/users/provider-pass/', HTTP_HOST=host,
+                                   HTTP_AUTHORIZATION='Bearer ' + (self.token if token is None else token))
+        self.assertEqual(response.status_code, 200, response.data)
+        return response.json()['data']['history']
 
     def data(self, response):
         self.assertEqual(response.status_code, 200, response.data)
@@ -174,6 +188,13 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
             self.assertLessEqual({q['sql'].split()[0].upper() for q in captured},
                                  {'SELECT', 'BEGIN', 'COMMIT', 'SAVEPOINT', 'RELEASE', 'ROLLBACK'}, alias)
         with store_context(self.first):
+            receipt = IdempotencyKey.objects.get(request_id=payload['client_request_id'])
+            body = {**receipt.response, 'data': dict(receipt.response['data'])}
+            body['data']['history'][0]['paid_amount'] -= 1
+            IdempotencyKey.objects.filter(pk=receipt.pk).update(response=body)
+        self.assertEqual(self.data(self.resolve(payload))['status'], 'UNKNOWN')
+        self.assertEqual(self.data(self.get())['items'][0]['paid_amount'], 2000)
+        with store_context(self.first):
             self.wallet.refresh_from_db()
             self.assertEqual(self.wallet.balance, 18_000)
             self.assertEqual(IdempotencyKey.objects.filter(account=self.wallet.account).count(), 1)
@@ -199,6 +220,324 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
         self.assertEqual(self.resolve(payload, operation='withdraw').status_code, 400)
         with store_context(self.first):
             self.assertEqual(IdempotencyKey.objects.filter(account=self.wallet.account).count(), 1)
+
+    @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=False)
+    def test_pending_purchase_with_reversed_shop_income_needs_review_only_in_its_store(self):
+        payload = {'client_request_id': 'pass-original-shop-return', 'tier': 'BRONZE', 'days': 1,
+                   'expected_daily_price': 2000, 'coin_units_per_coin': 100}
+        route = '/api/users/provider-pass/'
+        target = (self.first, 'sl.pass.test', self.token)
+        neighbor = (self.second, 'xa.pass.test', self.neighbor_token)
+        purchase_id = 8090
+        create_purchase = ProviderPassPurchase.objects.create
+
+        for store, host, token in (target, neighbor):
+            with store_context(store):
+                shop = get_platform_wallet()
+                shop.coin_units_per_coin = 100
+                shop.save(update_fields=['coin_units_per_coin'])
+            client = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + token)
+            with patch.object(ProviderPassPurchase.objects, 'create',
+                              side_effect=lambda **fields: create_purchase(id=purchase_id, **fields)):
+                response = client.post(route, payload, format='json')
+            self.assertEqual(response.data['code'], 0, response.data)
+            with store_context(store):
+                start = timezone.now() + timedelta(hours=2)
+                purchase = ProviderPassPurchase.objects.get(pk=purchase_id)
+                purchase.starts_at, purchase.expires_at = start, start + timedelta(days=1)
+                purchase.save(update_fields=['starts_at', 'expires_at'])
+                profile = purchase.provider.escort_profile
+                profile.pass_expires_at = purchase.expires_at
+                profile.save(update_fields=['pass_expires_at'])
+
+        def verify(store, expected_status, paid_amount, refundable, receipt_status):
+            _, host, token = store
+            for rows in (self.data(self.get(host=host, token=token))['items'], self.preview(host=host, token=token)):
+                row = next(item for item in rows if item['id'] == purchase_id)
+                self.assertEqual((row['status'], row['paid_amount'], row['refundable'], row['refunded']),
+                                 (expected_status, paid_amount, refundable, False))
+            receipt = self.data(self.resolve(payload, host=host, token=token))
+            self.assertEqual((receipt['status'], receipt.get('purchase_id')),
+                             (receipt_status, purchase_id if receipt_status == 'COMMITTED' else None))
+
+        with store_context(self.first):
+            purchase = ProviderPassPurchase.objects.get(pk=purchase_id)
+            original_income = Transaction.objects.get(
+                tx_type=Transaction.TxType.PASS_INCOME, external_tx_id=purchase.transaction.tx_no,
+            )
+            reversal = Transaction.objects.create(
+                wallet_id=original_income.wallet_id, tx_type=Transaction.TxType.PASS_INCOME,
+                coin_units_per_coin=100, amount=-original_income.amount, reversal_of=original_income,
+                balance_before=original_income.balance_after, balance_after=original_income.balance_before,
+                status=Transaction.Status.FAILED,
+            )
+        refund_payload = {'client_request_id': 'pass-failed-shop-reversal-refund'}
+        failed_refund = APIClient(HTTP_HOST=target[1], HTTP_AUTHORIZATION='Bearer ' + target[2]).post(
+            f'{route}{purchase_id}/refund/', refund_payload, format='json',
+        )
+        self.assertEqual((failed_refund.status_code, failed_refund.data['msg']),
+                         (409, '通行证原门店收入待核对'))
+        with store_context(self.first):
+            self.assertFalse(ProviderPassRefund.objects.filter(purchase_id=purchase_id).exists())
+            self.assertFalse(IdempotencyKey.objects.filter(request_id=refund_payload['client_request_id']).exists())
+        verify(target, 'PENDING', 2000, False, 'COMMITTED')
+        with store_context(self.first):
+            Transaction.objects.filter(pk=reversal.pk).update(status=Transaction.Status.SUCCESS)
+            self.assertFalse(ProviderPassRefund.objects.filter(purchase_id=purchase_id).exists())
+        with ExitStack() as stack:
+            reads = {alias: stack.enter_context(CaptureQueriesContext(connections[alias])) for alias in ALIASES}
+            verify(target, 'REVIEW', None, False, 'UNKNOWN')
+            verify(neighbor, 'PENDING', 2000, True, 'COMMITTED')
+        for alias, captured in reads.items():
+            self.assertLessEqual({q['sql'].split()[0].upper() for q in captured},
+                                 {'SELECT', 'BEGIN', 'COMMIT', 'SAVEPOINT', 'RELEASE', 'ROLLBACK'}, alias)
+
+    @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=False)
+    def test_refund_history_and_paused_receipt_require_original_credit_in_each_store(self):
+        buy_payload = {'client_request_id': 'pass-recover-buy', 'tier': 'BRONZE', 'days': 1,
+                       'expected_daily_price': 2000, 'coin_units_per_coin': 100}
+        refund_payload = {'client_request_id': 'pass-recover-refund'}
+        purchase_id, refund_id = 8090, 8091
+        route = '/api/users/provider-pass/'
+        target = (self.first, 'sl.pass.test', self.token, 1999)
+        neighbor = (self.second, 'xa.pass.test', self.neighbor_token, 0)
+        original_transactions = {}
+        create_purchase, create_refund = ProviderPassPurchase.objects.create, ProviderPassRefund.objects.create
+
+        for store, host, token, funded in (target, neighbor):
+            with store_context(store):
+                shop = get_platform_wallet()
+                shop.coin_units_per_coin = 100
+                shop.save(update_fields=['coin_units_per_coin'])
+            client = APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + token)
+            with patch.object(ProviderPassPurchase.objects, 'create',
+                              side_effect=lambda **fields: create_purchase(id=purchase_id, **fields)):
+                bought = client.post(route, buy_payload, format='json')
+            self.assertEqual(bought.data['code'], 0, bought.data)
+            with store_context(store):
+                purchase = ProviderPassPurchase.objects.get(pk=purchase_id)
+                start = timezone.now() + timedelta(hours=2)
+                ProviderPassPurchase.objects.filter(pk=purchase_id).update(
+                    starts_at=start, expires_at=start + timedelta(days=1), created_at=self.old - timedelta(days=1),
+                )
+                profile = purchase.provider.escort_profile
+                profile.pass_expires_at = start + timedelta(days=1)
+                profile.save(update_fields=['pass_expires_at'])
+                shop.balance = funded
+                shop.save(update_fields=['balance'])
+            with patch.object(ProviderPassRefund.objects, 'create',
+                              side_effect=lambda **fields: create_refund(id=refund_id, **fields)):
+                refunded = client.post(f'{route}{purchase_id}/refund/', refund_payload, format='json')
+            self.assertEqual(refunded.data['code'], 0, refunded.data)
+            with store_context(store):
+                refund = ProviderPassRefund.objects.get(pk=refund_id)
+                self.assertEqual(
+                    (refund.provider_transaction.amount,
+                     refund.shop_transaction.amount if refund.shop_transaction_id else None,
+                     refund.shortfall_coin_hundredths),
+                    (2000, -funded if funded else None, 2000 - funded),
+                )
+                original_transactions[store.pk] = (purchase.transaction, refund.provider_transaction)
+                WalletBookWriteGate.objects.update_or_create(
+                    pk=1, defaults={'paused': True, 'pause_request_id': 'pass-read-proof'},
+                )
+
+        cursor = self.data(self.get())['next_before_id']
+        self.assertIsNotNone(cursor)
+
+        def read_history(host, token, before_id=None):
+            page = self.data(self.get(host=host, token=token, **({'before_id': before_id} if before_id else {})))
+            return next(row for row in page['items'] if row['id'] == purchase_id)
+
+        def read_refund(host, token):
+            return self.data(self.resolve(refund_payload, host=host, token=token,
+                                          operation='refund', purchase_id=purchase_id))
+
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            valid = read_history(target[1], target[2], cursor)
+            neighbor_before = read_history(neighbor[1], neighbor[2])
+            self.assertEqual((valid['refunded_amount'], valid['coin_units_per_coin'], valid['status']), (2000, 100, 'REFUNDED'))
+            for _, host, token, _ in (target, neighbor):
+                self.assertEqual(read_refund(host, token), {
+                    'status': 'COMMITTED', 'operation': 'refund',
+                    'client_request_id': refund_payload['client_request_id'], 'purchase_id': purchase_id,
+                })
+
+        payment, credit = original_transactions[self.first.pk]
+        with store_context(self.first):
+            Transaction.objects.filter(pk=credit.pk).update(amount=1999, balance_after=credit.balance_before + 1999)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True), ExitStack() as stack:
+            reads = {alias: stack.enter_context(CaptureQueriesContext(connections[alias])) for alias in ALIASES}
+            review = read_history(target[1], target[2], cursor)
+            self.assertEqual(
+                (review['refunded_amount'], review['coin_units_per_coin'], review['status'],
+                 review['refunded'], review['refundable']),
+                (None, 100, 'REVIEW', False, False),
+            )
+            self.assertEqual(read_refund(target[1], target[2]), {
+                'status': 'UNKNOWN', 'operation': 'refund', 'client_request_id': refund_payload['client_request_id'],
+            })
+            self.assertEqual(read_history(neighbor[1], neighbor[2]), neighbor_before)
+            self.assertEqual(read_refund(neighbor[1], neighbor[2])['status'], 'COMMITTED')
+        for alias, captured in reads.items():
+            self.assertLessEqual({q['sql'].split()[0].upper() for q in captured},
+                                 {'SELECT', 'BEGIN', 'COMMIT', 'SAVEPOINT', 'RELEASE', 'ROLLBACK'}, alias)
+
+        with store_context(self.first):
+            Transaction.objects.filter(pk=credit.pk).update(amount=credit.amount, balance_after=credit.balance_after)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            self.assertEqual(read_history(target[1], target[2], cursor), valid)
+            self.assertEqual(read_refund(target[1], target[2])['status'], 'COMMITTED')
+            self.assertEqual(self.data(self.resolve(buy_payload))['status'], 'COMMITTED')
+
+        with store_context(self.second):
+            neighbor_payment, _ = original_transactions[self.second.pk]
+            neighbor_income = Transaction.objects.get(
+                external_tx_id=neighbor_payment.tx_no, tx_type=Transaction.TxType.PASS_INCOME,
+            )
+            Transaction.objects.filter(pk=neighbor_income.pk).update(status=Transaction.Status.FAILED)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            review = read_history(neighbor[1], neighbor[2])
+            self.assertEqual((review['status'], review['paid_amount'], review['refunded_amount']), ('REVIEW', None, None))
+            self.assertEqual(read_refund(neighbor[1], neighbor[2])['status'], 'UNKNOWN')
+            self.assertEqual(read_refund(target[1], target[2])['status'], 'COMMITTED')
+        with store_context(self.second):
+            Transaction.objects.filter(pk=neighbor_income.pk).update(status=neighbor_income.status)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            self.assertEqual(read_history(neighbor[1], neighbor[2]), neighbor_before)
+            self.assertEqual(read_refund(neighbor[1], neighbor[2])['status'], 'COMMITTED')
+        with store_context(self.first):
+            income = Transaction.objects.get(external_tx_id=payment.tx_no, tx_type=Transaction.TxType.PASS_INCOME)
+            original_debit = ProviderPassRefund.objects.get(pk=refund_id).shop_transaction
+            self.assertEqual(original_debit.reversal_of_id, income.pk)
+            unlinked_debit = Transaction.objects.create(
+                wallet_id=income.wallet_id, tx_type=Transaction.TxType.PASS_INCOME, coin_units_per_coin=100,
+                amount=-1, balance_before=1, balance_after=0, reversal_of=income,
+            )
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            self.assertEqual(self.data(self.resolve(buy_payload))['status'], 'UNKNOWN')
+            self.assertEqual(read_refund(target[1], target[2])['status'], 'UNKNOWN')
+            self.assertEqual(read_history(target[1], target[2], cursor)['status'], 'REVIEW')
+            self.assertEqual(read_refund(neighbor[1], neighbor[2])['status'], 'COMMITTED')
+        with store_context(self.first):
+            Transaction.objects.filter(pk=unlinked_debit.pk).update(status=Transaction.Status.FAILED)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            self.assertEqual(self.data(self.resolve(buy_payload))['status'], 'COMMITTED')
+            self.assertEqual(read_refund(target[1], target[2])['status'], 'COMMITTED')
+            self.assertEqual(read_history(target[1], target[2], cursor), valid)
+
+        with store_context(self.first):
+            foreign_income = Transaction.objects.get(external_tx_id=self.refunded.transaction.tx_no,
+                                                     tx_type=Transaction.TxType.PASS_INCOME)
+            Transaction.objects.filter(pk=original_debit.pk).update(reversal_of=foreign_income)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            self.assertEqual(self.data(self.resolve(buy_payload))['status'], 'UNKNOWN')
+            self.assertEqual(read_refund(target[1], target[2])['status'], 'UNKNOWN')
+            self.assertEqual(read_refund(neighbor[1], neighbor[2])['status'], 'COMMITTED')
+        with store_context(self.first):
+            Transaction.objects.filter(pk=original_debit.pk).update(reversal_of=income)
+
+        for posting in (payment, income):
+            with self.subTest(posting=posting.tx_type):
+                with store_context(self.first):
+                    Transaction.objects.filter(pk=posting.pk).update(status=Transaction.Status.FAILED)
+                with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                    self.assertEqual(self.data(self.resolve(buy_payload))['status'], 'UNKNOWN')
+                    self.assertEqual(
+                        self.data(self.resolve(buy_payload, host=neighbor[1], token=neighbor[2]))['status'], 'COMMITTED',
+                    )
+                with store_context(self.first):
+                    Transaction.objects.filter(pk=posting.pk).update(status=posting.status)
+
+    def test_legacy_history_needs_original_points_return_to_report_refunded(self):
+        cursor = self.data(self.get())['next_before_id']
+        with store_context(self.first):
+            ledger_id = ProviderPassRefund.objects.get(purchase=self.refunded).points_return_ledger_id
+            PointLedger.objects.filter(pk=ledger_id).update(amount=10_000)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            row, = self.data(self.get(before_id=cursor))['items']
+        self.assertEqual((row['id'], row['coin_units_per_coin']), (self.refunded.pk, 10))
+        self.assertEqual((row['status'], row['refunded_amount'], row['points_returned'], row['refundable']),
+                         ('REVIEW', None, None, False))
+        self.assertEqual((row['paid_amount'], row['points_hundredths'], row['point_discount_amount']),
+                         (180, 20_000, 20))
+
+    @override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=False)
+    def test_legacy_refund_receipt_keeps_original_units_and_checks_recorded_fields(self):
+        buy_payload = {'client_request_id': 'pass-tenths-buy', 'tier': 'BRONZE', 'days': 1}
+        refund_payload = {'client_request_id': 'pass-tenths-refund'}
+        route = '/api/users/provider-pass/'
+        client = APIClient(HTTP_HOST='sl.pass.test', HTTP_AUTHORIZATION='Bearer ' + self.token)
+        with store_context(self.first):
+            type(self.wallet).objects.filter(pk=self.wallet.pk).update(coin_units_per_coin=10)
+        bought = client.post(route, buy_payload, format='json')
+        self.assertEqual(bought.data['code'], 0, bought.data)
+        purchase_id = bought.data['data']['history'][0]['id']
+        with store_context(self.first):
+            start = timezone.now() + timedelta(hours=2)
+            purchase = ProviderPassPurchase.objects.get(pk=purchase_id)
+            purchase.starts_at, purchase.expires_at = start, start + timedelta(days=1)
+            purchase.save(update_fields=['starts_at', 'expires_at'])
+            profile = purchase.provider.escort_profile
+            profile.pass_expires_at = purchase.expires_at
+            profile.save(update_fields=['pass_expires_at'])
+        refunded = client.post(f'{route}{purchase_id}/refund/', refund_payload, format='json')
+        self.assertEqual(refunded.data['code'], 0, refunded.data)
+        with store_context(self.first):
+            refund = ProviderPassRefund.objects.get(purchase_id=purchase_id)
+            self.assertEqual((refund.provider_transaction.amount, refund.shop_transaction.amount), (200, -200))
+            self.assertIsNone(refund.shop_transaction.reversal_of_id)
+            receipt = IdempotencyKey.objects.get(request_id=refund_payload['client_request_id'])
+            body = {**receipt.response, 'data': dict(receipt.response['data'])}
+            body['data'].pop('points_returned')
+            self.assertNotIn('coin_units_per_coin', body['data'])
+            IdempotencyKey.objects.filter(pk=receipt.pk).update(response=body)
+        with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+            row = self.data(self.get())['items'][0]
+            self.assertEqual((row['id'], row['paid_amount'], row['refunded_amount'], row['coin_units_per_coin'],
+                              row['points_returned'], row['status']), (purchase_id, 200, 200, 10, 0, 'REFUNDED'))
+            lookup = self.data(self.resolve(refund_payload, operation='refund', purchase_id=purchase_id))
+            self.assertEqual(lookup['status'], 'COMMITTED')
+        for field, value in (('refunded_amount', 201), ('coin_units_per_coin', 100), ('points_returned', 1)):
+            with self.subTest(field=field):
+                with store_context(self.first):
+                    altered = {**body, 'data': {**body['data'], field: value}}
+                    IdempotencyKey.objects.filter(pk=receipt.pk).update(response=altered)
+                with override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True):
+                    self.assertEqual(
+                        self.data(self.resolve(refund_payload, operation='refund', purchase_id=purchase_id))['status'],
+                        'UNKNOWN',
+                    )
+
+    def test_unverified_pending_purchase_cannot_advertise_payment_or_refund(self):
+        with store_context(self.first):
+            purchase = self.purchase(self.wallet, self.now, paid=180, discount=20, units=100,
+                                     starts_at=self.now + timedelta(hours=2))
+            self.record_points(self.wallet, purchase)
+            ledger_id = purchase.point_redemption.ledger_id
+            payment = purchase.transaction
+            income = Transaction.objects.get(external_tx_id=payment.tx_no, tx_type=Transaction.TxType.PASS_INCOME)
+            other = self.other_rows[0]
+
+        def verify(expected):
+            for rows in (self.data(self.get())['items'], self.preview()):
+                row = next(item for item in rows if item['id'] == purchase.pk)
+                self.assertEqual((row['status'], row['paid_amount'], row['refundable']), expected)
+
+        verify(('PENDING', 1800, True))
+        for model, pk, damaged, original in (
+            (Transaction, payment.pk, {'status': 'FAILED'}, {'status': 'SUCCESS'}),
+            (Transaction, income.pk, {'status': 'FAILED'}, {'status': 'SUCCESS'}),
+            (PointLedger, ledger_id, {'amount': -19_000}, {'amount': -20_000}),
+            (ProviderPassPurchase, other.pk, {'transaction_id': payment.pk}, {'transaction_id': other.transaction_id}),
+        ):
+            with self.subTest(model=model.__name__, pk=pk):
+                with store_context(self.first):
+                    model.objects.filter(pk=pk).update(**damaged)
+                verify(('REVIEW', None, False))
+                with store_context(self.first):
+                    model.objects.filter(pk=pk).update(**original)
+        verify(('PENDING', 1800, True))
 
     def test_reads_21_purchases_in_order_with_original_units_and_no_writes(self):
         # History reads need no writable wallet book.
@@ -272,13 +611,18 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
     def test_known_legacy_owner_is_visible_but_unknown_and_prior_cycles_are_excluded(self):
         with store_context(self.first):
             wallet = self.wallet
-            known = self.purchase(wallet, self.now)
-            unknown = self.purchase(wallet, self.now)
+            known = self.purchase(wallet, self.now, starts_at=self.now + timedelta(hours=2))
+            unknown = self.purchase(wallet, self.now, starts_at=self.now + timedelta(hours=3))
+            wrong_profile = self.purchase(wallet, self.now)
             ProviderPassPurchase.objects.filter(pk=known.pk).update(account_id=None)
             ProviderPassPurchase.objects.filter(pk=unknown.pk).update(account_id=None, business_cycle=None)
+            ProviderPassPurchase.objects.filter(pk=wrong_profile.pk).update(provider_id=self.sibling.provider_id)
         page = self.data(self.get())
         self.assertEqual(page['items'][0]['id'], known.pk)
-        self.assertNotIn(unknown.pk, [row['id'] for row in page['items']])
+        for rows in (page['items'], self.preview()):
+            ids = {row['id'] for row in rows}
+            self.assertIn(known.pk, ids)
+            self.assertFalse(ids.intersection({unknown.pk, wrong_profile.pk}))
         self.assertEqual(self.get(before_id=unknown.pk).status_code, 400)
 
         with store_context(self.first):
@@ -289,10 +633,25 @@ class ProviderPassHistoryTests(PassHistoryFixtures, TestCase):
         self.assertEqual(self.get().status_code, 401)
         self.assertEqual(self.get(token=new_token, before_id=known.pk).status_code, 400)
         self.assertEqual(self.data(self.get(token=new_token)), {'items': [], 'next_before_id': None})
+        self.assertEqual(self.preview(token=new_token), [])
         with store_context(self.first):
             current = self.purchase(self.wallet, self.now)
         page = self.data(self.get(token=new_token))
         self.assertEqual([row['id'] for row in page['items']], [current.pk])
+        self.assertEqual([row['id'] for row in self.preview(token=new_token)], [current.pk])
+
+    def test_preview_reads_existing_wallet_without_binding_it(self):
+        with store_context(self.first):
+            type(self.wallet).objects.filter(pk=self.wallet.pk).update(account_id=None)
+        with ExitStack() as stack:
+            reads = {alias: stack.enter_context(CaptureQueriesContext(connections[alias])) for alias in ALIASES}
+            self.assertEqual(len(self.preview()), 20)
+        for alias, captured in reads.items():
+            self.assertLessEqual({q['sql'].split()[0].upper() for q in captured},
+                                 {'SELECT', 'BEGIN', 'COMMIT', 'SAVEPOINT', 'RELEASE', 'ROLLBACK'}, alias)
+        with store_context(self.first):
+            self.wallet.refresh_from_db()
+            self.assertIsNone(self.wallet.account_id)
 
     def test_does_not_return_the_page_if_the_account_changes_during_read(self):
         def change_cycle(purchase, **kwargs):

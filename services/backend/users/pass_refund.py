@@ -16,7 +16,7 @@ from wallet.receipts import fund_success, recover_fund_result
 from wallet.services import claim_fund_write, get_wallet
 
 from .models import EscortProfile, ProviderPassPointRedemption, ProviderPassPurchase, ProviderPassRefund
-from .pass_rules import lock_pass_config
+from .pass_rules import has_pass_refund_source_reversal, lock_pass_config
 
 
 def _owner(profile):
@@ -142,8 +142,8 @@ class ProviderPassRefundView(APIView):
                         or original_tx.balance_after != original_tx.balance_before + original_tx.amount
                         or source_income.balance_after != source_income.balance_before + source_income.amount
                         or source_income.created_at < original_tx.created_at
-                        or source_income.reversal_of_id or source_income.reversals.exists()
-                        or original_tx.reversal_of_id or original_tx.reversals.exists()):
+                        or has_pass_refund_source_reversal(source_income)
+                        or has_pass_refund_source_reversal(original_tx)):
                     return Response({'code': 409, 'msg': '通行证原门店收入待核对'}, status=409)
             # The shared shop wallet contains a dedicated deposit pool. A pass
             # refund must not consume that pool; the unfunded amount is owed.
