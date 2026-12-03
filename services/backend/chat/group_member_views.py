@@ -11,6 +11,7 @@ from site_messages.models import Message
 from stores.context import current_store
 from stores.db import transaction
 
+from .group_authorization import lock_policy
 from .group_models import StoreUserGroup, StoreUserGroupCampaignRecipient, StoreUserGroupMember
 from .sessions import ChatMembershipChanged, lock_chat_account
 
@@ -38,6 +39,7 @@ class OwnStoreUserGroupsView(APIView):
 
     @transaction.atomic
     def get(self, request):
+        policy = lock_policy()
         try:
             account = lock_chat_account(request.account)
         except ClubAccount.DoesNotExist as exc:
@@ -53,9 +55,11 @@ class OwnStoreUserGroupsView(APIView):
 
         current_admission = StoreUserGroupMember.objects.filter(
             group_id=OuterRef('pk'), account=account, account_type=account.account_type,
-            business_cycle=account.business_cycle, removed_at__isnull=True,
+            account_no=account.account_no, business_cycle=account.business_cycle, removed_at__isnull=True,
         )
-        groups = StoreUserGroup.objects.filter(Exists(current_admission), campaigns_enabled=True).order_by('-pk')
+        groups = StoreUserGroup.objects.none()
+        if policy and policy.enabled:
+            groups = StoreUserGroup.objects.filter(Exists(current_admission), campaigns_enabled=True).order_by('-pk')
         own_receipt = StoreUserGroupCampaignRecipient.objects.filter(
             message_id=OuterRef('pk'), completed_at__isnull=False, account_id=account.pk,
             member__account=account, member__account_type=account.account_type,

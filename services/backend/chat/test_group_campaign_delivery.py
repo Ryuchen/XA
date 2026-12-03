@@ -43,26 +43,26 @@ class GroupCampaignDeliveryTests(TestCase):
         if settings.ISOLATED_CONTROL_PLANE:
             self.enterContext(store_context(make_primary_store()))
         self.actor = make_staff(permissions=(PERMISSION, 'engagement:edit', 'user:retire'))
-        self.group = create_group(self.actor, '合成活动群', 'create-group', required_permission=PERMISSION).group
+        self.group = create_group(self.actor, '合成活动群', 'create-group').group
         self.activity = make_activity('group-campaign', '合成站内活动')
         self.account = make_member()
         self.original_member = self.add_member(self.account, 'join-group')
 
     def add_member(self, account, key):
-        return add_group_member(self.actor, self.group, account, key, required_permission=PERMISSION).member
+        return add_group_member(self.actor, self.group, account, key).member
 
     def set_enabled(self, value):
-        # Isolated fixture for the group's separate admission fact. Role binding is pending.
         StoreUserGroup.objects.filter(pk=self.group.pk).update(campaigns_enabled=value)
 
     def stage(self, key='announce-activity'):
         return stage_activity_campaign(self.actor, self.group, self.activity, key)
 
     def test_sending_permission_does_not_open_a_group_and_activity_must_be_published(self):
+        self.set_enabled(False)
         with self.assertRaises(PermissionDenied):
             self.stage()
         self.set_enabled(True)
-        viewer = make_staff(7104, ('engagement:edit', 'message:view'))
+        viewer = make_staff(7104, ('engagement:edit', PERMISSION), authorized=False)
         with self.assertRaises(PermissionDenied):
             stage_activity_campaign(viewer, self.group, self.activity, 'unauthorized-send')
         self.activity.is_active = False
@@ -131,7 +131,7 @@ class GroupCampaignDeliveryTests(TestCase):
         rejoined = rejoin_if_retired(retired)
         self.assertGreater(rejoined.business_cycle, self.original_member.business_cycle)
         self.add_member(rejoined, 'rejoin-retired-boss')
-        remove_group_member(self.actor, self.group, removed_member, 'remove-boss', required_permission=PERMISSION)
+        remove_group_member(self.actor, self.group, removed_member, 'remove-boss')
         readmitted = self.add_member(removed, 'readmit-removed-boss')
         self.assertNotEqual(readmitted.pk, removed_member.pk)
         self.assertEqual(readmitted.business_cycle, removed_member.business_cycle)
@@ -191,7 +191,7 @@ class GroupCampaignTenantTests(TestCase):
                 actor, account = make_staff(), make_member()
                 group = StoreUserGroup.objects.create(pk=7103, name=store.slug, campaigns_enabled=True)
                 activity = make_activity('same-activity', store.slug, pk=7203)
-                add_group_member(actor, group, account, 'same-join', required_permission=PERMISSION)
+                add_group_member(actor, group, account, 'same-join')
                 campaign = stage_activity_campaign(actor, group, activity, 'same-send')
                 campaign.recipients.update(id=receipt_id)
                 fixtures.append((actor, group, activity, account))

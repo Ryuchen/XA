@@ -21,7 +21,7 @@ from stores.models import Store
 from .group_models import StoreUserGroup
 from .store_user_groups import add_group_member, remove_group_member, stage_activity_campaign
 from .test_group_campaign_delivery import make_activity
-from .test_store_user_groups import PERMISSION, make_member, make_staff
+from .test_store_user_groups import make_member, make_staff
 
 
 @skipUnless(settings.SETTINGS_MODULE == 'config.test_settings' and os.environ.get('XA_GROUP_BOSS_BROWSER') == '1',
@@ -40,7 +40,7 @@ class GroupBossActivityBrowserTests(LiveServerTestCase):
                 'user': {'id': account.pk, 'role': 'customer', 'username': account.username}}
 
     def join(self, actor, group, account, key):
-        return add_group_member(actor, group, account, key, required_permission=PERMISSION).member
+        return add_group_member(actor, group, account, key).member
 
     def deliver(self, actor, group, key, title, *, pk=None):
         activity = make_activity(key, title, pk=pk)
@@ -108,7 +108,7 @@ class GroupBossActivityBrowserTests(LiveServerTestCase):
         ])
 
         with store_context(first):
-            remove_group_member(actor, left, original, 'exit-group-in-browser', required_permission=PERMISSION)
+            remove_group_member(actor, left, original, 'exit-group-in-browser')
             StoreUserGroup.objects.filter(pk=paused.pk).update(campaigns_enabled=False)
             forbidden = ClubAccount.objects.create_account(username='browser-read-disabled-boss', account_type='BOSS',
                                                            can_view=False)

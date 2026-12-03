@@ -2,6 +2,49 @@ from django.db import models
 from django.utils import timezone
 
 
+class StoreUserGroupAccess(models.Model):
+    """The platform's current decision, in the affected store's database."""
+
+    store_slug = models.SlugField(max_length=48, primary_key=True)
+    enabled = models.BooleanField(default=False)
+    version = models.PositiveBigIntegerField(default=0)
+
+
+class StoreUserGroupAccessChange(models.Model):
+    """An original result and audit row for a platform decision in this store."""
+
+    access = models.ForeignKey(StoreUserGroupAccess, on_delete=models.PROTECT, related_name='changes')
+    platform_account_id = models.UUIDField()
+    client_request_id = models.CharField(max_length=64)
+    enabled = models.BooleanField()
+    version = models.PositiveBigIntegerField()
+    changed = models.BooleanField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['access', 'platform_account_id', 'client_request_id'],
+                                              name='store_group_access_request_unique')]
+
+
+class StoreUserGroupStaffGrant(models.Model):
+    """A store super administrator's grant or revocation for one staff identity."""
+
+    staff = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    staff_account_no = models.CharField(max_length=32)
+    staff_business_cycle = models.PositiveIntegerField()
+    operator = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    operator_business_cycle = models.PositiveIntegerField()
+    client_request_id = models.CharField(max_length=64)
+    enabled = models.BooleanField()
+    changed = models.BooleanField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['staff', 'changed', '-id'], name='store_group_staff_grant_idx')]
+        constraints = [models.UniqueConstraint(fields=['operator', 'client_request_id'],
+                                              name='store_group_staff_request_unique')]
+
+
 class StoreUserGroup(models.Model):
     """A user group in the current store's business database."""
 
@@ -15,6 +58,7 @@ class StoreUserGroupMember(models.Model):
 
     group = models.ForeignKey(StoreUserGroup, on_delete=models.PROTECT, related_name='memberships')
     account = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
+    account_no = models.CharField(max_length=32, default='', blank=True)
     business_cycle = models.PositiveIntegerField()
     account_type = models.CharField(max_length=20)
     joined_at = models.DateTimeField(auto_now_add=True)
@@ -40,6 +84,8 @@ class StoreUserGroupChange(models.Model):
     member = models.ForeignKey(StoreUserGroupMember, on_delete=models.PROTECT, null=True, blank=True, related_name='+')
     operator = models.ForeignKey('club_accounts.ClubAccount', on_delete=models.PROTECT, related_name='+')
     operator_business_cycle = models.PositiveIntegerField()
+    staff_grant = models.ForeignKey(StoreUserGroupStaffGrant, on_delete=models.PROTECT, null=True, blank=True,
+                                    related_name='+')
     permission = models.CharField(max_length=64)
     client_request_id = models.CharField(max_length=64)
     request_fingerprint = models.CharField(max_length=64)
@@ -63,6 +109,7 @@ class StoreUserGroupCampaign(models.Model):
     """An accepted notification request bound to one local HOT activity snapshot."""
 
     operation = models.OneToOneField(StoreUserGroupChange, on_delete=models.PROTECT, related_name='campaign')
+    access_version = models.PositiveBigIntegerField(null=True, blank=True)
     activity_id = models.PositiveBigIntegerField()
     activity_updated_at = models.DateTimeField()
 
@@ -71,6 +118,8 @@ class StoreUserGroupCampaignRecipient(models.Model):
     """One original admission and its durable in-store message result."""
 
     class SkipReason(models.TextChoices):
+        ACCESS_UNVERIFIED = 'ACCESS_UNVERIFIED', '缺少原开通或员工授权记录，待核'
+        STORE_ACCESS_CHANGED = 'STORE_ACCESS_CHANGED', '门店用户群开通状态已变化'
         GROUP_DISABLED = 'GROUP_DISABLED', '群宣发已停用'
         ACTIVITY_NOT_AVAILABLE = 'ACTIVITY_NOT_AVAILABLE', '活动已下架或无法读取'
         ACTIVITY_CHANGED = 'ACTIVITY_CHANGED', '活动记录已变化'

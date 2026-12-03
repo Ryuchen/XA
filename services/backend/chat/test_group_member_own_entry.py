@@ -19,7 +19,7 @@ from stores.models import Store
 from .group_models import StoreUserGroup
 from .store_user_groups import add_group_member, remove_group_member, stage_activity_campaign
 from .test_group_campaign_delivery import make_activity, make_primary_store
-from .test_store_user_groups import PERMISSION, make_member, make_staff
+from .test_store_user_groups import make_member, make_staff
 
 
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False)
@@ -35,7 +35,7 @@ class GroupMemberOwnEntryTests(TestCase):
         return APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + token)
 
     def join_group(self, actor, account, group, request_id):
-        return add_group_member(actor, group, account, request_id, required_permission=PERMISSION).member
+        return add_group_member(actor, group, account, request_id).member
 
     @override_settings(CELERY_TASK_ALWAYS_EAGER=True)
     def send_activity(self, actor, group, activity, request_id):
@@ -122,7 +122,7 @@ class GroupMemberOwnEntryTests(TestCase):
 
         self.assertEqual(self.read(client)['groups']['total'], 2)
         with store_context(self.store):
-            remove_group_member(actor, left, member, 'leave-own-group', required_permission=PERMISSION)
+            remove_group_member(actor, left, member, 'leave-own-group')
             StoreUserGroup.objects.filter(pk=paused.pk).update(campaigns_enabled=False)
         after = self.read(client)
         self.assertEqual(after['groups'], {'items': [], 'total': 0, 'has_more': False})

@@ -471,5 +471,6 @@ urlpatterns = [
     path('deposit-applications/<int:pk>/remind/', StaffDepositApplicationRemindView.as_view()),
     path('orders/export/', StaffOrderExportView.as_view()),
     path('orders/export/audit/', StaffOrderExportAuditView.as_view()),
+    path('', include('chat.group_admin_urls')),
     path('', include(router.urls)),
 ]

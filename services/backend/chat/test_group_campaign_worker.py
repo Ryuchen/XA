@@ -129,7 +129,7 @@ class GroupCampaignWorkerTests(TransactionTestCase):
         group = StoreUserGroup.objects.create(pk=7103, name='合成群', campaigns_enabled=True)
         activity = make_activity('worker-activity', title, pk=7203)
         account = make_member()
-        member = add_group_member(actor, group, account, 'join-worker', required_permission=PERMISSION).member
+        member = add_group_member(actor, group, account, 'join-worker').member
         return actor, group, activity, account, member
 
     def test_worker_rechecks_queued_changes_and_same_ids_in_separate_stores(self):
@@ -139,8 +139,8 @@ class GroupCampaignWorkerTests(TransactionTestCase):
             actor, group, activity, retiring, original = self.make_target('声浪合成活动')
             removing = ClubAccount.objects.create_account(pk=7112, username='worker-removing', account_type='BOSS')
             retained = ClubAccount.objects.create_account(pk=7113, username='worker-retained', account_type='BOSS')
-            removed = add_group_member(actor, group, removing, 'join-removing', required_permission=PERMISSION).member
-            add_group_member(actor, group, retained, 'join-retained', required_permission=PERMISSION)
+            removed = add_group_member(actor, group, removing, 'join-removing').member
+            add_group_member(actor, group, retained, 'join-retained')
             with transaction.atomic():
                 first_batch = stage_activity_campaign(actor, group, activity, 'worker-send')
                 self.assertEqual(self.published, [])
@@ -155,18 +155,17 @@ class GroupCampaignWorkerTests(TransactionTestCase):
             withdrawn = make_activity('worker-withdrawn', '待下架合成活动')
             withdrawn_batch = stage_activity_campaign(actor, group, withdrawn, 'worker-withdrawn')
             disabled = StoreUserGroup.objects.create(name='待停用合成群', campaigns_enabled=True)
-            add_group_member(actor, disabled, retained, 'join-disabled', required_permission=PERMISSION)
+            add_group_member(actor, disabled, retained, 'join-disabled')
             disabled_batch = stage_activity_campaign(actor, disabled, activity, 'worker-disabled')
             self.assertEqual(self.redis.llen(self.prefix + self.queue), 4)
 
-            remove_group_member(actor, group, removed, 'leave-worker-group', required_permission=PERMISSION)
-            self.assertNotEqual(add_group_member(actor, group, removing, 'rejoin-worker-group',
-                required_permission=PERMISSION).member_id, removed.pk)
+            remove_group_member(actor, group, removed, 'leave-worker-group')
+            self.assertNotEqual(add_group_member(actor, group, removing, 'rejoin-worker-group').member_id, removed.pk)
             preview = preview_retirement(retiring, actor)
             retired = retire(retiring, actor, '合成账号退出店铺', preview['confirmation_token'])
             rejoined = rejoin_if_retired(retired)
             self.assertGreater(rejoined.business_cycle, original.business_cycle)
-            add_group_member(actor, group, rejoined, 'rejoin-after-retirement', required_permission=PERMISSION)
+            add_group_member(actor, group, rejoined, 'rejoin-after-retirement')
             editor = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(actor)[0])
             response = editor.patch(f'/api/admin/club-content/{withdrawn.pk}/', {'is_active': False}, format='json')
             self.assertEqual(response.status_code, 200, response.data)
