@@ -507,13 +507,23 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             request = {'request_id': str(uuid4()), 'order_id': next_order_id, 'amount': 300, 'coin_units_per_coin': 100}
             wrong_store = self.client.post(allocation_url.replace('/xinan/', '/shenglang/'), request, format='json', **auth)
             self.assertEqual((wrong_store.status_code, wrong_store.data.get('errorCode')), (404, 'REPAYMENT_NOT_FOUND'))
-            reused = self.ok(self.client.post(allocation_url, request, format='json', **auth))
+            reused = self.allocate_same_request_concurrently(allocation_url, request, auth)
+            reused_operation = PlatformPointsFundingOperation.objects.get(request_id=request['request_id'])
+            with control_transaction.atomic(using='default'):
+                self.assertEqual(PlatformRoleGrant.objects.filter(account_id=reused_operation.actor_id, role='FINANCE')
+                                 .update(scope_slug=self.first.slug), 1)
+                denied = self.client.post(allocation_url, request, format='json', **auth)
+                self.assertEqual((denied.status_code, denied.data.get('errorCode')), (404, 'STORE_NOT_FOUND'))
+                control_transaction.set_rollback(True, using='default')
             self.assertEqual(self.ok(self.client.post(allocation_url, request, format='json', **auth)), reused)
             repeated = self.client.post(allocation_url, {**request, 'request_id': str(uuid4())}, format='json', **auth)
             self.assertGreaterEqual(repeated.status_code, 400, repeated.data)
             assigned = OrderPointsFundingAllocation.objects.get(service_order_id=next_order_id)
             self.assertEqual((assigned.pk, assigned.receipt_id, assigned.amount, assigned.coin_units_per_coin),
                              (reused['allocation_id'], allocation.receipt_id, 300, 100))
+            self.assertEqual((str(reused_operation.pk), reused_operation.tenant_action_id),
+                             (reused['operation_id'], assigned.platform_action.pk))
+            self.assertIsNotNone(reused_operation.completed_at)
             self.assertEqual(receipt_usage(), (518, 82))
             self.assertEqual(list(events.values_list('kind', 'allocation_key', 'amount')),
                              original_uses + [('ORDER_100', f'order:{assigned.pk}', 300)])
@@ -528,6 +538,56 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.assertFalse(OrderPointsFundingAllocation.objects.filter(service_order_id=next_order_id).exists())
             self.assertEqual(PassRefundRepaymentReceipt.objects.values().get(), neighbor_receipt)
             self.assertEqual(list(PassReceiptUsageEvent.objects.order_by('pk').values()), neighbor_events)
+
+    def allocate_same_request_concurrently(self, url, payload, auth):
+        from stores.models import Store, StoreRegistryLock
+
+        completion_pending, allow_commit = Event(), Event()
+        sessions = []
+        create_audit = PlatformAuditEvent.objects.create
+
+        def pause_control_commit(**fields):
+            audit = create_audit(**fields)
+            if fields['action'] == 'points_funding.allocate_completed':
+                # The tenant allocation has committed and the directory lock is still held.
+                completion_pending.set()
+                if not allow_commit.wait(15):
+                    raise AssertionError('同号分配未到达控制库锁')
+            return audit
+
+        def allocate():
+            conn = connections['default']
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute('SET SESSION innodb_lock_wait_timeout = 10')
+                    cursor.execute('SELECT CONNECTION_ID()')
+                    sessions.append(cursor.fetchone()[0])
+                return APIClient(HTTP_HOST='admin.esports.club').post(url, payload, format='json', **auth)
+            finally:
+                connections.close_all()
+
+        directory_lock = StoreRegistryLock if settings.ISOLATED_CONTROL_PLANE else Store
+        with patch.object(PlatformAuditEvent.objects, 'create', side_effect=pause_control_commit):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(allocate)
+                try:
+                    self.assertTrue(completion_pending.wait(15), '首次分配未写完店库并到达控制库最终提交')
+                    second = pool.submit(allocate)
+                    deadline = monotonic() + 5
+                    while monotonic() < deadline and not second.done():
+                        if len(sessions) == 2 and mysql_locking_sessions(
+                            connections['default'], directory_lock._meta.db_table, session_id=sessions[1],
+                        ):
+                            break
+                        sleep(0.02)
+                    else:
+                        self.fail('第二个同号请求未在独立连接等待目录行锁')
+                    self.assertNotEqual(sessions[0], sessions[1])
+                finally:
+                    allow_commit.set()
+                result = self.ok(first.result(timeout=15))
+                self.assertEqual(self.ok(second.result(timeout=15)), result)
+        return result
 
     def test_mixed_addon_after_contributing_earnings_can_complete_its_own_refund_from_wallet(self):
         self._exercise_two_mixed_addons(full=True, cross_pending='wallet')
