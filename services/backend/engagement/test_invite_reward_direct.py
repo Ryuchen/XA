@@ -39,15 +39,16 @@ from .invite_reward import POINT_KIND, _payment_candidates, _published_cutoffs, 
 from .models import ConsumptionConfirmation, InviteRewardReceipt, InviteRewardRuleVersion, PointLedger
 
 
-@override_settings(
+DIRECT_INVITE_TEST_SETTINGS = dict(
     DEBUG=True, WECHAT_DIRECT_DOMAIN_TESTING=True, WECHAT_DIRECT_CALLBACK_TESTING=True,
     WECHAT_DIRECT_TEST_FEE_POLICY=None, LEGACY_FORCE_AUTH_COMPAT=False,
     WECOM_DISPATCH_ENABLED=False, WECOM_DISPATCH_NEW_ORDERS=False, KOOK_ENABLED=False,
     BROADCAST_ENABLED=False, REQUIRE_ORDER_EVIDENCE_IMAGES=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',
     ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
 )
-class InviteRewardDirectPaymentTest(LookupFixture, TransactionTestCase):
-    databases = {'default', 'store_b'}
+
+
+class InviteRewardDirectPaymentFixture(LookupFixture):
     result = invite_fixture.InviteRewardTests.result
     invite = invite_fixture.InviteRewardTests.invite
     seed_principal = invite_fixture.InviteRewardTests.seed_principal
@@ -59,9 +60,7 @@ class InviteRewardDirectPaymentTest(LookupFixture, TransactionTestCase):
     headers = wire_fixture.IsolatedCallbackTest.headers
     request = wire_fixture.IsolatedCallbackTest.request
 
-    def setUp(self):
-        if connection.vendor != 'sqlite' or not test_domain_available():
-            self.skipTest('Requires the SQLite in-memory direct-payment simulator')
+    def configure_test_callback(self):
         media = self.enterContext(TemporaryDirectory(prefix='qa-invite-direct-media-'))
         self.enterContext(override_settings(MEDIA_ROOT=media))
         merchant = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -98,6 +97,16 @@ class InviteRewardDirectPaymentTest(LookupFixture, TransactionTestCase):
                   'dispatch_route': 'PUBLIC', 'dispatch_mode': 'BOSS_SELECT',
                   'client_request_id': key},
         ), appid='wx-invite-test', mchid='mch-invite-test')
+
+
+@override_settings(**DIRECT_INVITE_TEST_SETTINGS)
+class InviteRewardDirectPaymentTest(InviteRewardDirectPaymentFixture, TransactionTestCase):
+    databases = {'default', 'store_b'}
+
+    def setUp(self):
+        if connection.vendor != 'sqlite' or not test_domain_available():
+            self.skipTest('Requires the SQLite in-memory direct-payment simulator')
+        self.configure_test_callback()
 
     def test_late_confirmation_keeps_first_payment_position_after_fulfillment(self):
         sample = self.invite(alias='default')

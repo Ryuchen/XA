@@ -102,6 +102,26 @@ def _freeze_conflicting_receipts(row):
             flag_payment_evidence_risk(intent)
 
 
+def _lock_attributed_payment_order(merchant_id, payload):
+    """Serialize a pending receipt with decisions under the original order lock."""
+    payer = payload.get('payer')
+    if not isinstance(payer, dict):
+        return
+    identity = (payload.get('appid'), payload.get('mchid'), payload.get('out_trade_no'), payer.get('openid'))
+    if (any(not isinstance(value, str) or not value or value != value.strip() for value in identity)
+            or identity[1] != merchant_id or len(identity[2]) > 32):
+        return
+    intent = DirectPaymentIntent.objects.select_related('order').only(
+        'appid', 'mchid', 'merchant_order_no', 'openid', 'account', 'order__customer_account',
+    ).filter(merchant_order_no=identity[2]).first()
+    # The MySQL collation can match case variants. Check the original identity
+    # exactly before acquiring an order lock for this notification.
+    if (intent is None or (intent.appid, intent.mchid, intent.merchant_order_no, intent.openid) != identity
+            or intent.account_id != intent.order.customer_account_id):
+        return
+    Order.objects.select_for_update().filter(pk=intent.order_id, customer_account_id=intent.account_id).exists()
+
+
 def ingest_verified_payment_notice(merchant_id, notice):
     """Persist authenticated evidence before acknowledging an event.
 
@@ -153,6 +173,10 @@ def ingest_verified_payment_notice(merchant_id, notice):
             row.status, row.last_error = DirectPaymentInbox.Status.REVIEW, 'EVENT_CONTENT_CONFLICT'
             row.save(update_fields=['has_conflict', 'status', 'last_error', 'updated_at'])
             _freeze_conflicting_receipts(row)
+        elif row.status == DirectPaymentInbox.Status.PENDING:
+            # The inbox lock is already held. Awarding also locks the order
+            # before reading pending evidence, and never locks inbox rows.
+            _lock_attributed_payment_order(merchant_id, controlled)
         return row
 
 
