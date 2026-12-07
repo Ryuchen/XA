@@ -421,3 +421,31 @@ class DomainError(Exception):
 | [0001](decisions/0001-canonical-digest.md) | 结构化摘要只走 `common/canonical_json` | 已采纳 |
 | [0002](decisions/0002-api-envelope.md) | JSON 响应外壳只走 `common/api_envelope` | 已采纳 |
 | [0003](decisions/0003-domain-errors.md) | 领域异常只保留一份构造（`common/errors.DomainError`） | 已采纳 |
+
+### 待确认与下一轮候选（第 7 轮结束时盘点）
+
+需要先定口径才能动，不擅自开工：
+
+1. **A-0 三份订单快照解析器**（`orders/fee_engine.py`、`console/settlement_rules.py`、`wallet/closure_statements.py`）：
+   同一份价格快照三种写法，字段兜底不同。归一需要跨语言 parity 测试（`packages/money` 与后端对齐）
+   与历史订单复算证据，属产品/财务口径。
+2. **遗留 1728 处 `{'code': N, 'msg': ...}` 错误体**：已用基线冻结。要真正迁移，得先定「哪些接口前端需要
+   `errorCode` 分支、业务码怎么命名」，否则等于给 1728 个接口临时编名字。
+3. **疑似死代码**（全库零调用）：`orders/ordinary_transfer_referral_refund.py::required_for_refund`、
+   `users/login_sessions.py::session_for`。两者看着像「没接线的契约」而不是写完不要的代码，
+   删之前要确认需求是否还留着。
+4. **`common/` 依赖业务应用 39 处、跨应用导入环约 170 组**：真实存在，是 Django 单体常见形态。
+   拆解需要单独立项（先定分层规则再动），不适合放在「小步可验证」的轮次里。
+5. **全量用例数 7407 vs 基线 7388（+19）**：失败向量一致，多出的 19 项未定位，记录在案。
+
+已完成七轮（每轮独立 commit、逐 app 对比基线）：
+
+| 轮次 | 主题 | 提交 |
+| --- | --- | --- |
+| 1 | `_response`/`_error` 帮手归一（326 处） | `0b0e1b2e` |
+| 2 | 数据库别名口径 + 去重设置 | `16e75e28` |
+| 3 | 错误外壳收口（`common/api_envelope`） | `01236ad6` |
+| 4 | 鉴权/哈希口径（`common/auth_contracts`） | 见 git log |
+| 5 | 领域异常 `DomainError` + 修 4 个回归 | `dd3988d3` |
+| 6 | 中间件/路由兜底错误体统一 | `f7941761` |
+| 7 | `fail` 归一 + 防回归基线 | `7f5732c8` |
