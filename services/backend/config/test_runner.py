@@ -19,7 +19,10 @@ def ensure_bootstrap_store():
 class StoreContextRunner(DiscoverRunner):
     def setup_databases(self, **kwargs):
         old_config = super().setup_databases(**kwargs)
-        self._bootstrap_store = ensure_bootstrap_store()
+        # 整个套件都是 SimpleTestCase 时 Django 不建测试库（old_config 为空），
+        # 此时没有门店目录行可查。早期实现无条件查表，导致「单独跑一个不碰库的
+        # 单测文件」直接报 no such table: stores_store。
+        self._bootstrap_store = ensure_bootstrap_store() if old_config else None
         return old_config
 
     def setup_test_environment(self, **kwargs):

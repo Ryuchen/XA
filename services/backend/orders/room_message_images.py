@@ -11,6 +11,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 
 from stores.db import transaction
+from common.api_envelope import error_response
 from .models import Order, OrderRoomMessage, OrderRoomMessageImage, OrderRoomImageUploadIntent
 from .reservation_permissions import staff_can
 from .room_message_notifier import schedule_room_message_update
@@ -68,9 +69,9 @@ class OrderRoomMessageImageView(OrderRoomMessageView):
             if existing:
                 image = getattr(existing, 'image_attachment', None)
                 if not image or image.content_sha256 != fingerprint:
-                    return Response({'code': 409, 'errorCode': 'REQUEST_CONFLICT', 'msg': '请求编号已用于其他消息'}, status=409)
+                    return error_response(409, 'REQUEST_CONFLICT', '请求编号已用于其他消息')
                 if not _existing_image_matches(image):
-                    return Response({'code': 409, 'errorCode': 'IMAGE_REVIEW', 'msg': '原图片异常，请联系客服核对'}, status=409)
+                    return error_response(409, 'IMAGE_REVIEW', '原图片异常，请联系客服核对')
                 return Response({'code': 0, 'data': _message(existing, request)})
             if role == 'FORMER_PROVIDER' or (role == 'STAFF' and not staff_can(request.account, 'support:edit')):
                 return Response({'code': 403, 'msg': '当前身份不能发送房间图片'}, status=403)
@@ -99,9 +100,9 @@ class OrderRoomMessageImageView(OrderRoomMessageView):
                     image = getattr(existing, 'image_attachment', None)
                     unused()
                     if not image or image.content_sha256 != fingerprint:
-                        return Response({'code': 409, 'errorCode': 'REQUEST_CONFLICT', 'msg': '请求编号已用于其他消息'}, status=409)
+                        return error_response(409, 'REQUEST_CONFLICT', '请求编号已用于其他消息')
                     if not _existing_image_matches(image):
-                        return Response({'code': 409, 'errorCode': 'IMAGE_REVIEW', 'msg': '原图片异常，请联系客服核对'}, status=409)
+                        return error_response(409, 'IMAGE_REVIEW', '原图片异常，请联系客服核对')
                     return Response({'code': 0, 'data': _message(existing, request)})
                 if role == 'FORMER_PROVIDER' or (role == 'STAFF' and not staff_can(request.account, 'support:edit')):
                     unused()
@@ -137,6 +138,5 @@ class OrderRoomMessageImageView(OrderRoomMessageView):
                     status='REVIEW', resolved_at=timezone.now())
             if isinstance(exc, (DatabaseError, OSError)):
                 logging.getLogger(__name__).warning('房间图片上传结果待核对: intent_id=%s', intent.pk, exc_info=True)
-                return Response({'code': 503, 'errorCode': 'IMAGE_RESULT_UNCERTAIN',
-                    'msg': '图片结果待核对，请使用原请求编号重试'}, status=503)
+                return error_response(503, 'IMAGE_RESULT_UNCERTAIN', '图片结果待核对，请使用原请求编号重试')
             raise

@@ -21,6 +21,7 @@ from wallet.models import (
     DEFAULT_PASS_DAILY_PRICES, DEFAULT_PASS_DELAY_SECONDS, get_pass_delay_seconds, parse_int_config,
 )
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+from common.api_envelope import error_response
 from .mixins import EnvelopeViewSetMixin
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -151,7 +152,7 @@ class ProviderPassConfigView(APIView):
             submitted_version = data.get('version')
             versioned = 'coin_units_per_coin' in data or submitted_version is not None
             if versioned and submitted_version != before['version']:
-                return Response({'code': 409, 'errorCode': 'CONFIG_CHANGED', 'msg': '通行证配置已变化，请重新读取'}, status=409)
+                return error_response(409, 'CONFIG_CHANGED', '通行证配置已变化，请重新读取')
             save_pass_config(data)
             after = _store_pass_configuration(pass_config_snapshot(lock=True))
         return Response({'code': 0, 'data': after, 'msg': '通行证规则已更新'})

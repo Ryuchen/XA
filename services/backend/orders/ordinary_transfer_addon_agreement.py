@@ -1,10 +1,9 @@
 """Capture add-on responsibility with a transferred-order agreement."""
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .models import OrderAddonPayment, OrderOriginalShareTransfer, OrdinaryTransferAddonAgreement
 
 
@@ -34,8 +33,7 @@ def snapshot_locked(order):
 
 def _digest(proposal, snapshot):
     payload = {'proposal': proposal.pk, 'terms_hash': proposal.terms_hash, 'addons': snapshot}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True,
-                                     separators=(',', ':')).encode()).hexdigest()
+    return digest(payload)
 
 
 def bind_locked(proposal):

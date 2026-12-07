@@ -3,14 +3,13 @@
 Call capture only under the order-money lock.  This module does not authorize
 the refund or make a pending proposal eligible to be superseded.
 """
-import hashlib
-import json
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.exceptions import ValidationError
+from common.canonical_json import digest as compute_digest
 
 
 def digest(snapshot):
-    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(snapshot)
 
 
 def other_pending_payment_id(order, refund_payment_id):

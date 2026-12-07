@@ -1,10 +1,9 @@
 """Original winner and no-service proof for a staff grab's full return."""
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 
 from stores.context import current_store
+from common.canonical_json import digest
 from .refunds import RefundError, request_fingerprint
 from .settlement import SettlementError
 from .staff_grab_funding import marked, verify_winning_team
@@ -22,7 +21,7 @@ def before_service(order):
 
 
 def fingerprint(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+    return digest(value, compact=False)
 
 
 def _unstarted(order, *, refund):

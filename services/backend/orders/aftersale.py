@@ -1,3 +1,4 @@
+from common.api_envelope import error_response
 from .points_business_access import scoped_refund_case_action, scoped_transfer_open_action, scoped_customer_aftersale_action
 from .referral_refund_lifecycle import protect_execution as protect_referral_execution
 from .referral_refund_lifecycle import recheck_ordinary_receipt_staff
@@ -44,13 +45,11 @@ def _completed_opening_conflict(order, case):
         try:
             verify_opening(order, case)
         except serializers.ValidationError:
-            return Response({'code': 409, 'errorCode': 'AFTERSALE_OPENING_REVIEW',
-                             'msg': '原售后开案凭证待核对，请保留原请求编号'}, status=409)
+            return error_response(409, 'AFTERSALE_OPENING_REVIEW', '原售后开案凭证待核对，请保留原请求编号')
     if (case.addon_payment_id is None
             and needs_opening_evidence(order, case, case.created_at, case.client_request_id)
             and not verified_completed_opening(order, case, case.created_at, case.client_request_id)):
-        return Response({'code': 409, 'errorCode': 'AFTERSALE_OPENING_REVIEW',
-                         'msg': '原售后开案凭证待核对，请保留原请求编号'}, status=409)
+        return error_response(409, 'AFTERSALE_OPENING_REVIEW', '原售后开案凭证待核对，请保留原请求编号')
     return None
 
 
@@ -272,11 +271,9 @@ class AfterSaleView(APIView):
                 if (original.get('reason') != reason
                         or original.get('request_provider_account_ids') != scope
                         or original.get('request_segment_ids') != requested_segments):
-                    return Response({'code':409, 'errorCode':'AFTERSALE_REQUEST_CONFLICT',
-                                     'msg':'这次修改未提交。请查看已有申请，或联系客服补充说明。'}, status=409)
+                    return error_response(409, 'AFTERSALE_REQUEST_CONFLICT', '这次修改未提交。请查看已有申请，或联系客服补充说明。')
                 if existing.client_request_id != request_id:
-                    return Response({'code':409, 'errorCode':'AFTERSALE_REQUEST_PREVIOUS',
-                                     'msg':'原售后申请已处理，当前已有更新的记录，请查看售后历史。'}, status=409)
+                    return error_response(409, 'AFTERSALE_REQUEST_PREVIOUS', '原售后申请已处理，当前已有更新的记录，请查看售后历史。')
                 conflict = _completed_opening_conflict(order, existing)
                 if conflict is not None:
                     return conflict
@@ -285,14 +282,12 @@ class AfterSaleView(APIView):
                 if (existing.reason == reason and (scope is None or existing.affected_provider_account_ids == scope)
                         and (requested_segments is None or existing.affected_segment_ids == requested_segments)):
                     if request_id and request_id != existing.client_request_id:
-                        return Response({'code':409, 'errorCode':'AFTERSALE_ALREADY_OPEN',
-                                         'msg':'已有售后处理中，请使用原请求编号重试或查看已有申请。'}, status=409)
+                        return error_response(409, 'AFTERSALE_ALREADY_OPEN', '已有售后处理中，请使用原请求编号重试或查看已有申请。')
                     conflict = _completed_opening_conflict(order, existing)
                     if conflict is not None:
                         return conflict
                     return Response({'code': 0, 'data': AfterSaleSerializer(existing).data, 'msg': '售后已提交'})
-                return Response({'code':409, 'errorCode':'AFTERSALE_ALREADY_OPEN',
-                                 'msg':'已有售后处理中。本次说明未提交，请查看已有申请，或联系客服补充说明。'}, status=409)
+                return error_response(409, 'AFTERSALE_ALREADY_OPEN', '已有售后处理中。本次说明未提交，请查看已有申请，或联系客服补充说明。')
         from . import precise_discount_aftersale
         funded_case = precise_discount_aftersale.applies(order)
         eligible = (precise_discount_aftersale.accepts_new_case(order) if funded_case
@@ -1520,15 +1515,12 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     or prior.get('addon_payment_id') != addon_payment_id
                     or prior.get('consultation_message_id') != (consultation.get('message_id') if consultation else None)
                     or prior.get('operator_id') != request.account.pk):
-                return Response({'code': 409, 'errorCode': 'AFTERSALE_REQUEST_CONFLICT',
-                                 'msg': '操作凭证已用于其他售后申请，请刷新核对'}, status=409)
+                return error_response(409, 'AFTERSALE_REQUEST_CONFLICT', '操作凭证已用于其他售后申请，请刷新核对')
             if case.client_request_id != request_id:
-                return Response({'code': 409, 'errorCode': 'AFTERSALE_REQUEST_PREVIOUS',
-                                 'msg': '这次申请已处理，当前售后记录已更新，请刷新核对'}, status=409)
+                return error_response(409, 'AFTERSALE_REQUEST_PREVIOUS', '这次申请已处理，当前售后记录已更新，请刷新核对')
             return Response({'code': 0, 'data': self.get_serializer(case).data, 'msg': '售后申请已登记'})
         if case and case.status == 'OPEN':
-            return Response({'code': 409, 'errorCode': 'AFTERSALE_ALREADY_OPEN',
-                             'msg': '已有售后处理中，请查看原记录'}, status=409)
+            return error_response(409, 'AFTERSALE_ALREADY_OPEN', '已有售后处理中，请查看原记录')
         from .precise_discount_funding import allocation_started
         if allocation_started(order):
             raise serializers.ValidationError('订单已结束售后期，请查看原售后记录')

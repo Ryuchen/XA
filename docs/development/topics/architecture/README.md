@@ -85,18 +85,38 @@
 
 `console/OrderViewSet` 的 2700 行里同时有状态机、资金核对、转单、加购、售后等多条业务线，违反 Locality of Change。
 
-### 4.4 摘要/指纹计算有 67 份平行实现
+### 4.4 摘要/指纹计算曾有 67 份平行实现（A-02 已收口）
 
-全后端共 78 个 `digest` / `fingerprint` 定义，归一化后是 67 种不同写法，本质都是「canonical JSON 后取 sha256」。真实语义只有 3 类：
+**收口前**：全后端 78 个 `digest` / `fingerprint` 定义，归一化后 67 种写法，106 处直接手写 `hashlib.sha256(json.dumps(...))`，跨 100 个文件。
 
-| 语义族 | 数量 | 差异 |
+**收口后**：结构化摘要只有一处实现 `services/backend/common/canonical_json.py`，对外两个入口：
+
+| 入口 | 用途 |
+| --- | --- |
+| `canonical_json(payload, ...)` | 返回规范 JSON 文本（需要文本而非摘要时用） |
+| `digest(payload, ...)` | 规范 JSON 的 sha256 十六进制摘要（生产代码默认入口） |
+
+`wallet/adjustment_receipts.py`、`orders/precise_prestart_handoff.py`、`orders/reservation_clock.py` 三处算的是「意图指纹」，用 `digest(payload, sorted_keys=False, ascii_safe=False)`——不排序、中文直出，故意不走默认形式。
+
+关键字与 `json.dumps` 的对应关系（**默认值不同，改写时务必对照**）：
+
+| `digest()` 关键字 | 默认 | 等价的 `json.dumps` 写法 |
 | --- | --- | --- |
-| `sort_keys=True` + `ensure_ascii` 默认 | 43 | 无实质差异，`encode()` / `encode('utf-8')` / `encode('ascii')` 字节相同 |
-| `sort_keys=True` + `ensure_ascii=False` | 19 | 含非 ASCII 时摘要不同，必须保留原样 |
-| `sort_keys` 未指定 | 13 | 摘要值为列表时 sort_keys 无影响，等价于排序 |
-| 其他（非 json.dumps 构造） | 3 | 需逐个确认 |
+| `sorted_keys` | `True` | `sort_keys=True`（注意 `json.dumps` 自身默认是 `False`） |
+| `ascii_safe` | `True` | `ensure_ascii=True`（默认）；`False` 对应 `ensure_ascii=False` |
+| `compact` | `True` | `separators=(',', ':')`（默认）；`False` 对应 `json.dumps` 缺省分隔符 `(', ', ': ')` |
+| `stringify_unknown` | `False` | `default=str` |
+| `allow_nan` | `True` | `allow_nan=True`（默认）；`False` 对应 `allow_nan=False` |
 
-另有 `stores/provision_claim.py`、`stores/platform_initial_otp.py`、`users/checkin_receipts.py`、`wallet/receipts.py` 等 14 处未使用 `json.dumps`，机制不同，需单独看。
+**字节兼容由测试钉死**：`services/backend/common/test_canonical_json.py` 对纯 ASCII、含中文、嵌套字典、列表、Decimal、NaN 等 payload，逐条比对「本模块输出」与「原来那行手写 json.dumps 输出」。改这个模块的任何默认值都会让测试失败，这就是历史凭证仍能复算的依据。
+
+**残余（有意保留，不算偏离）**：
+
+- `common/canonical_json.py` 自身与其等价性测试：唯一实现与参照物。
+- 3 个测试文件里仍有字面量 `sha256(json.dumps(...))`：它们要独立于被测实现，才能发现口径漂移。
+- 14 处非 `json.dumps` 机制（文件哈希、`salted_hmac` OTP、DER 公钥哈希、流式哈希、f-string 拼接）：语义不同，**不合并**。
+
+**守卫**：`scripts/check_canonical_digests.py` 扫描非测试、非迁移代码，发现新的手写结构化摘要即失败。
 
 ### 4.5 通知投递：39 个文件 + 30 余张同构表
 
@@ -130,7 +150,7 @@ created_at = models.DateTimeField(auto_now_add=True)
 | 编号 | 任务 | 价值 | 风险 | 状态 |
 | --- | --- | --- | --- | --- |
 | A-01 | 建立跨 app 依赖基线与 CI 守卫 | 高 | 低 | 已完成 |
-| A-02 | canonical 摘要/指纹收口到一处 | 高 | 中 | 待办 |
+| A-02 | canonical 摘要/指纹收口到一处 | 高 | 中 | 已完成 |
 | A-03 | `common/` 拆分：真基础层 vs 鉴权媒体层 | 高 | 中 | 待办 |
 | A-04 | `common/` 里的 5 个测试文件归位 | 中 | 低 | 待办 |
 | A-05 | `console/views.py` 按领域拆分 | 高 | 低 | 待办 |
@@ -139,6 +159,21 @@ created_at = models.DateTimeField(auto_now_add=True)
 | A-08 | 测试配置改为场景注册表 | 中 | 中 | 待办 |
 | A-09 | 消除 `console/views.py` 的 422 处延迟 import | 高 | 中 | 待办（依赖 A-05） |
 | A-10 | 三轨 `orders` 是否合并 | 待评估 | 极高 | **待确认** |
+| A-11 | 修掉「单独跑一个 SimpleTestCase 文件就崩」的测试引导缺陷 | 中 | 低 | 已完成 |
+| A-12 | JSON 响应外壳归一：`errorCode` 手写字典、`_response`、`fail`、`finalize_response` 多份实现收敛到 `common/` | 高 | 中 | 已完成（60 处进基线，见 A-15） |
+| A-15 | 60 处响应的 `code` 与 HTTP 状态不同（如 `code: 409` 配 `status=200`），统一要改对外契约 | 中 | 中（需产品确认） | **待确认** |
+| A-13 | 序列化器里的图片 URL 拼接（`get_image_url` ×4、`_file_url`/`_abs_url`） | 低 | 低 | 已评估，不改（见下） |
+| A-14 | 77 组重复函数体，其中 `__init__`（8+7 组）、`allowed`/`denied`（4+3 组）是错误类与权限判定的样板 | 中 | 中 | 待办 |
+
+### 4.8 A-13 评估结论：不改
+
+初查以为有 4 套图片 URL 拼接，实际读代码后是 9 个**一行包装**，全都已经转调 `common`（或既有）的 `build_media_url(request, field)`：
+
+- `chat/serializers.py:46`、`banners/serializers.py:17` 的 `get_image_url`
+- `users/views.py:1145`、`wallet/serializers.py:168`、`console/serializers.py:1575` 的 `_file_url`
+- `console/serializers.py:367` 的 `_abs_url`
+
+它们只差参数形态（有的从 `self.context` 取 request，有的显式传）。按 Deletion Test：删掉包装层，`build_media_url` 的调用会散回十几个调用点，复杂性从「一个短名字」扩散成「每处都要拼 request」，这不划算。**结论：保留，不视为技术债。** 唯一仍要盯的是别再有第二条实现（比如某处自己拼 `settings.MEDIA_URL`），这条已经由「为什么不走 `build_media_url`」的评审口径覆盖。
 
 ## 6. 每轮执行约定
 
@@ -157,3 +192,67 @@ created_at = models.DateTimeField(auto_now_add=True)
 - 语义：已有依赖边只许减少；新增依赖边或计数增长都会让 CI 失败。确实需要新增时，先在本文档记录理由再 `--update`。
 - 验证：临时给 `announcements/models.py` 加一句 `from wallet import models`，脚本退出码 1 并指出具体文件；移除后回到通过。
 - 未覆盖：只统计 app 级依赖，不检查模块级循环；`config/`、`scripts/` 不参与。
+
+### 第 2 轮：canonical 摘要收口（A-02、A-11）
+
+**做法**：新建 `services/backend/common/canonical_json.py` 作为唯一实现，用一次性 codemod 把 106 处手写 `sha256(json.dumps(...))` 全部改写成 `digest(...)`，再逐个调用方核对，最后加守卫。
+
+**为什么不能只改默认值就完事**：`json.dumps` 与 `digest()` 的默认值在三个关键字上不同（`sort_keys`、`separators`，以及 `ensure_ascii` 的显式与否不影响但要说清）。直接按字面翻译会让凭证摘要静默换值。codemod 因此做了三件事：
+
+1. 只改写「关键字全是字面量且都在白名单内」的点，变量参数一律跳过人工处理。
+2. 每条改写结果当场与原文按 6 种 payload（纯 ASCII、含中文、嵌套字典、列表、`None`/`True`、NaN）逐字节比对，不一致就不改。
+3. 文件里若已把 `digest` 当变量或函数名用过（28 个文件如此），导入改用 `digest as compute_digest`，避免遮蔽。
+
+**结果**：
+
+| 指标 | 收口前 | 收口后 |
+| --- | --- | --- |
+| 手写 `sha256(json.dumps(...))` | 106 处 / 100 文件 | 0 处（生产代码） |
+| 结构化摘要实现 | 67 种写法 | 1 处（`common/canonical_json.py`） |
+| 字节等价性证据 | 无 | 13 个等价性用例，覆盖 10 种关键字组合 |
+
+**顺带修掉的测试基础设施缺陷（A-11）**：`config/test_runner.py` 原先在 `setup_databases()` 之后无条件查门店目录行。当整个套件都是 `SimpleTestCase`（不建库）时，Django 不创建测试库，查询直接报 `no such table: stores_store` —— 表现为「单独跑一个不碰数据库的单测文件必然崩溃」。改为只在确实建了库（`old_config` 非空）时引导。
+
+**验证**：
+
+- `ruff check .` 通过（改完后 88 处未使用导入由 `--fix` 清除）。
+- `python -m compileall` 全通过。
+- `common.test_canonical_json`：13 项通过。
+- `scripts/check_canonical_digests.py`：通过；临时在 `announcements/models.py` 写回一行手写摘要，脚本退出码 1 并指出文件行号。
+- 全量 SQLite 套件：见下方「未覆盖」。
+
+**未覆盖**：MySQL/双店专项本轮未跑（本轮不涉及行锁与跨店口径）；全量 SQLite 套件作为行为基线单独执行，结果记在下一轮开头。
+
+### 第 3 轮：JSON 响应外壳归一（A-12）
+
+**做法**：新建 `services/backend/common/api_envelope.py`（`error_response` / `error_payload` / `json_response` / `fail` / `NoStoreCacheMixin`），用一次性 codemod 迁移能证明等价的形态，再删掉平行的 `_response` / `finalize_response` / 跨文件导入，最后加守卫。
+
+**只迁能证明等价的部分。** codemod 只改 `Response({'code': S, 'errorCode': C, 'msg': M, **extra}, status=S)` 里 `'code'` 与 `status=` 的**源码文本完全相同**的站点；该脚本自带 `--verify`，改写后重新解析、逐站点比对三元实参。272 处 / 69 文件通过验证。
+
+**代价与风险点**：`ast` 的 `col_offset` 是 UTF-8 **字节**偏移，含中文的行直接当字符串下标会把改写区间切歪（症状是替换把后面的 docstring 吞掉半行）；另外所有偏移必须按原始源码计算、从后往前套用，否则多处改写会互相挪位。这两点都写进了 ADR 0002，后续 codemod 直接复用结论。
+
+**结果**：
+
+| 指标 | 收口前 | 收口后 |
+| --- | --- | --- |
+| 手写错误体字典 | 326 处 / 79 文件 | 60 处 / 11 文件（进基线，只许减） |
+| `_response(payload, status=200)` | 5 份 | 0 份（另有 3 个同名局部函数语义不同，改名保留） |
+| `_error(error)` | 3 份 | 0 份 |
+| `finalize_response` 重写 | 7 份 | 0 份（改混入 `NoStoreCacheMixin`） |
+
+**一处有意行为差异**：`stores/license_activation_views.py` 原来只设 `Cache-Control`，统一后多一个 `Pragma: no-cache`（敏感接口两个头都该有）。
+
+**验证**：`common.test_api_envelope` 6 项通过；`ruff check .` 通过；`compileall` 通过；`scripts/check_canonical_envelope.py` 卡在基线上（临时写回一处手写错误体会失败）。全量套件见开头基线说明。
+
+**未覆盖 / 待确认**：剩下 60 处是 `code` 与 HTTP 状态不一致的响应（A-15），统一会改对外契约，需产品确认后再动。`fail()` 的域内默认码保留为各模块一行包装，理由是「默认归哪类错误」是域概念。
+
+**关于 commit 粒度**：第 2 轮和第 3 轮改了同一批文件（先改摘要再改响应壳），本轮合并为一个 commit。若强行拆开，第一个 commit 里的文件会引用第二个 commit 才引入的模块，历史上任意一个中间提交都跑不起来——那比「两轮一个 commit」更糟。从第 4 轮起每轮单独提交。
+
+## 8. 决策记录
+
+每个收口掉的「唯一权威实现」配一份 ADR，写清背景、决策、被否决的方案和一致性规则，避免后人重新长出一套平行实现。
+
+| 编号 | 主题 | 状态 |
+| --- | --- | --- |
+| [0001](decisions/0001-canonical-digest.md) | 结构化摘要只走 `common/canonical_json` | 已采纳 |
+| [0002](decisions/0002-api-envelope.md) | JSON 响应外壳只走 `common/api_envelope` | 已采纳 |

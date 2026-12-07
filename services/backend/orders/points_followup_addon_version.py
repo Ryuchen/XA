@@ -1,12 +1,11 @@
 """Rebuild a non-transferred order after its second main refund and an add-on event."""
-import hashlib
-import json
 from dataclasses import asdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
+from common.canonical_json import digest as compute_digest
 
 _verified = ContextVar('points_followup_addon_preflight', default=None)
 
@@ -277,7 +276,7 @@ def _unsupported_team_refund():
 def digest(run, snapshot):
     value = [run.refund_id, run.payment_id, run.required_amount, run.allocated_before,
              run.released_amount, run.allocation_snapshot, snapshot]
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+    return compute_digest(value)
 
 
 def verify(run, net_allocations):

@@ -18,6 +18,7 @@ from club_accounts.otp import consume_bound_otp
 from stores.context import current_store
 from stores.db import transaction
 
+from common.api_envelope import error_response
 from .password_login import password_fingerprint, valid_boss_password, valid_sms_phone
 from .sms_transport import SmsUnavailable, send_verification_code
 from .web_login_models import BossPasswordRecoveryChallenge
@@ -175,8 +176,7 @@ class BossRecoveryView(APIView):
 
     def post(self, request):
         data = request.data
-        invalid = Response({'code': 400, 'errorCode': 'BOSS_RECOVERY_INVALID',
-                            'msg': '验证未通过，请核对输入或重新申请。'}, status=400)
+        invalid = error_response(400, 'BOSS_RECOVERY_INVALID', '验证未通过，请核对输入或重新申请。')
         if not isinstance(data, Mapping) or set(data) - {'smsChallenge', 'smsCode', 'otpCode', 'password'}:
             return invalid
         password = data.get('password')

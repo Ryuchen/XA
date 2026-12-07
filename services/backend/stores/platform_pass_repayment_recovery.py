@@ -10,6 +10,7 @@ from rest_framework.views import APIView
 from stores.context import store_context
 from stores.db import transaction as tenant_transaction
 from users.models import PassRefundRepaymentAction, PassRefundRepaymentAllocation, PassRefundRepaymentReceipt
+from common.api_envelope import error_response
 from .hosts import is_admin_host
 from .models import PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
@@ -93,7 +94,7 @@ class PlatformPassRepaymentRecoveryView(APIView):
         try:
             result = recover(request.auth, slug, target_type, target_id)
         except RepaymentError as error:
-            return Response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, status=error.status)
+            return error_response(error.status, error.code, str(error))
         response = Response({'code': 0, 'data': result})
         response['Cache-Control'] = 'no-store'
         return response
@@ -172,7 +173,7 @@ class PlatformPassRepaymentVoidView(APIView):
         try:
             result = void_pending(request.auth, slug, target_type, target_id, request.data['reason'])
         except RepaymentError as error:
-            return Response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, status=error.status)
+            return error_response(error.status, error.code, str(error))
         response = Response({'code': 0, 'data': result})
         response['Cache-Control'] = 'no-store'
         return response

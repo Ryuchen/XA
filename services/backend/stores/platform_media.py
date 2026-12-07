@@ -5,6 +5,7 @@ from rest_framework import serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from common.api_envelope import error_response
 from .context import store_context
 from .hosts import is_admin_host
 from .media import save_store_background_upload, save_store_logo_upload
@@ -62,8 +63,7 @@ class PlatformStoreBackgroundUploadView(PlatformSetupBase):
                     target_store_slug=store.slug, target_type='store', target_id=str(store.pk),
                     detail={field: data[field] for field in ('url', 'width', 'height', 'bytes')})
         except (SetupError, AccountChangeError) as exc:
-            return Response({'code': exc.status, 'errorCode': getattr(exc, 'code', 'SETUP_UNAVAILABLE'),
-                             'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, getattr(exc, 'code', 'SETUP_UNAVAILABLE'), str(exc))
         except ValueError as exc:
             raise serializers.ValidationError(str(exc)) from exc
         except (DatabaseError, OSError):

@@ -6,7 +6,6 @@ the order and receipt locks.
 """
 from contextlib import nullcontext
 from dataclasses import dataclass
-import hashlib
 import json
 from uuid import UUID
 
@@ -19,6 +18,7 @@ from rest_framework.exceptions import ValidationError
 
 from stores.context import current_database, current_store
 from stores.db import connection, transaction
+from common.canonical_json import digest
 from .models import (OrderOriginalShareTransfer, OrderPointsFundingAction, OrderPointsFundingAllocation,
                      OrderPointsFundingRelease, OrderPointsTransferFundingRelease, OrderPointsTransferFundingRevision)
 from .points_checkout_test import require_isolated_checkout
@@ -69,7 +69,7 @@ def revision_tables_exist():
 def _digest(order_id, revision):
     payload = [order_id, revision.last_transfer_id, revision.previous_transfer_id,
                revision.allocations, revision.before_funding, revision.after_funding]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(payload)
 
 
 def _verify_allocation(order, allocation, *, verified_receipts=None):

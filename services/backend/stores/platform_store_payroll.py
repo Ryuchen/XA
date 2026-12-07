@@ -1,6 +1,4 @@
 """Scoped platform access to a store's payroll without a store-user identity."""
-import hashlib
-import json
 from collections.abc import Mapping
 from uuid import UUID, uuid4
 
@@ -23,6 +21,8 @@ from console.payroll_calculation import (
 from console.payroll_models import PayrollConfig, PayrollRun, SalaryAssignment, SalaryPlan
 from stores.context import store_context
 from stores.db import transaction as tenant_transaction
+from common.canonical_json import digest as compute_digest
+from common.api_envelope import error_response
 from .database_identity import lock_store_registration
 from .hosts import is_admin_host
 from .license_payroll import require_payroll_configuration
@@ -136,8 +136,7 @@ class StorePayrollView(APIView):
         if not set(payload).issubset(allowed):
             raise ValidationError('请求含有不支持的字段')
         operation = str(request_id)
-        digest = hashlib.sha256(json.dumps([slug, resource, str(request.platform_account.pk), payload],
-            sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+        digest = compute_digest([slug, resource, str(request.platform_account.pk), payload])
         try:
             with directory_transaction.atomic(using='default'):
                 actor, store = _authorized(request.auth, slug, 'salary:configure')
@@ -213,8 +212,7 @@ class StorePayrollView(APIView):
         except (ValidationError, APIException):
             raise
         except (DatabaseError, ValueError):
-            return Response({'code': 503, 'errorCode': 'PAYROLL_RESULT_UNCERTAIN',
-                             'msg': '结果需要核对，请使用原请求编号重试'}, status=503)
+            return error_response(503, 'PAYROLL_RESULT_UNCERTAIN', '结果需要核对，请使用原请求编号重试')
 
     def _confirm(self, request, slug):
         if not getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False) or not refund_accounting_enabled():
@@ -228,8 +226,7 @@ class StorePayrollView(APIView):
         month = parse_month(request.data['month'])
         supplied = serializers.CharField(min_length=64, max_length=64).run_validation(request.data['fingerprint'])
         operation = str(request_id)
-        digest = hashlib.sha256(json.dumps([slug, 'confirm', str(request.platform_account.pk), month.isoformat(), supplied],
-            separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+        digest = compute_digest([slug, 'confirm', str(request.platform_account.pk), month.isoformat(), supplied], sorted_keys=False)
         try:
             with directory_transaction.atomic(using='default'):
                 actor, store = _authorized(request.auth, slug, 'salary:calculate')
@@ -272,8 +269,7 @@ class StorePayrollView(APIView):
         except (ValidationError, APIException):
             raise
         except (DatabaseError, ValueError, PayrollEventBarrierError):
-            return Response({'code': 503, 'errorCode': 'PAYROLL_RESULT_UNCERTAIN',
-                             'msg': '结果需要核对，请使用原请求编号重试'}, status=503)
+            return error_response(503, 'PAYROLL_RESULT_UNCERTAIN', '结果需要核对，请使用原请求编号重试')
 
     def put(self, request, slug, resource, plan_id=None):
         if not is_admin_host(request.get_host()):
@@ -337,5 +333,4 @@ class StorePayrollView(APIView):
         except (ValidationError, APIException):
             raise
         except (DatabaseError, ValueError):
-            return Response({'code': 503, 'errorCode': 'PAYROLL_RESULT_UNCERTAIN',
-                             'msg': '结果需要核对，请重新读取门店配置'}, status=503)
+            return error_response(503, 'PAYROLL_RESULT_UNCERTAIN', '结果需要核对，请重新读取门店配置')

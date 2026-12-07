@@ -1,11 +1,10 @@
 """Preserve actual ordinary service payouts across an add-on refund."""
-import hashlib
-import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 
 _posting = ContextVar('ordinary_addon_paid_posting', default=None)
 
@@ -28,7 +27,7 @@ def posting_active(run):
 
 
 def digest(snapshot):
-    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(snapshot)
 
 
 def _snapshot(order, case, settlement):

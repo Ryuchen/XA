@@ -4,12 +4,11 @@ An estimate is not a channel settlement fee. The settings-only policy is not
 a production configuration surface; payment endpoints remain unavailable.
 """
 from dataclasses import asdict, dataclass
-import hashlib
-import json
 import re
 
 from django.conf import settings
 
+from common.canonical_json import digest as compute_digest
 from .payment_fee_quote import (PaymentFeeQuoteError, ROUND_DOWN, SERVICE_AMOUNT,
                                 quote_payment_fee)
 
@@ -106,7 +105,7 @@ def quote_direct_payment(*, service_units, appid, mchid):
               'rate_numerator': policy['rate_numerator'], 'rate_denominator': policy['rate_denominator'],
               'fee_basis': policy['fee_basis'], 'rounding': policy['rounding']}
     material = {'contract_version': 'FEE_QUOTE_V2', 'appid': appid, 'mchid': mchid, **values}
-    digest = hashlib.sha256(json.dumps(material, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    digest = compute_digest(material)
     return DirectQuote(**values, quote_hash=digest, configured=configured)
 
 
@@ -148,7 +147,7 @@ def quote_matches_intent(intent, order):
         'units_per_yuan', 'fen_per_yuan', 'conversion_rounding', 'service_fen', 'fee_fen', 'total_fen',
                                                       'rate_numerator', 'rate_denominator', 'fee_basis', 'rounding')}
     material = {'contract_version': snapshot.contract_version, 'appid': intent.appid, 'mchid': intent.mchid, **values}
-    digest = hashlib.sha256(json.dumps(material, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    digest = compute_digest(material)
     try:
         calculated = quote_payment_fee(service_fen=snapshot.service_fen, rate_numerator=snapshot.rate_numerator,
             rate_denominator=snapshot.rate_denominator, fee_basis=snapshot.fee_basis, rounding=snapshot.rounding)

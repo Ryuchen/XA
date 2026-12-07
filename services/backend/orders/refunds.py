@@ -1,6 +1,5 @@
 """Cumulative refunds recover exact original successful credits, atomically."""
 import hashlib
-import json
 from collections import defaultdict
 from fractions import Fraction
 from django.conf import settings
@@ -17,6 +16,7 @@ from users.models import EscortProfile
 from wallet.models import IncomeHold, Transaction, Wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.notifier import owner_account_id
+from common.canonical_json import digest
 from .models import Order, OrderRefund, RefundRecoveryLine
 from .settlement import SettlementError
 
@@ -122,7 +122,7 @@ def proportional_targets(weights,total):
 
 def request_fingerprint(amount,reason,allocation=None):
     intent = [amount,reason] if allocation is None else [amount,reason,allocation]
-    return hashlib.sha256(json.dumps(intent,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+    return digest(intent, ascii_safe=False, compact=False)
 
 def refund_amount_from_api(order, amount, units):
     """Recover the refund engine's original input unit from an explicit API unit."""
@@ -660,7 +660,7 @@ def build_refund_plan(order,*,refund_amount=None,lock=False,exclude_refund_id=No
     if referral_funding:
         facts['referral_funding'] = [referral_funding.pk, referral_funding.receipt_id,
                                      referral_funding.amount, referral_funding.request_key]
-    fingerprint = hashlib.sha256(json.dumps(facts,sort_keys=True,default=str).encode()).hexdigest()
+    fingerprint = digest(facts, compact=False, stringify_unknown=True)
     signed = {'order_id': order.pk, 'refund_amount': amount, 'fingerprint': fingerprint}
     if legacy_return:
         from .legacy_funding_refunds import evidence_key

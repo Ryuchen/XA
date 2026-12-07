@@ -1,12 +1,11 @@
 """Receipt-local proof of sequential add-on payments after a third refund."""
-import hashlib
-import json
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 from django.core.exceptions import ValidationError
 from django.db.models import Q, Sum
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 
 
 def _verify(run, *, witness_receipt_id=None, order_locked=False):
@@ -45,7 +44,7 @@ def _verify(run, *, witness_receipt_id=None, order_locked=False):
               'participants', 'rounding_surplus', 'rounding_transaction_id'} if is_refund else
              {'payment_id', 'handover_id', 'accepted_at', 'decisions', 'before_shares', 'after_shares'} if is_handover else
              {'payment_id', 'payment_transaction_id', 'sources'})
-    digest = hashlib.sha256(json.dumps(snap, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    digest = compute_digest(snap)
     if revision.previous_transfer_id:
         extra |= {'previous_transfer_id', 'previous_transfer_hash'}
     if revision.previous_round_id:
@@ -462,7 +461,7 @@ def _verify_third_transfer(version, *, witness_receipt_id=None, order_locked=Fal
     prior_round = version.previous_round
     if prior_round:
         keys |= {'previous_round_id', 'previous_round_hash'}
-    digest = hashlib.sha256(json.dumps(snap, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    digest = compute_digest(snap)
     if (not isinstance(snap, dict) or set(snap) != keys or snap['kind'] != 'POINTS_THIRD_TRANSFER_V1'
             or digest != version.evidence_hash or third.order_id != order.pk
             or third.evidence_hash != third_digest(third.snapshot) or snap['third_id'] != third.pk

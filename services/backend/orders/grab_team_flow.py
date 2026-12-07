@@ -11,6 +11,7 @@ from stores.db import transaction
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused
 
 from club_accounts.permissions import IsClubAccountAuthenticated
+from common.api_envelope import error_response
 from .grab_customer_review import PendingGrabCancellationReview
 from .grab_round_facts import (GrabRoundReviewRequired, admit_pending_grab_wallet, latest_round_state,
                                locked_latest_round_id, pool_exists)
@@ -109,7 +110,7 @@ class TeamInviteView(APIView):
             return Response({'code': 404, 'msg': '抢单订单不存在'}, status=404)
         state = _advance_due_round(order_id)
         if state is None and applies(order_id):
-            return Response({'code': 409, 'errorCode': 'GRAB_ROUND_REVIEW', 'msg': '当前抢单轮次待核对'}, status=409)
+            return error_response(409, 'GRAB_ROUND_REVIEW', '当前抢单轮次待核对')
         partner = request.data.get('partner_id')
         if not state or type(partner) is not int or partner <= 0 or partner == request.account.pk:
             return Response({'code': 400, 'msg': '请选择其他陪玩组队'}, status=400)
@@ -119,17 +120,15 @@ class TeamInviteView(APIView):
             result = record_intent(state.round_id, request.account.pk, 'INVITE', key,
                                    {'partner_id': partner}, team_flow=True, actor_snapshot=request.account)
         except GrabRequestConflict as exc:
-            return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': str(exc)}, status=409)
+            return error_response(409, 'REQUEST_ID_CONFLICT', str(exc))
         except PendingGrabCancellationReview:
-            return Response({'code': 409, 'errorCode': 'GRAB_ROUND_REVIEW', 'msg': '订单正在核对，暂时无法组队'}, status=409)
+            return error_response(409, 'GRAB_ROUND_REVIEW', '订单正在核对，暂时无法组队')
         except ValueError as exc:
             return Response({'code': 400, 'msg': str(exc)}, status=400)
         if result.state == 'PENDING':
-            return Response({'code': 409, 'errorCode': 'GRAB_INVITE_PENDING', 'receipt_id': result.receipt_id,
-                             'msg': '邀请已登记，结果待确认，请用原请求号重试'}, status=409)
+            return error_response(409, 'GRAB_INVITE_PENDING', '邀请已登记，结果待确认，请用原请求号重试', receipt_id=result.receipt_id)
         if result.state not in ('BEFORE', 'AFTER'):
-            return Response({'code': 409, 'errorCode': 'GRAB_INVITE_REVIEW',
-                             'msg': '邀请时间待核对，请勿重新发起'}, status=409)
+            return error_response(409, 'GRAB_INVITE_REVIEW', '邀请时间待核对，请勿重新发起')
         team = OrderGrabTeamDraft.objects.filter(round__pool__order_id=order_id,
             round__receipt_probes__pk=result.receipt_id, captain=request.account, partner_id=partner, request_key=key).first()
         if not team:
@@ -137,7 +136,7 @@ class TeamInviteView(APIView):
         if result.state == 'AFTER':
             if team.round_id == state.round_id:
                 _release_late_team(team.pk, confirmation=False, receipt_id=result.receipt_id)
-            return Response({'code': 409, 'errorCode': 'GRAB_INVITE_CLOSED', 'msg': '本轮邀请已截止'}, status=409)
+            return error_response(409, 'GRAB_INVITE_CLOSED', '本轮邀请已截止')
         if team.round_id == state.round_id and state.status in ('OPEN', 'PARKED'):
             from site_messages.grab_invite import schedule
             schedule(result.receipt_id)
@@ -246,7 +245,7 @@ class TeamActionView(APIView):
                     if apply_team_withdrawal(order, round_, receipt) is None:
                         return Response({'code': 409, 'msg': '原组队轮次已结束'}, status=409)
         except PendingGrabCancellationReview:
-            return Response({'code': 409, 'errorCode': 'GRAB_ROUND_REVIEW', 'msg': '订单正在核对，暂时无法确认组队'}, status=409)
+            return error_response(409, 'GRAB_ROUND_REVIEW', '订单正在核对，暂时无法确认组队')
         except ValueError as exc:
             return Response({'code': 400, 'msg': str(exc)}, status=400)
         if result.state == 'AFTER' and action == 'confirm':

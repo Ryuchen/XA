@@ -16,6 +16,7 @@ from engagement.invite_codes import InviteCodeUnavailable, active_boss, invite_s
 from stores.context import current_store
 from wallet.models import IdempotencyKey
 
+from common.canonical_json import digest
 from .invite_referral_binding import AUDIT_RESOURCE, SCOPE
 from .models import AdminAuditLog
 from .permissions import HasConsolePerm
@@ -57,7 +58,7 @@ def _original_record(actor, owner_id, code, source, reference_id):
     evidence = {'source': source, 'code_sha256': sha256(code.encode('ascii')).hexdigest(),
                 'owner_account_id': owner_id, 'owner_business_cycle': cycle}
     # Keep the fingerprint tied to the exact v1 binding request and current operator cycle.
-    fingerprint = sha256(json.dumps([receipt.request_id, actor.business_cycle, evidence], sort_keys=True).encode()).hexdigest()
+    fingerprint = digest([receipt.request_id, actor.business_cycle, evidence], compact=False)
     if receipt.response != evidence or not hmac.compare_digest(receipt.request_fingerprint, fingerprint):
         return None
     audits = list(AdminAuditLog.objects.filter(resource=AUDIT_RESOURCE, object_id=str(owner_id),

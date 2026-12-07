@@ -9,6 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from stores.context import store_context
 from stores.db import transaction as tenant_transaction
+from common.api_envelope import error_response
 from .hosts import is_admin_host
 from .models import (PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation,
                      PlatformPointsFundingOperation, PlatformReferralFundingOperation,
@@ -98,7 +99,7 @@ class PlatformReferralFundingView(APIView):
         try:
             result = reserve(request.auth, slug, claim_id, request.data)
         except RepaymentError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         response = Response({'code': 0, 'data': result})
         response['Cache-Control'] = 'no-store'
         return response
@@ -136,7 +137,7 @@ class PlatformReferralFundingQuoteView(APIView):
             response['Cache-Control'] = 'no-store'
             return response
         except RepaymentError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except DatabaseError:
             return Response({'code': 503, 'msg': '补资试算暂不可用'}, status=503)
 
@@ -191,10 +192,9 @@ class PlatformReferralFundingVoidView(APIView):
                     detail={'reason': reason.strip(), 'original_actor_id': str(operation.actor_id)})
             return Response({'code': 0, 'data': {'status': 'REJECTED'}})
         except RepaymentError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except (DatabaseError, ValidationError):
-            return Response({'code': 503, 'errorCode': 'REFERRAL_FUNDING_UNCERTAIN',
-                             'msg': '核对暂不可用，请稍后重试'}, status=503)
+            return error_response(503, 'REFERRAL_FUNDING_UNCERTAIN', '核对暂不可用，请稍后重试')
 
 
 class PlatformReferralFundingReleaseView(APIView):
@@ -273,10 +273,9 @@ class PlatformReferralFundingReleaseView(APIView):
             response['Cache-Control'] = 'no-store'
             return response
         except RepaymentError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except (DatabaseError, ValidationError):
-            return Response({'code': 503, 'errorCode': 'REFERRAL_FUNDING_UNCERTAIN',
-                             'msg': '释放结果待核对，请使用原请求重试'}, status=503)
+            return error_response(503, 'REFERRAL_FUNDING_UNCERTAIN', '释放结果待核对，请使用原请求重试')
 
 
 class PlatformReferralFundingReleaseVoidView(APIView):
@@ -331,9 +330,9 @@ class PlatformReferralFundingReleaseVoidView(APIView):
                     detail={'reason': reason, 'original_actor_id': str(op.actor_id)})
             return Response({'code': 0, 'data': {'status': 'REJECTED'}})
         except RepaymentError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except (DatabaseError, ValidationError):
-            return Response({'code': 503, 'errorCode': 'REFERRAL_FUNDING_UNCERTAIN', 'msg': '核对暂不可用'}, status=503)
+            return error_response(503, 'REFERRAL_FUNDING_UNCERTAIN', '核对暂不可用')
 
 
 class PlatformReferralFundingRequestStatusView(APIView):
@@ -364,6 +363,6 @@ class PlatformReferralFundingRequestStatusView(APIView):
         except (ValueError, TypeError, AttributeError):
             return Response({'code': 400, 'msg': '请求编号无效'}, status=400)
         except RepaymentError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except DatabaseError:
             return Response({'code': 503, 'msg': '操作状态暂不可用'}, status=503)

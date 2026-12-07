@@ -1,8 +1,6 @@
 """Recover precise gift payments while the original income is frozen."""
 from dataclasses import replace
 from datetime import timedelta
-import hashlib
-import json
 
 from django.conf import settings
 from django.core import signing
@@ -15,6 +13,7 @@ from wallet.models import IncomeHold, SettlementClockEvidence, Transaction, Wall
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.settlement_clocks import SettlementClockError, receipt, sample, valid_evidence
 
+from common.canonical_json import digest
 from .gift_refund_deposit import CASH_DEPOSIT
 from .gift_refund_rounding import ROUNDING, amount_in_hundredths
 from .gift_wallet_evidence import (GIFT_REFUND_CUTOVER, GiftRecovery, gift_recipient_cycle, gift_source_evidence,
@@ -362,7 +361,7 @@ def build_plan(order, requested, *, lock=False, draft_refund_id=None, gift_case_
         facts[GIFT_REFUND_CUTOVER] = cutover
     if cash_amount:
         facts['deposit_paid_hundredths'] = profile.deposit_paid_hundredths
-    fingerprint = hashlib.sha256(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()
+    fingerprint = digest(facts, compact=False, stringify_unknown=True)
     signed = {'order_id': order.pk, 'store': current_store().slug, 'coin_units_per_coin': COIN_HUNDREDTHS,
               'refund_amount': amount, 'fingerprint': fingerprint}
     funded_amount = convert_coin_units(referral_amount, original_units, COIN_HUNDREDTHS)

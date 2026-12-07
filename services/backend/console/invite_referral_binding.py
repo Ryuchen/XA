@@ -14,6 +14,7 @@ from stores.context import current_store
 from wallet.models import IdempotencyKey
 from wallet.services import DERIVED_KEY_PREFIX, MAX_REQUEST_ID_LENGTH, claim_idempotency_key, normalize_request_id
 
+from common.canonical_json import digest
 from .models import AdminAuditLog
 from .permissions import get_account_permissions, is_console_account
 
@@ -100,7 +101,7 @@ def bind_invite(request, owner_id):
     code_digest = sha256(code.encode('ascii')).hexdigest()
     evidence = {'source': source, 'code_sha256': code_digest,
                 'owner_account_id': owner_id, 'owner_business_cycle': owner.business_cycle}
-    fingerprint = sha256(json.dumps([key, actor.business_cycle, evidence], sort_keys=True).encode()).hexdigest()
+    fingerprint = digest([key, actor.business_cycle, evidence], compact=False)
     receipts = IdempotencyKey.objects.filter(account=actor, request_id=key)
     receipt = receipts.select_for_update().first()
     if receipt is not None:

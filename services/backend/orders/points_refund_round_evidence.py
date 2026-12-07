@@ -5,15 +5,14 @@ post and verify the actual refund, release and receipt-use events in their
 transaction before creating a version.  It intentionally does not open a new
 refund path or infer missing historical funds.
 """
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 
 
 def _digest(snapshot):
-    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(snapshot)
 
 
 def _facts(order, posting, *, current_release=None):

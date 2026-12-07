@@ -3,14 +3,13 @@
 This records actual refund/debit facts and a reservation plan. It does not
 release a receipt, close an aftersale, or authorize the remaining payout.
 """
-import hashlib
-import json
 
 from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
 from engagement.models import OrderFundingAllocation
 from stores.db import transaction
+from common.canonical_json import digest
 from .models import (OrderPointsFollowupFundingRevision, OrderPointsFundingAllocation, OrderPointsFundingRelease,
                      OrderPointsRefundSettlement, OrderPointsRefundSettlementPerson,
                      OrderProvider, PointsNegotiationPosting)
@@ -33,8 +32,7 @@ def _digest(posting, prior_settlement_id, paid_person_id, allocations, releases,
                paid_person_id, allocations, releases, values]
     if addon_snapshot is not None:
         payload.append(addon_snapshot)
-    return hashlib.sha256(json.dumps(payload, separators=(',', ':'), ensure_ascii=True,
-                                     sort_keys=sort_keys).encode()).hexdigest()
+    return digest(payload, sorted_keys=sort_keys)
 
 
 def revision_hash_matches(row, posting, values, rebuilt_addons):

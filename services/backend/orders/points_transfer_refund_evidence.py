@@ -4,8 +4,6 @@ This is an isolated-test building block, not an authorization or a refund.
 The caller must persist the returned facts together with the agreed proposal
 inside the posting transaction and verify both before using them as evidence.
 """
-import hashlib
-import json
 from copy import deepcopy
 from datetime import timedelta
 from types import SimpleNamespace
@@ -15,6 +13,7 @@ from rest_framework.exceptions import ValidationError
 
 from stores.context import current_store
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 from .models import (Order, OrderOriginalAttribution, OrderOriginalShareTransfer,
                      OrderParticipationSegment, OrderSegmentFinancialCoverage,
                      OrderSegmentFinancialSnapshot, OrderSegmentTransferBasis)
@@ -212,8 +211,7 @@ def _read_facts(order, *, lock):
 
 
 def digest(facts):
-    return hashlib.sha256(json.dumps(facts, sort_keys=True, separators=(',', ':'),
-                                    ensure_ascii=True).encode()).hexdigest()
+    return compute_digest(facts)
 
 
 def _prior_settlement(order):

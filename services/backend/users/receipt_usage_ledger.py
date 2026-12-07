@@ -4,8 +4,6 @@ All callers must write their underlying allocation/release and this ledger in
 one tenant transaction. Until every writer does so this module must not be
 used to authorize spending or replace existing reconciliation.
 """
-import hashlib
-import json
 import re
 
 from django.conf import settings
@@ -13,6 +11,7 @@ from django.core.exceptions import ValidationError
 from stores.context import current_store
 from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
+from common.canonical_json import digest as compute_digest
 from .models import PassReceiptUsageEvent, PassReceiptUsageState, PassRefundRepaymentReceipt
 
 ZERO_HASH = '0' * 64
@@ -67,7 +66,7 @@ def _locked_receipt(receipt_id):
 def _digest(receipt, version, key, kind, allocation_key, amount, source_digest, previous):
     data = [current_store().slug, receipt.pk, receipt.request_key, receipt.amount,
             version, key, kind, allocation_key, amount, source_digest, previous]
-    return hashlib.sha256(json.dumps(data, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(data, sorted_keys=False)
 
 
 def _validate_state(receipt, state, *, lock, before=None):

@@ -1,6 +1,5 @@
 """Store-local delegation, review decisions and immutable publication evidence."""
 import hashlib
-import json
 from contextlib import nullcontext
 
 from django.db import DatabaseError, InterfaceError, transaction as directory_transaction
@@ -17,6 +16,7 @@ from stores.context import current_store
 from stores.db import transaction
 from stores.models import StoreProvisioningClaim
 
+from common.canonical_json import digest
 from .db_conflict import api_lock_conflict
 from .models import (
     ProviderFeedDraft, ProviderFeedModerationAction, ProviderFeedModerationGrant,
@@ -280,7 +280,7 @@ def moderate(request, kind, target_id, values):
         else:
             grant = _require_grant(actor, member)
         request_id = values['client_request_id']
-        fingerprint = hashlib.sha256(json.dumps([kind, target_id, values], sort_keys=True).encode()).hexdigest()
+        fingerprint = digest([kind, target_id, values], compact=False)
         original = ProviderFeedModerationAction.objects.filter(actor=actor, client_request_id=request_id).first()
         if original:
             if original.request_sha256 != fingerprint:

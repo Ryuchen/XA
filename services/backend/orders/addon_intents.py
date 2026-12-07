@@ -1,7 +1,5 @@
 """Persist reviewed add-on intentions without posting a payment."""
 
-import hashlib
-import json
 
 from django.utils import timezone
 from rest_framework.response import Response
@@ -11,6 +9,8 @@ from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import IsConsoleUser, get_account_permissions
 from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+from common.canonical_json import digest
+from common.api_envelope import error_response
 from .addon_offers import AddonSelectionError, _owner_order, quote_coin_units, validate_selection
 from .models import (Order, OrderAddonIntent, OrderSegmentFinancialCoverage,
                      OrderSegmentFinancialSnapshot, ServiceAddonConfiguration)
@@ -49,8 +49,7 @@ def _clean(data, *, staff):
 
 
 def _hash(data):
-    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False,
-                                     separators=(',', ':')).encode('utf-8')).hexdigest()
+    return digest(data, ascii_safe=False)
 
 
 def _commission(segment, *, allow_refund_review=False, lock=True):
@@ -198,8 +197,7 @@ def _create_locked(request, order, *, staff, lifecycle=None):
             units = quote_coin_units(order, lock=True)
             submitted_units = request.data.get('coin_units_per_coin')
             if units != (submitted_units or LEGACY_COIN_UNITS):
-                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                 'msg': '店币金额单位已变化，请重新报价'}, status=409)
+                return error_response(409, 'WALLET_UNIT_CHANGED', '店币金额单位已变化，请重新报价')
             if convert_coin_units(amount, LEGACY_COIN_UNITS, units) != request.data['expected_amount']:
                 raise AddonSelectionError('加购价格已变化，请重新核对')
             if not staff and config.condition_mode != ServiceAddonConfiguration.ConditionMode.NONE:

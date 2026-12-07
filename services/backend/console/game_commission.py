@@ -7,6 +7,7 @@ from stores.db import transaction
 
 from orders.game_commission import preview_rate, validate_rules
 from orders.models import GameCategory, GameCommissionProfile, Gameplay, ServiceItem
+from common.api_envelope import error_response
 from .models import AdminAuditLog
 from .pagination import ConsolePagination
 from .permissions import IsConsoleUser, get_account_permissions
@@ -165,8 +166,7 @@ class GameCommissionConfigView(APIView):
                 row = GameCommissionProfile.objects.select_for_update().filter(game_category=category).first()
                 old = _serialized(row)
                 if (row.version if row else 0) != version:
-                    return Response({'code': 409, 'errorCode': 'CONFIG_CHANGED',
-                                     'msg': '配置已变化，请刷新后重新核对'}, status=409)
+                    return error_response(409, 'CONFIG_CHANGED', '配置已变化，请刷新后重新核对')
                 if row is None:
                     row = GameCommissionProfile(game_category=category, game=game, version=1, rules=rules)
                 else:

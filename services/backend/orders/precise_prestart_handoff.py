@@ -1,6 +1,4 @@
 """Append exact pre-service assignment versions without changing the paid split."""
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 
@@ -8,6 +6,7 @@ from engagement.default_funding_refunds import verified_sources, verify_default_
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.models import Wallet
 
+from common.canonical_json import digest
 from .models import OrderPlatformSubsidy, OrderPointsFundingAllocation, OrderPrestartHandoff, OrderStatusLog, OrderTransferSeat, Reservation
 from .precise_settlement_models import OrderPreciseSettlementShare
 from .settlement import SettlementError, compute_provider_income
@@ -35,7 +34,7 @@ def confirms_precise_handoff(data):
 
 def fingerprint(operator_id, commands, reason):
     value = [operator_id, commands, reason]
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+    return digest(value, sorted_keys=False, ascii_safe=False)
 
 
 def _sources(order, plan):

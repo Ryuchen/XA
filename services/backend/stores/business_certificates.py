@@ -12,6 +12,7 @@ from rest_framework import serializers
 from rest_framework.response import Response
 
 from common.catalog_images import readable_image
+from common.api_envelope import error_response
 from .models import PlatformAuditEvent, Store, StoreBusinessCertificate
 from .platform_accounts import AccountChangeError, _locked_actor
 from .platform_store_management import PlatformStoreManagementBase
@@ -86,8 +87,7 @@ def _private_response(response):
 
 
 def _unavailable():
-    return _private_response(Response({'code': 503, 'errorCode': 'STORE_CERTIFICATE_UNAVAILABLE',
-                                      'msg': '门店证照暂不可核对，请稍后重试'}, status=503))
+    return _private_response(error_response(503, 'STORE_CERTIFICATE_UNAVAILABLE', '门店证照暂不可核对，请稍后重试'))
 
 
 class PlatformBusinessCertificatesView(PlatformStoreManagementBase):
@@ -120,13 +120,11 @@ class PlatformBusinessCertificatesView(PlatformStoreManagementBase):
                 prior = records.filter(client_request_id=data['client_request_id']).first()
                 if prior is not None:
                     if (prior.sha256, prior.expires_on, prior.supersedes_id) != (digest, data['expires_on'], expected):
-                        return Response({'code': 409, 'errorCode': 'STORE_CERTIFICATE_REQUEST_CONFLICT',
-                                         'msg': '同一请求编号已用于其他证照资料'}, status=409)
+                        return error_response(409, 'STORE_CERTIFICATE_REQUEST_CONFLICT', '同一请求编号已用于其他证照资料')
                     return _private_response(Response({'code': 0, 'data': _metadata(prior)}))
                 current_id = records.values_list('pk', flat=True).first()
                 if current_id != expected:
-                    return Response({'code': 409, 'errorCode': 'STORE_CERTIFICATE_CHANGED',
-                                     'msg': '当前证照已变化，请重新读取后确认'}, status=409)
+                    return error_response(409, 'STORE_CERTIFICATE_CHANGED', '当前证照已变化，请重新读取后确认')
                 record = StoreBusinessCertificate.objects.create(store=store, confirmed_by=actor,
                     supersedes_id=current_id, client_request_id=data['client_request_id'], expires_on=data['expires_on'],
                     document=document, content_type=content_type, sha256=digest)

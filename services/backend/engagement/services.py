@@ -1,5 +1,3 @@
-import hashlib
-import json
 import secrets
 import string
 from datetime import timedelta
@@ -12,6 +10,7 @@ from rest_framework.exceptions import APIException, NotFound, ValidationError
 from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from stores.license_benefits import LicenseFeatureDenied, skip_denied_benefit
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
+from common.canonical_json import digest
 from .models import (
     Broadcast, BroadcastRule, ClubOperationConfig, LotteryCampaign, LotteryDraw,
     LotteryBatch, LotteryPityState, MemberProfile, MemberTag, PointLedger, RewardClaim, RewardItem,
@@ -587,7 +586,7 @@ def request_key(value):
 
 
 def fingerprint(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return digest(value, ascii_safe=False, compact=False)
 
 
 def reward_wallet(account, reward):

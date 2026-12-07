@@ -3,13 +3,12 @@ from django.conf import settings
 from django.utils import timezone
 from copy import copy
 from contextlib import ExitStack
-import hashlib
-import json
 
 from club_accounts.models import ClubAccount
 from stores.db import transaction
 from users.models import EscortProfile
 
+from common.canonical_json import digest
 from .models import Order, OrderPrestartHandoff, OrderProvider, OrderStatusLog, Reservation
 from .state_machine import IllegalTransitionError, log_only
 
@@ -24,7 +23,7 @@ def _legacy_review_key(order):
     payload = {'order_id': order.pk, 'service_id': order.service_id,
                'game_commission_snapshot': order.game_commission_snapshot,
                'provider_requirement_snapshot': order.provider_requirement_snapshot}
-    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(payload, ascii_safe=False)
 
 
 def legacy_minimum_status(order):

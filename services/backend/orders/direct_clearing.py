@@ -12,7 +12,6 @@ For this test domain only, channel and local clocks may differ by at most
 five minutes; live deployment needs an independently validated clock policy.
 """
 import hashlib
-import json
 from datetime import timedelta
 
 from stores.db import transaction
@@ -22,6 +21,7 @@ from club_accounts.models import ClubAccount, LegacyAccountMap
 from engagement.models import ConsumptionConfirmation, PointLedger
 from wallet.models import ProviderReport
 
+from common.canonical_json import digest
 from .direct_clearing_models import DirectClearingBatch, DirectClearingLine
 from .direct_payment import _require_test_domain
 from .direct_payment_models import DirectPaymentIntent
@@ -40,8 +40,7 @@ TEST_CHANNEL_CLOCK_SKEW = timedelta(minutes=5)
 
 
 def _digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
-                                     allow_nan=False).encode('utf-8')).hexdigest()
+    return digest(value, ascii_safe=False, allow_nan=False)
 
 
 def _line(key, book, side, account_code, amount, *, user_id=None, account_id=None):

@@ -1,10 +1,10 @@
 """One store's withdrawal rule snapshot and serialization with edits."""
 import hashlib
-import json
 
 from django.conf import settings
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .models import MIN_WITHDRAW_AMOUNT_KEY, WITHDRAW_TAX_RATE_KEY, SystemConfig
 from .money import (LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units,
                     submitted_coin_units)
@@ -57,7 +57,7 @@ def withdraw_rule_snapshot(*, lock=False):
     values = {'min_amount': minimum, 'balance_threshold': threshold, 'tax_rate': rate}
     if units != LEGACY_COIN_UNITS:
         values['coin_units_per_coin'] = units
-    values['version'] = hashlib.sha256(json.dumps(values, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    values['version'] = digest(values)
     return values
 
 
@@ -88,7 +88,7 @@ def withdraw_config_fingerprint(*, lock=False):
     rows = rows.values('id', 'key', 'value', 'updated_at')
     identity = [{'id': row['id'], 'key': row['key'], 'value': row['value'],
                  'updated_at': row['updated_at'].isoformat()} for row in rows]
-    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(identity)
 
 
 def withdrawal_setup_snapshot():

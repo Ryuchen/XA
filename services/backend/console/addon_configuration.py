@@ -12,6 +12,7 @@ from orders.amount_contract import order_amount_units
 from orders.models import ServiceItem, ServiceAddonConfiguration, ServiceAddonPriceOption
 from wallet.book_write_gate import admit_wallet_write
 from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
+from common.api_envelope import error_response
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -81,7 +82,7 @@ class ServiceAddonConfigurationView(APIView):
                     return Response({'code': 400, 'msg': '请选择同一游戏的主服务和加购项目'}, status=400)
                 row = ServiceAddonConfiguration.objects.select_for_update().filter(service=main, addon=addon).first()
                 if (row.version if row else 0) != version:
-                    return Response({'code': 409, 'errorCode': 'CONFIG_CHANGED', 'msg': '配置已变化，请刷新后重试'}, status=409)
+                    return error_response(409, 'CONFIG_CHANGED', '配置已变化，请刷新后重试')
                 before = _item(row) if row else None
                 if row is None:
                     row = ServiceAddonConfiguration(service=main, addon=addon, version=1)
@@ -160,7 +161,7 @@ class ServiceAddonPriceOptionsView(APIView):
         with transaction.atomic():
             admit_wallet_write()
             if coin_units != order_amount_units():
-                return Response({'code': 409, 'errorCode': 'CONFIG_CHANGED', 'msg': '门店金额单位已变化，请刷新后重试'}, status=409)
+                return error_response(409, 'CONFIG_CHANGED', '门店金额单位已变化，请刷新后重试')
             # Follow the same service-then-configuration lock order as relationship edits.
             items = {row.pk: row for row in ServiceItem.objects.select_for_update().filter(
                 pk__in=[service_id, addon_id]).select_related('service_category').order_by('pk')}
@@ -174,7 +175,7 @@ class ServiceAddonPriceOptionsView(APIView):
             if not configuration:
                 return Response({'code': 404, 'msg': '请先配置主服务与加购关系'}, status=404)
             if configuration.version != version:
-                return Response({'code': 409, 'errorCode': 'CONFIG_CHANGED', 'msg': '配置已变化，请刷新后重试'}, status=409)
+                return error_response(409, 'CONFIG_CHANGED', '配置已变化，请刷新后重试')
             before = {'version': configuration.version, 'options': _price_options(configuration)}
             configuration.price_options.all().delete()
             ServiceAddonPriceOption.objects.bulk_create([

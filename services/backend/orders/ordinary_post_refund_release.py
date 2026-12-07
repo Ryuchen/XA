@@ -1,5 +1,4 @@
 """Return surplus receipt allocations caused by a later service transfer."""
-import hashlib
 import json
 from uuid import UUID
 
@@ -7,6 +6,7 @@ from rest_framework.exceptions import ValidationError
 from stores.context import current_store
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .models import OrderAddonFundingRelease, OrderAddonFundingReleaseRun, OrderPointsFundingAction, OrderPointsFundingAllocation
 from .points_funding_allocation import plan_release
 
@@ -14,8 +14,7 @@ from .points_funding_allocation import plan_release
 def _digest(run, facts):
     payload = [run.ordinary_transfer_revision_id, run.created_at.isoformat(), run.allocation_snapshot,
                run.required_amount, run.allocated_before, run.released_amount, facts]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True,
-                                    separators=(',', ':')).encode()).hexdigest()
+    return digest(payload)
 
 
 def verify_run(run):

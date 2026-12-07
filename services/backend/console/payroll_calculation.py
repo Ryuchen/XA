@@ -1,7 +1,5 @@
 """Explicit payroll snapshots and matching operating cost/revenue cohorts."""
 import calendar
-import hashlib
-import json
 import os
 from collections import defaultdict
 from datetime import datetime, time, timedelta, timezone as datetime_timezone
@@ -23,6 +21,7 @@ from orders.subsidy_wallet import (
 from wallet.models import RechargeRecord, Transaction
 from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.recharge_receipts import recharges_with_posted_principal
+from common.canonical_json import digest
 from .payroll_models import OperatingCost, PayrollConfig, PayrollRun, SalaryActivity, SalaryAssignment
 
 PLAN_FIELDS = ('name', 'base_fen', 'performance_fen', 'target_fen', 'target_scope',
@@ -59,8 +58,7 @@ def refund_accounting_enabled():
 
 
 def fingerprint(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
-                                     default=str).encode()).hexdigest()
+    return digest(value, ascii_safe=False, stringify_unknown=True)
 
 
 def verified_payroll_run_lines(run):

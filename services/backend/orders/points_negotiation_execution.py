@@ -7,8 +7,6 @@ is not evidence that the deposit has been recovered or that it is backed.
 from django.conf import settings
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
-import hashlib
-import json
 
 from club_accounts.models import LegacyAccountMap
 from stores.db import transaction
@@ -16,6 +14,7 @@ from users.models import EscortProfile
 from wallet.models import Wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 
+from common.canonical_json import digest
 from .financial_lock import lock_order_money
 from .models import NegotiationProposal
 from .negotiation_proposals import _decisions, _lock_case, _scope, _verified, enabled
@@ -53,8 +52,7 @@ def participant_snapshot(order):
 
 
 def participant_digest(proposal, rows):
-    return hashlib.sha256(json.dumps([proposal.pk, proposal.terms_hash, rows], sort_keys=True,
-                                    ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+    return digest([proposal.pk, proposal.terms_hash, rows])
 
 
 def _verify_transfer_terms_from_facts(posting, facts, history):

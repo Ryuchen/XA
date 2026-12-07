@@ -30,6 +30,7 @@ from wallet.store_card_funding import StoreCardCredit, credit_store_card_cash
 from wallet.store_card_history import read_store_card_history
 from wallet.store_card_issuance import StoreCardIssuancePolicy
 from wallet.store_card_models import BossCard, PrepaidCardProduct
+from common.api_envelope import NoStoreCacheMixin
 
 
 _MAX_ID = 2 ** 63 - 1
@@ -171,7 +172,7 @@ def _bank_data(request, entry):
     return data
 
 
-class _StaffBankView(APIView):
+class _StaffBankView(NoStoreCacheMixin, APIView):
     authentication_classes = [ClubAccountAuthentication]
     permission_classes = [IsClubAccountAuthenticated]
     parser_classes = [JSONParser]
@@ -179,11 +180,6 @@ class _StaffBankView(APIView):
     def require_role(self, request, role=CARD_BANK_VERIFIER):
         if not _permitted(request.account, role=role):
             raise PermissionDenied('需要本店店存卡银行登记或核证授权')
-
-    def finalize_response(self, request, response, *args, **kwargs):
-        response = super().finalize_response(request, response, *args, **kwargs)
-        response['Cache-Control'] = 'no-store'
-        return response
 
 
 class StoreCardHistoryView(_StaffBankView):

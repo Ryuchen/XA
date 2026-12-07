@@ -1,12 +1,11 @@
 """Plan platform-funded safe-box termination and provider recoveries."""
-import hashlib
-import json
 
 from django.conf import settings
 from django.core import signing
 from stores.db import transaction
 from django.utils import timezone
 
+from common.canonical_json import digest
 from .models import Order, OrderPlatformSubsidy, OrderPlatformSubsidyShare
 from .refunds import RefundError
 
@@ -128,7 +127,7 @@ def preview(order, allocation, *, lock=False, with_recovery=False):
     data['execution_block_code'] = LEGACY_AGREEMENT_BLOCK
     data['execution_block_reason'] = LEGACY_AGREEMENT_MESSAGE
     facts = {key: value for key, value in data.items() if key != 'recovery_plan_token'}
-    fingerprint = hashlib.sha256(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()
+    fingerprint = digest(facts, compact=False, stringify_unknown=True)
     data['plan_token'] = signing.dumps({'order_id': order.pk, 'fingerprint': fingerprint},
                                        salt='orders.subsidy-negotiation.v1', compress=True)
     return (data, recovery) if with_recovery else data

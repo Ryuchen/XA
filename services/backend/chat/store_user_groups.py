@@ -1,7 +1,5 @@
 """Store-local group operations for an explicitly authorized employee."""
 
-import hashlib
-import json
 
 from django.db.models import F
 from django.utils import timezone
@@ -11,6 +9,7 @@ from club_accounts.models import ClubAccount
 from engagement.models import ClubContent
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .group_authorization import (GroupRequestConflict, active_account, authorized_group_read, check_staff_origin,
                                   identity_matches, is_local, lock_accounts, lock_policy, request_value,
                                   require_open_policy, require_staff_grant)
@@ -27,7 +26,7 @@ def _locked_group(group):
 
 
 def _fingerprint(action, *payload):
-    return hashlib.sha256(json.dumps([action, *payload], separators=(',', ':')).encode()).hexdigest()
+    return digest([action, *payload], sorted_keys=False)
 
 
 def _replay(operator, request_id, fingerprint):

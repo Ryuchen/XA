@@ -5,6 +5,7 @@ from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
 
+from common.api_envelope import error_response
 from .grab_customer_review import default_timed_cancel_key, request_cancellation
 from .grab_receipt_probe import GrabRequestConflict, record_intent
 from .grab_round_facts import GrabRoundReviewRequired
@@ -37,8 +38,7 @@ def _cutover_result(order_id, account_id, result, key, state):
             return Response(review, status=409)
         return Response({'code': 0, 'msg': '订单已取消', 'data': {'status': 'CANCELLED'}})
     if len(refunds) != 1 or not result or result.state != 'BEFORE' or refunds[0].client_request_id != key:
-        return Response({'code': 409, 'errorCode': 'REFUND_RECEIPT_REVIEW',
-                         'msg': '请按原取消请求编号核对退款'}, status=409)
+        return error_response(409, 'REFUND_RECEIPT_REVIEW', '请按原取消请求编号核对退款')
     refund = refunds[0]
     try:
         with transaction.atomic():
@@ -87,14 +87,14 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
                                {'reason': reason}, single_flow=not team, team_flow=team,
                                replay_only=not active)
     except GrabRequestConflict as exc:
-        return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': str(exc)}, status=409)
+        return error_response(409, 'REQUEST_ID_CONFLICT', str(exc))
     except GrabRoundReviewRequired:
         return request_cancellation(request, order_id, request_key=request_key)
     except ValueError as exc:
         return Response({'code': 400, 'msg': str(exc)}, status=400)
 
     if result and result.state == 'AFTER':
-        return Response({'code': 409, 'errorCode': 'GRAB_CANCEL_CLOSED', 'msg': '订单取消时限已到'}, status=409)
+        return error_response(409, 'GRAB_CANCEL_CLOSED', '订单取消时限已到')
     if state.status == 'CANCELLED':
         replayed = _cutover_result(order_id, request.account.pk, result, key, state)
         if replayed is not None:
@@ -110,9 +110,9 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
     try:
         outcome = resolve(order_id)
     except SettlementError:
-        return Response({'code': 409, 'errorCode': 'REFUND_LEDGER_INCOMPLETE', 'msg': '取消退款凭据待核对'}, status=409)
+        return error_response(409, 'REFUND_LEDGER_INCOMPLETE', '取消退款凭据待核对')
     if outcome in ('WALLET_BOOK_WRITE_PAUSED', 'WALLET_BOOK_GATE_UNAVAILABLE'):
-        return Response({'code': 503, 'errorCode': outcome, 'msg': '钱包退款待处理，请稍后按原取消编号重试'}, status=503)
+        return error_response(503, outcome, '钱包退款待处理，请稍后按原取消编号重试')
     if outcome == 'WAIT_ROUND_REVIEW':
         return request_cancellation(request, order_id, request_key=request_key)
     if outcome != 'CANCELLED':

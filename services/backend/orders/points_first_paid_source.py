@@ -3,11 +3,10 @@
 Receipt callers already hold their own receipt lock: this routine never locks
 the order, money mutex, another receipt or the provider wallet.
 """
-import hashlib
-import json
 from collections import defaultdict
 
 from django.core.exceptions import ValidationError
+from common.canonical_json import digest as compute_digest
 
 
 def verify_original_addons(order, settlement, person, boundary, *, receipt_id=None):
@@ -169,7 +168,7 @@ def verify_current(posting, release, *, receipt_id=None):
     snapshot = next((item for item in snapshots if item.segment_id == person.segment_id), None)
     assignment = OrderProvider.objects.filter(order=order, provider_account_id=person.segment.provider_account_id).first()
     payload = [posting.pk, person.pk, person.amount, person.income_transaction_id, evidence.allocation_snapshot]
-    digest = hashlib.sha256(json.dumps(payload, separators=(',', ':')).encode()).hexdigest()
+    digest = compute_digest(payload, sorted_keys=False)
     if (not source or source.pk != release.original_settlement_id
             or source.redemption_id != posting.points_refund.redemption_id
             or source.finalized_at or source.inviter_transaction_id or source.store_transaction_id

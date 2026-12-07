@@ -1,13 +1,12 @@
 """Reserve the fully funded settlement for an ordinary refund with add-ons."""
 from dataclasses import asdict
-import hashlib
-import json
 
 from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from common.canonical_json import digest as compute_digest
 from .ordinary_addon_production import eligible as _ordinary_addon_eligible
 from .models import (NegotiationExecution, OrderAddonPayment, OrderOrdinaryRefundAddonSettlementEvidence,
                      OrderPointsSettlement, OrderPointsSettlementFunding)
@@ -93,7 +92,7 @@ def _economics_locked(order, plan, uses):
 
 
 def _digest(facts):
-    return hashlib.sha256(json.dumps(facts, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+    return compute_digest(facts)
 
 
 def _parts(economics):

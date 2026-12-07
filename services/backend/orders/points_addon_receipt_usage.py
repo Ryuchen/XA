@@ -3,8 +3,6 @@
 The rebuilding function performs current reads only: callers must hold the
 receipt lock, never acquire another order's locks from this module.
 """
-import hashlib
-import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -16,6 +14,7 @@ from rest_framework.exceptions import ValidationError
 
 from stores.context import current_store
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 from .models import (OrderAddonPayment, OrderOriginalShareTransfer, OrderPointsFundingAllocation,
                      OrderPrestartHandoff, OrderSegmentFinancialSnapshot)
 from .points_business_access import _scope as _points_scope
@@ -264,8 +263,7 @@ def prelock(order, *, payment_id=None):
 
 
 def digest(snapshot):
-    return hashlib.sha256(json.dumps(snapshot, ensure_ascii=True, sort_keys=True,
-                                     separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(snapshot)
 
 
 def facts(refund, *, read_receipt_id=None, _event_history=True):

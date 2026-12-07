@@ -4,6 +4,7 @@ from rest_framework.views import APIView
 
 from console.permissions import IsConsoleUser, get_account_permissions
 from console.pagination import ConsolePagination
+from common.api_envelope import error_response
 from .models import OrderTimeoutConfigHistory
 from .timeout import current_timeout_config
 
@@ -29,8 +30,7 @@ class OrderTimeoutConfigView(APIView):
         with transaction.atomic():
             row = current_timeout_config(lock=True)
             if row.revision != revision:
-                return Response({'code': 409, 'errorCode': 'CONFIG_CHANGED',
-                                 'msg': '配置已被其他管理员修改，请刷新后再保存'}, status=409)
+                return error_response(409, 'CONFIG_CHANGED', '配置已被其他管理员修改，请刷新后再保存')
             previous = row.minutes
             row.minutes = minutes
             row.revision += 1

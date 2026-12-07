@@ -3,7 +3,6 @@
 This internal building block is restricted to disposable test databases. It
 does not close an aftersale or permit a subsequent provider settlement.
 """
-import hashlib
 import json
 from dataclasses import asdict
 from datetime import timedelta
@@ -15,6 +14,7 @@ from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
 from wallet.models import Transaction
+from common.canonical_json import digest
 from .models import (OrderPointsFundingAllocation, OrderPointsFundingRelease,
                      OrderPointsTransferFollowupFundingRevision)
 from .points_checkout_test import require_isolated_checkout
@@ -47,7 +47,7 @@ def _json(value):
 def _digest(posting, first_id, manifest, allocations, releases, funding, revision, prior_required, pending_snapshot=None):
     payload = [posting.pk, posting.terms_hash, posting.points_refund_id, first_id, manifest,
                allocations, releases, funding, revision, prior_required, pending_snapshot or []]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(payload)
 
 
 def _verify_paid_manifest(order, snapshot, *, cutoff, allow_later=False):

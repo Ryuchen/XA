@@ -31,6 +31,7 @@ from club_accounts.tokens import account_for_claims
 from wallet.book_snapshot import wallet_book_read
 from wallet.receipts import fund_success, recover_fund_result
 
+from common.api_envelope import NoStoreCacheMixin, error_response
 from .h5_order_admission import h5_order_entitlement_response, require_h5_order_entitlement
 from .models import Reservation, ServiceItem
 from .notifier import notify_order_update
@@ -670,15 +671,10 @@ class ReservationCancelView(_ReservationTransitionView):
         return '无权取消该预约'
 
 
-class ReservationReplacementCandidatesView(APIView):
+class ReservationReplacementCandidatesView(NoStoreCacheMixin, APIView):
     """Read-only candidates for a currently replaceable, genuinely vacant seat."""
 
     permission_classes = [IsClubAccountAuthenticated]
-
-    def finalize_response(self, request, response, *args, **kwargs):
-        response = super().finalize_response(request, response, *args, **kwargs)
-        response['Cache-Control'] = 'no-store'
-        return response
 
     @wallet_book_read
     def get(self, request, reservation_id):
@@ -905,12 +901,11 @@ class ReservationQuoteView(APIView):
                                         precise_provider=precise_provider,
                                         account_id=reservation.customer_account_id if book_enabled else None)
         except ReservationQuoteChanged as exc:
-            return Response({'code': 409, 'errorCode': exc.code, 'msg': str(exc)}, status=409)
+            return error_response(409, exc.code, str(exc))
         except (DatabaseError, ValueError, WalletAddressingError):
             if not book_enabled:
                 raise
-            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+            return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '钱包账本暂不可核对，请稍后重试')
         from .reservation_clock import (
             ClockConflict, fingerprint_request, record_probe, require_before, validate_decision_key,
         )
@@ -1034,11 +1029,9 @@ class ReservationConvertView(APIView):
                     if any(row.kind != 'PREPAID' for row in verified_sources(order, snapshot, lock=False)):
                         raise serializers.ValidationError('预约原本金来源待核对')
         except (serializers.ValidationError, Transaction.DoesNotExist, Transaction.MultipleObjectsReturned):
-            return Response({'code': 409, 'errorCode': 'RESERVATION_PAYMENT_RECEIPT_REVIEW',
-                             'msg': '预约原付款凭证待核对，请保留原请求编号'}, status=409)
+            return error_response(409, 'RESERVATION_PAYMENT_RECEIPT_REVIEW', '预约原付款凭证待核对，请保留原请求编号')
         except (DatabaseError, InterfaceError, ValueError):
-            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+            return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '钱包账本暂不可核对，请稍后重试')
         return result
 
     @recover_fund_result(RESERVATION_CONVERT_SCOPE)
@@ -1115,7 +1108,7 @@ class ReservationConvertView(APIView):
                 points_checkout_test_token=request.data.get('points_checkout_test_token'), user_coupon_id=coupon_id,
             )
         except ReservationQuoteChanged as exc:
-            return Response({'code': 409, 'errorCode': exc.code, 'msg': str(exc)}, status=409)
+            return error_response(409, exc.code, str(exc))
         if code != 0:
             return Response({'code': code, 'msg': msg})
         order, response = paid

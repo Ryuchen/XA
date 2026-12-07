@@ -20,6 +20,7 @@ from users.models import EscortLevel
 from stores.context import store_context
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from wallet.money import LEGACY_COIN_UNITS
+from common.api_envelope import error_response
 from .models import Store
 from .platform_store_setup import PlatformSetupBase, SetupError, _store
 
@@ -77,7 +78,7 @@ class PlatformSetupCatalogView(PlatformSetupBase):
             response['Cache-Control'] = 'no-store'
             return response
         except SetupError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except DatabaseError:
             return Response({'code': 503, 'msg': '门店商品目录暂不可读取'}, status=503)
 

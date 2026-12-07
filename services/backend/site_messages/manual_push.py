@@ -1,6 +1,4 @@
 """Durable store-local operator messages; creation is not external delivery."""
-import hashlib
-import json
 import logging
 from datetime import timedelta
 
@@ -11,6 +9,7 @@ from rest_framework.exceptions import APIException
 
 from club_accounts.models import ClubAccount
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 from .models import ManualMessageCampaign, ManualMessageRecipient, Message
 
 log = logging.getLogger(__name__)
@@ -22,8 +21,7 @@ class ManualMessageConflict(APIException):
 
 
 def fingerprint(payload):
-    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
-        separators=(',', ':')).encode('utf-8')).hexdigest()
+    return compute_digest(payload, ascii_safe=False)
 
 
 def existing_campaign(creator, request_id, digest):

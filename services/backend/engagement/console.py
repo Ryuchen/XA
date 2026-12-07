@@ -16,6 +16,7 @@ from console.mixins import EnvelopeViewSetMixin, WalletBookReadViewSetMixin
 from console.permissions import HasConsolePerm, get_account_permissions
 from club_accounts.models import ClubAccount
 from wallet.config_amounts import config_coin_units
+from common.api_envelope import error_response
 from .models import (Broadcast, BroadcastRule, ClubContent, LotteryCampaign, LotteryPrize,
     RechargePackage, RewardClaim, RewardItem, VipTier, GiftBenefitRule)
 from .serializers import (AdminRewardSerializer, BroadcastSerializer, BroadcastRuleSerializer, CampaignSerializer,
@@ -223,17 +224,13 @@ class ClaimViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         try:
             claim = process_claim(pk, state, note, request.account, expected_details=expected, expected_status=expected_status, expected_terms=expected_terms, tag_reviewed=request.data.get('tag_reviewed') is True)
         except ClaimDetailsChanged:
-            return Response({'code': 409, 'errorCode': 'CLAIM_DETAILS_CHANGED',
-                'msg': '交付资料已更新，请核对最新内容后重新提交'}, status=409)
+            return error_response(409, 'CLAIM_DETAILS_CHANGED', '交付资料已更新，请核对最新内容后重新提交')
         except ClaimStatusChanged:
-            return Response({'code': 409, 'errorCode': 'CLAIM_STATUS_CHANGED',
-                'msg': '交付状态已变化，请核对最新处理结果'}, status=409)
+            return error_response(409, 'CLAIM_STATUS_CHANGED', '交付状态已变化，请核对最新处理结果')
         except ClaimTermsChanged:
-            return Response({'code': 409, 'errorCode': 'CLAIM_TERMS_CHANGED',
-                'msg': '权益规格已变化，请核对最新时长和类型'}, status=409)
+            return error_response(409, 'CLAIM_TERMS_CHANGED', '权益规格已变化，请核对最新时长和类型')
         except ClaimReceiptReview as exc:
-            return Response({'code': exc.status_code, 'errorCode': exc.default_code, 'msg': str(exc.detail)},
-                            status=exc.status_code)
+            return error_response(exc.status_code, exc.default_code, str(exc.detail))
         return Response({'code': 0, 'data': ClaimSerializer(claim).data})
 
     @action(detail=True, methods=['post'], url_path='review-tag')

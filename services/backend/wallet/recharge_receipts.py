@@ -1,11 +1,11 @@
 """Recover an actual admin recharge without posting its funds twice."""
 import hashlib
-import json
 
 from django.db.models import Exists, F, OuterRef, Q
 from django.db.models.functions import Mod
 
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 from .book_write_gate import WalletBookWritePaused, admit_wallet_write
 from .money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN, LEGACY_COIN_UNITS, coin_cash_parts
 from .models import IdempotencyKey, RechargeRecord, Transaction
@@ -21,8 +21,7 @@ class RechargeReplayError(ValueError):
 
 
 def _fingerprint(payload):
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
-                                     ensure_ascii=False).encode()).hexdigest()
+    return compute_digest(payload, ascii_safe=False)
 
 
 def fingerprints(data, proof, *, units=LEGACY_COIN_UNITS):

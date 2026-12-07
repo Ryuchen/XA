@@ -1,0 +1,13 @@
+{
+  "club_accounts/otp.py": 1,
+  "console/views.py": 27,
+  "orders/aftersale.py": 2,
+  "orders/dual_hourly_completion_views.py": 1,
+  "orders/gift_basket.py": 2,
+  "orders/main_order_waiver_receipt.py": 2,
+  "orders/views.py": 10,
+  "users/views.py": 3,
+  "wallet/payees.py": 1,
+  "wallet/receipts.py": 4,
+  "wallet/views.py": 7
+}

@@ -1,17 +1,15 @@
 """Preserve an existing segment manifest across a later agreement."""
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .models import OrderSegmentPersonSettlement, OrderSegmentSettlementManifest, OrdinaryTransferFollowupSettlementRevision
 
 
 def _digest(round_id, manifest_id, plan, plan_hash, settled):
     data = [round_id, manifest_id, plan, plan_hash, settled]
-    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=True,
-                                    separators=(',', ':')).encode()).hexdigest()
+    return digest(data)
 
 
 def record_locked(round_record):

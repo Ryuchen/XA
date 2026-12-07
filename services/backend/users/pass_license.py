@@ -1,6 +1,6 @@
 """License admission for new pass purchases, separate from existing passes."""
-from rest_framework.response import Response
 from stores.license_benefits import check_new_benefits
+from common.api_envelope import error_response
 
 
 def status(*, lock=False):
@@ -15,12 +15,9 @@ def status(*, lock=False):
 
 def refusal(outcome):
     if outcome == 'DISABLED':
-        return Response({'code': 403, 'errorCode': 'PROVIDER_PASS_SALES_DISABLED',
-                         'msg': '本店已暂停销售通行证'}, status=403)
+        return error_response(403, 'PROVIDER_PASS_SALES_DISABLED', '本店已暂停销售通行证')
     if outcome == 'UNKNOWN':
-        return Response({'code': 503, 'errorCode': 'LICENSE_UNAVAILABLE',
-                         'msg': '门店授权状态暂时无法核验，请稍后重试'}, status=503)
+        return error_response(503, 'LICENSE_UNAVAILABLE', '门店授权状态暂时无法核验，请稍后重试')
     if outcome != 'ALLOW':
-        return Response({'code': 403, 'errorCode': 'PROVIDER_PASS_LICENSE_DENIED',
-                         'msg': '门店授权暂不允许购买通行证，请联系平台'}, status=403)
+        return error_response(403, 'PROVIDER_PASS_LICENSE_DENIED', '门店授权暂不允许购买通行证，请联系平台')
     return None

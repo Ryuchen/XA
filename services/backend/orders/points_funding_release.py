@@ -4,7 +4,6 @@ Order-side writers acquire receipt locks after the order and money locks.
 Receipt-side readers verify source facts without acquiring order locks.
 """
 from dataclasses import asdict
-import hashlib
 import json
 from uuid import UUID
 
@@ -17,6 +16,7 @@ from rest_framework.exceptions import ValidationError
 
 from stores.context import current_database, current_store
 from stores.db import connection, transaction
+from common.canonical_json import digest
 from .models import (OrderPointsFundingAction, OrderPointsFundingAllocation, OrderPointsFundingRelease, OrderPointsFundingReleaseEvidence,
                      OrderPointsSettlement, OrderSegmentFinancialSnapshot, PointsNegotiationPosting)
 from .points_checkout_test import require_isolated_checkout
@@ -63,8 +63,7 @@ def _digest(posting, allocations, provider_income, settlement_id, expected, addo
         payload.append(addon_snapshot)
     if prior_addon:
         payload.append(prior_addon)
-    return hashlib.sha256(json.dumps(payload, separators=(',', ':'), ensure_ascii=True,
-                                     sort_keys=sort_keys).encode()).hexdigest()
+    return digest(payload, sorted_keys=sort_keys)
 
 
 def first_release_hash_matches(evidence, posting):
@@ -262,8 +261,7 @@ def verify_release_locked(evidence, *, _skip_usage=False):
         if (not settlement or person.settlement_id != settlement.pk
                 or person.segment.attribution.order_id != order.pk
                 or paid_evidence.allocation_snapshot != net_items
-                or paid_evidence.evidence_hash != hashlib.sha256(
-                    json.dumps(payload, separators=(',', ':')).encode()).hexdigest()
+                or paid_evidence.evidence_hash != digest(payload, sorted_keys=False)
                 or posting.shares.filter(account_id=person.segment.provider_account_id).exists()):
             raise ValidationError('首退前已付人员资金证据异常')
     if (evidence.original_settlement_id is not None
@@ -370,7 +368,7 @@ def record_release_locked(posting, calculation):
             except DjangoValidationError as exc:
                 raise ValidationError('首退前已付加购或收益流水待核对') from exc
             payload = [posting.pk, person.pk, person.amount, person.income_transaction_id, net_items]
-            evidence_hash = hashlib.sha256(json.dumps(payload, separators=(',', ':')).encode()).hexdigest()
+            evidence_hash = digest(payload, sorted_keys=False)
             PointsFirstRefundPaidPersonEvidence.objects.create(posting=posting, person=person,
                 allocation_snapshot=net_items, evidence_hash=evidence_hash)
     actual, addon_snapshot = _compute(posting, net_items, income)

@@ -2,12 +2,11 @@
 
 This is evidence preparation, not a capability grant or a funds operation.
 """
-import hashlib
-import json
 from dataclasses import asdict
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 
 
 def capture(run):
@@ -164,5 +163,4 @@ def capture(run):
 
 
 def digest(facts):
-    return hashlib.sha256(json.dumps(facts, sort_keys=True, separators=(',', ':'),
-                                     ensure_ascii=True, allow_nan=False).encode()).hexdigest()
+    return compute_digest(facts, allow_nan=False)

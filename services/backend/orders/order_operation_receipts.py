@@ -1,6 +1,5 @@
 """Replay a provider's committed order operation without repeating it."""
 import hashlib
-import json
 from functools import wraps
 
 from django.conf import settings
@@ -12,6 +11,7 @@ from wallet.book_snapshot import read_wallet_book
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from wallet.models import IdempotencyKey
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
+from common.canonical_json import digest as compute_digest
 from .amount_contract import order_amount_units
 from .models import Order
 
@@ -207,5 +207,5 @@ def grab_receipt(view):
     def fingerprint(request, order_id):
         payload = {'order_id': order_id, 'team_size': request.data.get('team_size', 1),
                    'partner_id': request.data.get('partner_id')}
-        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        return compute_digest(payload)
     return order_receipt('order.grab', 'grab', fingerprint, prepare=prepare)(view)

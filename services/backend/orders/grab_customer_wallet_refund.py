@@ -11,6 +11,7 @@ from wallet.book_snapshot import read_wallet_book
 from wallet.book_write_gate import WalletBookGateUnavailable
 from wallet.models import Transaction
 from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from common.api_envelope import error_response
 from .customer_wallet_cancellation import current_owner, original_source_rows, wallet_credit
 from .grab_round_facts import current_round, latest_round_state
 from .models import Order, OrderGrabReceiptProbe, OrderGrabRound, OrderRefund
@@ -172,9 +173,9 @@ def recover_wallet_refund(request, order_id, key, reason):
                 return Response({'code': 0, 'msg': '订单已取消', 'data': {'status': 'CANCELLED'}})
             probe = probes[0]
             if probe.payload != {'reason': reason} and not (not reason and probe.payload == {}):
-                return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': '取消请求编号已用于其他说明'}, status=409)
+                return error_response(409, 'REQUEST_ID_CONFLICT', '取消请求编号已用于其他说明')
             if _effective_state(probe, None) == 'AFTER':
-                return Response({'code': 409, 'errorCode': 'GRAB_CANCEL_CLOSED', 'msg': '订单取消时限已到'}, status=409)
+                return error_response(409, 'GRAB_CANCEL_CLOSED', '订单取消时限已到')
             if not state or len(refunds) != 1:
                 raise TimedGrabRefundReview()
             refund = refunds[0]

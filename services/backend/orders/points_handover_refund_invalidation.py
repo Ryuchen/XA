@@ -1,9 +1,8 @@
 """Evidence that a real refund invalidated an unaccepted transfer handover."""
-import hashlib
-import json
 
 from django.core.exceptions import ValidationError
 from rest_framework.exceptions import ValidationError as RestValidationError
+from common.canonical_json import digest as compute_digest
 
 
 def permits_other_payment_locked(order, refund_payment_id, *, allow_same_payment=False):
@@ -165,7 +164,7 @@ def capture(handover, refund):
 
 
 def digest(snapshot):
-    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(snapshot)
 
 
 def provisional_structure(order):

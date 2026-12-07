@@ -32,6 +32,7 @@ from stores.models import AdminLoginHandoff, Store
 from stores.platform_auth import PlatformAuthError
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 
+from common.api_envelope import NoStoreCacheMixin, error_response
 from .models import WebLoginSession
 from .views import _wechat_http_get
 
@@ -42,7 +43,7 @@ H5_CHANNEL = 'OFFICIAL_H5'
 
 
 def fail(message, status=400, code='WECHAT_H5_INVALID'):
-    return Response({'code': status, 'errorCode': code, 'msg': message}, status=status)
+    return error_response(status, code, message)
 
 
 class H5ClosureRefusal(RuntimeError):
@@ -613,14 +614,9 @@ class ConsoleH5CallbackView(APIView):
             return callback_page(origin, False, '微信授权暂不可用，请稍后重试')
 
 
-class ConsoleH5StatusView(APIView):
+class ConsoleH5StatusView(NoStoreCacheMixin, APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
-
-    def finalize_response(self, request, response, *args, **kwargs):
-        response = super().finalize_response(request, response, *args, **kwargs)
-        response['Cache-Control'] = 'no-store'
-        return response
 
     def get(self, request):
         from stores.admin_entry import _active_store

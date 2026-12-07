@@ -1,6 +1,4 @@
 """Review and atomically retire a VIP tier while preserving issued rights."""
-import hashlib
-import json
 
 from django.core import signing
 from django.db.models import F
@@ -13,6 +11,7 @@ from console.models import AdminAuditLog
 from coupons.models import Coupon, UserCoupon, VipMonthlyCouponGrant
 from engagement.models import ClubOperationConfig, VipTier
 from engagement.services import completed_consumption
+from common.canonical_json import digest as compute_digest
 from .vip_threshold_change import _audit_actor, _audit_body
 
 SALT = 'engagement.tier-retirement.v1'
@@ -48,7 +47,7 @@ def _facts(tier):
              'tiers': tiers, 'vip_enabled': operation.vip_enabled,
              'all_bosses': all_bosses, 'all_rules': [asdict(rule) for rule in rules]}
 
-    digest = hashlib.sha256(json.dumps(facts, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')).hexdigest()
+    digest = compute_digest(facts, ascii_safe=False, compact=False, stringify_unknown=True)
     from dataclasses import replace
     from .vip_recalculation_plan import plan_changes
     try:

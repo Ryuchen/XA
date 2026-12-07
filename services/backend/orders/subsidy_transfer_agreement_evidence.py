@@ -4,13 +4,12 @@ This module does not publish proposals, accept consent or post money. Callers
 must not expose it as an executable agreement until termination and settlement
 can verify the same evidence end to end.
 """
-import hashlib
-import json
 from datetime import datetime
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .models import SubsidyTransferAgreementTerms
 
 
@@ -26,8 +25,7 @@ def _tables_ready():
 
 
 def _hash(payload):
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True,
-                                     separators=(',', ':')).encode()).hexdigest()
+    return digest(payload)
 
 
 def _normalized(rows):

@@ -4,16 +4,15 @@ Both functions require the same order/money/receipt transaction.  The public
 transfer remains gated until receipt-local replay and settlement are wired.
 """
 from dataclasses import asdict
-import hashlib
-import json
 
 from django.db.models import Sum
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from common.canonical_json import digest
 
 
 def _digest(snapshot):
-    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(snapshot)
 
 
 def capture_locked(order):

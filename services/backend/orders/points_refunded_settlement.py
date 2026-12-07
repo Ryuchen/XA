@@ -11,6 +11,7 @@ from stores.db import transaction
 from users.models import EscortProfile
 from wallet.models import ProviderReport, Transaction
 from wallet.money import LEGACY_COIN_UNITS
+from common.canonical_json import digest
 from .models import (Order, OrderPointsFundingAllocation, OrderPointsFundingRelease,
                      OrderPointsRefundSettlement, OrderPointsRefundSettlementFunding,
                      OrderPointsRefundSettlementPerson, OrderProvider, PointsNegotiationPosting)
@@ -195,8 +196,6 @@ def _funding_rows(order):
 
 def _prior_paid_person(order, posting, snapshots, assignments, addon_parts=()):
     """Use the original paid person without creating a second settlement."""
-    import hashlib
-    import json
     from .models import PointsFirstRefundPaidPersonEvidence, OrderPointsSettlement
     from .points_settlement_test import _verify_person
     evidence = PointsFirstRefundPaidPersonEvidence.objects.select_for_update().filter(
@@ -217,7 +216,7 @@ def _prior_paid_person(order, posting, snapshots, assignments, addon_parts=()):
             or not release or release.original_settlement_id != source.pk
             or evidence.allocation_snapshot != _net_allocations(
                 release.allocations, release.prior_addon_release_snapshot)[0]
-            or evidence.evidence_hash != hashlib.sha256(json.dumps(payload, separators=(',', ':')).encode()).hexdigest()
+            or evidence.evidence_hash != digest(payload, sorted_keys=False)
             or person.settled_at >= posting.created_at
             or posting.shares.filter(account_id=person.segment.provider_account_id).exists()
             or person.amount != _person_amount(posting, snapshot)):

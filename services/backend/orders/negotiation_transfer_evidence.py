@@ -1,18 +1,17 @@
 """Evidence for the ordinary-transfer negotiation path under development."""
 from collections import defaultdict
 from dataclasses import asdict
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .models import OrderOriginalShareTransfer, OrderSegmentFinancialSnapshot
 from .segment_settlement_plan import build_segment_settlement_plan
 
 
 def _digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+    return digest(value)
 
 
 def _segment_facts(order):

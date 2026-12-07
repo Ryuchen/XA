@@ -12,6 +12,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from users.sms_transport import SmsUnavailable
+from common.api_envelope import error_response
 from .hosts import is_admin_host
 from .models import PlatformAccount, PlatformAuditEvent, PlatformLoginChallenge, PlatformOtpCredential, PlatformRoleGrant
 from .platform_auth import (IsPlatformAuthenticated, PlatformAuthentication, PlatformAuthError,
@@ -22,7 +23,7 @@ from .serializers import public_store
 
 
 def fail(message, status=400, code='PLATFORM_LOGIN_INVALID'):
-    return Response({'code': status, 'errorCode': code, 'msg': message}, status=status)
+    return error_response(status, code, message)
 
 
 def admin_origin(request):

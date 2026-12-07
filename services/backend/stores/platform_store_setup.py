@@ -34,6 +34,7 @@ from wallet.withdraw_rules import (WithdrawConfigChanged, lock_withdraw_rules,
     save_withdraw_rules, withdrawal_setup_snapshot)
 from wallet.settlement_clocks import current_rules as current_clock_rules
 
+from common.api_envelope import error_response
 from .hosts import is_admin_host
 from .models import PlatformAuditEvent, Store
 from .platform_accounts import AccountChangeError, _locked_actor
@@ -102,7 +103,7 @@ class PlatformSetupBase(APIView):
 
     @staticmethod
     def denied():
-        return Response({'code': 403, 'errorCode': 'PLATFORM_FORBIDDEN', 'msg': '需要平台超级管理员权限'}, status=403)
+        return error_response(403, 'PLATFORM_FORBIDDEN', '需要平台超级管理员权限')
 
     def mutate(self, request, pk, action, change):
         if not self.allowed(request):
@@ -141,20 +142,18 @@ class PlatformSetupBase(APIView):
             return Response({'code': 0, 'data': result, 'msg': '配置操作已完成'})
         except (SetupError, AccountChangeError, CapacityConfigError, GrabConfigError, ReservationDeadlineConfigError, RoomConfirmationConfigError, ClockConfigError, DepositConfigError, PointsConfigError, PointsUsageChangeError) as exc:
             finish_failure('failed', getattr(exc, 'code', 'SETUP_UNAVAILABLE'))
-            return Response({'code': exc.status, 'errorCode': getattr(exc, 'code', 'SETUP_UNAVAILABLE'),
-                             'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, getattr(exc, 'code', 'SETUP_UNAVAILABLE'), str(exc))
         except (PassConfigUnitUnavailable, RechargePackageUnitUnavailable) as exc:
             finish_failure('failed', exc.default_code)
-            return Response({'code': exc.status_code, 'errorCode': exc.default_code, 'msg': str(exc)}, status=exc.status_code)
+            return error_response(exc.status_code, exc.default_code, str(exc))
         except ValueError as exc:
             finish_failure('failed', 'SETUP_CONFIG_CHANGED')
-            return Response({'code': 409, 'errorCode': 'SETUP_CONFIG_CHANGED', 'msg': str(exc)}, status=409)
+            return error_response(409, 'SETUP_CONFIG_CHANGED', str(exc))
         except DatabaseError:
             # The tenant transaction might already have committed; never
             # claim it rolled back or automatically retry the operation.
             finish_failure('uncertain', 'SETUP_RESULT_UNCERTAIN')
-            return Response({'code': 503, 'errorCode': 'SETUP_RESULT_UNCERTAIN',
-                             'msg': '配置结果需要核对，请重新读取门店配置'}, status=503)
+            return error_response(503, 'SETUP_RESULT_UNCERTAIN', '配置结果需要核对，请重新读取门店配置')
 
 
 class PlatformSetupView(PlatformSetupBase):
@@ -265,9 +264,9 @@ class PlatformSetupView(PlatformSetupBase):
             response['Cache-Control'] = 'no-store'
             return response
         except SetupError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except RechargePackageUnitUnavailable as exc:
-            return Response({'code': exc.status_code, 'errorCode': exc.default_code, 'msg': str(exc)}, status=exc.status_code)
+            return error_response(exc.status_code, exc.default_code, str(exc))
         except DatabaseError:
             return Response({'code': 503, 'msg': '门店配置暂不可读取，请稍后重试'}, status=503)
 
@@ -287,7 +286,7 @@ class PlatformOpeningReadinessView(PlatformSetupBase):
             response['Cache-Control'] = 'no-store'
             return response
         except SetupError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except (DatabaseError, InterfaceError):
             return Response({'code': 503, 'msg': '开业配置暂不可核对，请稍后重试'}, status=503)
 
@@ -311,8 +310,7 @@ class PlatformOpeningReadinessView(PlatformSetupBase):
                 with store_context(store):
                     result = opening_readiness(store, _VIEW_PERMISSIONS, license_status=license_status)
                 if not result['can_open']:
-                    return Response({'code': 409, 'errorCode': 'STORE_OPENING_BLOCKED',
-                                     'msg': '开业条件尚未满足，请先核对配置和有效授权', 'data': result}, status=409)
+                    return error_response(409, 'STORE_OPENING_BLOCKED', '开业条件尚未满足，请先核对配置和有效授权', data=result)
                 current_license = license_status['current']
                 store.status = Store.Status.ACTIVE
                 store.save(update_fields=['status', 'updated_at'])
@@ -343,8 +341,7 @@ class PlatformOpeningReadinessView(PlatformSetupBase):
                     raise SetupError('公开下单须知已变化，请重新核对开业条件', 409, 'STORE_OPENING_NOTICE_CHANGED')
             return Response({'code': 0, 'data': {'id': store.pk, 'status': store.status}, 'msg': '门店已开业'})
         except (SetupError, AccountChangeError) as exc:
-            return Response({'code': exc.status, 'errorCode': getattr(exc, 'code', 'SETUP_UNAVAILABLE'),
-                             'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, getattr(exc, 'code', 'SETUP_UNAVAILABLE'), str(exc))
         except (DatabaseError, InterfaceError):
             return Response({'code': 503, 'msg': '开业配置暂不可核对，请稍后重试'}, status=503)
 
@@ -412,9 +409,9 @@ class PlatformSetupProviderPassView(PlatformSetupBase):
             response['Cache-Control'] = 'no-store'
             return response
         except SetupError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except PassConfigUnitUnavailable as exc:
-            return Response({'code': exc.status_code, 'errorCode': exc.default_code, 'msg': str(exc)}, status=exc.status_code)
+            return error_response(exc.status_code, exc.default_code, str(exc))
         except DatabaseError:
             return Response({'code': 503, 'msg': '门店通行证配置暂不可读取'}, status=503)
 
@@ -542,7 +539,7 @@ class PlatformSetupGameCommissionView(PlatformSetupBase):
             response['Cache-Control'] = 'no-store'
             return response
         except SetupError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except DatabaseError:
             return Response({'code': 503, 'msg': '门店配置暂不可读取，请稍后重试'}, status=503)
 
@@ -953,7 +950,7 @@ class PlatformSetupAccountFieldsView(PlatformSetupBase):
             response['Cache-Control'] = 'no-store'
             return response
         except SetupError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except ValueError as exc:
             return Response({'code': 409, 'msg': str(exc)}, status=409)
         except DatabaseError:

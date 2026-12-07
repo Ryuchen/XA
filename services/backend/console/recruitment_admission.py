@@ -1,32 +1,22 @@
 """Validate, authorize and attest the first enrollment of a recruited provider."""
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
-import json
-
 from django.utils import timezone
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
-
 from club_accounts.models import ClubAccount
 from users.models import ProviderRegistration, RecruitmentAdmission, RecruitmentResult
 from users.recruitment_eligibility import current_readmission_evidence, original_admission_evidence
 from users.recruitment_models import RecruitmentReentryApplication, application_reference
 from wallet.models import IdempotencyKey
 from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize_request_id
-
+from common.canonical_json import digest
 from .models import AdminAuditLog
 from .permissions import get_account_permissions, is_console_account
-
-
 SCOPE = 'recruitment.admission'
 PERMISSIONS = ('registration:view', 'registration:audit', 'recruitment:view', 'recruitment:admit')
-
-
 class AdmissionConflict(APIException):
     status_code = 409
-
-
 @dataclass(frozen=True)
 class AdmissionAttempt:
     result_id: int
@@ -34,8 +24,6 @@ class AdmissionAttempt:
     at: datetime
     request_id: str
     fingerprint: str
-
-
 def admission_response(admission):
     data = {
         'id': admission.application_id, 'account_id': admission.account_id,
@@ -47,8 +35,6 @@ def admission_response(admission):
     if admission.reentry_application_id:
         data.update(id=admission.reentry_application_id, reentry_application_id=admission.reentry_application_id)
     return Response({'code': 0, 'data': data}, status=201, headers={'Cache-Control': 'no-store'})
-
-
 def prepare_admission(request, application, data, *, actor=None):
     if actor is None:
         actor = ClubAccount.objects.filter(pk=request.account.pk, business_cycle=request.account.business_cycle).first()
@@ -59,8 +45,7 @@ def prepare_admission(request, application, data, *, actor=None):
     key = normalize_request_id(data['client_request_id'])
     if key.startswith(DERIVED_KEY_PREFIX):
         raise ValidationError('请求编号不可使用服务端保留前缀')
-    fingerprint = sha256(json.dumps([application.pk, data], ensure_ascii=False,
-                                    sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    fingerprint = digest([application.pk, data], ascii_safe=False)
     receipt = IdempotencyKey.objects.filter(account=actor, request_id=key).first()
     if receipt:
         if (receipt.scope != SCOPE or receipt.request_fingerprint != fingerprint
@@ -78,7 +63,6 @@ def prepare_admission(request, application, data, *, actor=None):
         return original
     if application.revision != data['revision'] or application.status != ProviderRegistration.Status.PENDING:
         raise AdmissionConflict('申请资料或状态已变化，请刷新后录取')
-
     evidence = RecruitmentResult.for_current_application(application)
     if isinstance(application, RecruitmentReentryApplication):
         from users.recruitment_readmission import require_current_rule
@@ -94,8 +78,6 @@ def prepare_admission(request, application, data, *, actor=None):
             or assessment.valid_until != assessment.occurred_at + timedelta(days=application.recruitment_rule.validity_days)):
         raise AdmissionConflict('当前资料缺少配对且仍有效的培训及考核实绩')
     return AdmissionAttempt(assessment.pk, actor, now, key, fingerprint)
-
-
 def record_admission(request, application, account, attempt):
     if not claim_idempotency_key(account=attempt.actor, request_id=attempt.request_id, scope=SCOPE):
         raise AdmissionConflict('请求编号已用于其他录取或业务')

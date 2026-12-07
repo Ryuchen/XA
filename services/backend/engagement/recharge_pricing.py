@@ -1,11 +1,10 @@
 """Per-store prepaid bonus calculation with a serialized configuration snapshot."""
-import hashlib
-import json
 
 from rest_framework.exceptions import APIException
 from stores.db import transaction
 from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, convert_coin_units
 from wallet.models import SystemConfig
+from common.canonical_json import digest
 from .models import RechargePackage
 
 LOCK_KEY = 'recharge_package_config_lock'
@@ -73,7 +72,7 @@ def recharge_quote(amount, units=LEGACY_COIN_UNITS):
         unit_metadata = {'coin_units_per_coin': units}
         rows = [project_recharge_package(row, units) for row in rows]
     version_payload = {**unit_metadata, 'packages': rows} if unit_metadata else rows
-    version = hashlib.sha256(json.dumps(version_payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    version = digest(version_payload)
     remaining, gift, matches = amount, 0, []
     for row in rows:
         count, remaining = divmod(remaining, row['amount'])

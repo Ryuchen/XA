@@ -1,14 +1,13 @@
 """Bind an actual add-on refund to earlier, unaffected paid segments."""
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from common.canonical_json import digest
 
 
 def _digest(refund_id, manifest_id, snapshot):
     data = [refund_id, manifest_id, snapshot]
-    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+    return digest(data)
 
 
 def capture_locked(order, case, accounts, *, proposal_id):

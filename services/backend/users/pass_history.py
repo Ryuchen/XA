@@ -21,6 +21,7 @@ from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.receipts import fingerprint_for
 from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
 
+from common.api_envelope import error_response
 from .models import EscortProfile, ProviderPassPurchase
 from .pass_repayment import verify_refund_funding
 from .pass_rules import has_pass_refund_source_reversal
@@ -399,8 +400,7 @@ class ProviderPassReceiptView(ProviderPassReadView):
             if receipt is not None and receipt.request_id == request_id:
                 if ((receipt.scope and receipt.scope != scope) or
                         (receipt.request_fingerprint and receipt.request_fingerprint != fingerprint_for(path, payload))):
-                    return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT',
-                                     'msg': '请求号与原操作或原内容不符，请核对原记录'}, status=409)
+                    return error_response(409, 'REQUEST_ID_CONFLICT', '请求号与原操作或原内容不符，请核对原记录')
                 if receipt.scope == scope and receipt.request_fingerprint:
                     owned_id = _receipt_purchase(receipt, purchases, purchase_id, payload, request.account)
                     if owned_id is not None:

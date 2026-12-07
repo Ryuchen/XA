@@ -12,6 +12,7 @@ from stores.context import current_store, store_context
 from stores.platform_accounts import _locked_actor
 from stores.platform_h5_contracts import PlatformH5ContractBase
 
+from common.api_envelope import NoStoreCacheMixin
 from . import h5_branding
 
 
@@ -21,7 +22,7 @@ def _result(store, *, can_publish, change=None):
     return Response({'code': 0, 'data': h5_branding.module_contract(store, can_publish=can_publish)})
 
 
-class H5BrandResponseMixin:
+class H5BrandResponseMixin(NoStoreCacheMixin):
     database_error = ('暂时无法核对本店品牌结果，请查原请求', 'H5_BRAND_UNAVAILABLE')
 
     def handle_exception(self, exc):
@@ -32,11 +33,6 @@ class H5BrandResponseMixin:
         if isinstance(exc, (h5_contracts.H5ContractError, h5_contracts.H5EntitlementUnavailable,
                             ComplianceUnavailable, ComplianceViolation)):
             response.data['errorCode'] = exc.default_code
-        return response
-
-    def finalize_response(self, request, response, *args, **kwargs):
-        response = super().finalize_response(request, response, *args, **kwargs)
-        response['Cache-Control'] = 'no-store'
         return response
 
 

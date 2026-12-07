@@ -14,6 +14,7 @@ from common.compliance import (
     ComplianceUnavailable, CONTENT_FIELDS, MAX_RULES, current_rules, normalize_actor_label,
     normalize_rules, rules_sha256,
 )
+from common.api_envelope import error_response
 from .hosts import is_admin_host
 from .models import ComplianceRuleState, ComplianceRuleVersion, PlatformAuditEvent, Store, StoreContentComplianceReceipt
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
@@ -95,16 +96,15 @@ class PlatformComplianceBase(APIView):
         return is_admin_host(request.get_host()) and platform_may(request.platform_account, action)
 
     def denied(self):
-        return Response({'code': 403, 'errorCode': 'PLATFORM_FORBIDDEN', 'msg': '需要平台超级管理员权限'}, status=403)
+        return error_response(403, 'PLATFORM_FORBIDDEN', '需要平台超级管理员权限')
 
     def unavailable(self):
-        return Response({'code': 503, 'errorCode': 'COMPLIANCE_RULES_UNAVAILABLE',
-                         'msg': '内容合规规则暂不可用，请稍后重试'}, status=503)
+        return error_response(503, 'COMPLIANCE_RULES_UNAVAILABLE', '内容合规规则暂不可用，请稍后重试')
 
 
 class PlatformComplianceRulesView(PlatformComplianceBase):
     def invalid(self, message):
-        return Response({'code': 400, 'errorCode': 'VALIDATION_ERROR', 'msg': message}, status=400)
+        return error_response(400, 'VALIDATION_ERROR', message)
 
     def positive_param(self, request, name, default, maximum):
         values = request.query_params.getlist(name)
@@ -168,18 +168,17 @@ class PlatformComplianceRulesView(PlatformComplianceBase):
         if not self.allowed(request, 'compliance:manage'):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'rules'}:
-            return Response({'code': 400, 'errorCode': 'VALIDATION_ERROR', 'msg': '请求只能包含 rules 数组'}, status=400)
+            return error_response(400, 'VALIDATION_ERROR', '请求只能包含 rules 数组')
         try:
             rules = normalize_rules(request.data['rules'])
         except ValidationError as exc:
-            return Response({'code': 400, 'errorCode': 'VALIDATION_ERROR', 'msg': str(exc.detail[0])}, status=400)
+            return error_response(400, 'VALIDATION_ERROR', str(exc.detail[0]))
         digest = rules_sha256(rules)
         try:
             with transaction.atomic(using='default'):
                 _locked_current_state(request.platform_account)
                 if ComplianceRuleVersion.objects.count() >= MAX_RULES:
-                    return Response({'code': 409, 'errorCode': 'RULE_VERSION_LIMIT',
-                                     'msg': f'合规规则版本总数不能超过 {MAX_RULES}'}, status=409)
+                    return error_response(409, 'RULE_VERSION_LIMIT', f'合规规则版本总数不能超过 {MAX_RULES}')
                 latest = ComplianceRuleVersion.objects.order_by('-version').values_list('version', flat=True).first() or 0
                 row = ComplianceRuleVersion.objects.create(
                     version=max(latest, BUILTIN_VERSION) + 1,
@@ -205,7 +204,7 @@ class PlatformComplianceRuleDetailView(PlatformComplianceBase):
             if row is None and version == BUILTIN_VERSION and snapshot.source == 'BUILTIN_V1':
                 return Response({'code': 0, 'data': _builtin_data()})
             if row is None:
-                return Response({'code': 404, 'errorCode': 'NOT_FOUND', 'msg': '规则版本不存在'}, status=404)
+                return error_response(404, 'NOT_FOUND', '规则版本不存在')
             return Response({'code': 0, 'data': _version_data(row)})
         except (DatabaseError, InterfaceError):
             return self.unavailable()
@@ -230,7 +229,7 @@ class PlatformComplianceRulePublishView(PlatformComplianceBase):
                 current_rules()
                 row = ComplianceRuleVersion.objects.select_for_update().filter(version=version).first()
                 if row is None:
-                    return Response({'code': 404, 'errorCode': 'NOT_FOUND', 'msg': '规则版本不存在'}, status=404)
+                    return error_response(404, 'NOT_FOUND', '规则版本不存在')
                 if row.status == ComplianceRuleVersion.Status.DRAFT:
                     rules = normalize_rules(row.rules, require_publishable=True)
                     digest = rules_sha256(rules)
@@ -251,14 +250,14 @@ class PlatformComplianceRulePublishView(PlatformComplianceBase):
                        rule_count=len(row.rules), digest=row.rules_sha256, status=row.status)
             return Response({'code': 0, 'data': _version_data(row)})
         except ValidationError as exc:
-            return Response({'code': 400, 'errorCode': 'VALIDATION_ERROR', 'msg': str(exc.detail[0])}, status=400)
+            return error_response(400, 'VALIDATION_ERROR', str(exc.detail[0]))
         except (DatabaseError, InterfaceError, ComplianceUnavailable):
             return self.unavailable()
 
 
 class PlatformStoreContentComplianceReceiptsView(PlatformComplianceBase):
     def invalid(self, message):
-        return Response({'code': 400, 'errorCode': 'VALIDATION_ERROR', 'msg': message}, status=400)
+        return error_response(400, 'VALIDATION_ERROR', message)
 
     def single_param(self, request, name, default=''):
         values = request.query_params.getlist(name)
@@ -284,7 +283,7 @@ class PlatformStoreContentComplianceReceiptsView(PlatformComplianceBase):
         try:
             store = Store.objects.filter(pk=pk).first()
             if store is None:
-                return Response({'code': 404, 'errorCode': 'NOT_FOUND', 'msg': '门店不存在'}, status=404)
+                return error_response(404, 'NOT_FOUND', '门店不存在')
             if any(key not in {'field_name', 'page', 'page_size'} for key in request.query_params):
                 return self.invalid('存在不支持的查询参数')
             field_name = self.single_param(request, 'field_name')

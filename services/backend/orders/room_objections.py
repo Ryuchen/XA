@@ -7,6 +7,7 @@ from django.utils import timezone
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
+from common.api_envelope import error_response
 from .models import Order, OrderRoom, OrderRoomObjection, OrderRoomConfirmation
 from .reservation_permissions import staff_can
 
@@ -126,12 +127,12 @@ class RoomObjectionView(APIView):
         existing = room.objections.filter(request_id=key).first()
         if existing:
             if existing.customer_id != request.account.pk or existing.reason != reason:
-                return Response({'code': 409, 'errorCode': 'REQUEST_CONFLICT', 'msg': '请求编号已用于其他内容'}, status=409)
+                return error_response(409, 'REQUEST_CONFLICT', '请求编号已用于其他内容')
             return Response({'code': 0, 'data': _data(existing)})
         if order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE):
             return Response({'code': 400, 'msg': '订单当前不能提出房间异议'}, status=400)
         if room.objections.filter(status=OrderRoomObjection.Status.OPEN).exists():
-            return Response({'code': 409, 'errorCode': 'OBJECTION_OPEN', 'msg': '已有异议待客服处理'}, status=409)
+            return error_response(409, 'OBJECTION_OPEN', '已有异议待客服处理')
         wait = OrderRoomConfirmation.objects.select_for_update().filter(request__room=room, status='RUNNING').first()
         now, remaining = timezone.now(), None
         if wait:
@@ -190,13 +191,13 @@ class RoomObjectionResolveView(APIView):
         room = OrderRoom.objects.select_for_update().get(order=order)
         row = OrderRoomObjection.objects.select_for_update().select_related('room').get(pk=objection_id, room=room)
         if not order.customer_account_id or row.customer_id != order.customer_account_id:
-            return Response({'code': 409, 'errorCode': 'OBJECTION_REVIEW', 'msg': '异议与订单身份不一致，请先核对'}, status=409)
+            return error_response(409, 'OBJECTION_REVIEW', '异议与订单身份不一致，请先核对')
         key, resolution = request.data['client_request_id'], request.data['resolution']
         if row.status == OrderRoomObjection.Status.RESOLVED:
             if (row.resolved_by_id == request.account.pk and row.resolution_request_id == key
                     and row.resolution == resolution and row.confirmation_ready == request.data.get('confirmation_ready')):
                 return Response({'code': 0, 'data': _data(row)})
-            return Response({'code': 409, 'errorCode': 'OBJECTION_RESOLVED', 'msg': '异议已处理，请查看原记录'}, status=409)
+            return error_response(409, 'OBJECTION_RESOLVED', '异议已处理，请查看原记录')
         if row.confirmation_id:
             if 'confirmation_ready' not in request.data:
                 return Response({'code': 400, 'msg': '请确认房间是否仍满足结单条件'}, status=400)

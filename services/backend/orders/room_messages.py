@@ -4,6 +4,7 @@ from rest_framework.views import APIView
 
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
+from common.api_envelope import error_response
 from .models import Order, OrderRoom, OrderRoomMessage
 from .reservation_permissions import staff_can
 from .rooms import message_role
@@ -67,7 +68,7 @@ class OrderRoomMessageView(APIView):
         existing = room.messages.filter(author=request.account, request_id=key).first()
         if existing:
             if existing.content != content or hasattr(existing, 'image_attachment'):
-                return Response({'code': 409, 'errorCode': 'REQUEST_CONFLICT', 'msg': '请求编号已用于其他消息'}, status=409)
+                return error_response(409, 'REQUEST_CONFLICT', '请求编号已用于其他消息')
             return Response({'code': 0, 'data': _message(existing, request)})
         if role == 'FORMER_PROVIDER' or (role == 'STAFF' and not staff_can(request.account, 'support:edit')):
             return Response({'code': 403, 'msg': '当前身份不能发送房间消息'}, status=403)

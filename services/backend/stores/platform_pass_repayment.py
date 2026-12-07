@@ -21,6 +21,7 @@ from users.pass_repayment import allocate, register_receipt, verify_receipt, ver
 from users.models import (PassReceiptUsageState, PassRefundRepaymentAction, PassRefundRepaymentAllocation,
                           PassRefundRepaymentReceipt, ProviderPassRefund)
 from wallet.book_write_gate import admit_wallet_write
+from common.api_envelope import error_response
 from .hosts import is_admin_host
 from .models import (PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation,
                      PlatformPointsFundingOperation, Store)
@@ -186,7 +187,7 @@ class PlatformPassRepaymentRegistrationView(APIView):
         try:
             result = register(request.auth, slug, request.data)
         except RepaymentError as error:
-            return Response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, status=error.status)
+            return error_response(error.status, error.code, str(error))
         response = Response({'code': 0, 'data': result})
         response['Cache-Control'] = 'no-store'
         return response
@@ -376,7 +377,7 @@ class PlatformPassRepaymentActionView(APIView):
         try:
             result = act(request.auth, slug, claim_id, kind.upper(), request.data)
         except RepaymentError as error:
-            return Response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, status=error.status)
+            return error_response(error.status, error.code, str(error))
         response = Response({'code': 0, 'data': result})
         response['Cache-Control'] = 'no-store'
         return response

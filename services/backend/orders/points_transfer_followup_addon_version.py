@@ -4,12 +4,11 @@ This module only reconstructs facts. Its caller must hold the order, funding
 and receipt locks and verify the previous follow-up revision before mutation.
 """
 from dataclasses import asdict
-import hashlib
-import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from rest_framework.exceptions import ValidationError
+from common.canonical_json import digest as compute_digest
 
 _preflight = ContextVar('transfer_followup_addon_preflight', default=None)
 _verification_cache = ContextVar('transfer_followup_addon_verification_cache', default=None)
@@ -440,7 +439,7 @@ def digest(run, snapshot):
         payload.append(['payment', run.payment_id])
     if run.handover_id:
         payload.append(['handover', run.handover_id])
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(payload)
 
 
 def verify(run, net_allocations, *, receipt_id=None):

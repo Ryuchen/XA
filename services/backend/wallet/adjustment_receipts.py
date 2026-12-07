@@ -1,10 +1,9 @@
 """Persist and recover an adjustment from the actual posted transaction."""
-import hashlib
-import json
 import re
 
 from django.urls import Resolver404, resolve
 
+from common.canonical_json import digest
 from .models import IdempotencyKey, Transaction
 from .money import coin_amount_limit
 from .services import DERIVED_KEY_PREFIX, normalize_request_id
@@ -19,7 +18,7 @@ class AdjustmentReceiptError(ValueError):
 
 def adjustment_fingerprint(wallet_id, amount, kind, remark, units):
     intent = [str(wallet_id), amount, kind, remark, units]
-    return hashlib.sha256(json.dumps(intent, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+    return digest(intent, sorted_keys=False, ascii_safe=False)
 
 
 def has_unverified_principal_adjustment(wallet_id, source_keys):

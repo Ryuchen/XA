@@ -8,6 +8,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from wallet.models import IdempotencyKey
 from wallet.receipts import fingerprint_for
+from common.api_envelope import error_response
 
 
 def valid_gift_request_id(value):
@@ -21,8 +22,7 @@ def original_gift_receipt(account, request_id, *, path, payload, scope):
         # Absence can mean an in-flight request or an old incomplete receipt.
         return Response({'code': 0, 'data': {'status': 'UNKNOWN'}})
     if receipt.scope != scope or receipt.request_fingerprint != fingerprint:
-        return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT',
-                         'msg': '交易凭证不匹配，请联系客服核对'}, status=409)
+        return error_response(409, 'REQUEST_ID_CONFLICT', '交易凭证不匹配，请联系客服核对')
     return Response({'code': 0, 'data': {'status': 'COMMITTED', 'fundResult': receipt.response}})
 
 

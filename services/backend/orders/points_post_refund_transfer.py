@@ -1,19 +1,18 @@
 """Points transfer versions after an agreed refund; no implicit authorization."""
-import hashlib
-import json
 from dataclasses import asdict
 
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .models import (OrderPointsFundingAllocation, OrderPointsFundingRelease, OrderPointsTransferFundingRelease,
                      PointsNegotiationPosting, PointsPostRefundTransferRevision, PointsPostRefundTransferRelease)
 
 
 def _digest(order_id, transfer_id, prior_id, snapshot):
     payload = [order_id, transfer_id, prior_id, snapshot]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(payload)
 
 
 def _addon_responsibility_at(addon, boundary):

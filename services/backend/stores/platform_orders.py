@@ -22,6 +22,7 @@ from orders.models import AfterSale, Order, OrderStatusLog
 from orders.pool_visibility import pending_deadline_expired
 from wallet.settlement_display import order_settlement_status, prepare_order_settlement_display
 
+from common.api_envelope import NoStoreCacheMixin
 from .context import store_context
 from .display import provider_display_name
 from .dynamic_database import discover_store_connection
@@ -403,14 +404,9 @@ def read_order_detail(account, token, store, order_id):
     return result
 
 
-class PlatformOrderView(APIView):
+class PlatformOrderView(NoStoreCacheMixin, APIView):
     authentication_classes = [PlatformAuthentication]
     permission_classes = [IsPlatformAuthenticated]
-
-    def finalize_response(self, request, response, *args, **kwargs):
-        response = super().finalize_response(request, response, *args, **kwargs)
-        response['Cache-Control'] = 'no-store'
-        return response
 
     def handle_exception(self, exc):
         if isinstance(exc, OrderQueryError):

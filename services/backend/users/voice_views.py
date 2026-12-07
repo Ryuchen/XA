@@ -18,6 +18,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from common.private_media import private_media_url
 from stores.db import transaction
+from common.api_envelope import error_response
 from .voice_models import VoiceRecording
 from .voice_availability import MAX_BYTES, recording_available, recording_fingerprint
 
@@ -123,11 +124,9 @@ def upload_recording(request):
         existing = VoiceRecording.objects.select_for_update().filter(owner=owner, client_request_id=request_id).first()
         if existing:
             if existing.request_fingerprint != fingerprint:
-                return Response({'code': 409, 'errorCode': 'VOICE_REQUEST_CONFLICT',
-                    'msg': '原请求使用了不同录音，请核对后重试'}, status=409)
+                return error_response(409, 'VOICE_REQUEST_CONFLICT', '原请求使用了不同录音，请核对后重试')
             if existing.deleted_at:
-                return Response({'code': 409, 'errorCode': 'VOICE_RECORDING_REMOVED',
-                    'msg': '该请求的录音已移除'}, status=409)
+                return error_response(409, 'VOICE_RECORDING_REMOVED', '该请求的录音已移除')
             return Response({'code': 0, 'data': recording_data(existing, request)})
         row = VoiceRecording(owner=owner, audio=upload, title=final_title,
                              content_type=audio_format[1], duration_ms=max(1, math.ceil(duration * 1000)),

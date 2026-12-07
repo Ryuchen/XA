@@ -1,6 +1,4 @@
 """Isolated net membership confirmation after a transferred points refund."""
-import hashlib
-import json
 
 from django.conf import settings
 from django.db.models import Sum
@@ -8,6 +6,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from common.canonical_json import digest
 from .models import (ClubOperationConfig, ConsumptionConfirmation, OrderFundingAllocation, PointLedger,
                      TransferRefundPointsConsumptionEvidence)
 
@@ -35,7 +34,7 @@ def _digest(row):
         row.confirmation_vip_enabled, row.confirmation_points_enabled, row.vip_eligible,
         row.points_eligible, row.awarded_points, row.points_ledger_id, row.confirmation_id,
         row.resolved_at.isoformat()]
-    return hashlib.sha256(json.dumps(payload, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+    return digest(payload, sorted_keys=False)
 
 
 def _facts_locked(order):

@@ -6,6 +6,7 @@ from stores.db import transaction
 from wallet.models import IdempotencyKey
 from wallet.receipts import fingerprint_for
 
+from common.api_envelope import error_response
 from .financial_lock import lock_existing_order_money
 from .models import (NegotiationExecution, OrderOriginalShareTransfer, OrderStatusLog, OrderTransferSeatEvent,
                      OrdinaryPostRefundTransferRevision)
@@ -74,7 +75,7 @@ def replay_transfer(order, request):
     if not receipt:
         return None
     if receipt.request_fingerprint != fingerprint_for(request.path, request.data):
-        return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': '操作编号已用于其他请求'}, status=409)
+        return error_response(409, 'REQUEST_ID_CONFLICT', '操作编号已用于其他请求')
     try:
         with transaction.atomic():
             order = type(order).objects.select_for_update().get(pk=order.pk)
@@ -84,8 +85,7 @@ def replay_transfer(order, request):
                 return Response(receipt.response)
     except (ValidationError, SettlementError, KeyError, TypeError, ValueError):
         pass
-    return Response({'code': 409, 'errorCode': 'SERVICE_TRANSFER_RECEIPT_REVIEW',
-                     'msg': '原转单及资金凭证待核对'}, status=409)
+    return error_response(409, 'SERVICE_TRANSFER_RECEIPT_REVIEW', '原转单及资金凭证待核对')
 
 
 def replay_main_refund(case, proposal_id, *, operator, legacy_operator, request_id):

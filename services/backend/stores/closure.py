@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone as datetime_timezone
 
 from django.db import transaction
 
+from common.api_envelope import error_response
 from .closure_clock import CLOCK_SOURCE, ControlClockEvidence, read_control_clock
 from .models import PlatformAuditEvent, Store, StoreClosureEvent, StoreClosureNotice
 from .platform_permissions import platform_may
@@ -287,21 +288,14 @@ def closure_refusal_response(store):
     store is a 503 rather than permission to create a paid order.
     """
     from django.db import DatabaseError, InterfaceError
-    from rest_framework.response import Response
     try:
         if store is not None and new_activity_allowed(store):
             return None
     except (DatabaseError, InterfaceError):
         store = None
     if store is None:
-        return Response({
-            'code': 503, 'errorCode': 'STORE_CLOSURE_STATUS_UNAVAILABLE',
-            'msg': '暂时无法核验本店闭店状态，请稍后重试',
-        }, status=503)
-    return Response({
-        'code': 409, 'errorCode': 'STORE_CLOSURE_RESTRICTED',
-        'msg': '本店处于闭店公示或待结清阶段，暂不接受新增服务单或预约',
-    }, status=409)
+        return error_response(503, 'STORE_CLOSURE_STATUS_UNAVAILABLE', '暂时无法核验本店闭店状态，请稍后重试')
+    return error_response(409, 'STORE_CLOSURE_RESTRICTED', '本店处于闭店公示或待结清阶段，暂不接受新增服务单或预约')
 
 
 def _public_times(notice):

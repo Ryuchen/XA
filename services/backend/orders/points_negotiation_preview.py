@@ -5,8 +5,6 @@ The caller must hold the tenant transaction until any eventual posting, and
 must revalidate this preview after the parties have accepted the proposal.
 """
 from dataclasses import dataclass
-import hashlib
-import json
 
 from django.conf import settings
 from django.db import DatabaseError
@@ -19,6 +17,7 @@ from stores.db import transaction
 from users.models import EscortProfile
 from wallet.models import Transaction
 
+from common.canonical_json import digest
 from .models import (AfterSale, Order, OrderPointsFundingAllocation, OrderPointsSettlement, OrderProvider,
                      PointsNegotiationTerms)
 from .points_checkout_test import require_isolated_checkout, settlement_enabled
@@ -94,7 +93,7 @@ def asset_terms(calculated):
 def asset_digest(proposal, values):
     payload = {'proposal_id': proposal.pk, 'case_id': proposal.case_id, 'terms_hash': proposal.terms_hash,
                'refund_equivalent_units': proposal.refund_units, 'assets': values}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(payload)
 
 
 def provider_burden_base(refund_units, verified_assets):

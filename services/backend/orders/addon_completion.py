@@ -1,6 +1,4 @@
 """Confirm completed add-on work after a negotiated service termination."""
-import hashlib
-import json
 from collections.abc import Mapping
 from contextlib import contextmanager
 from functools import wraps
@@ -19,6 +17,7 @@ from console.permissions import IsConsoleUser, get_account_permissions
 from stores.db import transaction
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from wallet.money import LEGACY_COIN_UNITS
+from common.canonical_json import digest
 from .addon_handover import _payment_locked, assert_no_pending_handover, current_responsibilities
 from .models import OrderAddonCompletion
 from .points_checkout_test import require_isolated_checkout
@@ -233,8 +232,7 @@ def _snapshot(order, payment):
 
 
 def _digest(snapshot, completed_work):
-    return hashlib.sha256(json.dumps([snapshot, completed_work], sort_keys=True,
-        separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+    return digest([snapshot, completed_work])
 
 
 def _verify_creation_audit(item, order, payment):

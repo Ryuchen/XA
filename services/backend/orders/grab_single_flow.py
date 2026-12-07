@@ -9,6 +9,7 @@ from rest_framework.response import Response
 from stores.db import transaction
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused
 
+from common.api_envelope import error_response
 from .grab_customer_review import PendingGrabCancellationReview
 from .grab_round_facts import (GrabRoundReviewRequired, admit_pending_grab_wallet, latest_round_state,
                                locked_latest_round_id, pool_exists)
@@ -78,7 +79,7 @@ def submit(request, order_id):
         return Response({'code': 400, 'msg': '当前订单为单陪'}, status=400)
     state = _latest(order_id)
     if not state:
-        return Response({'code': 409, 'errorCode': 'GRAB_ROUND_REVIEW', 'msg': '当前抢单轮次待核对'}, status=409)
+        return error_response(409, 'GRAB_ROUND_REVIEW', '当前抢单轮次待核对')
     # A retry from a closed round must not drive the current round's resolution.
     previous_request = (state.round.number > 1 and request_id is not None
         and OrderGrabReceiptProbe.objects.filter(round__pool_id=state.round.pool_id,
@@ -86,7 +87,7 @@ def submit(request, order_id):
     if not previous_request:
         state = _advance_due_round(order_id, state)
         if not state:
-            return Response({'code': 409, 'errorCode': 'GRAB_ROUND_REVIEW', 'msg': '当前抢单轮次待核对'}, status=409)
+            return error_response(409, 'GRAB_ROUND_REVIEW', '当前抢单轮次待核对')
     if request_id is None:
         admission = (OrderGrabSingleAdmission.objects.filter(round_id=state.round_id, account=request.account)
                      .select_related('receipt').order_by('-pk').first()) if state.status not in ('OPEN', 'PARKED') else None
@@ -101,9 +102,9 @@ def submit(request, order_id):
         result = record_intent(state.round_id, request.account.pk, 'SINGLE', request_id, {},
                                single_flow=True, actor_snapshot=request.account)
     except GrabRequestConflict as exc:
-        return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': str(exc)}, status=409)
+        return error_response(409, 'REQUEST_ID_CONFLICT', str(exc))
     except PendingGrabCancellationReview:
-        return Response({'code': 409, 'errorCode': 'GRAB_ROUND_REVIEW', 'msg': '订单正在核对，暂时无法抢单'}, status=409)
+        return error_response(409, 'GRAB_ROUND_REVIEW', '订单正在核对，暂时无法抢单')
     except ValueError as exc:
         return Response({'code': 400, 'msg': str(exc)}, status=400)
     if result.state in ('PENDING', 'REVIEW'):

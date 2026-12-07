@@ -14,6 +14,7 @@ from users.models import (PassRefundRepaymentAction, PassRefundRepaymentAllocati
                           PassRefundRepaymentReceipt, ProviderPassRefund)
 from users.pass_repayment import PRECISE_REFUND_FUNDING, REFUND_FUNDING_LINKS, points_funding_table_exists, verify_refund_funding
 from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN
+from common.api_envelope import error_response
 from .hosts import is_admin_host
 from .models import PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation, PlatformPointsFundingOperation
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
@@ -332,9 +333,9 @@ class PlatformPassRepaymentReconciliationView(APIView):
         try:
             data = read(request.auth, slug)
         except RepaymentError as error:
-            return Response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, status=error.status)
+            return error_response(error.status, error.code, str(error))
         except DatabaseError:
-            return Response({'code': 503, 'errorCode': 'REPAYMENT_UNAVAILABLE', 'msg': '核对数据暂不可用'}, status=503)
+            return error_response(503, 'REPAYMENT_UNAVAILABLE', '核对数据暂不可用')
         response = Response({'code': 0, 'data': data})
         response['Cache-Control'] = 'no-store'
         return response

@@ -3,8 +3,6 @@
 This module does not authorize an endpoint or write a refund. The caller must
 hold the order, money and receipt locks in the existing order.
 """
-import hashlib
-import json
 from dataclasses import asdict
 
 from django.conf import settings
@@ -12,6 +10,7 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
+from common.canonical_json import digest as compute_digest
 from .models import Order, OrderOriginalShareTransfer, OrderPointsRefundSettlement, OrderParticipationSegment
 
 
@@ -136,7 +135,7 @@ def prepare_locked(order, case, *, addon_refund=False):
 def digest(proposal, prior, assignment, segment, operator, request_id, snapshot):
     data = [proposal.pk, proposal.terms_hash, proposal.accepted_at.isoformat(), prior.pk,
             assignment.pk, segment.pk, operator.pk, request_id, snapshot]
-    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(data)
 
 
 def reconcile_unaffected_settlement_locked(order):

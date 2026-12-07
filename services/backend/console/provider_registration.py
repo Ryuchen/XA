@@ -28,6 +28,7 @@ from wallet.models import CashDepositTopup, Transaction, get_platform_wallet
 from wallet.services import get_wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 
+from common.api_envelope import error_response
 from .recruitment_admission import PERMISSIONS as ADMISSION_PERMISSIONS
 from .recruitment_admission import admission_response, prepare_admission, record_admission
 from .permissions import get_account_permissions
@@ -129,8 +130,7 @@ def _approval_response(request, row, admission=None):
                 or receipt.created_at < row.submitted_at
                 or receipt.platform_transaction.coin_units_per_coin not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
                 or not valid_cash_topup(receipt)):
-            return Response({'code': 409, 'errorCode': 'REGISTRATION_DEPOSIT_REVIEW',
-                             'msg': '入驻现金押金原凭证或流水待核对'}, status=409)
+            return error_response(409, 'REGISTRATION_DEPOSIT_REVIEW', '入驻现金押金原凭证或流水待核对')
     request._request._business_audit_recorded = True
     if admission is not None:
         return admission_response(admission)
@@ -262,8 +262,7 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         units = platform.coin_units_per_coin
                         if settings.WALLET_BOOK_WRITE_GATE_ENABLED and wallet.coin_units_per_coin != units:
                             transaction.set_rollback(True)
-                            return Response({'code': 409, 'errorCode': 'REGISTRATION_DEPOSIT_REVIEW',
-                                             'msg': '新钱包与门店押金钱包单位不一致，请先核对'}, status=409)
+                            return error_response(409, 'REGISTRATION_DEPOSIT_REVIEW', '新钱包与门店押金钱包单位不一致，请先核对')
                         platform_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
                         before = platform.balance
                         if before + platform_amount > coin_amount_limit(units):

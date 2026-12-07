@@ -1,8 +1,5 @@
 """Store-local training and assessment records for a recruitment application."""
 from datetime import UTC, timedelta
-from hashlib import sha256
-import json
-
 from django.db import IntegrityError
 from django.db.models import Q
 from django.utils import timezone
@@ -10,7 +7,6 @@ from rest_framework import serializers
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
-
 from club_accounts.models import ClubAccount
 from engagement.db_conflict import api_lock_conflict
 from stores.context import current_store
@@ -20,17 +16,13 @@ from users.recruitment_models import application_reference
 from users.recruitment_readmission import lock_staff_reentry, require_current_rule
 from wallet.models import IdempotencyKey
 from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize_request_id
-
+from common.canonical_json import digest
 from .models import AdminAuditLog
 from .pagination import ConsolePagination
 from .permissions import HasConsolePerm, IsConsoleUser, get_account_permissions, is_console_account
-
-
 SCOPE = 'recruitment.result'
 READ_PERMISSIONS = ('recruitment:view', 'registration:view')
 WRITE_PERMISSIONS = (*READ_PERMISSIONS, 'recruitment:assess')
-
-
 class RecruitmentResultInput(serializers.Serializer):
     stage = serializers.ChoiceField(choices=RecruitmentResult.Stage.values)
     passed = serializers.BooleanField()
@@ -38,12 +30,8 @@ class RecruitmentResultInput(serializers.Serializer):
     source_reference = serializers.RegexField(r'\A[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z', max_length=128)
     occurred_at = serializers.DateTimeField()
     client_request_id = serializers.CharField(max_length=64)
-
-
 class RecruitmentReentryResultInput(RecruitmentResultInput):
     reentry_application_id = serializers.IntegerField(min_value=1, max_value=9223372036854775807)
-
-
 def _data(result):
     data = {
         'id': result.pk, 'application_id': result.application_id, 'revision': result.application_revision,
@@ -57,25 +45,17 @@ def _data(result):
         data['application_id'] = result.reentry_application.original_application_id
         data['reentry_application_id'] = result.reentry_application_id
     return data
-
-
 def _conflict(message):
     return Response({'code': 409, 'msg': message}, status=409)
-
-
 def _require_store(request):
     store = current_store()
     if not store or request.account._state.db != store.database_alias:
         raise PermissionDenied('无法核验本店招聘权限')
-
-
 class RecruitmentApplicationResultsView(APIView):
     permission_classes = [IsConsoleUser, HasConsolePerm]
-
     @property
     def default_perm(self):
         return WRITE_PERMISSIONS if self.request.method == 'POST' else READ_PERMISSIONS
-
     def get(self, request, application_id):
         _require_store(request)
         if not ProviderRegistration.objects.filter(pk=application_id, recruitment_rule__isnull=False).exists():
@@ -86,7 +66,6 @@ class RecruitmentApplicationResultsView(APIView):
         response = paginator.get_paginated_response([_data(row) for row in page])
         response['Cache-Control'] = 'no-store'
         return response
-
     @api_lock_conflict
     def post(self, request, application_id):
         _require_store(request)
@@ -106,13 +85,12 @@ class RecruitmentApplicationResultsView(APIView):
         payload = [application_id, revision, {**data, 'occurred_at': occurred_at.astimezone(UTC).isoformat()}]
         if reentry_id:
             payload.insert(1, reentry_id)
-        fingerprint = sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        fingerprint = digest(payload)
         try:
             with transaction.atomic():
                 return self._save(request, application_id, key, revision, data, fingerprint, reentry_id=reentry_id)
         except IntegrityError:
             return _conflict('实绩凭证已有登记或发生并发变化，请核对后重试')
-
     def _save(self, request, application_id, key, revision, data, fingerprint, *, reentry_id):
         if reentry_id:
             application, _, actor = lock_staff_reentry(request, application_id, reentry_id, WRITE_PERMISSIONS)

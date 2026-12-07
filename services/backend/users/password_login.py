@@ -21,6 +21,7 @@ from stores.db import transaction
 from wallet.book_write_gate import admit_wallet_write
 from wallet.services import WalletAddressingError, get_wallet
 
+from common.api_envelope import error_response
 from .models import PasswordLoginChallenge, ProviderRegistration
 from .sms_transport import SmsUnavailable, send_verification_code
 
@@ -242,8 +243,7 @@ class PasswordLoginView(APIView):
             try:
                 account = _open_legacy_account(legacy_user, account_type)
             except (IntegrityError, WalletAddressingError):
-                return Response({'code': 409, 'errorCode': 'LEGACY_WALLET_REVIEW',
-                                 'msg': '原账号或钱包归属待核对'}, status=409)
+                return error_response(409, 'LEGACY_WALLET_REVIEW', '原账号或钱包归属待核对')
         if account is None:
             return Response({'code': 400, 'msg': '账号或密码错误'})
         if not account.is_active or not account.can_login:
@@ -273,10 +273,9 @@ class PasswordLoginView(APIView):
                 'token': token, 'refreshToken': refresh, 'userInfo': user_payload(account, audience),
             }})
         except PasswordSmsError as error:
-            return Response({'code': error.status, 'errorCode': error.error_code,
-                'msg': str(error)}, status=error.status)
+            return error_response(error.status, error.error_code, str(error))
         except SmsUnavailable as error:
-            return Response({'code': 503, 'errorCode': 'SMS_UNAVAILABLE', 'msg': str(error)}, status=503)
+            return error_response(503, 'SMS_UNAVAILABLE', str(error))
 
 
 class PasswordView(APIView):

@@ -5,13 +5,11 @@ paths.  It reads the current immutable manifest and verifies the ledger rows
 that actually credited the provider.  Missing or contradictory evidence stays
 unknown instead of being turned into a zero or a reconstructed allocation.
 """
-import hashlib
 import json
 from types import SimpleNamespace
 
 from django.db.models import Q
 from django.utils import timezone
-from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from club_accounts.authentication import ClubAccountAuthentication
@@ -22,6 +20,8 @@ from wallet.income import valid_freeze_transaction, valid_release_transaction
 from wallet.models import IncomeHold, Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
+from common.canonical_json import digest
+from common.api_envelope import json_response
 from .addon_funding_models import OrderAddonSettlement, OrderSegmentAddonSettlement
 from .addon_payment_models import OrderAddonPayment
 from .models import (
@@ -214,8 +214,7 @@ def _manifest_main(order, account, segments, unknowns):
     manifest = OrderSegmentSettlementManifest.objects.filter(order=order).first()
     plan = manifest.plan if manifest and isinstance(manifest.plan, dict) else {}
     hash_valid = bool(manifest and isinstance(manifest.plan, dict)
-                      and manifest.plan_hash == hashlib.sha256(json.dumps(
-                          manifest.plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest())
+                      and manifest.plan_hash == digest(manifest.plan))
     if not hash_valid:
         unknowns.append(_unknown('MANIFEST_HASH_MISMATCH', '结算清单或清单摘要待核对'))
 
@@ -942,12 +941,6 @@ def build_settlement_breakdown(order, account, *, legacy_user=None):
     return data
 
 
-def _response(payload, *, status=200):
-    response = Response(payload, status=status)
-    response['Cache-Control'] = 'no-store'
-    return response
-
-
 class SettlementBreakdownView(APIView):
     """Current provider only; IDs from another store or assignment are hidden."""
     permission_classes = [IsClubAccountAuthenticated]
@@ -955,9 +948,9 @@ class SettlementBreakdownView(APIView):
     def get(self, request, order_id):
         account = request.account
         if account.account_type != ClubAccount.AccountType.PROVIDER:
-            return _response({'code': 403, 'msg': '仅陪玩账号可查看逐段收益'}, status=403)
+            return json_response({'code': 403, 'msg': '仅陪玩账号可查看逐段收益'}, status=403)
         if not _positive_id(order_id):
-            return _response({'code': 404, 'msg': '订单不存在或无权查看'}, status=404)
+            return json_response({'code': 404, 'msg': '订单不存在或无权查看'}, status=404)
         ownership = Q(provider_account=account) | Q(providers__provider_account=account) \
             | Q(original_attribution__segments__provider_account=account)
         order = Order.objects.filter(pk=order_id).filter(ownership).distinct().first()
@@ -968,13 +961,13 @@ class SettlementBreakdownView(APIView):
                 | Q(providers__provider_account__isnull=True, providers__provider=legacy_user)
             ).distinct().first()
         if order is None:
-            return _response({'code': 404, 'msg': '订单不存在或无权查看'}, status=404)
+            return json_response({'code': 404, 'msg': '订单不存在或无权查看'}, status=404)
         try:
             data = build_settlement_breakdown(order, account, legacy_user=legacy_user)
         except PermissionError as exc:
-            return _response({'code': 403, 'msg': str(exc)}, status=403)
+            return json_response({'code': 403, 'msg': str(exc)}, status=403)
         # Settlement verification may wait for other transactions before finishing the read.
         authenticator = request.successful_authenticator
         if isinstance(authenticator, ClubAccountAuthentication):
             authenticator.authenticate(request)
-        return _response({'code': 0, 'data': data})
+        return json_response({'code': 0, 'data': data})

@@ -1,8 +1,6 @@
 """Atomic accounting and evidence checks for an agreed in-service refund."""
 from django.conf import settings
 from django.db.models import Q
-import hashlib
-import json
 from rest_framework.exceptions import ValidationError
 
 from club_accounts.models import ClubAccount, LegacyAccountMap
@@ -10,6 +8,7 @@ from stores.db import transaction
 from users.models import EscortProfile
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.models import Transaction, Wallet
+from common.canonical_json import digest
 from .financial_lock import lock_order_money
 from .models import NegotiationExecution, NegotiationExecutionShare, NegotiationProposal, OrderRefund
 from .negotiation_financial import preview
@@ -24,7 +23,7 @@ from .refunds import authorized_refund, current_refund_staff
 
 
 def _allocation_hash(allocations):
-    return hashlib.sha256(json.dumps(allocations, sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(allocations)
 
 
 def _lock_reverse_addon_people(order, *, include_cutover=False):

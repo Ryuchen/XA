@@ -21,6 +21,7 @@ from stores.context import store_context
 from stores.db import transaction as tenant_transaction
 from wallet.book_write_gate import admit_wallet_write
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
+from common.api_envelope import error_response
 from .hosts import is_admin_host
 from .models import (PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation,
                      PlatformPointsFundingOperation)
@@ -429,7 +430,7 @@ class PlatformPointsFundingRecoveryView(APIView):
         try:
             result = recover_or_void(request.auth, slug, operation_id, reason=reason)
         except RepaymentError as error:
-            return Response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, status=error.status)
+            return error_response(error.status, error.code, str(error))
         response = Response({'code': 0, 'data': result})
         response['Cache-Control'] = 'no-store'
         return response
@@ -466,10 +467,9 @@ class PlatformOrderFundingStatusView(APIView):
                     except (PointsFundingPlanError, RestValidationError, SettlementError) as exc:
                         raise RepaymentError('订单补资记录待核对', 409, 'POINTS_FUNDING_REVIEW') from exc
         except RepaymentError as error:
-            return Response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, status=error.status)
+            return error_response(error.status, error.code, str(error))
         except DatabaseError:
-            return Response({'code': 503, 'errorCode': 'POINTS_FUNDING_UNCERTAIN',
-                             'msg': '订单补资状态暂不可用，请稍后重试'}, status=503)
+            return error_response(503, 'POINTS_FUNDING_UNCERTAIN', '订单补资状态暂不可用，请稍后重试')
         data = {'order_id': order_id, 'store_slug': slug,
             'required_units': funding.required, 'allocated_units': funding.allocated,
             'remaining_units': funding.remaining, 'fully_funded': funding.fully_funded}
@@ -554,10 +554,9 @@ class PlatformOrderFundingQueueView(APIView):
                 if (current.pk, current.database_alias) != (store.pk, store.database_alias):
                     raise RepaymentError('门店路由已变化，请重新查询', 409, 'STORE_ROUTING_CHANGED')
         except RepaymentError as error:
-            return Response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, status=error.status)
+            return error_response(error.status, error.code, str(error))
         except DatabaseError:
-            return Response({'code': 503, 'errorCode': 'POINTS_FUNDING_UNCERTAIN',
-                             'msg': '订单补资队列暂不可用，请稍后重试'}, status=503)
+            return error_response(503, 'POINTS_FUNDING_UNCERTAIN', '订单补资队列暂不可用，请稍后重试')
         response = Response({'code': 0, 'data': {'store_slug': slug, 'list': rows, 'scanned': scanned,
             'has_more': has_more, 'next_after_id': cursor if has_more else None}})
         response['Cache-Control'] = 'no-store'
@@ -576,7 +575,7 @@ class PlatformPointsFundingActionView(APIView):
         try:
             result = act(request.auth, slug, claim_id, request.data)
         except RepaymentError as error:
-            return Response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, status=error.status)
+            return error_response(error.status, error.code, str(error))
         response = Response({'code': 0, 'data': result})
         response['Cache-Control'] = 'no-store'
         return response

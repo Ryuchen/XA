@@ -5,12 +5,11 @@ the existing order, funding and receipt locks in one transaction. Receipt
 replay and final settlement consume the same recorded event.
 """
 from dataclasses import asdict
-import hashlib
-import json
 
 from django.db.models import Sum
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 
 
 def _shares(rows):
@@ -159,7 +158,7 @@ def record_locked(order, handover, capture):
         snapshot.update(previous_transfer_id=previous_transfer.pk, previous_transfer_hash=previous_transfer.evidence_hash)
     if previous_round:
         snapshot.update(previous_round_id=previous_round.pk, previous_round_hash=previous_round.evidence_hash)
-    digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    digest = compute_digest(snapshot)
     revision = PointsThirdAddonFundingRevision.objects.create(order=order, third=third, handover=handover,
         run=run, previous=previous, previous_transfer=previous_transfer, previous_round=previous_round,
         snapshot=snapshot, evidence_hash=digest)

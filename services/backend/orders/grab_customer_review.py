@@ -1,6 +1,7 @@
 """Customer request for staff handling of an unresolved grab order."""
 from rest_framework.response import Response
 from stores.db import transaction
+from common.api_envelope import error_response
 from .grab_round_facts import GrabRoundReviewRequired, latest_round_state
 from .models import Order, OrderGrabPoolOpeningIntent, OrderGrabReceiptProbe, OrderGrabReviewCancellation
 
@@ -53,8 +54,7 @@ def request_cancellation(request, order_id, *, request_key, replay_only=False):
             if existing.customer_id != request.account.pk:
                 return Response({'code': 404, 'msg': '订单不存在'}, status=404)
             if request_key is not None and request_key == existing.request_key and reason != existing.reason:
-                return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT',
-                                 'msg': '请求编号已用于其他取消原因'}, status=409)
+                return error_response(409, 'REQUEST_ID_CONFLICT', '请求编号已用于其他取消原因')
         if existing is None or request_key != existing.request_key:
             timed_key = request_key or default_timed_cancel_key(order.pk, request.account.pk,
                                                                team=order.required_provider_count == 2)
@@ -63,15 +63,12 @@ def request_cancellation(request, order_id, *, request_key, replay_only=False):
             if prior:
                 expected_payloads = ({'reason': reason},) if reason else ({'reason': ''}, {})
                 if len(prior) != 1 or prior[0].payload not in expected_payloads:
-                    return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT',
-                                     'msg': '请求编号已用于其他登记'}, status=409)
+                    return error_response(409, 'REQUEST_ID_CONFLICT', '请求编号已用于其他登记')
                 from .grab_receipt_probe import _effective_state
                 if _effective_state(prior[0], None) == 'AFTER':
-                    return Response({'code': 409, 'errorCode': 'GRAB_CANCEL_CLOSED',
-                                     'msg': '订单取消时限已到'}, status=409)
+                    return error_response(409, 'GRAB_CANCEL_CLOSED', '订单取消时限已到')
                 if prior[0].state == 'AFTER' or (existing and not replay_only):
-                    return Response({'code': 409, 'errorCode': 'GRAB_CANCEL_RECEIPT_REVIEW',
-                                     'msg': '原取消登记结果待核对'}, status=409)
+                    return error_response(409, 'GRAB_CANCEL_RECEIPT_REVIEW', '原取消登记结果待核对')
                 if replay_only:
                     return None  # Let the timed flow continue processing its own receipt.
         if existing:

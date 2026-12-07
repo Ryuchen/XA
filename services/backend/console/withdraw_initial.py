@@ -5,6 +5,7 @@ from rest_framework.response import Response
 from stores.db import transaction
 from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from wallet.models import WithdrawalRelease, WithdrawRequest
+from common.api_envelope import error_response
 
 
 def _same_review(row, request):
@@ -95,7 +96,7 @@ def store_approve(view, request, pk):
         wallet = Wallet.objects.select_for_update().filter(account_id=row.account_id).first()
         from orders.aftersale_withdrawal_hold import ERROR_CODE, MESSAGE, withdrawal_held
         if withdrawal_held(row.account_id, row.account_business_cycle):
-            return Response({'code': 409, 'errorCode': ERROR_CODE, 'msg': MESSAGE}, status=409)
+            return error_response(409, ERROR_CODE, MESSAGE)
         try:
             frozen_withdrawal_locked(row, wallet)
         except ValueError:

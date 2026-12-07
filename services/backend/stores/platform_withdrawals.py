@@ -1,6 +1,4 @@
 """Platform review and offline payout facts, committed within the store database."""
-import hashlib
-import json
 from django.conf import settings
 from django.db import DatabaseError, IntegrityError, InterfaceError
 from django.db.models import Count
@@ -22,6 +20,7 @@ from wallet.models import SystemConfig, Transaction, WithdrawalPlatformEvent, Wi
 from wallet.money import COIN_HUNDREDTHS, coin_amount_limit, convert_coin_units
 from wallet.services import get_wallet
 from wallet.withdraw_release import frozen_withdrawal_locked, matches_paid_fee, release_locked
+from common.canonical_json import digest
 
 OPEN = (WithdrawRequest.Status.STORE_APPROVED, WithdrawRequest.Status.PLATFORM_APPROVED,
         WithdrawRequest.Status.PAYMENT_UNKNOWN)
@@ -190,8 +189,7 @@ class PlatformWithdrawalListView(APIView):
 
 def _fingerprint(action, payload):
     values = {key: value for key, value in payload.items() if key != 'client_request_id'}
-    return hashlib.sha256(json.dumps({'action': action, 'data': values}, sort_keys=True,
-                                     separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+    return digest({'action': action, 'data': values}, ascii_safe=False)
 
 
 class PlatformWithdrawalActionView(APIView):

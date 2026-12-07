@@ -4,17 +4,16 @@ The public transfer capability remains closed until receipt replay and final
 settlement consume this version.  Unsupported cases fail atomically.
 """
 from dataclasses import asdict
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 
 
 def _digest(order_id, transfer_id, first_id, second_id, followup_id, snapshot):
     payload = [order_id, transfer_id, first_id, second_id, followup_id, snapshot]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(payload)
 
 
 def record_locked(order, transfer, *, allow_pending=False, _existing=None):

@@ -1,6 +1,4 @@
 """Preview and atomically snapshot clocks for eligible unsettled legacy orders."""
-import hashlib
-import json
 
 from django.db.models import Q
 from django.utils import timezone
@@ -15,6 +13,7 @@ from users.models import EscortProfile
 from wallet.club_rules import DEPOSIT_PERCENT_KEY
 from wallet.models import IncomeHold, ProviderReport, SystemConfig, Transaction, Wallet
 from wallet.settlement_clocks import CONFIG_KEY, parse_rules
+from common.canonical_json import digest
 from .financial_lock import lock_order_money
 from .models import LegacyClockCutover, Order, OrderRoom
 from .points_service_payment import needs_integrated_processing
@@ -165,8 +164,7 @@ def _preview_locked(order):
         'clock_config': rules, 'deposit_percent': percent, 'deposit_source': deposit_source,
         'clock_config_updated_at': _time(clock_row.updated_at) if clock_row else None,
         'deposit_config_updated_at': _time(deposit_row.updated_at) if deposit_row else None, 'problems': problems}
-    fingerprint = hashlib.sha256(json.dumps(facts, sort_keys=True, ensure_ascii=False,
-                                            separators=(',', ':')).encode('utf-8')).hexdigest()
+    fingerprint = digest(facts, ascii_safe=False)
     return facts, fingerprint
 
 

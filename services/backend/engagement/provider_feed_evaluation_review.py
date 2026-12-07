@@ -1,6 +1,5 @@
 """Review immutable evaluations and display approved text within its original publication."""
 import hashlib
-import json
 from contextlib import nullcontext
 
 from django.db import transaction as directory_transaction
@@ -11,6 +10,7 @@ from club_accounts.models import ClubAccount
 from common.compliance import PROVIDER_FEED_EVALUATION_TEXT, check_content
 from stores.db import transaction
 
+from common.canonical_json import digest as compute_digest
 from .db_conflict import api_lock_conflict
 from .models import ProviderFeedEvaluation, ProviderFeedEvaluationAction, ProviderFeedEvaluationGrant
 from .provider_feed_favorites import _lock_visible_publication
@@ -151,7 +151,7 @@ def moderate_evaluation(request, kind, target_id, values):
         else:
             grant = _require_evaluation_grant(actor, membership)
         request_id = values['client_request_id']
-        fingerprint = hashlib.sha256(json.dumps([kind, target_id, values], sort_keys=True).encode()).hexdigest()
+        fingerprint = compute_digest([kind, target_id, values], compact=False)
         original = ProviderFeedEvaluationAction.objects.filter(actor=actor, client_request_id=request_id).first()
         if original is not None:
             if original.client_request_id != request_id or original.request_sha256 != fingerprint:

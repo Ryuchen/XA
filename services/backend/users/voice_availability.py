@@ -1,11 +1,11 @@
 """Check local recording availability and its original upload identity."""
 import hashlib
-import json
 import os
 
 from django.http import Http404
 
 from common.private_media import _local_file
+from common.canonical_json import digest as compute_digest
 
 MAX_BYTES = 10 * 1024 * 1024
 CONTENT_TYPES = {'audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/ogg'}
@@ -13,7 +13,7 @@ CONTENT_TYPES = {'audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/ogg'}
 
 def recording_fingerprint(sha256, title, content_type):
     payload = {'sha256': sha256, 'title': title, 'content_type': content_type}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+    return compute_digest(payload, ascii_safe=False, compact=False)
 
 
 def recording_matches(recording, handle, *, verify_content):

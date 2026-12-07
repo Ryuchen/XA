@@ -1,14 +1,10 @@
 """Versioned rules for a store's recruitment positions."""
-from hashlib import sha256
-import json
 import re
-
 from django.db import IntegrityError
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
-
 from club_accounts.models import ClubAccount
 from engagement.db_conflict import api_lock_conflict
 from stores.context import current_store
@@ -16,17 +12,13 @@ from stores.db import transaction
 from users.recruitment_models import POSITION_CODE_PATTERN, RecruitmentPosition, RecruitmentPositionRule
 from wallet.models import IdempotencyKey
 from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize_request_id
-
+from common.canonical_json import digest
 from .models import AdminAuditLog
 from .pagination import ConsolePagination
 from .permissions import HasConsolePerm, IsConsoleUser, get_account_permissions, is_console_account
-
-
 SCOPE = 'recruitment.position'
 WRITE_PERMISSIONS = ('recruitment:view', 'recruitment:config')
 CODE = re.compile(POSITION_CODE_PATTERN)
-
-
 class RecruitmentRuleInput(serializers.Serializer):
     title = serializers.CharField(max_length=80)
     training_standard = serializers.CharField(max_length=3000)
@@ -35,8 +27,6 @@ class RecruitmentRuleInput(serializers.Serializer):
     accepting = serializers.BooleanField()
     expected_version = serializers.IntegerField(min_value=0, max_value=2147483646)
     client_request_id = serializers.CharField(max_length=64)
-
-
 def _data(rule):
     return {
         'code': rule.position.code, 'version': rule.version, 'title': rule.title,
@@ -44,26 +34,17 @@ def _data(rule):
         'validity_days': rule.validity_days, 'accepting': rule.accepting,
         'operator_account_id': rule.operator_id, 'created_at': rule.created_at.isoformat(),
     }
-
-
 def _require_store(request):
     store = current_store()
     if not store or request.account._state.db != store.database_alias:
         raise PermissionDenied('无法核验本店招聘配置权限')
-
-
 def _result(rule, **extra):
     return Response({'code': 0, 'data': {**_data(rule), **extra}}, headers={'Cache-Control': 'no-store'})
-
-
 def _conflict(message):
     return Response({'code': 409, 'msg': message}, status=409)
-
-
 class RecruitmentPositionRulesListView(APIView):
     permission_classes = [IsConsoleUser, HasConsolePerm]
     default_perm = 'recruitment:view'
-
     def get(self, request):
         _require_store(request)
         rules = RecruitmentPositionRule.current_rules()
@@ -72,15 +53,11 @@ class RecruitmentPositionRulesListView(APIView):
         response = paginator.get_paginated_response([_data(rule) for rule in page])
         response['Cache-Control'] = 'no-store'
         return response
-
-
 class RecruitmentPositionRulesView(APIView):
     permission_classes = [IsConsoleUser, HasConsolePerm]
-
     @property
     def default_perm(self):
         return WRITE_PERMISSIONS if self.request.method == 'PUT' else 'recruitment:view'
-
     def get(self, request, code):
         _require_store(request)
         version = request.query_params.get('version')
@@ -92,7 +69,6 @@ class RecruitmentPositionRulesView(APIView):
         if rule is None:
             return Response({'code': 404, 'msg': '岗位或规则版本不存在'}, status=404)
         return _result(rule)
-
     @api_lock_conflict
     def put(self, request, code):
         _require_store(request)
@@ -109,14 +85,12 @@ class RecruitmentPositionRulesView(APIView):
         if key.startswith(DERIVED_KEY_PREFIX):
             raise ValidationError('请求编号不可使用服务端保留前缀')
         version = terms.pop('expected_version')
-        fingerprint = sha256(json.dumps([code, version, terms], sort_keys=True,
-                                        ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        fingerprint = digest([code, version, terms], ascii_safe=False)
         try:
             with transaction.atomic():
                 return self._save(request, code=code, version=version, key=key, fingerprint=fingerprint, terms=terms)
         except IntegrityError:
             return _conflict('岗位规则发生并发变化，请用原请求编号重试')
-
     def _save(self, request, *, code, version, key, fingerprint, terms):
         position = RecruitmentPosition.objects.select_for_update().filter(code=code).first()
         actor = ClubAccount.objects.filter(pk=request.account.pk).first()

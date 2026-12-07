@@ -28,7 +28,7 @@ def _read(raw):
         raise ValueError('推荐佣金草稿无效，请联系管理员核对') from None
 
 
-def _response(value):
+def _draft_payload(value):
     return {**value, 'state': 'DRAFT', 'applies_to_orders': False}
 
 
@@ -43,7 +43,7 @@ class ReferralConfigView(APIView):
             value = _read(raw)
         except ValueError as exc:
             return Response({'code': 409, 'msg': str(exc)}, status=409)
-        return Response({'code': 0, 'data': _response(value)})
+        return Response({'code': 0, 'data': _draft_payload(value)})
 
     def put(self, request):
         if 'dictionary:edit' not in get_account_permissions(request.account):
@@ -72,4 +72,4 @@ class ReferralConfigView(APIView):
             return Response({'code': 409, 'msg': str(exc) if isinstance(exc, ValueError)
                              else '配置已变化，请刷新后重试'}, status=409)
         request._request._business_audit_recorded = True
-        return Response({'code': 0, 'data': _response(after), 'msg': '草稿已保存，暂不影响订单'})
+        return Response({'code': 0, 'data': _draft_payload(after), 'msg': '草稿已保存，暂不影响订单'})

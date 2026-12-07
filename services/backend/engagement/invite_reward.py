@@ -2,12 +2,8 @@
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
-from hashlib import sha256
-import json
-
 from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
-
 from club_accounts.models import ClubAccount
 from console.invite_attribution_lookup import _legacy_matches
 from console.invite_referral_binding import AUDIT_RESOURCE, SCOPE as INVITATION_SCOPE
@@ -32,7 +28,7 @@ from wallet.services import MAX_REQUEST_ID_LENGTH, claim_idempotency_key
 from wallet.store_card_payment import (
     StoreCardOrderPayment, is_card_principal_order, verified_original_card_payment, verify_order_card_return,
 )
-
+from common.canonical_json import digest as compute_digest
 from .confirmation import aftersale_deadline, settlement_ready
 from .default_funding_refunds import verified_sources, verify_default_principal_posting
 from .funding_wallet import validate_order_funding_sources
@@ -42,28 +38,20 @@ from .models import InviteRewardReceipt, InviteRewardRuleVersion, PointLedger, R
 from .selected_funding_precision import original_paid_rows, uses_precise_funding
 from .services import change_points, locked_profile
 from .store_card_confirmation import settled_card_payment
-
-
 SCOPE = 'engagement.invite-reward'
 POINT_KIND = 'INVITE_REWARD'
 PAYMENT_CUTOFF = 'last_wallet_transaction_id'
 CARD_PAYMENT_CUTOFF = 'last_store_card_order_payment_id'
 RULE_SCOPE = 'engagement.invite-reward-rule'
-
-
 class InviteRewardConflict(APIException):
     status_code = 409
     default_code = 'INVITE_REWARD_CONFLICT'
     default_detail = '邀请奖励操作编号或原发放凭证待核对'
-
-
 @dataclass(frozen=True)
 class InviteRewardDecision:
     state: str
     order_id: int | None = None
     receipt: InviteRewardReceipt | None = None
-
-
 def _invitation_facts(invitation, store):
     evidence = invitation.response
     if not isinstance(evidence, dict) or set(evidence) != {
@@ -82,9 +70,7 @@ def _invitation_facts(invitation, store):
            source['inviter_account_id'], source['inviter_business_cycle'])
     if any(type(value) is not int or value <= 0 for value in ids) or ids[0] == ids[2]:
         return None
-    fingerprint = sha256(json.dumps(
-        [invitation.request_id, invitation.account.business_cycle, evidence], sort_keys=True,
-    ).encode()).hexdigest()
+    fingerprint = compute_digest([invitation.request_id, invitation.account.business_cycle, evidence], compact=False)
     if invitation.request_fingerprint != fingerprint:
         return None
     audits = list(AdminAuditLog.objects.filter(
@@ -96,8 +82,6 @@ def _invitation_facts(invitation, store):
     if audit.request_body != {**evidence, 'client_request_id': invitation.request_id, 'reference_id': invitation.pk}:
         return None
     return (*ids, audit.created_at)
-
-
 def _original_buyer_debit(order, payment):
     if (payment is None or payment.amount >= 0 or payment.created_at < order.created_at
             or payment.wallet.account_id != order.customer_account_id or payment.wallet.user_id != order.customer_id
@@ -108,8 +92,6 @@ def _original_buyer_debit(order, payment):
         return -payment.amount == convert_coin_units(order.amount, LEGACY_COIN_UNITS, payment.coin_units_per_coin)
     except ValueError:
         return False
-
-
 def _verified_wallet_posting_order(candidates):
     debits = [payment for _, _, _, payment in candidates]
     first, last = debits[0], debits[-1]
@@ -127,8 +109,6 @@ def _verified_wallet_posting_order(candidates):
             return False
         balance = after
     return balance == last.balance_after
-
-
 def _wallet_reorder_blocks(candidates, positions):
     by_posting = sorted(positions, key=lambda position: candidates[position][1])
     start = 0
@@ -141,14 +121,11 @@ def _wallet_reorder_blocks(candidates, positions):
         if start < index:
             yield positions[start], position, [candidates[i] for i in by_posting[start:index + 1]]
         start = index + 1
-
-
 def _restore_wallet_payment_order(candidates):
     positions_by_wallet = defaultdict(list)
     for position, (_, _, _, payment) in enumerate(candidates):
         if isinstance(payment, Transaction):
             positions_by_wallet[payment.wallet_id].append(position)
-
     times = [paid_at or order.created_at for paid_at, _, order, _ in candidates]
     ordered = candidates.copy()
     review_orders = set()
@@ -166,14 +143,11 @@ def _restore_wallet_payment_order(candidates):
                 review_orders.update(order.pk for _, _, order, _ in affected)
                 continue
             ordered[start:end + 1] = affected
-
     # Apply review by order after reordering so ties cannot overwrite a proven prefix.
     for index, (_, posting_id, order, payment) in enumerate(ordered):
         if order.pk in review_orders:
             ordered[index] = (None, posting_id, order, payment)
     return ordered
-
-
 def _payment_candidates(orders, *, registered_at=None):
     payments = defaultdict(list)
     for row in Transaction.objects.filter(
@@ -233,8 +207,6 @@ def _payment_candidates(orders, *, registered_at=None):
     # An order must exist before its original payment. This bounds review without assigning a payment time.
     candidates.sort(key=lambda candidate: (candidate[0] or candidate[2].created_at, candidate[1], candidate[2].pk))
     return _restore_wallet_payment_order(candidates)
-
-
 def _verified_provider_debits(execution, buyer_wallet_id, as_of):
     refund = execution.refund
     if not refund.recovered_amount and not execution.shares.filter(wallet_transaction__isnull=False).exists():
@@ -251,8 +223,6 @@ def _verified_provider_debits(execution, buyer_wallet_id, as_of):
             raise ValidationError('协商退款的陪玩扣款凭证待核对')
         debits.add(debit.pk)
     return debits
-
-
 def _wallet_amounts(order, payment, as_of):
     if (not _original_buyer_debit(order, payment) or payment.created_at > as_of
             or getattr(order, 'direct_payment', None) is not None
@@ -274,7 +244,6 @@ def _wallet_amounts(order, payment, as_of):
             source_units = LEGACY_COIN_UNITS
         if convert_coin_units(sum(row.amount for row in sources), source_units, COIN_HUNDREDTHS) != paid:
             return None
-
         credits = order.transactions.filter(tx_type='REFUND', status='SUCCESS')
         if order.payment_status == Order.PaymentStatus.PAID:
             if order.refunded_at or order.refund_records.exists() or credits.exists():
@@ -319,8 +288,6 @@ def _wallet_amounts(order, payment, as_of):
         return paid, refunded, refund_ids
     except (SettlementError, ValidationError, ValueError):
         return None
-
-
 def _card_amounts(order, payment, as_of):
     if (payment.created_at > as_of or order.amount != order.original_amount
             or getattr(order, 'direct_payment', None) is not None
@@ -344,8 +311,6 @@ def _card_amounts(order, payment, as_of):
     except ValueError:
         return None
     return paid, returned.returned_hundredths, (refund.pk,)
-
-
 def _card_settlement_verified(order, payment, as_of):
     if not payment.created_at <= order.completed_at <= order.settled_at <= as_of:
         return False
@@ -354,7 +319,6 @@ def _card_settlement_verified(order, payment, as_of):
             return False
     except SettlementError:
         return False
-
     # Sales are settled independently of whether that order earned VIP growth.
     sale = getattr(order, 'consumption_confirmation', None)
     if sale is None:
@@ -364,8 +328,6 @@ def _card_settlement_verified(order, payment, as_of):
             and sale.reversed_at is None and sale.reversed_by_refund_id is None
             and sale.confirmed_at == order.consumption_confirmed_at
             and order.settled_at <= sale.confirmed_at <= as_of)
-
-
 def _retired_cycle_cutoff(buyer, buyer_cycle, registered_at, now):
     if buyer.account_type != ClubAccount.AccountType.BOSS or buyer.business_cycle <= buyer_cycle:
         return None
@@ -380,15 +342,12 @@ def _retired_cycle_cutoff(buyer, buyer_cycle, registered_at, now):
             or facts.get('wallet_balance') != 0 or facts.get('wallet_frozen') != 0):
         return None
     return retirement.created_at
-
-
 def _closed_before_retirement(order, payment, fully_refunded, cutoff):
     if order.status == Order.Status.CANCELLED:
         if not (fully_refunded and order.cancelled_at and payment.created_at <= order.cancelled_at <= cutoff):
             return False
     elif order.status != Order.Status.COMPLETED or not order.completed_at:
         return False
-
     if order.completed_at:
         deadline = aftersale_deadline(order)
         if not deadline or not payment.created_at <= order.completed_at <= deadline <= cutoff:
@@ -404,20 +363,14 @@ def _closed_before_retirement(order, payment, fully_refunded, cutoff):
         and payment.created_at <= case.created_at <= case.resolved_at <= cutoff
         for case in order.aftersales.all()
     )
-
-
 def _grant_fingerprint(invitation_id):
     return fingerprint_for(SCOPE, {'invitation_id': invitation_id})
-
-
 def rule_data(rule):
     if rule is None:
         return {'version': 0, 'effective_at': None, 'minimum_net_coin_hundredths': None, 'reward_point_hundredths': None}
     return {'version': rule.pk, 'effective_at': rule.effective_at.isoformat(),
             'minimum_net_coin_hundredths': rule.minimum_net_coin_hundredths,
             'reward_point_hundredths': rule.reward_point_hundredths}
-
-
 def _published_cutoffs(version):
     request = version.request
     data = request.response
@@ -441,8 +394,6 @@ def _published_cutoffs(version):
             return None
         cutoffs[key] = cutoff
     return cutoffs if data == {**saved, **cutoffs} else None
-
-
 def _existing_grant(invitation_id, request_id):
     receipt = InviteRewardReceipt.objects.filter(invitation_id=invitation_id).select_related(
         'request', 'rule', 'ledger', 'payment', 'card_payment',
@@ -460,8 +411,6 @@ def _existing_grant(invitation_id, request_id):
             or ledger.order_id != payment.order_id or ledger.amount != receipt.rule.reward_point_hundredths):
         raise InviteRewardConflict()
     return InviteRewardDecision('REPLAYED', ledger.order_id, receipt)
-
-
 @transaction.atomic
 def award_invite_reward(invitation_id, request_id):
     """Check a single original invitation and atomically post its first eligible award."""
@@ -479,7 +428,6 @@ def award_invite_reward(invitation_id, request_id):
     if facts is None:
         return InviteRewardDecision('REVIEW')
     buyer_id, buyer_cycle, inviter_id, inviter_cycle, registered_at = facts
-
     admit_wallet_write()
     candidates = Order.objects.filter(
         customer_account_id=buyer_id, business_cycle=buyer_cycle,
@@ -578,11 +526,9 @@ def award_invite_reward(invitation_id, request_id):
                 'refund_ids': list(refund_ids), 'reason': reason,
             })
             continue
-
         admission, _ = check_new_benefits()
         if admission != 'ALLOW':
             return InviteRewardDecision('REVIEW', order.pk)
-
         event_key = f'invite-reward:{invitation.pk}'
         if PointLedger.objects.filter(event_key=event_key).exists():
             return InviteRewardDecision('REVIEW', order.pk)

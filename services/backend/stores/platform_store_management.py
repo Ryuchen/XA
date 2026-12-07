@@ -6,6 +6,7 @@ from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from common.api_envelope import error_response
 from .hosts import is_admin_host
 from .models import PlatformAuditEvent
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
@@ -21,7 +22,7 @@ class PlatformStoreManagementBase(APIView):
         return is_admin_host(request.get_host()) and platform_may(request.platform_account, 'stores:manage')
 
     def denied(self):
-        return Response({'code': 403, 'errorCode': 'PLATFORM_FORBIDDEN', 'msg': '需要平台超级管理员权限'}, status=403)
+        return error_response(403, 'PLATFORM_FORBIDDEN', '需要平台超级管理员权限')
 
     def perform(self, request, action, callback, *, slug='', target_id=''):
         if not self.allowed(request):
@@ -74,8 +75,7 @@ class PlatformStoreManagementBase(APIView):
                 target_id=str(data.get('id') or target_id)[:100],
                 detail={'status_code': response.status_code, 'error_code': str(result.get('errorCode') or '')[:80]})
         except DatabaseError:
-            return Response({'code': 503, 'errorCode': 'STORE_RESULT_UNCERTAIN',
-                'msg': '操作结果需要核对，请刷新门店列表后检查'}, status=503)
+            return error_response(503, 'STORE_RESULT_UNCERTAIN', '操作结果需要核对，请刷新门店列表后检查')
         return response
 
 

@@ -1,21 +1,19 @@
 """Snapshot the new segment economics without changing the prior refund."""
 from collections import defaultdict
 from dataclasses import asdict, replace
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 from django.db.models import Q
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .models import (NegotiationExecution, OrderOriginalShareTransfer, OrderTransferNegotiationEvidence,
                      OrdinaryPostRefundTransferRevision)
 
 
 def _hash(order_id, transfer_id, previous_id, snapshot):
     payload = [order_id, transfer_id, previous_id, snapshot]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True,
-                                    separators=(',', ':')).encode()).hexdigest()
+    return digest(payload)
 
 
 def record_pre_main_locked(order, transfer, *, source_kind='TRANSFER', source_id=None):

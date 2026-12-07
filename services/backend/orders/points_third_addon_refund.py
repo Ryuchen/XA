@@ -2,12 +2,11 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
-import hashlib
-import json
 
 from django.db.models import Sum
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 
 _scope = ContextVar('points_third_addon_refund_preflight', default=None)
 
@@ -163,7 +162,7 @@ def record_locked(order, refund):
             snapshot.update(previous_transfer_id=previous_transfer.pk, previous_transfer_hash=previous_transfer.evidence_hash)
         if previous_round:
             snapshot.update(previous_round_id=previous_round.pk, previous_round_hash=previous_round.evidence_hash)
-        digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        digest = compute_digest(snapshot)
         revision = PointsThirdAddonFundingRevision.objects.create(order=order, third=third, refund=refund,
             run=run, previous=previous, previous_transfer=previous_transfer, previous_round=previous_round,
             snapshot=snapshot, evidence_hash=digest)

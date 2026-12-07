@@ -25,8 +25,6 @@
 
 from collections.abc import Callable
 from datetime import timedelta
-import hashlib
-import json
 from typing import Optional, Tuple
 
 from django.conf import settings
@@ -44,6 +42,7 @@ from wallet.models import Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import claim_fund_write, get_wallet, peek_fund_write
 
+from common.canonical_json import digest
 from .h5_order_admission import require_h5_order_entitlement
 from .models import Order, OrderStatusLog, Reservation, ReservationStatusLog
 from .reservation_state_machine import (
@@ -1019,7 +1018,7 @@ def convert_reservation_to_order(
             fingerprint=(f'{reservation.id}|{amount}|gift={gift_balance_amount}'
                          f'|support={request.data.get("support_contact_id") or ""}'
                          f'|compensation={compensation_balance_amount}|confirmation={boss_confirmation}'
-                         f'|game_fields={hashlib.sha256(json.dumps(game_fields or {}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()}'
+                         f'|game_fields={digest(game_fields or {}, ascii_safe=False, compact=False)}'
                          f'|discount={data.get("discount_option_key", "legacy")}'
                          + (f'|coupon={user_coupon_id}' if user_coupon_id is not None else '')
                          + (f'|points={points_quote["calculation"]["points_hundredths"]}'

@@ -4,13 +4,13 @@ from rest_framework import serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 import json
-import hashlib
 
 from wallet.club_rules import (DEFAULT_DEPOSIT_TARGETS, DEPOSIT_PERCENT_KEY, DEPOSIT_TARGET_KEY,
     deposit_rules, deposit_rules_for_api, deposit_targets_in_units, parse_deposit_targets, parse_deposit_income_percent)
 from wallet.models import SystemConfig
 from wallet.money import (COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit,
                           convert_coin_units, submitted_coin_units)
+from common.canonical_json import digest
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -23,7 +23,7 @@ class DepositConfigError(ValueError):
 
 def deposit_percent_snapshot(row):
     identity = None if row is None else {'id': row.pk, 'value': row.value, 'updated_at': row.updated_at.isoformat()}
-    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(identity)
 
 
 def current_deposit_setup():

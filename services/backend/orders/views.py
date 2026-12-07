@@ -34,6 +34,7 @@ from wallet.services import (
 from common.logging_utils import log_money_event, new_trace_id
 from common.media import build_media_url
 
+from common.api_envelope import error_response
 from .traffic import OrderTrafficThrottle
 from .capacity import current_capacity_limit
 from .h5_order_admission import h5_order_entitlement_response, require_h5_order_entitlement
@@ -684,16 +685,14 @@ class CreateOrderView(APIView):
 
     def _post_impl(self, request, *, book_admitted=False, card_id=None):
         if isinstance(request.data, Mapping) and 'preview_points_hundredths' in request.data:
-            return Response({'code': 400, 'errorCode': 'POINTS_PAYMENT_UNAVAILABLE',
-                             'msg': '积分支付尚未开放，请移除积分试算后重新确认'}, status=400)
+            return error_response(400, 'POINTS_PAYMENT_UNAVAILABLE', '积分支付尚未开放，请移除积分试算后重新确认')
         serializer = CreateOrderSerializer(data=request.data,
                                            context={'request': request, 'card_principal': card_id is not None})
         if not serializer.is_valid():
             errors = serializer.errors
             if any(getattr(error, 'code', None) == 'GRAB_WINDOW_UNAVAILABLE'
                    for error in errors.get(api_settings.NON_FIELD_ERRORS_KEY, ())):
-                return Response({'code': 503, 'msg': '抢单暂不可用，请稍后下单或联系客服',
-                                 'errorCode': 'GRAB_WINDOW_UNAVAILABLE'}, status=503)
+                return error_response(503, 'GRAB_WINDOW_UNAVAILABLE', '抢单暂不可用，请稍后下单或联系客服')
             return Response({'code': 400, 'msg': _format_serializer_errors(errors)})
 
         data = serializer.validated_data
@@ -719,8 +718,7 @@ class CreateOrderView(APIView):
             from .grab_team_flow import enabled as team_window_enabled
             usable = team_window_enabled() if data['required_provider_count'] == 2 else single_window_enabled()
             if not usable:
-                return Response({'code': 503, 'msg': '抢单暂不可用，请稍后下单或联系客服',
-                                 'errorCode': 'GRAB_WINDOW_UNAVAILABLE'}, status=503)
+                return error_response(503, 'GRAB_WINDOW_UNAVAILABLE', '抢单暂不可用，请稍后下单或联系客服')
 
         service = serializer.validated_data['service']
         game_rounds = serializer.validated_data['game_rounds']
@@ -882,7 +880,7 @@ class CreateOrderView(APIView):
             # dictionary with the final validation, before any funds move.
             locked_service = ServiceItem.objects.select_for_update().get(pk=service.pk)
             if locked_service.game_category_id != service.game_category_id:
-                return Response({'code': 409, 'errorCode': 'SERVICE_CHANGED', 'msg': '服务资料规则已变化，请重新核对'}, status=409)
+                return error_response(409, 'SERVICE_CHANGED', '服务资料规则已变化，请重新核对')
 
             def service_terms(item):
                 return {'name': item.name, 'price_unit': item.price_unit,
@@ -963,14 +961,14 @@ class CreateOrderView(APIView):
                                  else [serializer.validated_data['commission_spec']] if provider_accounts else [])
                         verify_payment_shares(serializer.validated_data['commission_snapshot']['game_commission_snapshot'], specs)
                 except ValueError as exc:
-                    return Response({'code': 409, 'errorCode': 'COMMISSION_CHANGED', 'msg': str(exc)}, status=409)
+                    return error_response(409, 'COMMISSION_CHANGED', str(exc))
             if formal_personal_points or formal_pending_points:
                 from .delta_personal_commission import verify_formal_points_checkout
                 verify_formal_points_checkout(serializer.validated_data, account=request.account, service=locked_service)
             try:
                 verify_paid_scope(service.pk, paid_scope)
             except ValueError as exc:
-                return Response({'code': 409, 'errorCode': 'SERVICE_CHANGED', 'msg': str(exc)}, status=409)
+                return error_response(409, 'SERVICE_CHANGED', str(exc))
             if referral_lifecycle is not None:
                 from .referral_cycle import validate
                 buyer_locked = ClubAccount.objects.select_for_update().get(pk=request.account.pk)
@@ -1018,8 +1016,7 @@ class CreateOrderView(APIView):
             if submitted_units is None and (expected_amount is not None or expected_quote is not None):
                 submitted_units = LEGACY_COIN_UNITS
             if submitted_units is not None and submitted_units != units:
-                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                 'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
+                return error_response(409, 'WALLET_UNIT_CHANGED', '钱包记账单位已变化，请刷新后重新确认')
             quoted_amount = amount if card_id is not None else data['amount']
             if expected_amount is not None and expected_amount != convert_coin_units(quoted_amount, LEGACY_COIN_UNITS, units):
                 return Response({'code': 409, 'errorCode': 'PRICE_CHANGED', 'msg': '价格或优惠已变化，请刷新报价后重新确认'})
@@ -1030,23 +1027,19 @@ class CreateOrderView(APIView):
             if native_subsidy:
                 from .segment_financial_capture import subsidy_capture_enabled
                 if not subsidy_capture_enabled() or not provider or len(providers) != 1:
-                    return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                                     'msg': '当前钱包的免费安全箱须指定一名陪玩'}, status=409)
+                    return error_response(409, 'WALLET_PAYMENT_UNAVAILABLE', '当前钱包的免费安全箱须指定一名陪玩')
                 if expected_amount is None or submitted_units != units:
-                    return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                     'msg': '请按当前钱包记账单位确认订单金额'}, status=409)
+                    return error_response(409, 'WALLET_UNIT_CHANGED', '请按当前钱包记账单位确认订单金额')
                 from wallet.deposit_amounts import precise_cash_deposit_ready
                 if not precise_cash_deposit_ready(native_subsidy_profile):
-                    return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                                     'msg': '安全箱补贴的陪玩押金或退款补差待核对'}, status=409)
+                    return error_response(409, 'WALLET_PAYMENT_UNAVAILABLE', '安全箱补贴的陪玩押金或退款补差待核对')
                 recipient = get_wallet(user=provider, account=provider_account, for_update=True,
                                        create=False, bind_missing=False)
                 if (not recipient or not recipient.is_active or recipient.coin_units_per_coin != units
                         or (recipient.user_id, recipient.account_id) != (provider.pk, provider_account.pk)
                         or not Wallet.objects.filter(user__username=settings.PLATFORM_SYSTEM_USERNAME,
                             account__isnull=True, is_active=True, coin_units_per_coin=units).exists()):
-                    return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                                     'msg': '安全箱补贴的收款钱包待核对'}, status=409)
+                    return error_response(409, 'WALLET_PAYMENT_UNAVAILABLE', '安全箱补贴的收款钱包待核对')
             precise_provider = None
             store_funding_required = 0
             fixed_rule = None
@@ -1063,13 +1056,12 @@ class CreateOrderView(APIView):
                     try:
                         fixed_rule = lock_rule(data, locked_service, profiles[0])
                     except SettlementError as exc:
-                        return Response({'code': 409, 'errorCode': 'COMMISSION_CHANGED', 'msg': str(exc)}, status=409)
+                        return error_response(409, 'COMMISSION_CHANGED', str(exc))
             if precise_discount:
                 from .precise_discount import checkout_entitlement
 
                 if expected_amount is None or submitted_units != units:
-                    return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                     'msg': '请按当前钱包记账单位确认优惠订单金额'}, status=409)
+                    return error_response(409, 'WALLET_UNIT_CHANGED', '请按当前钱包记账单位确认优惠订单金额')
                 try:
                     entitlement = checkout_entitlement(data, profiles)
                     if (gift_balance_amount or compensation_balance_amount) and not (funding_allocated and not mixed_unavailable):
@@ -1083,7 +1075,7 @@ class CreateOrderView(APIView):
                             raise SettlementError('本单须有足以覆盖原陪玩收益的本金')
                         store_funding_required = missing
                 except SettlementError as exc:
-                    return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE', 'msg': str(exc)}, status=409)
+                    return error_response(409, 'WALLET_PAYMENT_UNAVAILABLE', str(exc))
                 if funding_allocated:
                     precise_provider = entitlement
             elif units != LEGACY_COIN_UNITS and (funding_allocated or fixed_precise) and not points_quote:
@@ -1097,24 +1089,20 @@ class CreateOrderView(APIView):
                     elif fixed_precise:
                         checkout_entitlement = fixed_entitlement(data, request.account, profiles)
                 if fixed_precise and (checkout_entitlement is None or fixed_rule is None):
-                    return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                        'msg': '固定抽成的原价本金或指定陪玩钱包待核对'}, status=409)
+                    return error_response(409, 'WALLET_PAYMENT_UNAVAILABLE', '固定抽成的原价本金或指定陪玩钱包待核对')
                 if checkout_entitlement is not None:
                     if expected_amount is None or submitted_units != units:
-                        return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                         'msg': '请按当前钱包记账单位确认订单金额'}, status=409)
+                        return error_response(409, 'WALLET_UNIT_CHANGED', '请按当前钱包记账单位确认订单金额')
                     principal = convert_coin_units(amount - gift_balance_amount - compensation_balance_amount,
                                                    LEGACY_COIN_UNITS, units)
                     if principal < checkout_entitlement:
-                        return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                                         'msg': '本单本金不足以覆盖陪玩收益'}, status=409)
+                        return error_response(409, 'WALLET_PAYMENT_UNAVAILABLE', '本单本金不足以覆盖陪玩收益')
             native_points_provider = None
             if points_quote and units == COIN_HUNDREDTHS and funding_allocated:
                 from .points_service_payment import native_provider_entitlement
                 if (expected_amount is None or submitted_units != units
                         or points_quote.get('wallet_coin_units_per_coin') != units):
-                    return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                     'msg': '请按当前钱包记账单位确认积分订单金额'}, status=409)
+                    return error_response(409, 'WALLET_UNIT_CHANGED', '请按当前钱包记账单位确认积分订单金额')
                 native_points_provider = native_provider_entitlement(data, request.account, amount)
             if units != LEGACY_COIN_UNITS and native_points_provider is None and (
                     points_quote or funding_allocated and precise_provider is None):
@@ -1149,7 +1137,7 @@ class CreateOrderView(APIView):
                     try:
                         verify_commission(data, locked_service, profiles[0], locked_promotion)
                     except SettlementError as exc:
-                        return Response({'code': 409, 'errorCode': 'COMMISSION_CHANGED', 'msg': str(exc)}, status=409)
+                        return error_response(409, 'COMMISSION_CHANGED', str(exc))
             else:
                 locked_coupon = lock_purchase(request.account, service, game_rounds,
                     user_coupon, serializer.validated_data['pricing'], expected_promotion=promotion)
@@ -1473,8 +1461,7 @@ class StoreCardOrderCreateView(CreateOrderView):
             try:
                 verify_card_order_replay(request.account, request_id, request.data.get('card_id'), result.data['fundResult'])
             except ValueError:
-                return Response({'code': 409, 'errorCode': 'FUND_RESULT_UNAVAILABLE',
-                                 'msg': '原订单和店存卡扣款待核对，请保留原交易编号'}, status=409)
+                return error_response(409, 'FUND_RESULT_UNAVAILABLE', '原订单和店存卡扣款待核对，请保留原交易编号')
         return result
 
     @recover_fund_result('order.create')
@@ -1498,8 +1485,7 @@ class StoreCardOrderCreateView(CreateOrderView):
                 or type(data.get('expected_amount')) is not int or data['expected_amount'] <= 0):
             return Response({'code': 400, 'msg': '请指定一名陪玩并确认实付卡价'}, status=400)
         if type(data.get('coin_units_per_coin')) is not int or data['coin_units_per_coin'] != LEGACY_COIN_UNITS:
-            return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                             'msg': '请按当前店存卡订单记账单位确认价格'}, status=409)
+            return error_response(409, 'WALLET_UNIT_CHANGED', '请按当前店存卡订单记账单位确认价格')
         store = current_store()
         if (not settings.ISOLATED_CONTROL_PLANE or store is None or store.database_alias == 'default'
                 or transaction.get_connection().in_atomic_block):
@@ -1558,11 +1544,9 @@ class ResolveOrderRequestView(APIView):
                     raise
         if receipt.scope not in ('order.create', 'order.create.sealed') or (
                 receipt.request_fingerprint and receipt.request_fingerprint != fingerprint):
-            return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT',
-                             'msg': '交易编号已用于其他操作，请联系客服核对'}, status=409)
+            return error_response(409, 'REQUEST_ID_CONFLICT', '交易编号已用于其他操作，请联系客服核对')
         if not receipt.request_fingerprint or receipt.scope == 'order.create' and receipt.response is None:
-            return Response({'code': 409, 'errorCode': 'FUND_RESULT_UNAVAILABLE',
-                             'msg': '无法确认历史交易结果，请联系客服核对'}, status=409)
+            return error_response(409, 'FUND_RESULT_UNAVAILABLE', '无法确认历史交易结果，请联系客服核对')
         if receipt.scope == 'order.create.sealed':
             return Response({'code': 0, 'data': {'status': 'SEALED'}})
         return Response({'code': 0, 'data': {'status': 'COMMITTED', 'fundResult': receipt.response}})
@@ -1577,8 +1561,7 @@ class OrderDiscountOptionsPreviewView(APIView):
     def post(self, request):
         payment_enabled = bool(getattr(settings, 'DISCOUNT_COMBINATIONS_PAYMENT_ENABLED', False))
         if not getattr(settings, 'DISCOUNT_OPTIONS_PREVIEW_ENABLED', False) and not payment_enabled:
-            return Response({'code': 404, 'msg': '优惠组合预览尚未开放',
-                             'errorCode': 'DISCOUNT_PREVIEW_DISABLED'}, status=404)
+            return error_response(404, 'DISCOUNT_PREVIEW_DISABLED', '优惠组合预览尚未开放')
         if request.account.account_type != ClubAccount.AccountType.BOSS:
             return Response({'code': 403, 'msg': '仅老板本人可查看优惠组合'}, status=403)
         return self._preview(request, payment_enabled)
@@ -1628,8 +1611,7 @@ class OrderQuoteView(APIView):
         selected_points = request.data.get('preview_points_hundredths') if preview_requested else None
         if preview_requested:
             if not getattr(settings, 'POINTS_REDEMPTION_PREVIEW_ENABLED', False):
-                return Response({'code': 400, 'errorCode': 'POINTS_PREVIEW_DISABLED',
-                                 'msg': '积分试算尚未开放'}, status=400)
+                return error_response(400, 'POINTS_PREVIEW_DISABLED', '积分试算尚未开放')
             if request.account.account_type != ClubAccount.AccountType.BOSS:
                 return Response({'code': 403, 'msg': '仅老板本人可查看积分试算'}, status=403)
             if type(selected_points) is not int or not 0 <= selected_points <= 2147483647:
@@ -1653,8 +1635,7 @@ class OrderQuoteView(APIView):
                 points_preview = preview_service_points(account=request.account, service=data['service'],
                                                         deal_amount=amount, selected_points=selected_points)
             except ValueError as exc:
-                return Response({'code': 409, 'errorCode': 'POINTS_PREVIEW_UNAVAILABLE',
-                                 'msg': str(exc)}, status=409)
+                return error_response(409, 'POINTS_PREVIEW_UNAVAILABLE', str(exc))
             if getattr(settings, 'SERVICE_POINTS_CHECKOUT_TESTING', False) and points_preview.get('selected_groups'):
                 from .points_checkout_test import quote_for_checkout, require_isolated_checkout
                 require_isolated_checkout()
@@ -1706,8 +1687,7 @@ class OrderQuoteView(APIView):
                 units = wallet.coin_units_per_coin
                 if formal_payable is not None:
                     if points_wallet_units != units:
-                        return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                         'msg': '钱包记账单位已变化，请重新试算积分'}, status=409)
+                        return error_response(409, 'WALLET_UNIT_CHANGED', '钱包记账单位已变化，请重新试算积分')
                     try:
                         points_funding = funding_quote(wallet, formal_payable, gift, compensation,
                                                        precise_provider=native_points_provider, account_id=account_id)
@@ -1720,16 +1700,14 @@ class OrderQuoteView(APIView):
                 if units != LEGACY_COIN_UNITS and not preview_requested and (not default_wallet_units or fixed_precise):
                     from engagement.selected_funding_precision import provider_entitlement
                     if data.get('coin_units_per_coin', LEGACY_COIN_UNITS) != units and (gift or compensation):
-                        return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                         'msg': '请按当前钱包记账单位选择赠送和赔付余额'}, status=409)
+                        return error_response(409, 'WALLET_UNIT_CHANGED', '请按当前钱包记账单位选择赠送和赔付余额')
                     if default_wallet_units:
                         from .fixed_wallet_commission import entitlement as fixed_entitlement
                         precise_provider = fixed_entitlement(data, request.account, data['provider_profiles'])
                     else:
                         precise_provider = provider_entitlement(data, payer=request.account)
                     if fixed_precise and precise_provider is None:
-                        return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                            'msg': '固定抽成的原价本金或指定陪玩钱包待核对'}, status=409)
+                        return error_response(409, 'WALLET_PAYMENT_UNAVAILABLE', '固定抽成的原价本金或指定陪玩钱包待核对')
                     if (not default_wallet_units and data.get('discount_selection_token')
                             and 0 < amount < data['original_amount'] and precise_provider is not None):
                         from .precise_discount_funding import supported_at_checkout
@@ -1746,8 +1724,7 @@ class OrderQuoteView(APIView):
         except (DatabaseError, ValueError, WalletAddressingError):
             if not book_enabled:
                 raise
-            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+            return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '钱包账本暂不可核对，请稍后重试')
         from .timeout import current_timeout_config
         recommended = None
         from .purchase_benefits import is_experience
@@ -1792,8 +1769,7 @@ class GiftContextView(APIView):
         from wallet.book_snapshot import read_addressed_wallet, read_wallet_book
         license_admission, _ = check_new_benefits('GIFTS')
         if license_admission == 'UNKNOWN':
-            return Response({'code': 503, 'errorCode': 'LICENSE_UNAVAILABLE',
-                             'msg': '本店授权状态暂时无法核验，请稍后重试或联系门店'}, status=503)
+            return error_response(503, 'LICENSE_UNAVAILABLE', '本店授权状态暂时无法核验，请稍后重试或联系门店')
         try:
             if request.query_params.get('browse') == '1' and not request.query_params.get('order_id') and not request.query_params.get('provider_id'):
                 from users.models import EscortProfile
@@ -1823,8 +1799,7 @@ class GiftContextView(APIView):
                 wallet = lookup(account=request.account, user=request.legacy_user)
                 principal = wallet_funding_parts(wallet, account_id=request.account.pk if book_enabled else wallet.account_id)['prepaid_balance']
         except (DatabaseError, ValueError, WalletAddressingError):
-            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+            return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '钱包账本暂不可核对，请稍后重试')
         units = wallet.coin_units_per_coin
         available_gifts = [gift for gift in gifts if gift_available(gift)] if license_admission == 'ALLOW' else []
         gift_prices = ServiceItemSerializer(available_gifts, many=True).data
@@ -1857,11 +1832,9 @@ class TipOrderView(APIView):
         from stores.license_benefits import check_new_benefits
         admission, _ = check_new_benefits('GIFTS')
         if admission == 'UNKNOWN':
-            return Response({'code': 503, 'errorCode': 'LICENSE_UNAVAILABLE',
-                             'msg': '本店授权状态暂时无法核验，请稍后重试或联系门店'}, status=503)
+            return error_response(503, 'LICENSE_UNAVAILABLE', '本店授权状态暂时无法核验，请稍后重试或联系门店')
         if admission != 'ALLOW':
-            return Response({'code': 403, 'errorCode': 'LICENSE_GIFTS_UNAVAILABLE',
-                             'msg': '本店当前授权暂不支持新增赠礼，请联系门店管理员'}, status=403)
+            return error_response(403, 'LICENSE_GIFTS_UNAVAILABLE', '本店当前授权暂不支持新增赠礼，请联系门店管理员')
 
     @recover_fund_result('order.tip')
     def post(self, request, order_id=None):
@@ -1999,8 +1972,7 @@ class TipOrderView(APIView):
                 feed_publication = _lock_visible_publication(request.account, feed_publication.pk)
                 review = feed_publication.approval.review
                 if request.data['published_version'] != review.draft_version:
-                    return Response({'code': 409, 'errorCode': 'PROVIDER_FEED_VERSION_CHANGED',
-                                     'msg': '动态发布版本已变化，请刷新后重试'}, status=409)
+                    return error_response(409, 'PROVIDER_FEED_VERSION_CHANGED', '动态发布版本已变化，请刷新后重试')
                 try:
                     _, current_recipients = gift_context(request, provider_id=review.author_id)
                 except rest_serializers.ValidationError as exc:
@@ -3089,7 +3061,7 @@ class ReplyEvaluationView(APIView):
         with transaction.atomic():
             reply_order = Order.objects.select_for_update().get(pk=evaluation.order_id)
             if not write_reply_if_current(evaluation, content, version, 'PROVIDER'):
-                return Response({'code': 409, 'errorCode': 'EVALUATION_REPLY_CONFLICT', 'msg': '回复已变化，请刷新评价后核对'}, status=409)
+                return error_response(409, 'EVALUATION_REPLY_CONFLICT', '回复已变化，请刷新评价后核对')
             from site_messages.evaluation_reply_notice import (enabled as reply_notice_enabled,
                 record as record_reply_notice, schedule_immediate as schedule_reply_notice)
             reply_preview = reply_notice_preview(evaluation)

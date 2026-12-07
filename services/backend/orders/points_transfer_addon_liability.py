@@ -1,12 +1,11 @@
 """Immutable liability changes produced by a posted points add-on refund."""
-import hashlib
-import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import timedelta
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from common.canonical_json import digest
 
 _first_refund_scope = ContextVar('points_first_transfer_addon_refund', default=None)
 _first_handover_scope = ContextVar('points_first_transfer_addon_handover', default=None)
@@ -124,7 +123,7 @@ def first_refund_preflight(order, payment, handover, revision):
 
 def _digest(order_id, revision_id, refund_id, payment_id, previous_id, facts):
     raw = [order_id, revision_id, refund_id, payment_id, previous_id, facts]
-    return hashlib.sha256(json.dumps(raw, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(raw)
 
 
 def verify_locked(row, *, witness_receipt_id=None):

@@ -15,6 +15,7 @@ from wallet.money import (COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_LEGACY_UNIT, LEGA
 from wallet.receipts import fingerprint_for
 from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
 
+from common.api_envelope import error_response
 from .models import OrderStatusLog, OrderTransferSeatEvent
 from .settlement import SettlementError
 from .state_machine import IllegalTransitionError
@@ -125,7 +126,7 @@ def replay(order, request):
     if found.scope not in transfer_scopes and 'penalty_coin_units_per_coin' not in request.data:
         return None
     if found.scope not in transfer_scopes or found.request_fingerprint != fingerprint_for(request.path, request.data):
-        return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': '操作编号已用于其他请求'}, status=409)
+        return error_response(409, 'REQUEST_ID_CONFLICT', '操作编号已用于其他请求')
     native = found.scope == NATIVE_TRANSFER_SCOPE
     try:
         from .points_native_transfer_refund import applies as native_points_transfer, verify_original_locked
@@ -147,10 +148,8 @@ def replay(order, request):
         raise WalletBookGateUnavailable() from exc
     if not verified:
         if native:
-            return Response({'code': 409, 'errorCode': 'SERVICE_TRANSFER_RECEIPT_REVIEW',
-                             'msg': '原转单及资金凭证待核对'}, status=409)
-        return Response({'code': 409, 'errorCode': 'TRANSFER_PENALTY_RECEIPT_REVIEW',
-                         'msg': '原转单罚款凭证待核对'}, status=409)
+            return error_response(409, 'SERVICE_TRANSFER_RECEIPT_REVIEW', '原转单及资金凭证待核对')
+        return error_response(409, 'TRANSFER_PENALTY_RECEIPT_REVIEW', '原转单罚款凭证待核对')
     current_staff(request.account)
     return Response(found.response)
 

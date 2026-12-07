@@ -17,6 +17,7 @@ from users.password_login import (PasswordSmsError, resend_password_sms, sms_pay
 from users.sms_transport import SmsUnavailable
 from stores.conf import settings
 
+from common.api_envelope import error_response
 from .auth import _profile_payload, _store_payload
 from .permissions import is_console_account
 
@@ -26,7 +27,7 @@ BIND_SALT = 'xa.console.wechat-bind.v1'
 
 
 def failure(message, status=400, code='ADMIN_LOGIN_INVALID'):
-    return Response({'code': status, 'errorCode': code, 'msg': message}, status=status)
+    return error_response(status, code, message)
 
 
 def signed_identity(raw, username, password):

@@ -8,6 +8,7 @@ from rest_framework.views import APIView
 
 from console.pagination import ConsolePagination
 from console.permissions import IsConsoleUser, get_account_permissions
+from common.api_envelope import error_response
 from .payment_fee_policy_models import PaymentFeePolicy, PaymentFeePolicyHistory
 from .payment_fee_quote import PaymentFeeQuoteError, quote_payment_fee
 
@@ -69,7 +70,7 @@ class PaymentFeePolicyView(APIView):
             PaymentFeePolicy.objects.get_or_create(pk=1)
             row = PaymentFeePolicy.objects.select_for_update().get(pk=1)
             if row.revision != revision:
-                return Response({'code': 409, 'errorCode': 'CONFIG_CHANGED', 'msg': '配置已被修改，请刷新后核对'}, status=409)
+                return error_response(409, 'CONFIG_CHANGED', '配置已被修改，请刷新后核对')
             row.revision += 1
             row.merchant_id, row.appid, row.rate_millionths = merchant_id, appid, rate
             row.fee_basis, row.rounding = basis, rounding

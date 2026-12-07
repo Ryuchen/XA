@@ -4,9 +4,9 @@ from functools import wraps
 
 from django.conf import settings
 from django.db import DatabaseError, InterfaceError
-from rest_framework.response import Response
 from club_accounts.models import LegacyAccountMap
 from stores.db import connection, transaction
+from common.api_envelope import error_response
 from .services import WalletAddressingError, get_wallet
 
 
@@ -32,8 +32,7 @@ def wallet_book_read(view):
             with read_wallet_book():
                 return view(self, request, *args, **kwargs)
         except (DatabaseError, InterfaceError, ValueError, WalletAddressingError):
-            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+            return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '钱包账本暂不可核对，请稍后重试')
     return read
 
 

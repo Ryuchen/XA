@@ -7,6 +7,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from common.api_envelope import error_response
 from .context import current_store
 from .models import Store
 from .permissions import IsPlatformStoreManager, may_manage_stores
@@ -158,12 +159,10 @@ class StoreManageView(APIView):
                 return _already_initialized(exc.store, status=201)
             except CommandError as exc:
                 _keep_uninitialized_store_closed(store)
-                return Response({'code': 409, 'msg': str(exc),
-                                 'errorCode': 'STORE_INITIALIZATION_REQUIRES_REVIEW'}, status=409)
+                return error_response(409, 'STORE_INITIALIZATION_REQUIRES_REVIEW', str(exc))
             except Exception:
                 _keep_uninitialized_store_closed(store)
-                return Response({'code': 500, 'msg': '门店登记已保存，但初始化未完成，请由平台运维检查后继续',
-                                 'errorCode': 'STORE_INITIALIZATION_FAILED'}, status=500)
+                return error_response(500, 'STORE_INITIALIZATION_FAILED', '门店登记已保存，但初始化未完成，请由平台运维检查后继续')
             return Response({'code': 0, 'msg': '门店与首位管理员已初始化',
                              'data': managed_store(store)}, status=201)
         return Response({'code': 0, 'msg': '门店已登记，请由部署人员执行 provision_store 完成初始化',
@@ -194,7 +193,7 @@ class StoreDetailView(APIView):
             with transaction.atomic(using='default'):
                 store = get_object_or_404(Store.objects.select_for_update(), pk=pk)
                 if expected is not None and store.updated_at != expected:
-                    return Response({'code': 409, 'errorCode': 'STORE_CHANGED', 'msg': '门店信息已变化，请刷新后核对'}, status=409)
+                    return error_response(409, 'STORE_CHANGED', '门店信息已变化，请刷新后核对')
                 serializer = StoreUpdateSerializer(store, data=data, partial=True, context={'request': request})
                 serializer.is_valid(raise_exception=True)
                 changed_text = tuple(
@@ -218,8 +217,7 @@ class StoreDetailView(APIView):
                     elif store.status == Store.Status.ACTIVE:
                         schedule(store, revision.version)
         except (DatabaseError, ValueError):
-            return Response({'code': 503, 'errorCode': 'STORE_ROUTE_UPDATE_UNAVAILABLE',
-                             'msg': '门店路由状态暂不可安全更新，请稍后重试'}, status=503)
+            return error_response(503, 'STORE_ROUTE_UPDATE_UNAVAILABLE', '门店路由状态暂不可安全更新，请稍后重试')
         return Response({'code': 0, 'data': managed_store(store)})
 
 
@@ -260,10 +258,10 @@ class StoreResumeProvisionView(APIView):
             return _already_initialized(exc.store)
         except CommandError as exc:
             _keep_uninitialized_store_closed(store)
-            return Response({'code': 409, 'msg': str(exc), 'errorCode': 'STORE_INITIALIZATION_REQUIRES_REVIEW'}, status=409)
+            return error_response(409, 'STORE_INITIALIZATION_REQUIRES_REVIEW', str(exc))
         except Exception:
             _keep_uninitialized_store_closed(store)
-            return Response({'code': 500, 'msg': '初始化未完成，请检查后重试', 'errorCode': 'STORE_INITIALIZATION_FAILED'}, status=500)
+            return error_response(500, 'STORE_INITIALIZATION_FAILED', '初始化未完成，请检查后重试')
         store.refresh_from_db()
         return Response({'code': 0, 'msg': '门店初始化已完成', 'data': managed_store(store)})
 
@@ -296,5 +294,4 @@ class StoreSwitchView(APIView):
     permission_classes = [IsPlatformStoreManager]
 
     def post(self, request):
-        return Response({'code': 409, 'errorCode': 'STORE_LOGIN_REQUIRED',
-                         'msg': '切换门店员工身份请重新登录对应账号'}, status=409)
+        return error_response(409, 'STORE_LOGIN_REQUIRED', '切换门店员工身份请重新登录对应账号')

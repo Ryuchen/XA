@@ -8,6 +8,7 @@ from django.http.request import validate_host
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from common.api_envelope import error_response
 from .hosts import DEFAULT_HOST_BINDINGS, is_admin_host
 from .models import PlatformAuditEvent, StoreDomain, StoreRoutingRevision
 from .platform_accounts import AccountChangeError, _locked_actor
@@ -108,12 +109,10 @@ class PlatformStoreDomainsView(APIView):
             index = read(host)
             available = bool(index and index['revision'] == revision and index['active'])
             if data['active'] and store.status == 'ACTIVE' and not available:
-                return Response({'code': 503, 'errorCode': 'DOMAIN_PUBLICATION_PENDING',
-                    'msg': '域名已保存，但离线路由发布尚未确认，请重新读取并联系平台核对'}, status=503)
+                return error_response(503, 'DOMAIN_PUBLICATION_PENDING', '域名已保存，但离线路由发布尚未确认，请重新读取并联系平台核对')
             return Response({'code': 0, 'data': {'hostname': host, 'active': row.active,
                 'revision': revision, 'offline_available': available}})
         except (ValueError, OSError, AccountChangeError, SetupError) as exc:
             return Response({'code': 409, 'msg': str(exc)}, status=409)
         except DatabaseError:
-            return Response({'code': 503, 'errorCode': 'DOMAIN_RESULT_UNCERTAIN',
-                'msg': '域名配置结果暂不能确认，请重新读取后核对'}, status=503)
+            return error_response(503, 'DOMAIN_RESULT_UNCERTAIN', '域名配置结果暂不能确认，请重新读取后核对')

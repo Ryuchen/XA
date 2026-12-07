@@ -9,6 +9,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import get_account_permissions, is_console_account
 from stores.db import transaction
 from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
+from common.api_envelope import error_response
 from .grab_round_facts import (GrabRoundReviewRequired, current_round, latest_round_state, latest_status_for_pool,
                                paid_pending_grab_order, pool_exists)
 from .grab_review_refund import (GrabReviewReceiptReview, current_review_staff, recover_original,
@@ -247,7 +248,7 @@ class GrabReviewActionView(APIView):
             try:
                 state = _state(order, lock=True)
             except GrabRoundReviewRequired:
-                return Response({'code': 409, 'errorCode': 'GRAB_ROUND_REVIEW', 'msg': MISSING_ROUND_REASON}, status=409)
+                return error_response(409, 'GRAB_ROUND_REVIEW', MISSING_ROUND_REASON)
             opening = (OrderGrabPoolOpeningIntent.objects.select_for_update().filter(order=order).first()
                        if not state else None)
             if (order.status != Order.Status.PENDING

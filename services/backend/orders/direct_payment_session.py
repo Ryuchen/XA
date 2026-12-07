@@ -5,8 +5,6 @@ WeChat payment parameter. Unknown operations are never automatically resent.
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone as datetime_timezone
-import hashlib
-import json
 import logging
 import re
 import uuid
@@ -17,6 +15,7 @@ from django.utils import timezone
 
 from club_accounts.models import ClubAccount
 from wallet.models import Wallet
+from common.canonical_json import digest
 from .direct_payment import DirectPaymentError, _require_test_domain
 from .direct_payment_models import DirectPaymentIntent
 from .direct_payment_quote import quote_matches_intent
@@ -95,7 +94,7 @@ def _snapshot_digest(intent, payment_deadline):
              'mchid': intent.mchid, 'openid': intent.openid, 'merchant_order_no': intent.merchant_order_no,
              'amount_fen': intent.amount_fen, 'currency': intent.currency,
              'payment_deadline': payment_deadline.astimezone(datetime_timezone.utc).isoformat(timespec='microseconds')}
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(value)
 
 
 def _snapshot_matches(session, intent, order):

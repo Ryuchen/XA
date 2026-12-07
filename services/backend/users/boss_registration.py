@@ -22,6 +22,7 @@ from stores.db import transaction
 from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from wallet.models import Wallet
 
+from common.api_envelope import error_response
 from .boss_registration_models import BossRegistrationChallenge
 from .password_login import masked_phone, user_payload
 from .sms_transport import SmsUnavailable, send_verification_code
@@ -44,7 +45,7 @@ def _phone_taken(phone):
 
 
 def _fail(message, status=400, code='BOSS_REGISTRATION_INVALID'):
-    return Response({'code': status, 'errorCode': code, 'msg': message}, status=status)
+    return error_response(status, code, message)
 
 
 class BossRegistrationSmsView(APIView):

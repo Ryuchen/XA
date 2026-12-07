@@ -1,11 +1,10 @@
 """Funding evidence for an add-on change after a points-service refund."""
-import hashlib
-import json
 from dataclasses import asdict
 
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
 
+from common.canonical_json import digest as compute_digest
 from .models import OrderSegmentFinancialSnapshot
 from .points_funding_plan import PointsFundingPlanError
 
@@ -179,7 +178,7 @@ def _account_deductions(facts, deductions):
 def digest(run, snapshot):
     payload = [run.refund_id, run.handover_id, run.payment_id, run.required_amount, run.allocated_before,
                run.released_amount, run.allocation_snapshot, snapshot]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(payload)
 
 
 def verify(run, net_allocations, *, receipt_local=False, witness_allocation=None):

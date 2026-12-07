@@ -2,10 +2,10 @@
 from functools import wraps
 
 from django.conf import settings
-from rest_framework.response import Response
 
 from club_accounts.models import ClubAccount
 from stores.context import current_store
+from common.api_envelope import error_response
 
 
 class H5OrderAdmissionDenied(Exception):
@@ -35,6 +35,5 @@ def h5_order_entitlement_response(view):
         try:
             return view(*args, **kwargs)
         except H5OrderAdmissionDenied as exc:
-            return Response({'code': exc.status_code, 'errorCode': exc.error_code, 'msg': str(exc)},
-                            status=exc.status_code)
+            return error_response(exc.status_code, exc.error_code, str(exc))
     return wrapped

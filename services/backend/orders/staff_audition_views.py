@@ -18,6 +18,7 @@ from console.permissions import get_account_permissions
 from stores.db import transaction
 from wallet.services import DERIVED_KEY_PREFIX
 
+from common.api_envelope import error_response
 from .models import Order, ServiceItem, StaffAudition, StaffAuditionCandidate, StaffAuditionConfirmation, StaffAuditionGroup
 from .staff_audition_checkout import (ConfirmedAuditionPayment, confirmed_quote, quote_units, read_quote, signed_quote, terms,
                                       verify_original_confirmation, verify_service)
@@ -100,7 +101,7 @@ def ok(data):
 
 
 def expired():
-    return Response({'code': 409, 'errorCode': 'STAFF_AUDITION_EXPIRED', 'msg': '委托已超时'}, status=409)
+    return error_response(409, 'STAFF_AUDITION_EXPIRED', '委托已超时')
 
 
 def latest(audition):

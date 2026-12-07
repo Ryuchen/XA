@@ -17,6 +17,7 @@ from orders.models import Order, OrderProvider
 from orders.points_business_access import scoped_report_action
 from users.models import EscortProfile
 
+from common.api_envelope import error_response
 from .book_snapshot import read_addressed_wallet, wallet_book_read
 from .book_write_gate import admit_wallet_write
 from .models import (
@@ -571,7 +572,7 @@ class WithdrawView(APIView):
             wallet, _ = _get_wallet(request, for_update=True)
             from orders.aftersale_withdrawal_hold import ERROR_CODE, MESSAGE, withdrawal_held
             if withdrawal_held(request.account.pk, request.account.business_cycle):
-                return Response({'code': 409, 'errorCode': ERROR_CODE, 'msg': MESSAGE}, status=409)
+                return error_response(409, ERROR_CODE, MESSAGE)
             units = wallet.coin_units_per_coin
             if submitted_units != units:
                 return _withdraw_unit_changed()
@@ -1230,8 +1231,7 @@ class ReportWithdrawView(APIView):
 
 
 def _cash_deposit_offline_required():
-    return Response({'code': 409, 'errorCode': 'CASH_DEPOSIT_OFFLINE_REQUIRED',
-                     'msg': '现金押金请联系门店线下补缴，由客服核验收款后登记'}, status=409)
+    return error_response(409, 'CASH_DEPOSIT_OFFLINE_REQUIRED', '现金押金请联系门店线下补缴，由客服核验收款后登记')
 
 
 class DepositView(APIView):

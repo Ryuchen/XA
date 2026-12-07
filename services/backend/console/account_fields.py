@@ -8,6 +8,7 @@ from stores.db import transaction
 from wallet.models import SystemConfig
 from orders.account_fields import FIELDS, current, key, lock_guard, parse
 from orders.models import GameCategory, ServiceItem
+from common.api_envelope import error_response
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -79,7 +80,7 @@ class OrderAccountFieldsView(APIView):
             except ValueError as exc:
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
             if old['version'] != data['version']:
-                return Response({'code': 409, 'errorCode': 'CONFIG_CHANGED', 'msg': '资料规则已变化，请刷新后重新核对'}, status=409)
+                return error_response(409, 'CONFIG_CHANGED', '资料规则已变化，请刷新后重新核对')
             fields = None if data['fields'] is None else [field for field in FIELDS if field in data['fields']]
             new = {'version': old['version'] + 1, 'fields': fields}
             if row:

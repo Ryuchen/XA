@@ -1,6 +1,5 @@
 """Per-participation report evidence and review; never posts wallet income."""
 import hashlib
-import json
 from datetime import timedelta
 
 from django.conf import settings
@@ -17,6 +16,7 @@ from stores.db import transaction
 from wallet.report_lifecycle import provider_report_operation
 from wallet.settlement_clocks import (ClockConflict, ClockUnavailable, record,
                                       require_clock, verify)
+from common.canonical_json import digest as compute_digest
 from .models import (Order, OrderParticipationSegment, OrderSegmentReport, OrderSegmentReportImage,
                      OrderSegmentReportSubmission, OrderSegmentSubmissionImage, OrderTransferNegotiationEvidence)
 from .order_operation_receipts import order_receipt
@@ -263,7 +263,7 @@ def _fingerprint(request, order_id):
         image.seek(0)
     payload = {'order':order_id, 'segment':request.data.get('segment_id'), 'action':request.data.get('action'),
                'version':request.data.get('version'), 'image_id':request.data.get('image_id'), 'image':digest.hexdigest()}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(payload)
 
 
 class SegmentReportActionView(APIView):

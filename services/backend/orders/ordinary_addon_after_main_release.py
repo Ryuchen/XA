@@ -1,12 +1,11 @@
 """Release surplus funding after an add-on refund following a main refund."""
 from dataclasses import asdict
-import hashlib
-import json
 
 from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from common.canonical_json import digest
 from .models import OrderAddonFundingRelease, OrderAddonFundingReleaseRun
 from .points_checkout_test import require_isolated_checkout
 from .points_funding_allocation import PointsFundingAllocationError, plan_release
@@ -41,8 +40,7 @@ def _facts(run, allocated):
 def _digest(run, facts):
     payload = [run.refund_id, run.created_at.isoformat(), run.allocation_snapshot,
                run.required_amount, run.allocated_before, run.released_amount, facts]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
-                                     ensure_ascii=True).encode()).hexdigest()
+    return digest(payload)
 
 
 def verify_run(run):

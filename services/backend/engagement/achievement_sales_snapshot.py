@@ -1,15 +1,13 @@
 """Store and verify the itemized sales basis captured at an UNKNOWN decision."""
-import hashlib
-import json
 
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from common.canonical_json import digest as compute_digest
 
 
 def digest(snapshot):
-    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':'),
-                                     ensure_ascii=True).encode()).hexdigest()
+    return compute_digest(snapshot)
 
 
 def capture(account, *, rules, source_order=None):

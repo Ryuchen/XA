@@ -19,6 +19,7 @@ from console.permissions import get_account_permissions, is_console_account
 from users.models import EscortProfile
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units, submitted_coin_units
 from wallet.settlement_clocks import require_clock
+from common.api_envelope import error_response
 from .amount_contract import order_amount_units
 from .financial_lock import lock_existing_order_money
 from .models import Order, OrderSegmentSettlementManifest
@@ -214,5 +215,5 @@ class SegmentRefundPreviewView(APIView):
                     data = preview_segment_refund(order, amount=original_amount, units=units,
                                                   affected=request.data.get('affected_provider_account_ids'))
         except (ValidationError, RefundError, SettlementError) as exc:
-            return Response({'code':409, 'msg':str(exc), 'errorCode':getattr(exc, 'code', 'SEGMENT_REFUND_REVIEW')}, status=409)
+            return error_response(409, getattr(exc, 'code', 'SEGMENT_REFUND_REVIEW'), str(exc))
         return Response({'code':0, 'data':data})

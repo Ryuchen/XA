@@ -1,6 +1,4 @@
 """Opt-in, transactional VIP threshold recalculation for an enabled store."""
-import hashlib
-import json
 from dataclasses import asdict, replace
 
 from django.core import signing
@@ -10,6 +8,7 @@ from rest_framework.exceptions import ValidationError
 from stores.context import current_store
 from stores.db import transaction
 
+from common.canonical_json import digest as compute_digest
 from .vip_recalculation_plan import TierRule, plan_changes, plan_unknown_baseline, read_store_snapshot
 
 SALT = 'engagement.vip-threshold-recalculation.v1'
@@ -112,7 +111,7 @@ def _snapshot(tier_id, threshold, *, reactivate=False, new_tier=None, resume=Fal
              'coupons': coupons, 'monthly_grants': grants, 'reviews': reviews,
              'rules': [asdict(rule) for rule in rules],
              'bosses': [{**asdict(boss), 'issued_tier_ids': sorted(boss.issued_tier_ids)} for boss in bosses]}
-    digest = hashlib.sha256(json.dumps(facts, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    digest = compute_digest(facts, ascii_safe=False, compact=False, stringify_unknown=True)
     return plan, digest, len(bosses)
 
 

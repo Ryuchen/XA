@@ -1,11 +1,10 @@
 """Rebalance verified store funding after a negotiated add-on handover."""
 from dataclasses import asdict
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from common.canonical_json import digest
 from .models import OrderAddonFundingRelease, OrderAddonFundingReleaseRun
 from .points_checkout_test import require_isolated_checkout
 from .points_funding_allocation import PointsFundingAllocationError, plan_release
@@ -54,7 +53,7 @@ def _facts(run, allocated):
 def _digest(run, facts):
     data = [run.handover_id, run.created_at.isoformat(), run.allocation_snapshot,
             run.required_amount, run.allocated_before, run.released_amount, facts]
-    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+    return digest(data)
 
 
 def verify_zero_handover_run(run):

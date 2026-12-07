@@ -1,15 +1,13 @@
 """Paid-person evidence captured in the actual add-on refund transaction."""
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 from stores.context import current_store
 from stores.db import transaction
+from common.canonical_json import digest
 
 
 def _digest(value):
-    return hashlib.sha256(json.dumps(value, ensure_ascii=True, sort_keys=True,
-                                     separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+    return digest(value, allow_nan=False)
 
 
 def _verify_mixed_people(before, after, paid):

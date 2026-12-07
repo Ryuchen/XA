@@ -14,6 +14,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 
+from common.api_envelope import error_response
 from .book_write_gate import WalletBookWritePaused
 from .models import IdempotencyKey
 from .services import DERIVED_KEY_PREFIX, normalize_request_id
@@ -98,7 +99,7 @@ def recover_withdrawal_result(scope):
                     msg = '提现操作结果暂不可核验，请使用原操作编号重试'
                 else:
                     msg = '提现操作结果暂不可核验，请先核对提现记录'
-                return Response({'code': 503, 'errorCode': 'WITHDRAWAL_UNAVAILABLE', 'msg': msg}, status=503)
+                return error_response(503, 'WITHDRAWAL_UNAVAILABLE', msg)
 
         return wrapped
     return decorate

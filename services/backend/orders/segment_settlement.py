@@ -1,6 +1,4 @@
 """Tenant-local, independently retryable settlement of transferred service shares."""
-import hashlib
-import json
 from contextlib import contextmanager
 from dataclasses import asdict
 
@@ -9,6 +7,7 @@ from django.db.models import F, Q, Sum
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .models import OrderSegmentPersonSettlement, OrderSegmentSettlementManifest, RefundRecoveryLine
 from .segment_settlement_plan import build_segment_settlement_plan
 from .settlement import SettlementError
@@ -495,7 +494,7 @@ def _ordinary_transfer_terms(order, *, addon_refund_proposal_id=None):
 
 
 def _hash(terms):
-    return hashlib.sha256(json.dumps(terms, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(terms)
 
 
 def _addon_contribution(terms):

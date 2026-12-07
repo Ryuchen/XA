@@ -1,10 +1,9 @@
 """Bind payment-time membership rules to the actual points receipt."""
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
+from common.canonical_json import digest
 from .models import OrderPointsBenefitSnapshot
 from .points_checkout_test import require_isolated_checkout
 
@@ -27,8 +26,7 @@ def _digest(redemption, terms):
     order = redemption.order
     payload = [redemption.pk, order.pk, order.customer_account_id, order.business_cycle,
                redemption.payment_id, redemption.ledger_id, terms]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
-                                     ensure_ascii=True).encode()).hexdigest()
+    return digest(payload)
 
 
 def capture_locked(redemption):

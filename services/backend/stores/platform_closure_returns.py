@@ -5,7 +5,6 @@ from contextlib import nullcontext
 from django.conf import settings
 from django.db import DatabaseError, InterfaceError
 from django.utils.dateparse import parse_datetime
-from rest_framework.response import Response
 
 from wallet.book_snapshot import read_wallet_book
 from wallet.closure_return_audit import already_recorded, mark_pending, mark_recorded, publish_committed_event
@@ -15,23 +14,13 @@ from wallet.closure_returns import (
 )
 from stores.context import store_context
 
+from common.api_envelope import error_response, json_response
 from .closure import ClosureError, read_platform_closure
 from .platform_closure import PlatformClosureBase
 
 
-def _response(payload, status=200):
-    response = Response(payload, status=status)
-    response['Cache-Control'] = 'no-store'
-    response['Pragma'] = 'no-cache'
-    return response
-
-
-def _error(error):
-    return _response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, error.status)
-
-
 def _unavailable(message='闭店返还结果暂不可核验，请使用原请求编号重试', code='CLOSURE_RETURN_UNAVAILABLE'):
-    return _response({'code': 503, 'errorCode': code, 'msg': message}, 503)
+    return json_response({'code': 503, 'errorCode': code, 'msg': message}, 503)
 
 
 def _require_settlement(store):
@@ -40,7 +29,7 @@ def _require_settlement(store):
         raise ClosureReturnError('门店尚未进入待结清状态', 409, 'CLOSURE_NOT_SETTLEMENT_PENDING')
 
 
-def _committed_response(store, result, created, event_id, *, created_status=200):
+def _committedjson_response(store, result, created, event_id, *, created_status=200):
     """Tenant money is committed before this best-effort control audit phase."""
     try:
         if created or not settings.WALLET_BOOK_WRITE_GATE_ENABLED or not already_recorded(store, event_id):
@@ -53,7 +42,7 @@ def _committed_response(store, result, created, event_id, *, created_status=200)
         mark_pending(store, event_id, 'AUDIT_REVIEW_REQUIRED')
         return _unavailable('店库结果已保留，平台审计待核对；请使用原请求编号恢复',
                             'CLOSURE_RETURN_AUDIT_REVIEW')
-    return _response({'code': 0, 'data': result}, created_status if created else 200)
+    return json_response({'code': 0, 'data': result}, created_status if created else 200)
 
 
 def _read_returns(store, reader, **arguments):
@@ -74,14 +63,14 @@ class PlatformStoreClosureReturnsView(PlatformClosureBase):
             except (TypeError, ValueError):
                 raise ClosureReturnError('分页参数无效') from None
             data = _read_returns(store, closure_return_list, page=page, page_size=page_size)
-            return _response({'code': 0, 'data': data})
+            return json_response({'code': 0, 'data': data})
         except (ClosureError, ClosureReturnError) as error:
-            return _error(error)
+            return error_response(error)
         except (DatabaseError, InterfaceError, ValueError):
             return _unavailable('闭店返还清单暂不可用', 'CLOSURE_RETURN_READ_UNAVAILABLE')
 
     def post(self, request, pk):
-        return _response({'code': 405, 'errorCode': 'METHOD_NOT_ALLOWED', 'msg': '请使用指定的准备接口'}, 405)
+        return json_response({'code': 405, 'errorCode': 'METHOD_NOT_ALLOWED', 'msg': '请使用指定的准备接口'}, 405)
 
 
 class PlatformStoreClosureReturnPrepareView(PlatformClosureBase):
@@ -91,9 +80,9 @@ class PlatformStoreClosureReturnPrepareView(PlatformClosureBase):
             _require_settlement(store)
             data = dict(request.data) if isinstance(request.data, Mapping) else request.data
             result, created, event_id = prepare_return(request.platform_account, store, data)
-            return _committed_response(store, result, created, event_id, created_status=201)
+            return _committedjson_response(store, result, created, event_id, created_status=201)
         except (ClosureError, ClosureReturnError) as error:
-            return _error(error)
+            return error_response(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 
@@ -104,9 +93,9 @@ class PlatformStoreClosureReturnDetailView(PlatformClosureBase):
             store = self.authorized_store(request, pk, 'closure:view')
             _require_settlement(store)
             data = _read_returns(store, closure_return_detail, case_id=case_id)
-            return _response({'code': 0, 'data': data})
+            return json_response({'code': 0, 'data': data})
         except (ClosureError, ClosureReturnError) as error:
-            return _error(error)
+            return error_response(error)
         except (DatabaseError, InterfaceError, ValueError):
             return _unavailable('闭店返还详情暂不可用', 'CLOSURE_RETURN_READ_UNAVAILABLE')
 
@@ -125,9 +114,9 @@ class PlatformStoreClosureReturnPaymentView(PlatformClosureBase):
                 except ValueError:
                     data['occurred_at'] = None
             result, created, event_id = record_payment(request.platform_account, store, case_id, data)
-            return _committed_response(store, result, created, event_id)
+            return _committedjson_response(store, result, created, event_id)
         except (ClosureError, ClosureReturnError) as error:
-            return _error(error)
+            return error_response(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 
@@ -141,9 +130,9 @@ class PlatformStoreClosureReturnReleaseView(PlatformClosureBase):
             _require_settlement(store)
             data = dict(request.data) if isinstance(request.data, Mapping) else request.data
             result, created, event_id = self.operation(request.platform_account, store, case_id, data)
-            return _committed_response(store, result, created, event_id)
+            return _committedjson_response(store, result, created, event_id)
         except (ClosureError, ClosureReturnError) as error:
-            return _error(error)
+            return error_response(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 

@@ -21,6 +21,8 @@ from wallet.models import (MIN_WITHDRAW_AMOUNT_KEY, WITHDRAW_TAX_RATE_KEY, Syste
 from wallet.settlement_clocks import CONFIG_KEY as CLOCK_KEY, parse_rules as parse_clocks
 from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
 from wallet.withdraw_rules import BALANCE_THRESHOLD_KEY, MAX_AMOUNT, RULES_COIN_UNITS_KEY
+from common.canonical_json import digest as compute_digest
+from common.api_envelope import error_response
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -189,8 +191,7 @@ def _snapshot(key, *, lock=False):
         ]
     identity = [{'id': row['id'], 'key': row['key'], 'value': row['value'],
                  'updated_at': row['updated_at'].isoformat()} for row in rows]
-    digest = hashlib.sha256(json.dumps(identity, ensure_ascii=True, separators=(',', ':'),
-                                       sort_keys=True).encode()).hexdigest()
+    digest = compute_digest(identity)
     return {'fingerprint': digest, 'fields': fields}
 
 
@@ -241,8 +242,7 @@ class SetupEvidenceConfirmationView(APIView):
                     lock_catalog()
                 snapshot = _snapshot(key, lock=True)
                 if snapshot['fingerprint'] != expected:
-                    return Response({'code': 409, 'errorCode': 'SETUP_CONFIG_CHANGED',
-                                     'msg': '配置已变化，请重新读取并核对'}, status=409)
+                    return error_response(409, 'SETUP_CONFIG_CHANGED', '配置已变化，请重新读取并核对')
                 previous = _last_confirmation(key)
                 if not previous or not isinstance(previous.request_body, dict) or previous.request_body.get('fingerprint') != expected:
                     AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,

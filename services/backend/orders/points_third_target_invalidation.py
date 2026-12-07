@@ -1,13 +1,12 @@
 """Invalidate unaccepted add-on handovers when their actual target leaves."""
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 
 
 def digest(snapshot):
-    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(snapshot)
 
 
 def facts(handover, original_revision, *, transfer=None, posting=None):

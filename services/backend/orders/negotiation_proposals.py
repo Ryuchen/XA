@@ -1,7 +1,5 @@
 """Proposal and decision records only; no refund or settlement is executed."""
 from collections.abc import Mapping
-import hashlib
-import json
 from django.conf import settings
 from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
@@ -11,6 +9,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
 from club_accounts.models import ClubAccount
 from console.permissions import get_account_permissions, is_console_account
+from common.canonical_json import digest
 from .points_business_access import scoped_refund_case_operation
 from .models import AfterSale, NegotiationDecision, NegotiationProposal, Order
 from .notifier import notify_order_update
@@ -233,7 +232,7 @@ def _digest(case, version, scope, refund_units, terms, explanation, segments=Non
         payload['precise_basis'] = precise_basis
     if api_units is not None:
         payload['api_coin_units_per_coin'] = api_units
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(payload)
 
 
 def _verified(case, proposal, *, allow_points=True):

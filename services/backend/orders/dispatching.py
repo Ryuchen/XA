@@ -1,11 +1,11 @@
 """各发单渠道共用单钱快照、订单校验与投递去重。"""
 import hashlib
-import json
 import logging
 
 from stores.db import transaction
 from django.utils import timezone
 
+from common.canonical_json import digest
 from .grab_customer_review import has_pending_review
 from .grab_group_dispatch import GroupRoundWaiting, current_time, deadline_reached, delivery_timing
 from .models import KookDispatchRecord, Order, WecomDispatchRecord
@@ -168,7 +168,7 @@ def dispatch_preview(order, *, kook_config=None, include_plans=False):
         signature = {'order_id': order.pk, 'sequence': order.reject_count, 'channel': channel,
                      'reason': reason, 'status': record.status if record else 'NOT_SENT',
                      'record_id': record.pk if record else None, 'plan': plan}
-        confirmation_key = hashlib.sha256(json.dumps(signature, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')).hexdigest()
+        confirmation_key = digest(signature, ascii_safe=False)
         plans[channel] = plan
         # A failed record may be retried against the current configuration;
         # all other existing records describe their original queued attempt.

@@ -1,9 +1,5 @@
 """A provider applies again after the existing account re-entry has completed."""
-
-from hashlib import sha256
-import json
 import re
-
 from django.db import IntegrityError
 from django.db.models import F, Prefetch
 from django.utils import timezone
@@ -11,7 +7,6 @@ from rest_framework import serializers
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
-
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from console.models import AdminMembership, AdminRole
@@ -24,35 +19,25 @@ from stores.context import current_store
 from stores.db import transaction
 from wallet.models import IdempotencyKey
 from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize_request_id
-
+from common.canonical_json import digest as compute_digest
 from .models import ProviderRegistration, RecruitmentPosition, RecruitmentResult
 from .recruitment_eligibility import current_readmission_evidence, original_admission_evidence
 from .recruitment_models import IDENTITY_HASH_PATTERN, POSITION_CODE_PATTERN, RecruitmentReentryApplication
-
-
 INTAKE_SCOPE = 'recruitment.reentry-intake'
-
-
 class ReentryInput(serializers.Serializer):
     position_code = serializers.RegexField(r'\A' + POSITION_CODE_PATTERN + r'\Z')
     expected_position_version = serializers.IntegerField(min_value=1, max_value=2147483647)
     client_request_id = serializers.CharField(max_length=64)
-
-
 def _require_local(principal):
     store = current_store()
     if not store or not principal or principal._state.db != store.database_alias:
         raise PermissionDenied('无法核验本店账号')
-
-
 def _lock_provider(account_id):
     account = ClubAccount.objects.select_for_update().filter(pk=account_id, account_type=ClubAccount.AccountType.PROVIDER,
         is_active=True, can_login=True, license_membership_active=True).first()
     if account is None:
         raise AdmissionConflict('请先使用本店原陪玩账号完成重新入店')
     return account
-
-
 def _original_and_retirement(account):
     original = ProviderRegistration.objects.select_for_update().filter(account=account,
         status=ProviderRegistration.Status.APPROVED, recruitment_rule__isnull=False).first()
@@ -71,22 +56,16 @@ def _original_and_retirement(account):
             or not re.fullmatch(r'[0-9a-f]{64}', str(receipt.get('confirmation_hash', '')))):
         raise AdmissionConflict('原录取和退役周期待核对')
     return original, retirement
-
-
 def _current_rule(position_id):
     position = RecruitmentPosition.objects.select_for_update().get(pk=position_id)
     rule = position.rules.select_for_update().order_by('-version').first()
     if rule is None or not rule.accepting:
         raise AdmissionConflict('本店岗位已暂停报名')
     return position, rule
-
-
 def require_current_rule(application):
     _, rule = _current_rule(application.recruitment_rule.position_id)
     if rule.pk != application.recruitment_rule_id:
         raise AdmissionConflict('岗位规则已更新，请本人确认当前规则后重新提交')
-
-
 def _lock_staff(principal, permissions):
     actor = ClubAccount.objects.select_for_update().filter(pk=principal.pk, business_cycle=principal.business_cycle,
         account_type=ClubAccount.AccountType.STAFF, is_active=True, can_login=True, license_membership_active=True).first()
@@ -101,8 +80,6 @@ def _lock_staff(principal, permissions):
     if not is_console_account(actor) or not set(permissions).issubset(get_account_permissions(actor)):
         raise PermissionDenied('本店招聘权限已变化')
     return actor
-
-
 def lock_staff_reentry(request, original_id, application_id, permissions):
     _require_local(request.account)
     target_id = RecruitmentReentryApplication.objects.filter(pk=application_id,
@@ -121,14 +98,10 @@ def lock_staff_reentry(request, original_id, application_id, permissions):
     RecruitmentPosition.objects.select_for_update().get(pk=application.recruitment_rule.position_id)
     actor = _lock_staff(request.account, permissions)
     return application, account, actor
-
-
 def _application_data(application):
     rule = application.recruitment_rule
     return {'id': application.pk, 'business_cycle': application.business_cycle, 'revision': application.revision,
             'position_code': rule.position.code, 'position_version': rule.version}
-
-
 def _progress(application, *, staff=False):
     if application is None:
         return None
@@ -145,8 +118,6 @@ def _progress(application, *, staff=False):
             item['id'] = result.pk
         data[stage.value.lower()] = item
     return data
-
-
 def staff_reentry_progress(request, original_id):
     _require_local(request.account)
     row = RecruitmentReentryApplication.objects.filter(original_application_id=original_id,
@@ -154,24 +125,19 @@ def staff_reentry_progress(request, original_id):
         original_application__status=ProviderRegistration.Status.APPROVED, business_cycle=F('account__business_cycle'),
         account__is_active=True, account__can_login=True, account__license_membership_active=True).first()
     return Response({'code': 0, 'data': _progress(row, staff=True)}, headers={'Cache-Control': 'no-store'})
-
-
 class RecruitmentReentryView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
-
     def _provider(self, request):
         account = request.account
         _require_local(account)
         if account.account_type != ClubAccount.AccountType.PROVIDER or not account.license_membership_active:
             raise PermissionDenied('请使用当前周期的本店陪玩账号')
         return account
-
     def get(self, request):
         account = self._provider(request)
         row = RecruitmentReentryApplication.objects.filter(account=account, business_cycle=account.business_cycle,
             business_cycle__exact=F('account__business_cycle'), account__license_membership_active=True).first()
         return Response({'code': 0, 'data': _progress(row)}, headers={'Cache-Control': 'no-store'})
-
     @api_lock_conflict
     def post(self, request):
         principal = self._provider(request)
@@ -188,14 +154,13 @@ class RecruitmentReentryView(APIView):
                 return self._submit(principal, data, key)
         except IntegrityError:
             raise AdmissionConflict('申请已变化，请查询当前进度') from None
-
     def _submit(self, principal, data, key):
         account = _lock_provider(principal.pk)
         if account.business_cycle != principal.business_cycle:
             raise AdmissionConflict('账号周期已变化，请重新登录')
         original, retirement = _original_and_retirement(account)
         cycle = account.business_cycle
-        digest = sha256(json.dumps([cycle, data], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        digest = compute_digest([cycle, data])
         receipt = IdempotencyKey.objects.filter(account=account, request_id=key).first()
         application = RecruitmentReentryApplication.objects.select_for_update().filter(account=account,
             business_cycle=cycle).first()

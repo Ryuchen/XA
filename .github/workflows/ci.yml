@@ -50,6 +50,15 @@ jobs:
       - name: Module layering guard
         run: python3 scripts/check_backend_layering.py
         working-directory: .
+      # 规范摘要守卫：结构化摘要只允许走 common/canonical_json.py，禁止再手写
+      # sha256(json.dumps(...))，否则凭证指纹会在无人察觉时换值。
+      - name: Canonical digest guard
+        run: python3 scripts/check_canonical_digests.py
+      # 响应外壳守卫：不许再手写错误体、不许再自己重写 finalize_response（基线见
+      # scripts/canonical-envelope-baseline.json，只许减少）。
+      - name: API envelope guard
+        run: python3 scripts/check_canonical_envelope.py
+        working-directory: .
       - run: python manage.py check
       - run: python manage.py test --settings=config.test_settings --noinput
       - run: python manage.py test support orders.tests.test_release_flow orders.tests.test_release_websocket console.test_bootstrap --settings=config.migration_test_settings --noinput

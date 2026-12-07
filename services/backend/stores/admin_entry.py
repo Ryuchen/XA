@@ -8,6 +8,7 @@ from django.http import JsonResponse
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
+from common.api_envelope import error_response
 from .context import StoreUnavailable, resolve_store, store_context
 from .hosts import CONTROL_DB_READ_ONLY_PATHS, STORE_SLUG, request_store_slug
 
@@ -239,8 +240,7 @@ def neutral_admin_request(request, get_response):
                 if request.path.startswith('/api/media/private/') or not is_setup_admin(store, account_for_claims(claims)):
                     raise TokenError('待配置门店只允许首位管理员登录')
                 if not setup_request_allowed(path, request.method):
-                    return JsonResponse({'code': 403, 'errorCode': 'STORE_SETUP_ONLY',
-                                         'msg': '门店尚未营业，目前仅开放初始化配置'}, status=403)
+                    return error_response(403, 'STORE_SETUP_ONLY', '门店尚未营业，目前仅开放初始化配置')
             if path != REFRESH_PATH:
                 from club_accounts.models import ClubAccount
                 from club_accounts.tokens import account_for_claims
@@ -275,5 +275,4 @@ def neutral_admin_request(request, get_response):
     except (TokenError, signing.BadSignature, KeyError, TypeError, ValueError, UnicodeError):
         return JsonResponse({'code': 401, 'msg': '后台登录无效或未绑定所属门店，请重新登录'}, status=401)
     except (DatabaseError, InterfaceError):
-        return JsonResponse({'code': 503, 'errorCode': 'STORE_DIRECTORY_UNAVAILABLE',
-                             'msg': '门店服务暂不可用，请稍后重试'}, status=503)
+        return error_response(503, 'STORE_DIRECTORY_UNAVAILABLE', '门店服务暂不可用，请稍后重试')

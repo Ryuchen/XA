@@ -102,6 +102,7 @@ from wallet.services import WalletAddressingError, claim_fund_write, get_wallet,
 from wallet.receipts import fund_success, recover_fund_result
 from common.media import build_media_url
 
+from common.api_envelope import error_response
 from .ban_utils import active_ban_for, apply_ban, lift_ban
 from .dashboard import DashboardRangeSerializer, player_order_metrics
 from .mixins import EnvelopeViewSetMixin, WalletBookReadViewSetMixin
@@ -954,10 +955,9 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
             try:
                 verify_return_receipt(profile, request, data)
             except ValueError as exc:
-                return Response({'code': 409, 'errorCode': 'DEPOSIT_REFUND_RECEIPT_REVIEW', 'msg': str(exc)}, status=409)
+                return error_response(409, 'DEPOSIT_REFUND_RECEIPT_REVIEW', str(exc))
             except DatabaseError:
-                return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                                 'msg': '原押金退还暂不可核对，可按原号重试'}, status=503)
+                return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '原押金退还暂不可核对，可按原号重试')
         return response
 
     @recover_fund_result('deposit_refund')
@@ -1155,10 +1155,9 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
             try:
                 verify_dispose_receipt(request, profile, result.data.get('fundResult'))
             except ValueError as exc:
-                return Response({'code': 409, 'errorCode': 'DISPOSE_RECEIPT_REVIEW', 'msg': str(exc)}, status=409)
+                return error_response(409, 'DISPOSE_RECEIPT_REVIEW', str(exc))
             except (DatabaseError, InterfaceError):
-                return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                                 'msg': '原奖罚回执暂不可核对，可按原号重试'}, status=503)
+                return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '原奖罚回执暂不可核对，可按原号重试')
         return result
 
     @wallet_book_read
@@ -1239,7 +1238,7 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
                     account_type=ClubAccount.AccountType.PROVIDER, business_cycle=original_cycle,
                     license_membership_active=True).exists()
                 if not current_provider:
-                    return Response({'code': 409, 'errorCode': 'DISPOSE_REFUSED', 'msg': '原陪玩账号周期待核对'}, status=409)
+                    return error_response(409, 'DISPOSE_REFUSED', '原陪玩账号周期待核对')
             replayed, duplicate_reason = peek_fund_write(account=request.account, request_id=request.data.get('client_request_id'))
             if replayed:
                 return Response({'code': 409, 'msg': duplicate_reason}, status=409)
@@ -1250,21 +1249,19 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
             )
             if book_enabled:
                 if wallet and not wallet.is_active:
-                    return Response({'code': 409, 'errorCode': 'DISPOSE_REFUSED', 'msg': '陪玩钱包归属或状态待核对'}, status=409)
+                    return error_response(409, 'DISPOSE_REFUSED', '陪玩钱包归属或状态待核对')
                 if wallet is None or not wallet.account_id or not wallet.user_id:
                     current_units = wallet.coin_units_per_coin if wallet else new_wallet_coin_units()
                     if current_units != units:
-                        return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                         'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
+                        return error_response(409, 'WALLET_UNIT_CHANGED', '钱包记账单位已变化，请刷新后重新确认')
                     if not LegacyAccountMap.objects.filter(account_id=locked_profile.account_id,
                             legacy_user_id=locked_profile.user_id).exists():
-                        return Response({'code': 409, 'errorCode': 'DISPOSE_REFUSED', 'msg': '陪玩钱包归属待核对'}, status=409)
+                        return error_response(409, 'DISPOSE_REFUSED', '陪玩钱包归属待核对')
                     wallet = get_wallet(user_id=locked_profile.user_id, account_id=locked_profile.account_id, for_update=True)
                 require_dispose_operator(request)
             if wallet.coin_units_per_coin != units:
                 transaction.set_rollback(True)
-                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                 'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
+                return error_response(409, 'WALLET_UNIT_CHANGED', '钱包记账单位已变化，请刷新后重新确认')
             if wallet.balance + signed < 0:
                 transaction.set_rollback(True)
                 return Response({'code': 400, 'errorCode': 'DISPOSE_REFUSED', 'msg': '罚款后余额不能为负'})
@@ -1716,8 +1713,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 except PricingError as exc:
                     return Response({'code': 400, 'msg': str(exc)}, status=400)
                 if (gift or compensation or 'coin_units_per_coin' in request.query_params) and selection_units != units:
-                    return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                     'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
+                    return error_response(409, 'WALLET_UNIT_CHANGED', '钱包记账单位已变化，请刷新后重新确认')
                 principal_required = None
                 staff_shortfall = 0
                 if units != LEGACY_COIN_UNITS:
@@ -1727,8 +1723,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     from orders.paid_service_scope import enabled as paid_scope_enabled
                     seats = service.fulfillment_provider_count
                     if seats not in (1, 2) or not (single_grab_enabled() if seats == 1 else team_grab_enabled()):
-                        return Response({'code': 503, 'errorCode': 'GRAB_WINDOW_UNAVAILABLE',
-                                         'msg': '抢单暂不可用，请稍后代下单'}, status=503)
+                        return error_response(503, 'GRAB_WINDOW_UNAVAILABLE', '抢单暂不可用，请稍后代下单')
                     legacy_id = LegacyAccountMap.objects.filter(account=boss).values_list('legacy_user_id', flat=True).first()
                     legacy_boss = User.objects.filter(pk=legacy_id).first() if legacy_id else None
                     inviter, inviter_account, _ = buyer_inviter(boss, legacy_boss)
@@ -1744,8 +1739,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             or (selected_funding and principal_required is None)
                             or data['commission_type'] != 'PERCENT'
                             or (data.get('commission_allocation_pending') and principal_required is None)):
-                        return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                                         'msg': '该服务的百分位代下单条件待核对'}, status=409)
+                        return error_response(409, 'WALLET_PAYMENT_UNAVAILABLE', '该服务的百分位代下单条件待核对')
                 if funding_selection or units != LEGACY_COIN_UNITS:
                     data.update(funding_quote(wallet, payable, gift, compensation, default_wallet_units=not points_quote,
                                               precise_provider=principal_required, store_funding_required=staff_shortfall,
@@ -1757,12 +1751,10 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 data.pop('staff_level_rules', None)
         except (DatabaseError, ValueError, WalletAddressingError) as exc:
             if book_enabled:
-                return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                                 'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+                return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '钱包账本暂不可核对，请稍后重试')
             if not isinstance(exc, WalletAddressingError):
                 raise
-            return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                             'msg': '该老板的钱包归属待核对'}, status=409)
+            return error_response(409, 'WALLET_PAYMENT_UNAVAILABLE', '该老板的钱包归属待核对')
         if units != LEGACY_COIN_UNITS:
             from orders.amount_contract import DISCOUNT_AMOUNTS, project_discount_option
             for field in DISCOUNT_AMOUNTS:
@@ -1793,7 +1785,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 return Response({'code': 409, 'msg': preview['reason']}, status=409)
             current = {item['channel']: item['confirmation_key'] for item in preview['channels']}
             if any(current[channel] != expected[channel] for channel in channels):
-                return Response({'code': 409, 'errorCode': 'DISPATCH_PREVIEW_CHANGED', 'msg': '订单、渠道或文案已变化，请刷新并重新确认'}, status=409)
+                return error_response(409, 'DISPATCH_PREVIEW_CHANGED', '订单、渠道或文案已变化，请刷新并重新确认')
             if any(not plans[c]['ready'] for c in channels):
                 return Response({'code': 400, 'msg': '所选渠道尚未配置，可先复制文案'}, status=400)
             for channel in channels:
@@ -1862,25 +1854,22 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if book_enabled:
                     current_transfer_staff(request.account)
             except HandoffRequestConflict as exc:
-                return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_REQUEST_CONFLICT', 'msg': str(exc)}, status=409)
+                return error_response(409, 'PRESTART_HANDOFF_REQUEST_CONFLICT', str(exc))
             except IllegalTransitionError as exc:
-                return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_RECEIPT_REVIEW', 'msg': str(exc)}, status=409)
+                return error_response(409, 'PRESTART_HANDOFF_RECEIPT_REVIEW', str(exc))
             except (DatabaseError, ValueError, WalletAddressingError):
                 if not book_enabled:
                     raise
-                return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                                 'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+                return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '钱包账本暂不可核对，请稍后重试')
             return Response({'code': 0, 'data': data, 'msg': '原改派已核对'})
 
         original_handoff = replay_handoff()
         if original_handoff is not None:
             return original_handoff
         if requested_handoff and order.status != Order.Status.GRABBED:
-            return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_STATE_CHANGED',
-                             'msg': '订单当前已不可开工前改派，请重新读取'}, status=409)
+            return error_response(409, 'PRESTART_HANDOFF_STATE_CHANGED', '订单当前已不可开工前改派，请重新读取')
         if requested_native and order.status != Order.Status.IN_SERVICE:
-            return Response({'code': 409, 'errorCode': 'SERVICE_TRANSFER_STATE_CHANGED',
-                             'msg': '订单当前已不可服务中转单，请重新读取'}, status=409)
+            return error_response(409, 'SERVICE_TRANSFER_STATE_CHANGED', '订单当前已不可服务中转单，请重新读取')
         if order.status == Order.Status.GRABBED:
             if not getattr(settings, 'PRESTART_HANDOFF_ENABLED', False):
                 return Response({'code': 400, 'msg': '服务开始前的改派尚未开放'})
@@ -1893,9 +1882,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     return original_handoff
                 raise
             except HandoffRequestConflict as exc:
-                return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_REQUEST_CONFLICT', 'msg': str(exc)}, status=409)
+                return error_response(409, 'PRESTART_HANDOFF_REQUEST_CONFLICT', str(exc))
             except HandoffReceiptReview as exc:
-                return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_RECEIPT_REVIEW', 'msg': str(exc)}, status=409)
+                return error_response(409, 'PRESTART_HANDOFF_RECEIPT_REVIEW', str(exc))
             except IllegalTransitionError as exc:
                 return Response({'code': 400, 'msg': str(exc)})
             from site_messages.prestart_handoff_notice import enabled as durable_handoff_notice
@@ -1960,7 +1949,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         try:
             penalty_units = submitted_coin_units(request.data.get('penalty_coin_units_per_coin', LEGACY_COIN_UNITS))
         except ValueError as exc:
-            return Response({'code': 400, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': str(exc)}, status=400)
+            return error_response(400, 'TRANSFER_PENALTY_REFUSED', str(exc))
 
         # ---- 解析并校验每条转单指令 ----
         parsed = []
@@ -2036,7 +2025,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         reason = reason.strip()[:255]
         precise_penalty = penalty_units == COIN_HUNDREDTHS and any(cmd['penalty'] for cmd in parsed)
         if precise_penalty and not request_key(original_id):
-            return Response({'code': 400, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': '罚款须提供原操作编号'}, status=400)
+            return error_response(400, 'TRANSFER_PENALTY_REFUSED', '罚款须提供原操作编号')
         incoming_ids = {cmd['new_provider_account'].pk for cmd in parsed}
         penalty_ids = {cmd['old_provider_account_id'] for cmd in parsed if precise_penalty and cmd['penalty']}
         participant_ids = incoming_ids | {cmd['old_provider_account_id'] for cmd in parsed}
@@ -2695,12 +2684,12 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         }
                     return fund_success(request, receipt_scope, data=data, msg='转单成功')
         except TransferPenaltyUnitChanged as exc:
-            return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED', 'msg': str(exc)}, status=409)
+            return error_response(409, 'WALLET_UNIT_CHANGED', str(exc))
         except TransferPenaltyConflict as exc:
             original_transfer = replay_ordinary(order, request) or replay_penalty(order, request)
             if original_transfer is not None:
                 return original_transfer
-            return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT', 'msg': str(exc)}, status=409)
+            return error_response(409, 'REQUEST_ID_CONFLICT', str(exc))
         except WalletBookWritePaused:
             original_transfer = replay_ordinary(order, request) or replay_penalty(order, request)
             if original_transfer is not None:
@@ -2709,8 +2698,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         except WalletAddressingError:
             if not precise_penalty:
                 raise
-            return Response({'code': 409, 'errorCode': 'TRANSFER_PENALTY_REFUSED', 'msg': '转单罚款的钱包归属待核对'},
-                            status=409)
+            return error_response(409, 'TRANSFER_PENALTY_REFUSED', '转单罚款的钱包归属待核对')
         except IllegalTransitionError as exc:
             return Response({'code': 400, 'msg': str(exc) or '转单失败',
                              **({'errorCode': 'TRANSFER_PENALTY_REFUSED'} if precise_penalty else
@@ -2786,11 +2774,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 saved = result.data['fundResult']
                 verify_checkout_receipt(actor, request.data, saved.get('data') if isinstance(saved, dict) else None)
         except rest_serializers.ValidationError:
-            return Response({'code': 409, 'errorCode': 'DISPATCH_PAYMENT_RECEIPT_REVIEW',
-                             'msg': '原代单付款凭证待核对，请保留原请求编号'}, status=409)
+            return error_response(409, 'DISPATCH_PAYMENT_RECEIPT_REVIEW', '原代单付款凭证待核对，请保留原请求编号')
         except (DatabaseError, InterfaceError, ValueError):
-            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+            return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '钱包账本暂不可核对，请稍后重试')
         return result
 
     @recover_fund_result('admin.dispatch')
@@ -2923,8 +2909,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         from orders.grab_team_flow import enabled as team_grab_enabled
         window_available = team_grab_enabled() if escort_mode == Order.EscortMode.DOUBLE else single_grab_enabled()
         if audition_payment is None and not window_available:
-            return Response({'code': 503, 'errorCode': 'GRAB_WINDOW_UNAVAILABLE',
-                             'msg': '抢单暂不可用，请稍后代下单'}, status=503)
+            return error_response(503, 'GRAB_WINDOW_UNAVAILABLE', '抢单暂不可用，请稍后代下单')
         expected = 2 if escort_mode == Order.EscortMode.DOUBLE else 1
         if (providers_input or audition_payment is not None) and len(providers_input) != expected:
             return Response({
@@ -3161,7 +3146,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     if staff_level_quote(locked_service) != level_plan:
                         raise PricingError('档位或门店默认抽成已变化，请刷新后重试')
                 except PricingError as exc:
-                    return Response({'code': 409, 'errorCode': 'COMMISSION_CHANGED', 'msg': str(exc)}, status=409)
+                    return error_response(409, 'COMMISSION_CHANGED', str(exc))
             from orders.account_fields import lock_and_validate
             try:
                 lock_and_validate(locked_service, game_fields)
@@ -3214,12 +3199,12 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         from orders.game_commission import verify_payment_shares
                         verify_payment_shares(commission_plan.get('game_commission_snapshot', {}), selected_specs)
                 except ValueError as exc:
-                    return Response({'code': 409, 'errorCode': 'COMMISSION_CHANGED', 'msg': str(exc)}, status=409)
+                    return error_response(409, 'COMMISSION_CHANGED', str(exc))
 
             try:
                 verify_paid_scope(service.pk, paid_scope)
             except ValueError as exc:
-                return Response({'code': 409, 'errorCode': 'SERVICE_CHANGED', 'msg': str(exc)}, status=409)
+                return error_response(409, 'SERVICE_CHANGED', str(exc))
             def check_dispatch_referral():
                 if referral_lifecycle is None:
                     return None
@@ -3256,8 +3241,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if ('expected_amount' in request.data or 'coin_units_per_coin' in request.data
                     or units == COIN_HUNDREDTHS and (gift_balance_amount or compensation_balance_amount)):
                 if submitted_units != units:
-                    return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                     'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
+                    return error_response(409, 'WALLET_UNIT_CHANGED', '钱包记账单位已变化，请刷新后重新确认')
             wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
             if 'expected_amount' in request.data:
                 expected_amount = rest_serializers.IntegerField(min_value=0).run_validation(request.data['expected_amount'])
@@ -3277,16 +3261,14 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     or funding_allocated and principal_required is None
                     or (commission_pending and principal_required is None) or commission_plan['commission_type'] != 'PERCENT'
                     or service.fulfillment_provider_count not in (1, 2) or amount % service.fulfillment_provider_count):
-                return Response({'code': 409, 'errorCode': 'WALLET_PAYMENT_UNAVAILABLE',
-                                 'msg': '该服务的百分位代下单条件待核对'}, status=409)
+                return error_response(409, 'WALLET_PAYMENT_UNAVAILABLE', '该服务的百分位代下单条件待核对')
             if principal_required is not None:
                 from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
                 dispatch_request_id = normalize_request_id(request.data.get('client_request_id'))
                 if not dispatch_request_id or dispatch_request_id.startswith(DERIVED_KEY_PREFIX):
                     return Response({'code': 400, 'msg': '请提交有效的代单操作编号'}, status=400)
                 if submitted_units != units or 'expected_amount' not in request.data:
-                    return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                     'msg': '请按当前钱包单位重新确认报价'}, status=409)
+                    return error_response(409, 'WALLET_UNIT_CHANGED', '请按当前钱包单位重新确认报价')
                 current_buyer = ClubAccount.objects.select_for_update().filter(pk=customer_account.pk, account_type='BOSS',
                     is_active=True, can_login=True, license_membership_active=True, business_cycle=customer_account.business_cycle).first()
                 if not current_buyer:
@@ -3725,7 +3707,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             )
         except RefundError as exc:
             if exc.code in ('GRAB_ROUND_REVIEW', 'GRAB_CANCEL_REVIEW_PENDING', 'REFUND_RECEIPT_REVIEW'):
-                return Response({'code': 409, 'errorCode': exc.code, 'msg': str(exc)}, status=409)
+                return error_response(409, exc.code, str(exc))
             from wallet.store_card_payment import is_card_principal_order
             conflict = exc.code in ('REFUND_PLAN_CHANGED', 'REFUND_REQUEST_CONFLICT')
             return Response({'code': 409 if conflict else 400, 'errorCode': exc.code, 'msg': str(exc), 'data': exc.data},
@@ -3898,9 +3880,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         except DirectPaymentCancellationUnconfirmed as exc:
             return Response({'code': 409, 'errorCode': 'DIRECT_PAYMENT_CANCELLATION_UNCONFIRMED', 'msg': str(exc)})
         except GrabRoundReviewRequired as exc:
-            return Response({'code': 409, 'errorCode': 'GRAB_ROUND_REVIEW', 'msg': str(exc)}, status=409)
+            return error_response(409, 'GRAB_ROUND_REVIEW', str(exc))
         except PendingGrabCancellationReview as exc:
-            return Response({'code': 409, 'errorCode': 'GRAB_CANCEL_REVIEW_PENDING', 'msg': str(exc)}, status=409)
+            return error_response(409, 'GRAB_CANCEL_REVIEW_PENDING', str(exc))
         except (WalletBookWritePaused, CancellationReceiptConflict):
             replay = recover_cancellation(request, order.pk, key, reason)
             if replay is not None:
@@ -4107,7 +4089,7 @@ class EvaluationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         with transaction.atomic():
             reply_order = Order.objects.select_for_update().get(pk=evaluation.order_id)
             if not write_reply_if_current(evaluation, content, version, 'STAFF'):
-                return Response({'code': 409, 'errorCode': 'EVALUATION_REPLY_CONFLICT', 'msg': '回复已变化，请读取最新内容后核对'}, status=409)
+                return error_response(409, 'EVALUATION_REPLY_CONFLICT', '回复已变化，请读取最新内容后核对')
             from site_messages.evaluation_reply_notice import (enabled as reply_notice_enabled,
                 record as record_reply_notice, schedule_immediate as schedule_reply_notice)
             reply_preview = reply_notice_preview(evaluation)
@@ -4134,7 +4116,7 @@ class EvaluationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         with transaction.atomic():
             evaluation = get_object_or_404(Evaluation.objects.select_for_update(), pk=kwargs['pk'])
             if evaluation.reply_version != version or evaluation.voided_at is not None:
-                return Response({'code': 409, 'errorCode': 'EVALUATION_REPLY_CONFLICT', 'msg': '回复已变化，请读取最新评价后核对'}, status=409)
+                return error_response(409, 'EVALUATION_REPLY_CONFLICT', '回复已变化，请读取最新评价后核对')
             evaluation.voided_at = timezone.now()
             evaluation.void_reason = reason.strip()
             evaluation.voided_by = request.account
@@ -4320,8 +4302,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             if restored is not None:
                 return restored
             if wallet.coin_units_per_coin != units:
-                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                    'msg': '店币金额单位已变化，请刷新平台资金'}, status=409)
+                return error_response(409, 'WALLET_UNIT_CHANGED', '店币金额单位已变化，请刷新平台资金')
             if Transaction.objects.filter(wallet=wallet, tx_type=Transaction.TxType.ADJUST,
                                           external_tx_id=reference, status=Transaction.Status.SUCCESS).exists():
                 return Response({'code': 409, 'msg': '该线下凭据已登记，请核对平台流水'}, status=409)
@@ -4488,8 +4469,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 if recovered is not None:
                     return recovered
                 if wallet.coin_units_per_coin != units:
-                    return Response({'code': 409, 'errorCode': 'WALLET_COIN_UNITS_CHANGED',
-                                     'msg': '钱包记账单位已变化，请刷新后核对调账金额'}, status=409)
+                    return error_response(409, 'WALLET_COIN_UNITS_CHANGED', '钱包记账单位已变化，请刷新后核对调账金额')
                 if lifecycle_provider and (wallet.account_id != lifecycle_provider.pk
                                            or not provider_membership_current(lifecycle_provider)):
                     return Response({'code': 409, 'msg': '陪玩账号或钱包归属已变化，请刷新后重试'}, status=409)
@@ -4673,8 +4653,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 | (Q(channel_receipt__transaction_id__iexact=trade_no)
                    & (~Q(refund_observation='') | Q(channel_receipt__external_refunds__isnull=False)))
             ).exists():
-                return Response({'code': 409, 'errorCode': 'WECHAT_RECHARGE_REFUND_REVIEW',
-                                 'msg': '该微信交易已转入退款，须核对渠道结果后处理'}, status=409)
+                return error_response(409, 'WECHAT_RECHARGE_REFUND_REVIEW', '该微信交易已转入退款，须核对渠道结果后处理')
             # 等待档位/钱包锁期间可能开始闭店；持久回执之后再次守住新写。
             denied = recharge_closure_refusal()
             if denied is not None:
@@ -4685,7 +4664,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 return Response({'code': 409, 'msg': str(exc)}, status=409)
             expected_bonus_version = request.data.get('bonus_version')
             if expected_bonus_version and expected_bonus_version != bonus['version']:
-                return Response({'code': 409, 'errorCode': 'RECHARGE_BONUS_CHANGED', 'msg': '预存档位已变化，请重新核对赠送金额'}, status=409)
+                return error_response(409, 'RECHARGE_BONUS_CHANGED', '预存档位已变化，请重新核对赠送金额')
             pending_gift = requested_gift is not None and requested_gift != bonus['gift_amount']
             gift_amount = 0 if pending_gift else bonus['gift_amount']
             try:
@@ -4694,8 +4673,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 return Response({'code': 409, 'msg': '账号与钱包归属不一致，请先核对'}, status=409)
             if wallet.coin_units_per_coin != units:
                 transaction.set_rollback(True)
-                return Response({'code': 409, 'errorCode': 'RECHARGE_COIN_UNITS_CHANGED',
-                                 'msg': '钱包记账单位已变化，请重新确认充值金额'}, status=409)
+                return error_response(409, 'RECHARGE_COIN_UNITS_CHANGED', '钱包记账单位已变化，请重新确认充值金额')
             # 旧 user_id 可能映射到陪玩的业务账户；不得借旧身份绕过限制。
             if wallet.account_id and wallet.account.account_type != ClubAccount.AccountType.BOSS:
                 transaction.set_rollback(True)
@@ -4733,8 +4711,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                         raise ValueError('该收款流水已登记，请先核对原充值回执')
                 except ValueError as exc:
                     transaction.set_rollback(True)
-                    return Response({'code': 409, 'errorCode': 'RECHARGE_RECEIPT_CLAIM_CONFLICT',
-                                     'msg': str(exc)}, status=409)
+                    return error_response(409, 'RECHARGE_RECEIPT_CLAIM_CONFLICT', str(exc))
             try:
                 with transaction.atomic():
                     record = RechargeRecord.objects.create(
@@ -5072,8 +5049,7 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     from wallet.settlement_display import manual_report_credit
                     credit = manual_report_credit(report, require_audit=True)
                     if not credit:
-                        return Response({'code': 409, 'errorCode': 'REPORT_PAYMENT_REVIEW',
-                                         'msg': '原报单入账待核对'}, status=409)
+                        return error_response(409, 'REPORT_PAYMENT_REVIEW', '原报单入账待核对')
                     return self._manual_approval_result(report, credit, replayed=True)
             if paused is not None:
                 raise paused
@@ -5089,8 +5065,7 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             legacy_user_id=request.legacy_user.pk).exists()
                         or (report.provider_id, report.provider_account_id) != (initial.provider_id, initial.provider_account_id)
                         or not report.provider_account_id or not report_has_valid_order_share(report)):
-                    return Response({'code': 409, 'errorCode': 'REPORT_PAYMENT_REVIEW',
-                                     'msg': '报单原审核人或陪玩账号待核对'}, status=409)
+                    return error_response(409, 'REPORT_PAYMENT_REVIEW', '报单原审核人或陪玩账号待核对')
             if lifecycle_provider and (report.order_id is not None
                     or report.provider_account_id != lifecycle_provider.pk
                     or report.provider_id != initial.provider_id
@@ -5584,7 +5559,7 @@ class WithdrawConfigView(APIView):
         try:
             current = save_withdraw_rules(min_amount, tax_rate, threshold, version=version, coin_units_per_coin=units)
         except WithdrawConfigChanged as exc:
-            return Response({'code': 409, 'errorCode': 'WITHDRAW_CONFIG_CHANGED', 'msg': str(exc)}, status=409)
+            return error_response(409, 'WITHDRAW_CONFIG_CHANGED', str(exc))
         except ValueError:
             return Response({'code': 503, 'msg': '本店提现金额规则待核对'}, status=503)
         return Response({

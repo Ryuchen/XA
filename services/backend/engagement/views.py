@@ -1,3 +1,4 @@
+from common.api_envelope import error_response
 from .db_conflict import api_lock_conflict
 from stores.db import transaction
 from django.db.models import Q, Sum
@@ -205,11 +206,11 @@ class RedeemView(APIView):
         try:
             claim = redeem(request.account, reward_id, request.data.get('client_request_id'), details.validated_data, expected, terms)
         except RewardPriceChanged:
-            return Response({'code':409,'errorCode':'REWARD_PRICE_CHANGED','msg':'兑换积分已变化，请核对最新价格后重新兑换'},status=409)
+            return error_response(409, 'REWARD_PRICE_CHANGED', '兑换积分已变化，请核对最新价格后重新兑换')
         except RewardTermsChanged:
-            return Response({'code':409,'errorCode':'REWARD_TERMS_CHANGED','msg':'兑换权益内容已变化，请核对最新内容后重新兑换'},status=409)
+            return error_response(409, 'REWARD_TERMS_CHANGED', '兑换权益内容已变化，请核对最新内容后重新兑换')
         except RewardUnavailable as error:
-            return Response({'code':400,'errorCode':'REWARD_UNAVAILABLE','msg':error.message_text},status=400)
+            return error_response(400, 'REWARD_UNAVAILABLE', error.message_text)
         return Response({'code': 0, 'data': ClaimSerializer(claim).data})
 
 
@@ -257,11 +258,10 @@ class ClaimsView(APIView):
             try:
                 original_cycle = lottery_claim_original_cycle(claim)
             except ClaimReceiptReview as error:
-                return Response({'code': 409, 'errorCode': error.default_code, 'msg': str(error.detail)}, status=409)
+                return error_response(409, error.default_code, str(error.detail))
             if (not account.license_membership_active or account.business_cycle != request.account.business_cycle
                     or original_cycle != account.business_cycle):
-                return Response({'code': 409, 'errorCode': 'CLAIM_CYCLE_CHANGED',
-                    'msg': '中奖权益不属于当前业务周期，请联系客服核对'}, status=409)
+                return error_response(409, 'CLAIM_CYCLE_CHANGED', '中奖权益不属于当前业务周期，请联系客服核对')
         suspended_tag = None
         if claim.status == 'COMPLETED' and claim.kind_snapshot == 'TAG':
             suspended_tag = MemberTag.objects.select_for_update().filter(account=claim.account,
@@ -269,8 +269,7 @@ class ClaimsView(APIView):
             if suspended_tag and suspended_tag.expires_at and suspended_tag.expires_at <= timezone.now():
                 suspended_tag = None
         if claim.status != 'PENDING' and not suspended_tag:
-            return Response({'code': 409, 'errorCode': 'CLAIM_NOT_EDITABLE',
-                'msg': '权益状态已变化或标签已到期，资料未保存，请联系客服'}, status=409)
+            return error_response(409, 'CLAIM_NOT_EDITABLE', '权益状态已变化或标签已到期，资料未保存，请联系客服')
         expected = request.data.get('expected_details')
         if expected is not None and not isinstance(expected, dict):
             raise serializers.ValidationError('交付资料格式无效')
@@ -289,8 +288,7 @@ class ClaimsView(APIView):
         if claim.details == desired:
             return Response({'code':0,'data':ClaimSerializer(claim).data})
         if expected is not None and claim.details != expected:
-            return Response({'code':409,'errorCode':'CLAIM_DETAILS_CHANGED',
-                'msg':'交付资料已在其他位置更新，请核对最新资料'},status=409)
+            return error_response(409, 'CLAIM_DETAILS_CHANGED', '交付资料已在其他位置更新，请核对最新资料')
         old_tag = str(claim.details.get('tag', '')).strip()
         claim.details = desired
         if not suspended_tag and claim.kind_snapshot == 'TAG' and str(claim.details.get('tag', '')).strip() != old_tag:
@@ -323,7 +321,7 @@ class LotteryView(APIView):
         try:
             batch = draw_batch(request.account, campaign_id, request.data.get('client_request_id'), version, count=count)
         except (LotteryReceiptReview, LotteryRequestConflict) as error:
-            return Response({'code': 409, 'errorCode': error.default_code, 'msg': str(error.detail)}, status=409)
+            return error_response(409, error.default_code, str(error.detail))
         draws = [{'id': row.pk, 'prize_id': row.prize_id, 'point_cost': row.point_cost,
             'claim': ClaimSerializer(row.claim).data, 'rarity': row.rarity or lottery_rarity(row.prize.reward),
             'is_pity': row.is_pity, 'pity_before': row.pity_before, 'pity_after': row.pity_after,

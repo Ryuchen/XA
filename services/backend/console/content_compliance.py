@@ -7,6 +7,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from common.compliance import CONTENT_FIELDS, normalize_actor_label
+from common.api_envelope import error_response
 from .models import ContentComplianceReceipt
 from .permissions import HasConsolePerm, IsConsoleUser
 
@@ -16,7 +17,7 @@ class ContentComplianceReceiptsView(APIView):
     default_perm = 'content:view'
 
     def invalid(self, message):
-        return Response({'code': 400, 'errorCode': 'VALIDATION_ERROR', 'msg': message}, status=400)
+        return error_response(400, 'VALIDATION_ERROR', message)
 
     def single_param(self, request, name, default=''):
         values = request.query_params.getlist(name)

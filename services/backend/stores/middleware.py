@@ -4,6 +4,7 @@ from django.core import signing
 from django.db import DatabaseError, InterfaceError
 from django.http import JsonResponse
 
+from common.api_envelope import error_response
 from .context import StoreNotFound, StoreUnavailable, resolve_store, store_context
 from .hosts import CONTROL_DB_READ_ONLY_PATHS, host_store_slug, is_admin_host, request_store_slug
 
@@ -31,8 +32,7 @@ class StoreMiddleware:
                 return response
             return JsonResponse({'code': 404, 'msg': str(exc)}, status=404)
         except (DatabaseError, InterfaceError):
-            return JsonResponse({'code': 503, 'errorCode': 'STORE_DIRECTORY_UNAVAILABLE',
-                                 'msg': '门店域名服务暂不可用，请稍后重试'}, status=503)
+            return error_response(503, 'STORE_DIRECTORY_UNAVAILABLE', '门店域名服务暂不可用，请稍后重试')
         except ValueError as exc:
             return JsonResponse({'code': 400, 'msg': str(exc)}, status=400)
         try:
@@ -92,8 +92,7 @@ class StoreMiddleware:
         except StoreUnavailable as exc:
             return JsonResponse({'code': 403, 'msg': str(exc)}, status=403)
         except (DatabaseError, InterfaceError):
-            return JsonResponse({'code': 503, 'errorCode': 'STORE_DIRECTORY_UNAVAILABLE',
-                                 'msg': '门店服务暂不可用，请稍后重试'}, status=503)
+            return error_response(503, 'STORE_DIRECTORY_UNAVAILABLE', '门店服务暂不可用，请稍后重试')
         except signing.BadSignature:
             return JsonResponse({'code': 400, 'msg': '微信授权请求已失效，请重新发起'}, status=400)
         except (ValueError, TypeError):

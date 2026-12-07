@@ -9,6 +9,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 
 from console.pagination import ConsolePagination
 
+from common.api_envelope import NoStoreCacheMixin, error_response
 from . import h5_contracts
 from .hosts import is_admin_host
 from .platform_accounts import AccountChangeError
@@ -16,7 +17,7 @@ from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication, acco
 from .platform_permissions import platform_may
 
 
-class PlatformH5ContractBase(APIView):
+class PlatformH5ContractBase(NoStoreCacheMixin, APIView):
     authentication_classes = [PlatformAuthentication]
     permission_classes = [IsPlatformAuthenticated]
 
@@ -36,12 +37,7 @@ class PlatformH5ContractBase(APIView):
             status, code, message = 503, 'H5_CONTRACT_UNAVAILABLE', 'H5 合同服务暂不可用，请核对原请求'
         else:
             return super().handle_exception(exc)
-        return Response({'code': status, 'errorCode': code, 'msg': message}, status=status)
-
-    def finalize_response(self, request, response, *args, **kwargs):
-        response = super().finalize_response(request, response, *args, **kwargs)
-        response['Cache-Control'] = 'no-store'
-        return response
+        return error_response(status, code, message)
 
 
 class PlatformH5QuoteView(PlatformH5ContractBase):

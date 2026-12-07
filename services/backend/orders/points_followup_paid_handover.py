@@ -1,13 +1,12 @@
 """Paid-ledger evidence for a real confirmed follow-up handover."""
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
+from common.canonical_json import digest
 
 
 def _digest(snapshot):
-    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(snapshot)
 
 
 def capture_before_locked(order, handover):

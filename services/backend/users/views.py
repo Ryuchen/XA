@@ -49,6 +49,7 @@ from common.logging_utils import log_money_event
 from common.media import build_media_url
 from common.catalog_images import bounded_public_image_url
 
+from common.api_envelope import error_response
 from .models import (
     Achievement, CheckinGift, CheckinMonthProgress, CheckinRecord, CheckinRuleConfig,
     CustomerGameProfile, EscortProfile, EscortSchedule, ProviderPassPurchase, ProviderQualification,
@@ -863,8 +864,7 @@ class ProviderPassView(APIView):
         try:
             wallet = read_addressed_wallet(account=request.account, user=request.legacy_user)
         except WalletAddressingError:
-            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
-                             'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
+            return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '钱包账本暂不可核对，请稍后重试')
         return Response({'code': 0, 'data': self._data(request, profile, wallet=wallet)})
 
     @recover_fund_result('provider.pass')
@@ -947,8 +947,7 @@ class ProviderPassView(APIView):
             units = wallet.coin_units_per_coin
             if (requested_units != units
                     and ('expected_daily_price' in request.data or 'coin_units_per_coin' in request.data)):
-                return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                                 'msg': '钱包记账单位已变化，请刷新后重新确认'}, status=409)
+                return error_response(409, 'WALLET_UNIT_CHANGED', '钱包记账单位已变化，请刷新后重新确认')
             point_terms = None
             point_profile = None
             if points_token is not None:
@@ -1841,8 +1840,7 @@ class CheckinView(APIView):
             expected_date = serializers.DateField().run_validation(request.data.get('expected_date'))
             expected_cycle = serializers.IntegerField(min_value=1).run_validation(request.data.get('account_business_cycle'))
             if expected_cycle != request.account.business_cycle:
-                return Response({'code': 409, 'errorCode': 'CHECKIN_ACCOUNT_CHANGED',
-                                 'msg': '原签到请求属于其他账号周期'}, status=409)
+                return error_response(409, 'CHECKIN_ACCOUNT_CHANGED', '原签到请求属于其他账号周期')
             if is_makeup and serializers.IntegerField(min_value=1, max_value=31).run_validation(requested_day) != expected_date.day:
                 raise checkin_receipts.CheckinReceiptConflict('补签日期与原请求不一致')
             signature = checkin_receipts.fingerprint(request.account, expected_date, is_makeup)
@@ -1861,8 +1859,7 @@ class CheckinView(APIView):
         checkin_license, _ = check_new_benefits('CHECKIN')
         checkin_allowed = checkin_license == 'ALLOW'
         if not is_makeup and checkin_license == 'UNKNOWN':
-            return Response({'code': 503, 'errorCode': 'LICENSE_UNAVAILABLE',
-                             'msg': '门店授权状态暂时无法核验，请稍后重试'}, status=503)
+            return error_response(503, 'LICENSE_UNAVAILABLE', '门店授权状态暂时无法核验，请稍后重试')
         if not is_makeup and not checkin_allowed:
             return Response({'code': 403, 'msg': '门店授权暂不允许发放新的签到权益，请联系平台'}, status=403)
         full_attendance_just_awarded = False
@@ -1887,8 +1884,7 @@ class CheckinView(APIView):
                 first_allowed_date = today.replace(day=1) if is_makeup else today
                 if key and not first_allowed_date <= expected_date <= today:
                     transaction.set_rollback(True)
-                    return Response({'code': 409, 'errorCode': 'CHECKIN_DATE_CHANGED',
-                                     'msg': '签到日期已变化，请刷新后重新选择'}, status=409)
+                    return error_response(409, 'CHECKIN_DATE_CHANGED', '签到日期已变化，请刷新后重新选择')
                 target_date = today
                 if is_makeup:
                     try:
@@ -1912,8 +1908,7 @@ class CheckinView(APIView):
                 if not is_makeup and not checkin_allowed:
                     transaction.set_rollback(True)
                     if checkin_license == 'UNKNOWN':
-                        return Response({'code': 503, 'errorCode': 'LICENSE_UNAVAILABLE',
-                                         'msg': '门店授权状态暂时无法核验，请稍后重试'}, status=503)
+                        return error_response(503, 'LICENSE_UNAVAILABLE', '门店授权状态暂时无法核验，请稍后重试')
                     return Response({'code': 403, 'msg': '门店授权暂不允许发放新的签到权益，请联系平台'}, status=403)
                 today_spend = _daily_paid_amount(request.account, today, wallet=wallet)
                 _sync_makeup_card(progress, rule, today_spend, today, units=units, license_allows_grant=checkin_allowed)
@@ -1997,8 +1992,7 @@ class CheckinView(APIView):
             recovered = replay()
             if recovered is not None:
                 return recovered
-            return Response({'code': 503, 'errorCode': 'WALLET_BOOK_WRITE_PAUSED',
-                             'msg': '门店钱包正在切换记账单位，请稍后刷新签到日历'}, status=503)
+            return error_response(503, 'WALLET_BOOK_WRITE_PAUSED', '门店钱包正在切换记账单位，请稍后刷新签到日历')
         except IntegrityError:
             return Response({'code': 400, 'msg': '该日期已签到'})
 

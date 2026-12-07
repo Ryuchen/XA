@@ -1,11 +1,10 @@
 """Reconstruct the funding need at a pre-service reassignment boundary."""
-import hashlib
-import json
 from dataclasses import asdict
 
 from django.db.models import Sum
 from rest_framework.exceptions import ValidationError
 
+from common.canonical_json import digest as compute_digest
 from .commission import fixed_specs
 from .models import (OrderParticipationSegment, OrderPointsRedemption, OrderPrestartHandoff,
                      OrderSegmentFinancialSnapshot)
@@ -101,7 +100,7 @@ def capture(order, handoff):
 def digest(run, facts):
     value = [run.prestart_handoff_id, run.required_amount, run.allocated_before,
              run.released_amount, run.allocation_snapshot, facts]
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(value)
 
 
 def verify(run):

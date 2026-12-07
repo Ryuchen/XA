@@ -1,11 +1,10 @@
 """Resolve one historical KOOK License decision, retaining source evidence."""
-import hashlib
-import json
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
 
 from club_accounts.models import ClubAccount
 from console.models import AdminAuditLog
+from common.canonical_json import digest
 from .models import KookBinding, KookLicensePointsReview
 from .services import change_points, locked_profile
 from .kook_online_rules import initial_rule, earned
@@ -14,8 +13,7 @@ WINDOW = 7200000
 
 
 def _digest(facts):
-    return hashlib.sha256(json.dumps(facts, sort_keys=True, ensure_ascii=True,
-                                     separators=(',', ':')).encode()).hexdigest()
+    return digest(facts)
 
 
 def _time(value):

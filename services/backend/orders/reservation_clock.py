@@ -19,6 +19,7 @@ from django.utils import timezone
 from rest_framework.exceptions import APIException
 
 from stores.db import connection as store_connection, transaction
+from common.canonical_json import digest
 
 
 EVIDENCE_TOLERANCE_NS = 50_000_000
@@ -243,7 +244,7 @@ def _fingerprint(reservation_id, action, seat_number, actor_account_id, deadline
     payload = [reservation_id, action, seat_number, actor_account_id,
                deadline.astimezone(dt_timezone.utc).isoformat(), state_before,
                request_fingerprint]
-    return sha256(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+    return digest(payload, sorted_keys=False, ascii_safe=False)
 
 
 def get_receipt(decision_key):

@@ -3,9 +3,9 @@ from collections.abc import Mapping
 
 from django.db import DatabaseError, InterfaceError
 from rest_framework.permissions import AllowAny
-from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from common.api_envelope import error_response, json_response
 from .closure import (
     ClosureError, confirm_expiry, event_summary, initiate_closure,
     public_announcement, read_platform_closure,
@@ -17,21 +17,8 @@ from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
 from .platform_permissions import platform_may
 
 
-def _response(payload, status=200):
-    response = Response(payload, status=status)
-    response['Cache-Control'] = 'no-store'
-    response['Pragma'] = 'no-cache'
-    return response
-
-
-def _error(error):
-    return _response(
-        {'code': error.status, 'errorCode': error.code, 'msg': str(error)}, error.status,
-    )
-
-
 def _unavailable():
-    return _response({
+    return json_response({
         'code': 503, 'errorCode': 'CLOSURE_UNAVAILABLE', 'msg': '闭店公示服务暂不可用，请稍后重试',
     }, 503)
 
@@ -55,9 +42,9 @@ class PlatformStoreClosureView(PlatformClosureBase):
     def get(self, request, pk):
         try:
             store = self.authorized_store(request, pk, 'closure:view')
-            return _response({'code': 0, 'data': read_platform_closure(store)})
+            return json_response({'code': 0, 'data': read_platform_closure(store)})
         except ClosureError as error:
-            return _error(error)
+            return error_response(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 
@@ -72,7 +59,7 @@ class PlatformStoreClosureView(PlatformClosureBase):
                 reason_category=request.data['reason_category'], reason=request.data['reason'],
                 client_request_id=request.data['client_request_id'],
             )
-            return _response({
+            return json_response({
                 'code': 0, 'msg': '闭店公示已登记，原倒计时保持不变',
                 'data': {
                     'closure_id': str(notice.pk), 'started_at': notice.started_at.isoformat(),
@@ -84,7 +71,7 @@ class PlatformStoreClosureView(PlatformClosureBase):
                 },
             }, 201 if outcome == 'CREATED' else 200)
         except ClosureError as error:
-            return _error(error)
+            return error_response(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 
@@ -99,7 +86,7 @@ class PlatformStoreClosureExpiryView(PlatformClosureBase):
                 request.platform_account, store_id=store.pk, reason=request.data['reason'],
                 client_request_id=request.data['client_request_id'],
             )
-            return _response({
+            return json_response({
                 'code': 0, 'msg': '公示到期已确认；门店仅进入待结清，未自动停用',
                 'data': {
                     **event_summary(event), 'status': 'SETTLEMENT_PENDING',
@@ -108,7 +95,7 @@ class PlatformStoreClosureExpiryView(PlatformClosureBase):
                 },
             }, 201 if outcome == 'CREATED' else 200)
         except ClosureError as error:
-            return _error(error)
+            return error_response(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 
@@ -120,8 +107,8 @@ class PublicStoreClosureView(APIView):
     def get(self, request):
         store = current_store()
         if store is None:
-            return _response({'code': 404, 'errorCode': 'STORE_NOT_FOUND', 'msg': '门店不存在'}, 404)
+            return json_response({'code': 404, 'errorCode': 'STORE_NOT_FOUND', 'msg': '门店不存在'}, 404)
         try:
-            return _response({'code': 0, 'data': public_announcement(store)})
+            return json_response({'code': 0, 'data': public_announcement(store)})
         except (DatabaseError, InterfaceError):
             return _unavailable()

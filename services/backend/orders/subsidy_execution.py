@@ -1,7 +1,5 @@
 """Execute an accepted free safety-box termination without moving funds."""
 from copy import copy
-import hashlib
-import json
 
 from django.conf import settings
 from django.utils import timezone
@@ -9,11 +7,12 @@ from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .models import Order, OrderPlatformSubsidyShare, SubsidyAgreementExecution
 
 
 def _digest(shares):
-    return hashlib.sha256(json.dumps(shares, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return digest(shares)
 
 
 def table_available():

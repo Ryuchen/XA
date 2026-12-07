@@ -7,9 +7,10 @@ from rest_framework.exceptions import ValidationError
 from console.pagination import ConsolePagination
 from engagement.license_review_gate import resolve_with_wallet_gate
 from engagement.models import LicenseRefundVipReview
+from common.api_envelope import json_response
 from .context import store_context
 from .models import PlatformAccount, PlatformAuditEvent, Store
-from .platform_license_views import _PlatformLicenseBase, _response
+from .platform_license_views import _PlatformLicenseBase
 
 
 ACTION = 'license.refund_vip_reviewed'
@@ -28,14 +29,14 @@ class PlatformLicenseRefundVipReviewView(_PlatformLicenseBase):
             return self.denied()
         kind = request.query_params.get('kind', 'PENDING')
         if kind not in ('PENDING', 'REVIEWED'):
-            return _response({'code': 400, 'msg': '请选择待核对或已核对记录'}, 400)
+            return json_response({'code': 400, 'msg': '请选择待核对或已核对记录'}, 400)
         try:
             store = Store.objects.filter(pk=pk).first()
             if not store:
-                return _response({'code': 404, 'msg': '门店不存在'}, 404)
+                return json_response({'code': 404, 'msg': '门店不存在'}, 404)
             from .dynamic_database import store_connection_ready
             if not store_connection_ready(store):
-                return _response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
+                return json_response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
             from engagement.models import LicenseRefundVipDecision
             with store_context(store):
                 rows = LicenseRefundVipDecision.objects.filter(outcome='UNKNOWN',
@@ -69,11 +70,11 @@ class PlatformLicenseRefundVipReviewView(_PlatformLicenseBase):
                             vip_applied=review.vip_applied, vip_recalculation_pending=review.vip_recalculation_pending,
                             reviewed_at=review.reviewed_at.isoformat())
                     data.append(item)
-                response = paginator.get_paginated_response(data)
+                response = paginator.get_paginatedjson_response(data)
             response['Cache-Control'] = 'no-store'
             return response
         except DatabaseError:
-            return _response({'code': 503, 'msg': '待核对会员成长记录暂不可用'}, 503)
+            return json_response({'code': 503, 'msg': '待核对会员成长记录暂不可用'}, 503)
 
 
 class PlatformLicenseRefundVipResolutionView(_PlatformLicenseBase):
@@ -84,11 +85,11 @@ class PlatformLicenseRefundVipResolutionView(_PlatformLicenseBase):
         if (not isinstance(data, Mapping) or set(data) != {'request_id', 'outcome', 'reason'}
                 or data['outcome'] not in ('ALLOW', 'DENY') or not isinstance(data['reason'], str)
                 or not 1 <= len(data['reason'].strip()) <= 500):
-            return _response({'code': 400, 'msg': '请填写核对结论、依据及请求编号'}, 400)
+            return json_response({'code': 400, 'msg': '请填写核对结论、依据及请求编号'}, 400)
         try:
             request_id = UUID(str(data['request_id']))
         except (ValueError, TypeError, AttributeError):
-            return _response({'code': 400, 'msg': '请求编号无效'}, 400)
+            return json_response({'code': 400, 'msg': '请求编号无效'}, 400)
         from .platform_accounts import AccountChangeError, _locked_actor
         from .db import transaction as tenant_transaction
         from engagement.license_refund_vip_review import resolve_locked, verify_review_receipt
@@ -97,10 +98,10 @@ class PlatformLicenseRefundVipResolutionView(_PlatformLicenseBase):
                 actor = _locked_actor(request.auth)
                 store = Store.objects.select_for_update().filter(pk=pk).first()
                 if not store:
-                    return _response({'code': 404, 'msg': '门店不存在'}, 404)
+                    return json_response({'code': 404, 'msg': '门店不存在'}, 404)
                 from .dynamic_database import store_connection_ready
                 if not store_connection_ready(store):
-                    return _response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
+                    return json_response({'code': 409, 'msg': '门店业务库尚未完成初始化'}, 409)
                 with store_context(store), tenant_transaction.atomic():
                     reviews = LicenseRefundVipReview.objects.filter(decision_id=decision_id)
                     review = resolve_with_wallet_gate(resolve_locked, decision_id, reviews, verify_review_receipt,
@@ -123,10 +124,10 @@ class PlatformLicenseRefundVipResolutionView(_PlatformLicenseBase):
                         raise ValidationError('原平台操作人不可核验')
                     PlatformAuditEvent.objects.create(account=original, action=ACTION, target_store_slug=store.slug,
                         target_type=TARGET, target_id=target, detail=detail)
-            return _response({'code': 0, 'data': result})
+            return json_response({'code': 0, 'data': result})
         except AccountChangeError as exc:
-            return _response({'code': exc.status, 'msg': str(exc)}, exc.status)
+            return json_response({'code': exc.status, 'msg': str(exc)}, exc.status)
         except ValidationError as exc:
-            return _response({'code': 409, 'msg': str(exc.detail[0])}, 409)
+            return json_response({'code': 409, 'msg': str(exc.detail[0])}, 409)
         except DatabaseError:
-            return _response({'code': 503, 'msg': '核对结果暂不明确，请使用原请求重试'}, 503)
+            return json_response({'code': 503, 'msg': '核对结果暂不明确，请使用原请求重试'}, 503)

@@ -16,6 +16,7 @@ from users.models import EscortProfile
 from wallet.models import DepositRefundApplication, IdempotencyKey
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
 from wallet.receipts import fingerprint_for
+from common.api_envelope import error_response
 
 
 PROCESS_SCOPE = 'deposit_refund.application'
@@ -63,12 +64,11 @@ def save_processing_receipt(row, request_id, debit):
 
 
 def _process_conflict():
-    return Response({'code': 409, 'errorCode': 'DEPOSIT_APPLICATION_PROCESS_CONFLICT',
-                     'msg': '办理编号或申请已有原记录，请核对经办人、编号及原因'}, status=409)
+    return error_response(409, 'DEPOSIT_APPLICATION_PROCESS_CONFLICT', '办理编号或申请已有原记录，请核对经办人、编号及原因')
 
 
 def _process_review(msg='原退押金办理证据待核对'):
-    return Response({'code': 409, 'errorCode': 'DEPOSIT_APPLICATION_PROCESS_REVIEW', 'msg': msg}, status=409)
+    return error_response(409, 'DEPOSIT_APPLICATION_PROCESS_REVIEW', msg)
 
 
 def _verify_application_pair(row, refund, debit):

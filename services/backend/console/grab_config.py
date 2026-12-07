@@ -9,6 +9,7 @@ from stores.db import transaction
 
 from orders.grab_config import CONFIG_KEY, MAX_WINDOW_SECONDS, current_rules, parse_rules
 from wallet.models import SystemConfig
+from common.api_envelope import error_response
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -73,7 +74,7 @@ class GrabConfigView(APIView):
                     request_body={'before':old, 'after':new}, status_code=200)
             data = save_grab_window(request.data['window_seconds'], request.data['version'], audit)
         except GrabConfigError as exc:
-            return Response({'code':exc.status, 'errorCode':exc.code, 'msg':str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except ValueError as exc:
             return Response({'code':409, 'msg':str(exc)}, status=409)
         request._request._business_audit_recorded = True

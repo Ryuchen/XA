@@ -1,6 +1,5 @@
 """Atomic release of excess store funding after an ordinary main refund."""
 from dataclasses import asdict
-import hashlib
 import json
 from uuid import UUID
 
@@ -9,6 +8,7 @@ from rest_framework.exceptions import ValidationError
 
 from stores.context import current_store
 from stores.db import transaction
+from common.canonical_json import digest
 from .ordinary_addon_production import eligible as _ordinary_addon_eligible
 from .models import OrderAddonFundingRelease, OrderAddonFundingReleaseRun, OrderPointsFundingAction, OrderPointsFundingAllocation
 from .points_checkout_test import require_order_funding_access, ordinary_refund_production_order
@@ -26,7 +26,7 @@ def _facts(run, allocated):
 def _digest(run, facts):
     payload = [run.negotiation_id, run.created_at.isoformat(), run.allocation_snapshot,
                run.required_amount, run.allocated_before, run.released_amount, facts]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+    return digest(payload)
 
 
 def verify_ordinary_run(run):

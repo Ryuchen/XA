@@ -8,6 +8,7 @@ from rest_framework.views import APIView
 from stores.db import transaction
 
 from engagement.points_usage import FIELDS, current_usage, enabled, lock_usage
+from common.api_envelope import error_response
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -76,7 +77,7 @@ class PointsUsageConfigView(APIView):
             data = save_points_usage(request.data,
                 may_edit_issuance='engagement:edit' in get_account_permissions(request.account), audit=audit)
         except PointsUsageChangeError as exc:
-            return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
+            return error_response(exc.status, exc.code, str(exc))
         except IntegrityError:
             return Response({'code': 409, 'msg': '配置已变化，请刷新后核对'}, status=409)
         except ValueError as exc:

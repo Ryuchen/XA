@@ -4,18 +4,17 @@ Reservation cancellation, the first points main refund, the narrowly scoped
 unpaid followup refund and first points add-on refund use isolated switches.
 Other release writers remain blocked.
 """
-import hashlib
-import json
 
 from django.core.exceptions import ValidationError
 from django.db import DatabaseError
 from stores.db import transaction
+from common.canonical_json import digest as compute_digest
 from .models import PassReceiptUsageState, PassRefundRepaymentAllocation
 from .receipt_usage_ledger import _locked_receipt, _validate_locked, append_locked
 
 
 def _digest(parts):
-    return hashlib.sha256(json.dumps(parts, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(parts, sorted_keys=False)
 
 
 def pass_facts(row):

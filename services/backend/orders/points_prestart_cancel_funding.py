@@ -1,19 +1,17 @@
 """Return unspent order funding allocations during a full pre-service refund."""
-import hashlib
-import json
 
 from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 
 from stores.context import current_store
 from stores.db import transaction
+from common.canonical_json import digest
 from .models import (OrderAddonFundingRelease, OrderPointsFundingAllocation,
     PointsPrestartCancelFundingEvidence, PointsPrestartCancelFundingRelease)
 
 
 def _digest(refund_id, slug, facts):
-    return hashlib.sha256(json.dumps([refund_id, slug, facts], sort_keys=True,
-        ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+    return digest([refund_id, slug, facts])
 
 
 def _prior_releases(allocation_ids):

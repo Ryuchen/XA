@@ -18,6 +18,7 @@ from stores.platform_auth import IsPlatformAuthenticated, PlatformAuthentication
 from stores.platform_permissions import platform_may, require_live_platform_access
 from stores.platform_views import admin_origin
 
+from common.api_envelope import NoStoreCacheMixin
 from .pagination import ConsolePagination
 from .store_roles import ORDER_EXPORT_AUDIT_VIEW, may_read_store_order_export_audit
 
@@ -28,17 +29,12 @@ class OrderExportAuditUnavailable(APIException):
     default_code = 'order_export_audit_unavailable'
 
 
-class OrderExportAuditView(APIView):
+class OrderExportAuditView(NoStoreCacheMixin, APIView):
     def handle_exception(self, exc):
         if isinstance(exc, (DatabaseError, InterfaceError,
                             ClubAccountAuthenticationUnavailable, PlatformAuthenticationUnavailable)):
             exc = OrderExportAuditUnavailable()
         return super().handle_exception(exc)
-
-    def finalize_response(self, request, response, *args, **kwargs):
-        response = super().finalize_response(request, response, *args, **kwargs)
-        response['Cache-Control'] = 'no-store'
-        return response
 
     def audit_page(self, request, queryset, *, allow_store_filter=False):
         params = request.query_params

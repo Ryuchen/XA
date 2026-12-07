@@ -1,12 +1,11 @@
 """Build a later agreement from immutable transferred-order participation."""
 from collections import defaultdict
 from dataclasses import asdict
-import hashlib
-import json
 
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
+from common.canonical_json import digest
 from .models import (OrderSegmentPersonSettlement, OrderTransferNegotiationEvidence,
                      OrdinaryTransferFollowupRound)
 
@@ -28,8 +27,7 @@ def applies(order):
 
 def _hash(proposal_id, facts):
     payload = {'proposal_id': proposal_id, 'facts': facts}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True,
-                                     separators=(',', ':')).encode()).hexdigest()
+    return digest(payload)
 
 
 def calculation_locked(order, case, refund_units):

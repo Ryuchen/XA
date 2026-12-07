@@ -1,13 +1,12 @@
 """A real add-on refund invalidating a third-round transfer handover."""
-import hashlib
-import json
 from datetime import timedelta
 
 from rest_framework.exceptions import ValidationError
+from common.canonical_json import digest as compute_digest
 
 
 def digest(snapshot):
-    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return compute_digest(snapshot)
 
 
 def permits_locked(order, handover):

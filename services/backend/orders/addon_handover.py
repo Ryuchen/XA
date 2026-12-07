@@ -1,6 +1,4 @@
 """Agreed reassignment of a paid add-on among the main order's participants."""
-import hashlib
-import json
 from collections.abc import Mapping
 from functools import wraps
 
@@ -16,6 +14,8 @@ from console.permissions import IsConsoleUser, get_account_permissions, is_conso
 from stores.db import transaction
 from wallet.book_snapshot import wallet_book_read
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from common.canonical_json import digest
+from common.api_envelope import error_response
 from .addon_intents import _commission
 from .aftersale_scope import applies_to
 from .amount_contract import order_amount_units
@@ -1182,8 +1182,7 @@ def _verify_hundredths_handover_audit(proposal):
 
 
 def _fingerprint(body):
-    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False,
-                                     separators=(',', ':')).encode()).hexdigest()
+    return digest(body, ascii_safe=False)
 
 
 class StaffAddonHandoverView(APIView):
@@ -1244,8 +1243,7 @@ class StaffAddonHandoverView(APIView):
             return _handover_creation_receipt(request, previous_request)
         units = order_amount_units()
         if units != (submitted_units or LEGACY_COIN_UNITS):
-            return Response({'code': 409, 'errorCode': 'WALLET_UNIT_CHANGED',
-                             'msg': '店币金额单位已变化，请刷新后重新填写接替份额'}, status=409)
+            return error_response(409, 'WALLET_UNIT_CHANGED', '店币金额单位已变化，请刷新后重新填写接替份额')
         try:
             retained = convert_coin_units(retained, units, LEGACY_COIN_UNITS)
         except ValueError as exc:
