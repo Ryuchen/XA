@@ -2,6 +2,7 @@ from django.core.management.base import BaseCommand
 from django.core.files import File
 from django.core.files.storage import default_storage
 from pathlib import Path
+from stores.conf import store_name
 from stores.db import transaction
 from users.models import BossType
 from orders.models import ServiceCategory, ServiceItem
@@ -9,7 +10,7 @@ from engagement.catalog import (VIP_THRESHOLDS, VIP_DISCOUNTS, VIP_COMPANIONS, V
     VIP_TAGS, PREPAID, GIFT_CATALOG, POINT_REWARDS, ACCOUNT_SUBSIDIES)
 from engagement.models import (BroadcastRule, ClubContent, ClubOperationConfig, LotteryCampaign,
     LotteryPrize, RechargePackage, RewardItem, VipTier, GiftBenefitRule)
-from engagement.services import DEFAULT_BROADCASTS
+from engagement.services import DEFAULT_BROADCASTS, default_broadcast_template
 
 
 class Command(BaseCommand):
@@ -112,10 +113,11 @@ class Command(BaseCommand):
                 'is_active': False, 'in_shop': False, 'sort_order': 100+index,
                 'description': '海报注明仅限店内打手，不在老板积分商城开放。500M–600M 档积分需确认。'})
         # Reuse an existing historical campaign; do not create a second one or rename it.
-        campaign_name = '声浪幸运转盘'
+        # 门店名取自当前门店，不能把声浪或兴安的名称写进别家门店的转盘。
+        campaign_name = f'{store_name()}幸运转盘'
         if (not LotteryCampaign.objects.filter(name=campaign_name).exists()
-                and LotteryCampaign.objects.filter(name='兴安幸运转盘').exists()):
-            campaign_name = '兴安幸运转盘'
+                and LotteryCampaign.objects.filter(name__endswith='幸运转盘').exists()):
+            campaign_name = LotteryCampaign.objects.filter(name__endswith='幸运转盘').order_by('pk').values_list('name', flat=True).first()
         campaign, _ = LotteryCampaign.objects.get_or_create(name=campaign_name, defaults={
             'point_cost': 100, 'enabled': False, 'rules': '每次消耗 100 积分。奖品以中奖记录为准，积分奖励自动到账，其余奖品由俱乐部安排交付。奖项概率由后台配置，总计 100%。'})
         prizes = [('experience-68', '68 体验单', 'SERVICE', 0, 0)] + [
@@ -126,8 +128,8 @@ class Command(BaseCommand):
                 'name': name, 'kind': kind, 'point_value': point_value, 'duration_days': days,
                 'in_shop': False, 'is_active': True, 'sort_order': 200+index})
             LotteryPrize.objects.get_or_create(campaign=campaign, reward=reward, defaults={'probability': 0, 'sort_order': index})
-        for kind, template in DEFAULT_BROADCASTS.items():
-            BroadcastRule.objects.get_or_create(kind=kind, defaults={'template': template})
+        for kind in DEFAULT_BROADCASTS:
+            BroadcastRule.objects.get_or_create(kind=kind, defaults={'template': default_broadcast_template(kind)})
         for code, kind, title, file in [
             ('vip-rights','RIGHTS','VIP 预存福利','vip-benefits.png'),
             ('point-catalog','POINT_RULES','积分礼物兑换表','point-catalog.png'),

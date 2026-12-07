@@ -3,6 +3,7 @@ import json
 import secrets
 import string
 from datetime import timedelta
+from stores.conf import store_name
 from stores.db import transaction
 from django.db.models import Exists, OuterRef, Q, Sum, F
 from django.conf import settings
@@ -43,6 +44,11 @@ def validate_template(template):
         raise ValidationError('模板仅支持 {nickname}、{reward}、{level}、{provider} 占位符') from None
 
 
+def default_broadcast_template(kind):
+    template = DEFAULT_BROADCASTS[kind].replace('声浪电竞', store_name().replace('{', '{{').replace('}', '}}'))
+    return template
+
+
 def broadcast(kind, event_key, *, account=None, anonymous=False, **context):
     existing = Broadcast.objects.filter(event_key=event_key).first()
     if existing:
@@ -50,9 +56,7 @@ def broadcast(kind, event_key, *, account=None, anonymous=False, **context):
     from stores.license_benefits import check_new_benefits
     if check_new_benefits('CONTENT_OPERATIONS')[0] != 'ALLOW':
         return None
-    from stores.conf import store_name
-    template = DEFAULT_BROADCASTS[kind].replace('声浪电竞', store_name().replace('{', '{{').replace('}', '}}'))
-    rule, _ = BroadcastRule.objects.get_or_create(kind=kind, defaults={'template': template})
+    rule, _ = BroadcastRule.objects.get_or_create(kind=kind, defaults={'template': default_broadcast_template(kind)})
     if not rule.enabled:
         return None
     nickname = (account.nickname or account.account_no) if account else '俱乐部老板'

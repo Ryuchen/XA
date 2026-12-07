@@ -52,14 +52,12 @@ class SeedRebrandTest(TestCase):
     def test_engagement_seed_creates_new_campaign_and_reuses_it(self):
         self.seed_engagement()
         self.seed_engagement()
-        self.assertEqual(LotteryCampaign.objects.filter(name='声浪幸运转盘').count(), 1)
-        self.assertFalse(LotteryCampaign.objects.filter(name='兴安幸运转盘').exists())
+        self.assertEqual(LotteryCampaign.objects.filter(name__endswith='幸运转盘').count(), 1)
 
-    def test_engagement_seed_reuses_legacy_campaign_without_renaming(self):
+    def test_engagement_seed_reuses_a_legacy_campaign_without_renaming_it(self):
         legacy = LotteryCampaign.objects.create(name='兴安幸运转盘', point_cost=123, enabled=False)
         self.seed_engagement()
         self.seed_engagement()
         legacy.refresh_from_db()
         self.assertEqual((legacy.name, legacy.point_cost), ('兴安幸运转盘', 123))
-        self.assertEqual(LotteryCampaign.objects.filter(name='兴安幸运转盘').count(), 1)
-        self.assertFalse(LotteryCampaign.objects.filter(name='声浪幸运转盘').exists())
+        self.assertEqual(LotteryCampaign.objects.filter(name__endswith='幸运转盘').count(), 1)
