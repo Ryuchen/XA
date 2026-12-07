@@ -20,7 +20,7 @@ def endings(order, receipts):
         receipt = verify_pretransfer_zero(order, before=transfer.created_at) if transfer else None
         if not receipt and transfer and order.refund_records.exists():
             from .ordinary_positive_pretransfer import verify as verify_positive_pretransfer
-            receipt = verify_positive_pretransfer(order, before=transfer.created_at)
+            receipt = verify_positive_pretransfer(order, before=transfer.created_at)[0]
         if receipt and receipt.pk in by_id:
             segments = list(OrderParticipationSegment.objects.filter(attribution__order=order,
                 provider_account_id__in=receipt.proposal.affected_accounts, released_at=receipt.accepted_at,

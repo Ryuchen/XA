@@ -17,7 +17,6 @@ def _sms_phone_proof(phone):
 def account_for_claims(claims):
     """Resolve current identity after the caller has verified the JWT signature."""
     from stores.context import current_store
-    from django.conf import settings
     store = current_store()
     if store is None:
         raise TokenError('请从所属门店入口登录')
@@ -82,7 +81,6 @@ def account_for_claims(claims):
 
 def issue_account_tokens(account, *, otp_verified=False, auth_method='legacy', wechat_identity=None):
     from stores.context import current_database, current_store
-    from django.conf import settings
     store = current_store()
     if store is None:
         raise TokenError('请从所属门店入口登录')

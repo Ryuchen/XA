@@ -13,7 +13,7 @@ from rest_framework.exceptions import ValidationError
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from engagement.confirmation import process_order
-from engagement.models import MemberProfile, PointLedger
+from engagement.models import PointLedger
 from orders.models import (AfterSale, Order, OrderPointsFundingRelease, OrderPointsRefund,
                            OrderPointsRefundSettlement, OrderProvider)
 from orders.points_funding_evidence import verify_order_funding

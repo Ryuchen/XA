@@ -3086,7 +3086,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             funding_terms = order.funding_terms
             if not refund_after_start and not team_prefund:
                 self._assert_staff_funding_evidence(order, order_id, player, status_url, auth,
-                    funding_terms, shortfall, graded, personal, providers)
+                    funding_terms, shortfall, graded, personal, providers, body)
         status = self.ok(self.client.get(status_url, **auth))
         self.assertEqual((status['required_units'], status['allocated_units'], status['remaining_units'],
                           status['coin_units_per_coin']), (shortfall, shortfall if team_prefund else 0,
@@ -3161,8 +3161,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
             self.assertFalse(OrderPointsFundingAllocation.objects.exists())
 
     def _assert_staff_funding_evidence(self, order, order_id, player, status_url, auth,
-                                       funding_terms, shortfall, graded, personal, providers):
-        from console.serializers import AdminOrderSerializer
+                                       funding_terms, shortfall, graded, personal, providers, dispatch_body):
         from orders.staff_grab_funding import SHORTFALL_KEY
 
         with store_context(self.second):
@@ -3200,7 +3199,7 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
                     'id': identity['id'] + 1, 'provider_id': identity['provider_id'] + 1}
                 order.providers.filter(pk=assignment.pk).update(game_commission_snapshot={
                     **snapshot, 'qualification': {**identity, 'id': other_identity['id'], 'provider_id': other_identity['provider_id']}})
-                retry = self.admin.post('/api/admin/orders/dispatch/', body, format='json')
+                retry = self.admin.post('/api/admin/orders/dispatch/', dispatch_body, format='json')
                 self.assertEqual(retry.data['fundResult']['data']['id'], order_id)
                 self.assertEqual(self.client.get(status_url, **auth).data.get('errorCode'), 'POINTS_FUNDING_REVIEW')
                 with self.assertRaisesMessage(SettlementError, '原履约档位凭证待核对'):

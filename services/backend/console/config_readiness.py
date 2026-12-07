@@ -262,7 +262,7 @@ def _whole(raw, maximum):
 
 def _account_fields_evidence():
     """Check explicit effective rules for saleable service orders, without writing defaults."""
-    from orders.account_fields import PREFIX, key as rule_key, parse
+    from orders.account_fields import key as rule_key, parse
     from orders.catalog import visible_service_q
     from orders.models import ServiceItem
 

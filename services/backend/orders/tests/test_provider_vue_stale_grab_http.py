@@ -1,4 +1,4 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import current_http, fronted_root
 """Two providers compete while the current React workbench has a stale read."""
 import json
 import os

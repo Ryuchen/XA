@@ -1,5 +1,5 @@
 """Real MySQL/OTP API checks for payroll, attribution and operating ROI."""
-from datetime import datetime, time, timedelta, timezone as datetime_timezone
+from datetime import datetime, timedelta, timezone as datetime_timezone
 from unittest import skipUnless
 from unittest.mock import patch
 
@@ -16,9 +16,7 @@ from console.dictionary_models import BusinessDictionaryItem
 from console.grab_config import save_grab_window
 from console.models import AdminMembership
 from console.payroll import aftersale_cycles
-from console.payroll_calculation import calculate_payroll, operating_roi
-from console.payroll_models import (OperatingCost, PayrollConfig, PayrollEventBarrier, PayrollRun, SalaryActivity,
-                                   SalaryAssignment, SalaryPlan)
+from console.payroll_models import (OperatingCost, PayrollEventBarrier, PayrollRun, SalaryAssignment, SalaryPlan)
 from engagement.models import ClubOperationConfig, PointFundingLot
 from orders.models import (AfterSale, DirectPaymentIntent, Order, OrderPlatformSubsidy,
                           OrderPlatformSubsidyShare, OrderProvider, OrderRefund, OrderStatusLog)

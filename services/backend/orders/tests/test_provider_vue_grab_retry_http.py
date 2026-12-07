@@ -1,7 +1,6 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import fronted_root
 """The pool UI faces a real response reset after a committed grab."""
 import json
-import os
 import subprocess
 from datetime import timedelta
 from pathlib import Path

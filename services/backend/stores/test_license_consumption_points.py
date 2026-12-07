@@ -193,7 +193,7 @@ class LicenseConsumptionPointsTests(TestCase):
                 self.assertEqual(result.data['code'], 0, result.data)
 
     def test_campaign_pity_settings_reset_only_when_limit_changes(self):
-        from engagement.models import LotteryCampaign, LotteryPrize, LotteryPityState, MemberProfile, RewardItem
+        from engagement.models import LotteryCampaign, LotteryPityState, MemberProfile, RewardItem
         self.license.tier = 'ULTRA'
         self.license.save(update_fields=['tier'])
         with store_context(self.second):

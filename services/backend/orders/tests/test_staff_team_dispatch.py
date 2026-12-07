@@ -9,12 +9,12 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.utils import timezone
 from PIL import Image
-from rest_framework.test import APIClient, APITestCase
+from rest_framework.test import APITestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from orders.models import Order, OrderProvider
-from orders.tests.factories import make_console_user, make_order, make_provider, make_service, make_user, make_wallet
+from orders.tests.factories import make_console_user, make_provider, make_service, make_user, make_wallet
 from users.models import EscortProfile
 from wallet.models import ProviderReport, Transaction, Wallet
 

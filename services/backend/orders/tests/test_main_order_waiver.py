@@ -32,7 +32,7 @@ from stores.context import resolve_store, store_context
 from stores.db import transaction
 from stores.models import Store
 from wallet.club_rules import DEPOSIT_TARGET_KEY
-from wallet.models import IdempotencyKey, SystemConfig, Transaction, WALLET_COIN_UNITS_KEY, Wallet, get_platform_wallet
+from wallet.models import IdempotencyKey, SystemConfig, WALLET_COIN_UNITS_KEY, Wallet, get_platform_wallet
 from wallet.services import get_wallet
 
 

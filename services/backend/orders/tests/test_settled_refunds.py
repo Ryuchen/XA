@@ -11,14 +11,13 @@ from rest_framework.test import APIClient, APITestCase
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
 from engagement.confirmation import process_order
-from engagement.models import ConsumptionConfirmation, MemberProfile, PointLedger, PointFundingLot, RewardClaim, RewardItem, VipTier
+from engagement.models import ConsumptionConfirmation, MemberProfile, PointFundingLot, RewardClaim, RewardItem, VipTier
 from engagement.services import allocate_order_points, completed_consumption
 from orders.models import AfterSale, Order, OrderProvider, OrderRefund, RefundRecoveryLine
-from orders.refunds import build_refund_plan
 from orders.state_machine import transition, IllegalTransitionError
 from orders.tests.factories import make_console_user, make_order, make_provider, make_service, make_user, make_boss_type
 from wallet.income import release_due_income
-from wallet.models import IncomeHold, ProviderReport, Transaction, WithdrawRequest, get_platform_wallet
+from wallet.models import IncomeHold, ProviderReport, Transaction, get_platform_wallet
 from wallet.services import get_wallet
 
 
@@ -320,7 +319,6 @@ class SettledRefundTest(APITestCase):
     def test_confirmed_refund_downgrades_vip_but_preserves_issued_rights_and_terms(self):
         from coupons.models import UserCoupon
         from coupons.benefits import grant_periodic
-        from engagement.models import MemberTag
         custom = RewardItem.objects.create(code='custom-refund',name='自定义权益',kind='SERVICE',in_shop=False)
         birthday = RewardItem.objects.create(code='birthday-refund',name='生日礼品',kind='PHYSICAL',in_shop=False,
                                              vip_quota_kind='BIRTHDAY_GIFT',is_active=True)

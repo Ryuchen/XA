@@ -136,7 +136,7 @@ def verify(run, witness_receipt_id):
                     first_transfer = OrderOriginalShareTransfer.objects.filter(
                         previous_segment__attribution__order=order).order_by('created_at', 'pk').first()
                     if (not first_transfer or verify_positive_before_transfer(order,
-                            before=first_transfer.created_at).pk != event.pk):
+                            before=first_transfer.created_at)[0].pk != event.pk):
                         raise ValidationError('首协商前转单资金事实异常')
             elif index:
                 verify_termination(event, lock=False)

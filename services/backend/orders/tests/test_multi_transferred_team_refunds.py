@@ -15,7 +15,7 @@ from rest_framework.test import APITestCase, APITransactionTestCase
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from config.asgi import application
-from orders.models import Order, OrderProvider, OrderRefund, OrderStatusLog
+from orders.models import OrderRefund, OrderStatusLog
 from orders.notifier import notify_order_update
 from orders.services import required_report_providers
 from orders.tests.factories import make_provider
@@ -23,7 +23,7 @@ from orders.tests.test_transferred_team_refunds import TransferredFixtures
 from orders.tests import test_settled_refund_concurrency as concurrency
 from orders.tests.test_report_realtime import RecordingLayer
 from wallet.income import release_due_income
-from wallet.models import IncomeHold, Transaction, WithdrawRequest
+from wallet.models import IncomeHold
 from wallet.services import get_wallet
 
 

@@ -28,8 +28,7 @@ from orders.tests.factories import (
     make_wallet,
 )
 from users.models import (
-    Achievement, CheckinMonthProgress, CheckinRecord, CheckinRuleConfig,
-    CustomerGameProfile, EscortProfile, ProviderPassPurchase,
+    Achievement, CheckinMonthProgress, CheckinRecord, CustomerGameProfile, EscortProfile, ProviderPassPurchase,
 )
 from users.views import (
     MONTHLY_CHECKIN_REWARDS,

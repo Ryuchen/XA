@@ -8,7 +8,7 @@ from rest_framework.exceptions import ValidationError
 def facts(order, *, as_of):
     from console.deposit_clearance import _verified_refund_execution
     from .addon_refund import _allocate_refund_basis
-    from .models import NegotiationExecution, OrderParticipationSegment, OrdinaryTransferFollowupRound
+    from .models import NegotiationExecution, OrderParticipationSegment
     from .negotiation_termination import verify_termination_evidence
     from .negotiation_zero import marked_execution_id, verify_zero_termination
 

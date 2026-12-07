@@ -9,8 +9,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
 
-from .models import (PlatformAccount, PlatformAuditEvent, PlatformSalaryAdjustment, PlatformSalaryAdjustmentWriteOff,
-                     PlatformSalaryAdjustmentApplication, PlatformSalaryConfirmation, PlatformSalaryPeriod)
+from .models import (PlatformAuditEvent, PlatformSalaryAdjustment, PlatformSalaryAdjustmentWriteOff,
+                     PlatformSalaryConfirmation, PlatformSalaryPeriod)
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
 from .platform_salary import amount, can_access, locked_actor_and_target, month_value
 

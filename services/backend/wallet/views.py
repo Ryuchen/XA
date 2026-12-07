@@ -32,9 +32,7 @@ from .models import (
     WithdrawRequest,
     WithdrawalAccount,
     compute_withdraw_tax,
-    get_min_withdraw_amount,
     get_platform_wallet,
-    get_withdraw_tax_rate,
     new_wallet_coin_units,
 )
 from .money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, coin_cash_parts, convert_coin_units

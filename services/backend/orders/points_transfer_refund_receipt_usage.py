@@ -77,7 +77,7 @@ def facts(row):
         slots[previous['slot']] = slots.get(previous['slot'], 0) + 1
     if any(count > 2 for count in slots.values()):
         raise ValidationError('同一席位转单次数超过上限')
-    from .models import OrderAddonFundingRelease, OrderPointsTransferFundingRelease, OrderPointsTransferFundingRevision
+    from .models import OrderAddonFundingRelease, OrderPointsTransferFundingRelease
     from .models import OrderAddonPayment
     addons = list(OrderAddonPayment.objects.filter(intent__order=order,
         buyer_transaction__created_at__lt=posting.created_at).select_related('intent', 'buyer_transaction__wallet'))

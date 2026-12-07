@@ -125,7 +125,7 @@ def replay_waiting(binding, cursor):
             if type(row.points_enabled_used) is not bool:
                 raise ValidationError('KOOK 待处理区间缺少原积分开关事实')
             from .kook_online_balances import accrue_interval, consume_all_pending, locked_pending
-            pending = accrue_interval(cursor, row.rule_version, row.elapsed_ms)
+            accrue_interval(cursor, row.rule_version, row.elapsed_ms)
             binding.online_milliseconds += row.elapsed_ms
             all_pending = sum(balance.pending_points for balance in locked_pending(cursor))
             if rule.revision == 0:

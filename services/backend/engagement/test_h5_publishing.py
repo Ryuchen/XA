@@ -1,7 +1,6 @@
 """Store-domain H5 publishing contract: immutable snapshots, compliance and withdrawal."""
 import hashlib
 import json
-from datetime import timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -9,7 +8,6 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import DatabaseError
 from django.db.models import ProtectedError
 from django.test import override_settings
-from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
 
 from club_accounts.models import ClubAccount
@@ -389,7 +387,7 @@ class H5PublishingTests(APITestCase):
         self.assertEqual(history.status_code, 200, history.content)
         self.assertEqual(history.data['data']['list'][0]['version'], 1)
         self.assertNotIn('snapshot', history.data['data']['list'][0])
-        detail = self.admin.get(f'/api/admin/h5-pages/INTRODUCTION/versions/1/')
+        detail = self.admin.get('/api/admin/h5-pages/INTRODUCTION/versions/1/')
         self.assertEqual(detail.status_code, 200, detail.content)
         self.assertEqual(detail.data['data']['snapshot']['body'], '认真陪玩，按时履约。')
         denied_receipts = self.admin.get('/api/admin/h5-pages/INTRODUCTION/versions/1/receipts/')

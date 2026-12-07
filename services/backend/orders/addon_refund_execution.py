@@ -109,7 +109,7 @@ def _main_pending_income(order, provider_id):
             return matches[0].retained_income
     from .points_service_payment import needs_integrated_processing
     if needs_integrated_processing(order) and order.refund_records.exists():
-        from .models import OrderSegmentFinancialSnapshot, PointsNegotiationPosting
+        from .models import PointsNegotiationPosting
         from .points_negotiation_termination import verify_termination_locked
         postings = list(PointsNegotiationPosting.objects.filter(
             points_refund__redemption__order=order).order_by('created_at', 'pk'))
@@ -1040,7 +1040,6 @@ def _execute(order_id, payment_id, proposal_id, *, operator, legacy_operator, re
                     provider_wallet.balance, provider_wallet.frozen_amount, provider_wallet.is_active)
         plans.append((person, profile, provider_wallet, deductions, main_pending, wallet_deduction, deposit_deduction))
 
-    from .points_business_access import permits
     if permits(order, phase='refund', kind='addon'):
         from .points_third_addon_refund import active as third_refund_active
         from .models import OrderAddonFundingReleaseRun

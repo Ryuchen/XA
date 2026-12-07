@@ -232,14 +232,12 @@ def _derive_in_service_plan(order, run, before):
 def transition_in_service_locked(order, evidence):
     """Advance the paid manifest from actual handover facts without paying anyone."""
     from copy import deepcopy
-    from .addon_handover import current_responsibilities
-    from .models import (OrderAddonPayment, OrderAddonRefund, OrderPointsFundingAllocation,
-                         OrderSegmentSettlementManifest, PointsPaidHandoverSettlementRevision)
+    from .models import (OrderSegmentSettlementManifest, PointsPaidHandoverSettlementRevision)
     from .segment_settlement import _hash
     if not transaction.get_connection().in_atomic_block or order.status != order.Status.IN_SERVICE:
         raise ValidationError('履约中接替清单须在原确认事务内更新')
     manifest = OrderSegmentSettlementManifest.objects.select_for_update().get(pk=evidence.manifest_id, order=order)
-    run, handover = evidence.funding_run, evidence.handover
+    run = evidence.funding_run
     snapshot = run.points_followup_snapshot
     if (manifest.finalized_at or order.settled_at or manifest.plan_hash != _hash(manifest.plan)
             or not isinstance(snapshot, dict) or not isinstance(snapshot.get('funding'), dict)

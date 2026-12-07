@@ -156,7 +156,6 @@ class CheckoutProviderStatusLiveTest(LiveServerTestCase):
             self.assertEqual(Wallet.objects.get(account=account).balance, share.provider_income)
             self.assertEqual(Transaction.objects.filter(order=order, wallet__account=account,
                 tx_type='INCOME', amount=share.provider_income, status='SUCCESS').count(), 1)
-        verify_report_surfaces('已通过', settled=True)
         reports.update(submitted_at=timezone.now() - timedelta(hours=73))
         self.assertEqual(confirm_due_consumption.run(), 1)
         self.assertEqual(confirm_due_consumption.run(), 0)

@@ -268,7 +268,6 @@ class SafeBoxSegmentCaptureTest(TestCase):
     @override_settings(REQUIRE_ORDER_EVIDENCE_IMAGES=True)
     def test_reassigned_order_can_negotiate_and_settle_against_snapshots(self):
         from datetime import timedelta
-        from django.utils import timezone
         from engagement.tasks import retry_completion_subsidies
         from orders.tests.test_release_flow import screenshot
         from wallet.models import ProviderReport, Transaction, get_platform_wallet

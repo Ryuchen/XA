@@ -4,7 +4,7 @@ from rest_framework.test import APITestCase, APITransactionTestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from engagement.models import PointFundingLot
-from orders.models import (AfterSale, GameCategory, OrderAddonIntent, OrderAddonPayment, OrderParticipationSegment,
+from orders.models import (AfterSale, GameCategory, OrderAddonPayment, OrderParticipationSegment,
                            ServiceAddonConfiguration, ServiceAddonPriceOption)
 from orders.tests import test_release_flow as flow
 from orders.tests.factories import make_provider, make_service

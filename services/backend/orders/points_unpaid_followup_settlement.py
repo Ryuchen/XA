@@ -11,9 +11,8 @@ from club_accounts.models import ClubAccount, LegacyAccountMap
 from stores.db import transaction
 from users.models import EscortProfile
 from wallet.models import ProviderReport, Transaction, Wallet
-from .models import (Order, OrderPointsRefundSettlement, OrderPointsRefundSettlementFunding,
-                     OrderPointsRefundSettlementPerson, OrderProvider, OrderSegmentFinancialSnapshot,
-                     PointsNegotiationPosting)
+from .models import (OrderPointsRefundSettlement, OrderPointsRefundSettlementFunding,
+                     OrderPointsRefundSettlementPerson, OrderProvider, PointsNegotiationPosting)
 from .points_checkout_test import require_isolated_checkout
 from .settlement import SettlementError
 

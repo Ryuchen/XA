@@ -30,10 +30,10 @@ def capture(run):
         zero_id = marked_execution_id(order)
         if zero_id:
             from .ordinary_zero_pretransfer import verify as verify_first
-            original = verify_first(order, before=first_transfer.created_at)
+            original = verify_first(order, before=first_transfer.created_at)[0]
         elif order.refund_records.filter(created_at__lt=first_transfer.created_at).exists():
             from .ordinary_positive_pretransfer import verify as verify_first
-            original = verify_first(order, before=first_transfer.created_at)
+            original = verify_first(order, before=first_transfer.created_at)[0]
         else:
             original = None
         if original:

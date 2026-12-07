@@ -17,7 +17,7 @@ from console.permissions import HasConsolePerm, get_account_permissions
 from club_accounts.models import ClubAccount
 from wallet.config_amounts import config_coin_units
 from .models import (Broadcast, BroadcastRule, ClubContent, LotteryCampaign, LotteryPrize,
-    MemberProfile, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier, GiftBenefitRule)
+    RechargePackage, RewardClaim, RewardItem, VipTier, GiftBenefitRule)
 from .serializers import (AdminRewardSerializer, BroadcastSerializer, BroadcastRuleSerializer, CampaignSerializer,
     ClaimSerializer, ConfigSerializer, ContentSerializer, PackageSerializer,
     TierSerializer, VipUpgradeReviewSerializer, GiftBenefitSerializer, canonical_vip_thresholds,
@@ -581,7 +581,6 @@ class TierViewSet(WalletBookReadViewSetMixin, ModelViewSet):
         lock_and_validate_upgrade_rewards(serializer.validated_data)
         if serializer.validated_data.get('active', True) and not serializer.validated_data['boss_type'].is_active:
             raise serializers.ValidationError('启用中的 VIP 等级须关联启用中的老板分级')
-        from django.conf import settings
         from .models import ClubOperationConfig
         operation = ClubOperationConfig.objects.get(pk=1)
         if (not _vip_recalculation_available() and not operation.vip_enabled
@@ -616,7 +615,6 @@ class TierViewSet(WalletBookReadViewSetMixin, ModelViewSet):
             from club_accounts.models import ClubAccount
             if ClubAccount.objects.filter(account_type='BOSS', boss_type_id=serializer.instance.boss_type_id).exists():
                 raise serializers.ValidationError('该等级仍有关联老板，不能直接更换老板分级；请先处理会员等级')
-        from django.conf import settings
         from .models import ClubOperationConfig
         operation = ClubOperationConfig.objects.get(pk=1)
         if not _vip_recalculation_available() and not operation.vip_enabled:
@@ -719,7 +717,6 @@ class TierViewSet(WalletBookReadViewSetMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='creation-preview')
     def creation_preview(self, request):
-        from django.conf import settings
         from .models import ClubOperationConfig
         from .vip_transition import resume_guard_available as transition_guard_available
 
@@ -741,7 +738,6 @@ class TierViewSet(WalletBookReadViewSetMixin, ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='reorder-preview')
     def reorder_preview(self, request):
-        from django.conf import settings
         from .vip_transition import resume_guard_available as transition_guard_available
         if not _vip_recalculation_available() or not transition_guard_available():
             raise serializers.ValidationError('等级顺序重算尚未开放')
@@ -806,7 +802,6 @@ class TierViewSet(WalletBookReadViewSetMixin, ModelViewSet):
             'candidate_upgrade_rewards': sum(len(item.newly_eligible_tier_ids) for item in plan),
             'vip_disabled': not operation.vip_enabled, 'executable': False,
             'notice': notice}
-        from django.conf import settings
         if (_vip_recalculation_available() and transition_guard_available() and
                 changes_requested == {'consumption_threshold'} and
                 changes.get('recharge_threshold') != tier.recharge_threshold):

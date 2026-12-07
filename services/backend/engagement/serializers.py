@@ -7,11 +7,11 @@ from django.db.models import CharField, Exists, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Cast, Concat
 from rest_framework import serializers
 from rest_framework.exceptions import APIException
-from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
+from identifiers.serializers import EntityNumberModelSerializer
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
 from wallet.config_amounts import canonical_config_amounts, project_config_amounts
 from .models import (Broadcast, BroadcastRule, ClubContent, ClubOperationConfig, LotteryCampaign,
-    LotteryPrize, MemberProfile, MemberTag, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier, VipUpgradeReview, GiftBenefitRule, ProviderNaming)
+    MemberTag, PointLedger, RechargePackage, RewardClaim, RewardItem, VipTier, VipUpgradeReview, GiftBenefitRule, ProviderNaming)
 from .services import valid_balance_reward_transaction, validate_template
 
 

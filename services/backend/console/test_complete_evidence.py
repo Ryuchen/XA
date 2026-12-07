@@ -18,7 +18,7 @@ from rest_framework.test import APITestCase
 
 from orders.models import Order
 from orders.tests.factories import make_order, make_provider, make_superuser, make_user, make_wallet
-from wallet.models import ProviderReport, Transaction, Wallet
+from wallet.models import ProviderReport, Transaction
 
 ADMIN_COMPLETE_URL = '/api/admin/orders/{pk}/complete/'
 

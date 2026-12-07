@@ -13,8 +13,7 @@ from wallet.models import ProviderReport, Transaction
 from wallet.money import LEGACY_COIN_UNITS
 from .models import (Order, OrderPointsFundingAllocation, OrderPointsFundingRelease,
                      OrderPointsRefundSettlement, OrderPointsRefundSettlementFunding,
-                     OrderPointsRefundSettlementPerson, OrderProvider, OrderSegmentFinancialSnapshot,
-                     PointsNegotiationPosting)
+                     OrderPointsRefundSettlementPerson, OrderProvider, PointsNegotiationPosting)
 from .points_checkout_test import require_isolated_checkout
 from .points_funding_evidence import verify_order_funding
 from .points_funding_plan import PointsFundingPlanError

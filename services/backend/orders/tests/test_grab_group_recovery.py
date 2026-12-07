@@ -9,7 +9,6 @@ from unittest.mock import patch
 from django.conf import settings
 from django.db import close_old_connections
 from django.test import TransactionTestCase, override_settings, skipUnlessDBFeature
-from django.utils import timezone
 
 from console.grab_config import save_grab_window
 from orders.dispatching import QUEUE_ERROR, deliver_dispatch, queue_dispatch

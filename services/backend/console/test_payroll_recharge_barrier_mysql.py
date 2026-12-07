@@ -5,7 +5,6 @@ from unittest import skipUnless
 
 from django.db import close_old_connections, connection
 from django.test import TransactionTestCase, override_settings
-from rest_framework.test import APIClient
 from common.mysql_test_support import require_disposable_mysql
 from console import test_payroll_late_activity as salary_fixture
 from console.payroll_event_barrier import lock_payroll_events

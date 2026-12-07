@@ -7,7 +7,6 @@ the isolated test configuration until production validation is complete.
 """
 from dataclasses import asdict
 
-from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction

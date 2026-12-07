@@ -1,4 +1,4 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import fronted_root
 """A converted appointment remains identifiable on the provider order."""
 import json
 import shutil

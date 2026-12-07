@@ -4,7 +4,7 @@ from django.core.management.base import BaseCommand,CommandError
 from stores.db import transaction
 from orders.models import ServiceItem
 from users.models import EscortProfile,ProviderQualification
-from users.qualifications import GRADES,grade_options,service_requirement,matching_qualification
+from users.qualifications import GRADES,service_requirement,matching_qualification
 
 class Command(BaseCommand):
     def add_arguments(self,parser):

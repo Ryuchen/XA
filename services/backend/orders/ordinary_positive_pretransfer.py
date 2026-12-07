@@ -5,7 +5,7 @@ from rest_framework.exceptions import ValidationError as RestValidationError
 
 def verify(order, *, before):
     from console.deposit_clearance import _verified_refund_execution
-    from .models import NegotiationExecution, OrderOriginalShareTransfer, OrderSegmentFinancialSnapshot
+    from .models import OrderOriginalShareTransfer, OrderSegmentFinancialSnapshot
     from .negotiation_termination import verify_termination_evidence
     from .settlement import compute_provider_income
     refunds = list(order.refund_records.filter(created_at__lt=before).order_by('created_at', 'pk')[:2])
@@ -85,4 +85,4 @@ def verify(order, *, before):
     if (sum(item.burden for item in shares) != execution.refund.amount + execution.rounding_to_store_units
             or execution.refund.recovered_amount != sum(item.wallet_deduction + item.deposit_deduction for item in shares)):
         raise ValidationError('转单前退款承担合计异常')
-    return execution
+    return execution, snapshots

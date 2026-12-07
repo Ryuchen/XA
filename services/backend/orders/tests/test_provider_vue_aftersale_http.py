@@ -1,4 +1,4 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import fronted_root
 """The active Vue provider page shows actual aftersale and refund outcomes."""
 import json
 import shutil

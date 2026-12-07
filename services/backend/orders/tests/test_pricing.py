@@ -22,7 +22,6 @@ from orders.pricing import (
 from orders.tests.factories import (
     make_boss_type,
     make_escort_level,
-    make_escort_profile,
     make_promotion,
     make_provider,
     make_service,

@@ -2,6 +2,7 @@
 
 This module is enabled only for the staged VIP safety-box settlement path.
 """
+from django.conf import settings
 from stores.db import transaction
 from django.db.models import BigIntegerField, Case, CharField, Exists, F, OuterRef, Q, Value, When
 

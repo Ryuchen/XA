@@ -15,7 +15,7 @@ from orders.direct_payment_delivery_models import DirectPaymentOutbox
 from orders.direct_payment_inbox import ingest_verified_payment_notice, process_payment_inbox
 from orders.models import Order
 from orders.tests.factories import make_service, make_user, make_wallet
-from wallet.models import Transaction, Wallet
+from wallet.models import Transaction
 
 
 @override_settings(WECHAT_DIRECT_DOMAIN_TESTING=True)

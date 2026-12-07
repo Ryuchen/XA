@@ -1,4 +1,4 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import fronted_root
 """The real order's frozen gameplay is visible before and after acceptance."""
 import json
 import shutil

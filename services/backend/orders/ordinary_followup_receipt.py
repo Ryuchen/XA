@@ -211,9 +211,9 @@ def facts(row, *, witness_receipt_id=None):
                     verify_handover_release(handover_run)
                 handover_run_ids.add(handover_run.pk)
     if prior_run:
-        first_facts = verified_funding(prior_run)
+        verified_funding(prior_run)
     else:
-        first_facts = verified_funding(SimpleNamespace(
+        verified_funding(SimpleNamespace(
             negotiation_id=first.pk, negotiation=first, created_at=first_boundary,
             allocated_before=0), verify_snapshot=False)
     payment_runs = list(OrderAddonFundingReleaseRun.objects.filter(payment__in=payments,

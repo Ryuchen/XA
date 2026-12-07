@@ -11,7 +11,7 @@ from decimal import Decimal
 
 from rest_framework.test import APITestCase
 
-from orders.models import Evaluation, Order
+from orders.models import Evaluation
 from orders.tests.factories import (
     make_completed_order,
     make_evaluation,

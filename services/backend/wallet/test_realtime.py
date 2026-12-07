@@ -21,7 +21,7 @@ from config.asgi import application
 from orders.models import Order
 from orders.tests.factories import make_console_user, make_order, make_provider, make_service, make_user
 from wallet.income import hold_provider_income, release_due_income
-from wallet.models import IncomeHold, ProviderReport, ProviderReportImage, SystemConfig, Transaction, Wallet, WithdrawRequest, get_platform_wallet
+from wallet.models import IncomeHold, ProviderReport, ProviderReportImage, SystemConfig, Transaction, WithdrawRequest, get_platform_wallet
 from wallet.notifier import notify_wallet_update, notify_withdraw_update, owner_account_id
 from wallet.services import get_wallet
 

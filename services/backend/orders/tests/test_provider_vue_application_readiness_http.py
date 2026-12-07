@@ -1,4 +1,4 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import fronted_root
 """A confirmed team sees the real selection eligibility of the same order."""
 import json
 import os

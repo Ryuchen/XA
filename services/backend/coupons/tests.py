@@ -15,7 +15,7 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from coupons.models import Coupon, UserCoupon
+from coupons.models import UserCoupon
 from orders.models import Order
 from orders.tests.factories import (
     make_coupon,

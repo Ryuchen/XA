@@ -11,7 +11,7 @@ from rest_framework_simplejwt.tokens import AccessToken
 from .tokens import account_for_claims
 from stores.channels import STORE_UNAVAILABLE_CLOSE_CODE
 from stores.context import resolve_store, store_context
-from stores.hosts import host_store_slug, is_admin_host, websocket_store_slug
+from stores.hosts import is_admin_host, websocket_store_slug
 
 
 @database_sync_to_async

@@ -7,10 +7,10 @@ from rest_framework.viewsets import GenericViewSet
 from console.mixins import EnvelopeViewSetMixin
 from .db_conflict import api_lock_conflict
 from .h5_publishing import (
-    build_draft, page_metadata, preview, publish_page, snapshot_digest,
+    build_draft, preview, publish_page, snapshot_digest,
     version_metadata, withdraw_page,
 )
-from .models import H5Page, H5PageVersion
+from .models import H5Page
 
 
 class H5PageViewSet(EnvelopeViewSetMixin, GenericViewSet):

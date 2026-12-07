@@ -20,7 +20,7 @@ def build_locked(order, *, now=None):
         raise SettlementError('首次零退款协商凭证缺失')
     from .negotiation_zero import verify_zero_execution, verify_zero_termination
     try:
-        shares = verify_zero_execution(evidence.execution)
+        verify_zero_execution(evidence.execution)
         verify_zero_termination(evidence.execution)
         from .negotiation_transfer_evidence import _segment_facts
         facts, _ = _segment_facts(order)
@@ -63,7 +63,6 @@ def build_locked(order, *, now=None):
         raise SettlementError('门店补资尚未足额或多余分配尚未释放')
     from .addon_handover import assert_no_pending_handover, current_responsibilities
     parts = defaultdict(int)
-    affected = {share.account_id for share in shares}
     selected = set(evidence.execution.proposal.affected_segment_ids or [])
     for payment in OrderAddonPayment.objects.select_for_update().filter(intent__order=order).order_by('pk'):
         try:

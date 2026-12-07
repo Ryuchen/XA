@@ -25,7 +25,7 @@ def verify(run, witness_receipt_id):
     from users.receipt_usage_ledger import _locked_receipt
     from users.receipt_usage_sources import _require_current_unlocked_reads, order_facts
     from wallet.models import Transaction
-    from .models import OrderAddonPayment, OrderOriginalShareTransfer, OrderPointsFundingAllocation, OrderTransferNegotiationEvidence
+    from .models import OrderAddonPayment, OrderPointsFundingAllocation, OrderTransferNegotiationEvidence
     from .ordinary_followup_receipt import _allocation_source
     from .ordinary_refund_receipt_evidence import _verify_direct_deposit
     from .ordinary_refunded_addon_release import _digest

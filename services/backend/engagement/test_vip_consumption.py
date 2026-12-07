@@ -1,9 +1,7 @@
-from types import SimpleNamespace
 from unittest.mock import patch
 from django.db import transaction
 from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from club_accounts.models import ClubAccount
-from orders.models import Order
 from orders.state_machine import transition
 from orders.tests.factories import make_user, make_wallet, make_order
 from users.models import BossType

@@ -53,8 +53,6 @@ def record_locked(order, execution):
         parts = plan_release(allocations=normalized, amount=plan.release_units)
         release_ids = {part.allocation_id for part in parts}
         if any(row.pk in release_ids and row.receipt.usage_version is not None for row in allocations):
-            from .models import OrderAddonPayment, OrderOriginalShareTransfer
-            addons = OrderAddonPayment.objects.filter(intent__order=order)
             from .ordinary_transfer_event_scope import transfers_at
             from django.core.exceptions import ValidationError as DjangoValidationError
             try:

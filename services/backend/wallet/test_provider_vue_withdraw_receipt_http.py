@@ -1,8 +1,7 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import fronted_root
 """An actual earned order and staff-recorded withdrawal share the same receipt wording."""
 from datetime import timedelta
 import json
-import os
 import subprocess
 from pathlib import Path
 
@@ -12,9 +11,8 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from engagement.confirmation import process_order
-from orders.models import Order
 from orders.tests import test_provider_aftersale_status as flow
-from wallet.models import ProviderReport, SystemConfig, Wallet
+from wallet.models import SystemConfig, Wallet
 
 
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL',

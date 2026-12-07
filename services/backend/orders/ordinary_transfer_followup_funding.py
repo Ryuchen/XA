@@ -40,7 +40,7 @@ def plan_locked(round_id, *, allocated, boundary=None):
                     transfer = OrderOriginalShareTransfer.objects.filter(
                         previous_segment__attribution__order=order).order_by('created_at', 'pk').first()
                     try:
-                        original = verify_positive_pretransfer(order, before=transfer.created_at) if transfer else None
+                        original = verify_positive_pretransfer(order, before=transfer.created_at)[0] if transfer else None
                     except DjangoValidationError as exc:
                         raise ValidationError('转单前正退款原协商凭证异常') from exc
                     if not original or original.pk != receipt.pk:

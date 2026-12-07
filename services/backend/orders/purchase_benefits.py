@@ -3,7 +3,6 @@
 Call lock_purchase after the buyer wallet lock and before any debit. Record payment
 in the same transaction; refunded/cancelled activity use remains an audit record.
 """
-from datetime import timedelta
 from zoneinfo import ZoneInfo
 from stores.db import transaction
 from django.db.models import Q

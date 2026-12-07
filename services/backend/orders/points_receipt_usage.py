@@ -56,8 +56,7 @@ def transfer_refund_eligible(order):
         return False
     if not formal:
         require_isolated_checkout()
-    from .models import (OrderPointsTransferFundingRelease, OrderPointsTransferFundingRevision,
-                         OrderPrestartHandoff)
+    from .models import (OrderPrestartHandoff)
     transfers = list(OrderOriginalShareTransfer.objects.filter(
         previous_segment__attribution__order=order).select_related('previous_segment').order_by('pk')) if order else []
     counts = {}
@@ -71,8 +70,6 @@ def transfer_refund_eligible(order):
             or not transfers or any(count > 2 for count in counts.values())
             or OrderPrestartHandoff.objects.filter(order=order).exists()):
         return False
-    allocations = OrderPointsFundingAllocation.objects.filter(
-        Q(redemption__order_id=order.pk) | Q(service_order_id=order.pk))
     return True
 
 

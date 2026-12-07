@@ -1,7 +1,6 @@
 """First-opening VIP tier changes using the normal membership transition."""
 from types import SimpleNamespace
 
-from django.conf import settings
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 

@@ -1,14 +1,13 @@
 """Permission-scoped payroll, provenance, operating costs and ROI endpoints."""
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
 from django.conf import settings
-from django.db import IntegrityError
 from stores.db import transaction
 from django.db.models import Exists, OuterRef, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework import serializers, status
-from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
+from rest_framework import serializers
+from identifiers.serializers import EntityNumberModelSerializer
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView

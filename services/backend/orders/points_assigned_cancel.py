@@ -6,7 +6,6 @@ points checkout, settle a provider, or authorize an aftersale agreement.
 from django.conf import settings
 from django.core import signing
 from django.core.exceptions import ObjectDoesNotExist
-from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -15,8 +14,7 @@ from stores.db import transaction
 from wallet.models import Wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .models import (Order, OrderOriginalAttribution, OrderOriginalShareTransfer,
-                     OrderParticipationSegment, OrderPointsFundingAllocation,
-                     OrderPointsRedemption, OrderPointsSettlement, OrderPrestartHandoff, OrderRefund, Reservation)
+                     OrderParticipationSegment, OrderPointsRedemption, OrderPointsSettlement, OrderRefund, Reservation)
 from .refunds import RefundError, authorized_refund, request_fingerprint
 
 
@@ -81,7 +79,7 @@ def _verify_locked(order, *, operator_account):
     receipt = OrderPointsRedemption.objects.select_for_update().filter(order=persisted).first()
     if not receipt:
         raise RefundError('订单积分付款凭据缺失')
-    from .points_prestart_cancel_funding import capture_locked, record_locked
+    from .points_prestart_cancel_funding import capture_locked
     from django.core.exceptions import ValidationError as DjangoValidationError
     try:
         funding_facts = capture_locked(persisted)

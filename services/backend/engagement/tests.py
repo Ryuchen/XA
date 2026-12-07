@@ -2,7 +2,6 @@ from datetime import date
 import os
 from unittest import skipUnless
 from unittest.mock import patch
-from uuid import uuid4
 from django.db import transaction
 from django.test import override_settings
 from django.utils import timezone
@@ -13,8 +12,8 @@ from orders.tests.factories import make_user, make_order, make_wallet, make_cons
 from orders.models import ServiceCategory, Order
 from wallet.models import RechargeRecord
 from users.models import BossType
-from .models import (Broadcast, BroadcastRule, LotteryCampaign, LotteryPrize, LotteryDraw,
-    MemberProfile, PointFundingLot, PointLedger, RewardItem, RewardClaim, VipTier, RechargePackage)
+from .models import (Broadcast, LotteryCampaign, LotteryPrize, LotteryDraw,
+    MemberProfile, PointFundingLot, PointLedger, RewardItem, RewardClaim, VipTier)
 from .services import (allocate_order_points, award_order_points, reverse_order_points,
     release_order_allocations, redeem, draw, process_claim, broadcast, record_recharge)
 from .tasks import publish_birthdays

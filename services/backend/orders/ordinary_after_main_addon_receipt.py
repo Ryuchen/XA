@@ -139,8 +139,8 @@ def _verified_release(run, witness_receipt_id, *, order_locked=False):
                                 and first.negotiation.termination_processed_at < first_transfer.created_at)
     if positive_pretransfer:
         from .ordinary_positive_pretransfer import verify as verify_positive_pretransfer
-        origin = verify_positive_pretransfer(order, before=first_transfer.created_at)
-        if origin.pk != first.negotiation_id:
+        origin_execution, origin_snapshots = verify_positive_pretransfer(order, before=first_transfer.created_at)
+        if origin_execution.pk != first.negotiation_id:
             raise ValidationError('加购退款的转单前主单协商身份异常')
     pre_main = [row for row in refunds if row.created_at < main_at]
     post_main = [row for row in refunds if row.created_at > main_at]
@@ -450,11 +450,15 @@ def _verified_release(run, witness_receipt_id, *, order_locked=False):
     returned = {kind: sum(original_return[x.pk] for x in funding if x.kind == kind) for kind in paid}
     if positive_pretransfer:
         from types import SimpleNamespace
-        saved = {item['account_id']: item for item in execution.refund.negotiated_allocation}
-        if set(saved) != set(original_income):
+        if not origin_snapshots:
             raise ValidationError('加购退款的原陪玩分配快照异常')
-        assignments = [SimpleNamespace(pk=saved[account]['share_id'], provider_account_id=account,
-                                       provider_income=income) for account, income in sorted(original_income.items())]
+        # 收益口径取「转单前已验证的入场收益减转单前扣减」，
+        # 与 ordinary_positive_pretransfer.verify 对 negotiated_allocation 的同一算法保持一致。
+        from .addon_main_deduction import deductions_at
+        prior = deductions_at(order, before=origin_execution.created_at)
+        assignments = [SimpleNamespace(pk=snap.segment.pk, provider_account_id=snap.segment.provider_account_id,
+                                       provider_income=snap.income_at_entry - prior.get(snap.segment.provider_account_id, 0))
+                       for snap in origin_snapshots]
     else:
         assignments = list(order.providers.order_by('pk'))
     pending = {x.account_id: x.pending_deduction for x in shares}

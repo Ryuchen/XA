@@ -1,5 +1,4 @@
 """Capture current store commission for a proven purchased service scope."""
-from django.conf import settings
 from django.utils import timezone
 from stores.db import transaction
 

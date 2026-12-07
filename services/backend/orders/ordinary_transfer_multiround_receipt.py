@@ -39,7 +39,7 @@ def _verify(run, witness_receipt_id):
     from users.receipt_usage_ledger import _locked_receipt
     from users.receipt_usage_sources import _addon_release_facts, _require_current_unlocked_reads, order_facts
     from wallet.models import Transaction
-    from .models import (NegotiationExecution, OrderAddonFundingRelease, OrderAddonFundingReleaseRun,
+    from .models import (OrderAddonFundingRelease, OrderAddonFundingReleaseRun,
         OrderAddonPayment, OrderOriginalShareTransfer, OrderPointsFundingAllocation, OrdinaryTransferFollowupRound)
     from .ordinary_transfer_followup import _hash
     from .ordinary_transfer_event_scope import segment_lines_at
@@ -76,7 +76,7 @@ def _verify(run, witness_receipt_id):
             raise ValidationError('首次零退款和后续转单来源异常')
     elif positive_pretransfer:
         from .ordinary_positive_pretransfer import verify as verify_positive_pretransfer
-        verified_first = verify_positive_pretransfer(order, before=transfer.created_at) if transfer else None
+        verified_first = verify_positive_pretransfer(order, before=transfer.created_at)[0] if transfer else None
         if not verified_first or verified_first.pk != first.pk:
             raise ValidationError('首次正退款与后续转单来源异常')
     else:

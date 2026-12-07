@@ -16,8 +16,7 @@ from orders.tests.factories import make_order
 from stores.context import resolve_store, store_context
 from stores.db import transaction
 from stores.tests_hosts import xinan_store
-from wallet.models import (CashDepositTopup, RefundDepositCashRepayment, RefundDepositRecoveryPermit,
-                           SystemConfig, Transaction, get_platform_wallet)
+from wallet.models import (CashDepositTopup, RefundDepositCashRepayment, SystemConfig, Transaction, get_platform_wallet)
 from wallet import test_cash_deposit_topup as cash_fixtures
 from wallet import test_refund_deposit_direct as direct_fixtures
 

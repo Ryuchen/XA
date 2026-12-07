@@ -3,7 +3,7 @@ from django.db import IntegrityError
 from stores.db import transaction
 from django.db.models import Count, Q
 from rest_framework import serializers
-from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
+from identifiers.serializers import EntityNumberModelSerializer
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView

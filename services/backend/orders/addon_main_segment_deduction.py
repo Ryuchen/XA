@@ -3,7 +3,7 @@ from collections import defaultdict
 
 from rest_framework.exceptions import ValidationError
 
-from .models import (OrderAddonRefundMainSegmentDeduction, OrderOriginalShareTransfer,
+from .models import (OrderOriginalShareTransfer,
                      OrderSegmentFinancialSnapshot, OrderSegmentPersonSettlement,
                      OrderTransferNegotiationEvidence, OrdinaryTransferFollowupRound)
 
@@ -155,7 +155,7 @@ def remaining_locked(order, account_id):
                     from .ordinary_positive_pretransfer import verify as verify_first
                 else:
                     from .ordinary_zero_pretransfer import verify as verify_first
-                first = verify_first(order, before=first_transfer.created_at)
+                first = verify_first(order, before=first_transfer.created_at)[0]
             except DjangoValidationError as exc:
                 raise ValidationError('转单前协商本人收益待核对') from exc
             if not first or first.pk != marker:

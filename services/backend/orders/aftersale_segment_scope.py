@@ -27,7 +27,7 @@ def closed_segments_locked(order):
         first = verify_pretransfer_zero(order, before=transfer.created_at)
         if not first and order.refund_records.exists():
             from .ordinary_positive_pretransfer import verify as verify_positive_pretransfer
-            first = verify_positive_pretransfer(order, before=transfer.created_at)
+            first = verify_positive_pretransfer(order, before=transfer.created_at)[0]
         if not first:
             raise ValidationError('首次零退款终止凭证缺失')
         closed = set(OrderParticipationSegment.objects.filter(attribution__order=order,

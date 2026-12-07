@@ -6,7 +6,6 @@ from django.core.exceptions import ImproperlyConfigured
 
 from django.db import connection
 from django.test import SimpleTestCase, TestCase, override_settings
-from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from club_accounts.services import get_or_create_account_for_legacy_user

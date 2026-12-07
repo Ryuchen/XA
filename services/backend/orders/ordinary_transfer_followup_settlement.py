@@ -1,6 +1,6 @@
 """Build the current segment settlement after later ordinary refunds."""
 from collections import defaultdict
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import timedelta
 
 from django.utils import timezone

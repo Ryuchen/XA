@@ -8,7 +8,6 @@ from orders.models import Order
 from orders.tests.factories import (
     User,
     make_completed_order,
-    make_escort_profile,
     make_evaluation,
     make_provider,
     make_service,

@@ -20,7 +20,6 @@ def costs(order_id, start, end):
     from orders.settlement import SettlementError
     from engagement.models import OrderFundingAllocation
     from engagement.funding_wallet import validate_order_funding_sources
-    from .roi_period import _verified_addon_costs
     try:
         with transaction.atomic():
             if getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False):

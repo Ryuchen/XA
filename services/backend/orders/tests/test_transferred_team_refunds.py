@@ -1,7 +1,6 @@
 """Refund posted A/B/C credits after the official A -> C team transfer."""
 import os
 from unittest import skipUnless
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from fractions import Fraction
 from threading import Event
@@ -10,7 +9,7 @@ from unittest.mock import patch
 from asgiref.sync import async_to_sync
 from channels.db import database_sync_to_async
 from channels.testing import WebsocketCommunicator
-from django.db import close_old_connections, connections, transaction
+from django.db import transaction
 from django.test import override_settings, skipUnlessDBFeature
 from django.utils import timezone
 from rest_framework.test import APITestCase, APITransactionTestCase
@@ -18,7 +17,6 @@ from rest_framework.test import APITestCase, APITransactionTestCase
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from config.asgi import application
-from orders.financial_lock import lock_order_money
 from orders.models import Order, OrderProvider, OrderRefund
 from orders.notifier import notify_order_update
 from orders.refunds import build_refund_plan
@@ -30,7 +28,7 @@ from orders.tests.test_report_realtime import RecordingLayer
 from orders.tests.test_team_partial_refunds import TeamRefundFixtures
 from orders.tests import test_settled_refund_concurrency as concurrency
 from wallet.income import release_due_income
-from wallet.models import IncomeHold, ProviderReport, Transaction, Wallet
+from wallet.models import IncomeHold, ProviderReport, Transaction
 from wallet.services import get_wallet
 
 

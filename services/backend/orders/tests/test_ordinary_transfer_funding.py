@@ -40,7 +40,6 @@ class OrdinaryTransferFundingTest(APITransactionTestCase):
     login = segment_fixture.SegmentSettlementCreditTest.login
     ok = segment_fixture.SegmentSettlementCreditTest.ok
     recharge = segment_fixture.SegmentSettlementCreditTest.recharge
-    replacement = segment_fixture.SegmentSettlementCreditTest.replacement
     transfer = segment_fixture.SegmentSettlementCreditTest.transfer
     prepare = segment_fixture.SegmentSettlementCreditTest.prepare
     act = segment_fixture.SegmentSettlementCreditTest.act

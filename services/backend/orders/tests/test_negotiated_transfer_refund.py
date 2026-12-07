@@ -6,7 +6,7 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from orders.models import Order
 from orders.tests import test_release_flow as flow
 from orders.tests.factories import make_provider
-from wallet.models import IncomeHold, SystemConfig, Transaction, Wallet
+from wallet.models import IncomeHold, SystemConfig, Wallet
 
 
 @override_settings(ORDER_SETTLEMENT_MODE='COMPLETION', REQUIRE_ORDER_EVIDENCE_IMAGES=True,

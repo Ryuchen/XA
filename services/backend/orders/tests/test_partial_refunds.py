@@ -5,10 +5,9 @@ from unittest import skipUnless
 from unittest.mock import patch
 from django.db.models import Sum
 from django.test import override_settings
-from django.utils import timezone
 from rest_framework.test import APITestCase
 from engagement.confirmation import process_order
-from engagement.models import ConsumptionConfirmation,MemberProfile,PointLedger,RewardClaim,RewardItem,VipTier
+from engagement.models import ConsumptionConfirmation,MemberProfile,RewardClaim,RewardItem,VipTier
 from engagement.services import completed_consumption
 from orders.models import Order,OrderRefund,ServiceCategory
 from orders.refunds import proportional_targets,refund_summary

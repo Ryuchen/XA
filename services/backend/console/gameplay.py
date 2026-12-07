@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
+from identifiers.serializers import EntityNumberModelSerializer
 from rest_framework.viewsets import ModelViewSet
 from rest_framework.decorators import action
 from rest_framework.response import Response

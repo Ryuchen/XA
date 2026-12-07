@@ -9,7 +9,7 @@ from club_accounts.tokens import issue_account_tokens
 from console.models import ContentComplianceReceipt
 from orders.models import Gameplay, ServiceItem
 from orders.tests.factories import make_console_user, make_provider
-from stores.context import resolve_store, store_context
+from stores.context import store_context
 from stores.models import Store
 from stores.tests_foundation import store_b
 

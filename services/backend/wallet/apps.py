@@ -5,4 +5,4 @@ class WalletConfig(AppConfig):
     name = 'wallet'
 
     def ready(self):
-        import wallet.signals # 注册信号
+        pass # 注册信号

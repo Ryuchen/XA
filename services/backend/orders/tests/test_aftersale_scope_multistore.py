@@ -2,7 +2,6 @@ from unittest import skipUnless
 
 from django.conf import settings
 import os
-from unittest import skipUnless
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase

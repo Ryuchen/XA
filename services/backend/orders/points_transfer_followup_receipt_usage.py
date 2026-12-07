@@ -293,7 +293,7 @@ def facts(row):
             or (terms.coin_units, terms.points_hundredths, terms.prepaid_units, terms.gift_units, terms.compensation_units, terms.is_final)
                 != (proof.coin_units, proof.points_hundredths, proof.prepaid_units, proof.gift_units, proof.compensation_units, proof.is_final)):
         raise ValidationError('追加退款资产构成异常')
-    payment, spent = proof.redemption.payment, proof.redemption.ledger
+    payment = proof.redemption.payment
     coin, points = proof.coin_transaction, proof.points_ledger
     if (proof.coin_units and (not coin or coin.wallet_id != payment.wallet_id or coin.order_id != order.pk
             or coin.tx_type != 'REFUND' or coin.status != 'SUCCESS' or coin.amount != proof.coin_units

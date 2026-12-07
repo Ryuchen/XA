@@ -111,22 +111,22 @@ class ReportClockBossRealtimeTest(APITransactionTestCase):
         token = self.tokens[self.boss.pk]
 
         async def verify():
-            socket = WebsocketCommunicator(application, f'/ws/orders/?token={token}')
-            self.assertTrue((await socket.connect())[0])
+            communicator = WebsocketCommunicator(application, f'/ws/orders/?token={token}')
+            self.assertTrue((await communicator.connect())[0])
             try:
                 for operation, clock_present in ((self.submit, True), (self.reject, False), (self.submit, True)):
                     await database_sync_to_async(operation)(report_id)
-                    event = await socket.receive_json_from(timeout=2)
+                    event = await communicator.receive_json_from(timeout=2)
                     self.assertEqual(event['type'], 'order_status_update')
                     self.assertEqual(event['data']['id'], order_id)
                     detail = await database_sync_to_async(self.detail)(order_id)
                     self.assertEqual(bool(detail['consumption_ready_at']), clock_present)
                     self.assertEqual(event['data']['consumption_ready_at'], detail['consumption_ready_at'])
-                    self.assertTrue(await socket.receive_nothing(timeout=0.1))
+                    self.assertTrue(await communicator.receive_nothing(timeout=0.1))
                 await database_sync_to_async(self.recalculate_unchanged)(order_id)
-                self.assertTrue(await socket.receive_nothing(timeout=0.1))
+                self.assertTrue(await communicator.receive_nothing(timeout=0.1))
             finally:
-                await socket.disconnect()
+                await communicator.disconnect()
 
         async_to_sync(verify)()
 
@@ -147,30 +147,30 @@ class ReportClockBossRealtimeTest(APITransactionTestCase):
 
         async def verify():
             users = (self.boss, self.provider, self.admin)
-            sockets = [WebsocketCommunicator(application, f'/ws/orders/?token={self.tokens[user.pk]}') for user in users]
-            for socket in sockets:
-                self.assertTrue((await socket.connect())[0])
+            communicators = [WebsocketCommunicator(application, f'/ws/orders/?token={self.tokens[user.pk]}') for user in users]
+            for communicator in communicators:
+                self.assertTrue((await communicator.connect())[0])
             try:
                 for operation, status, has_clock in ((self.submit, 'PENDING', True), (self.reject, 'REJECTED', False),
                                                      (self.submit, 'PENDING', True)):
                     await database_sync_to_async(operation)(report_id)
-                    for socket in sockets[1:]:
-                        event = await receive(socket, 'report_status_update', status)
+                    for communicator in communicators[1:]:
+                        event = await receive(communicator, 'report_status_update', status)
                         self.assertEqual((event['report_id'], event['order_id']), (report_id, order_id))
-                    event = await receive(sockets[0], 'order_status_update')
+                    event = await receive(communicators[0], 'order_status_update')
                     self.assertEqual(event['id'], order_id)
                     self.assertEqual(bool(event['consumption_ready_at']), has_clock)
                     detail = await database_sync_to_async(self.detail)(order_id)
                     self.assertEqual(event['consumption_ready_at'], detail['consumption_ready_at'])
                 await database_sync_to_async(approve)(report_id)
-                for socket in sockets[1:]:
-                    event = await receive(socket, 'report_status_update', 'APPROVED')
+                for communicator in communicators[1:]:
+                    event = await receive(communicator, 'report_status_update', 'APPROVED')
                     self.assertEqual(event['order_id'], order_id)
                 detail = await database_sync_to_async(self.detail)(order_id)
                 self.assertIsNotNone(detail['consumption_ready_at'])
             finally:
-                for socket in sockets:
-                    await socket.disconnect()
+                for communicator in communicators:
+                    await communicator.disconnect()
 
         async_to_sync(verify)()
 

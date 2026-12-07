@@ -82,7 +82,6 @@ def verify_zero_execution(execution, *, _allow_linked_refunds=False):
             or not 1 <= len(execution.zero_request_id) <= 64
             or execution.zero_request_id != execution.zero_request_id.strip()):
         raise ValidationError('零退款协商凭证不一致，请联系管理员核对')
-    from wallet.models import Transaction
     payments = list(order.transactions.select_for_update().filter(
         tx_type='PAY', status='SUCCESS', reversal_of__isnull=True).select_related('wallet'))
     if (len(payments) != 1 or payments[0].wallet.account_id != order.customer_account_id

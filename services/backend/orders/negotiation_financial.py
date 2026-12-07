@@ -1,6 +1,5 @@
 """Read-only, conservative burden calculation for a service negotiation."""
 from rest_framework.exceptions import ValidationError
-from wallet.models import Transaction
 from .models import OrderOriginalAttribution, OrderOriginalShareTransfer
 from .refund_math import provider_refund_burden
 from .settlement import compute_provider_income

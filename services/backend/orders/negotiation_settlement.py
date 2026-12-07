@@ -9,7 +9,7 @@ from stores.db import transaction
 
 from club_accounts.models import LegacyAccountMap
 from users.models import EscortProfile
-from wallet.models import ProviderReport, Transaction, get_platform_wallet
+from wallet.models import ProviderReport, get_platform_wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from wallet.services import get_wallet
 from .ordinary_addon_production import eligible as _ordinary_addon_eligible

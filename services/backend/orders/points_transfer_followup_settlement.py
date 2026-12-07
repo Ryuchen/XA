@@ -79,7 +79,6 @@ def prepare_locked(order_id, *, now=None, allow_recorded=False, allow_finalized=
             raise SettlementError('转单后续加购资金事件时间待核对')
     addon_parts, addon_totals = [], {}
     if addon_history:
-        from .points_transfer_followup_scope import supported_addon
         from .models import OrderAddonPayment
         from .addon_payment import verify_receipt, verify_order_debit_links
         from .addon_handover import assert_no_pending_handover, current_responsibilities

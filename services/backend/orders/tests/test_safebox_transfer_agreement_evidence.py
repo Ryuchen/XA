@@ -74,7 +74,7 @@ class SafeBoxTransferAgreementEvidenceTest(TestCase):
             bind_draft(proposal.pk)
 
     def test_cannot_retain_more_than_current_segment_or_rewrite_saved_evidence(self):
-        from orders.subsidy_transfer_agreement_evidence import bind_draft, verify_draft
+        from orders.subsidy_transfer_agreement_evidence import bind_draft
         _, _, _, proposal = self.draft(retained=3201)
         with self.assertRaises(ValidationError):
             bind_draft(proposal.pk)

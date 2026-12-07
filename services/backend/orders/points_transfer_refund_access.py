@@ -934,7 +934,7 @@ def transfer_capture(order_id, *, addon_handover=False, pending_payment_id=None,
     from django.db.models import Q
     from .financial_lock import lock_order_money
     from .models import (Order, OrderOriginalShareTransfer, OrderPointsFundingAllocation, OrderPointsRedemption,
-                         OrderPrestartHandoff, OrderSegmentSettlementManifest)
+                         OrderSegmentSettlementManifest)
     order = Order.objects.select_for_update().filter(pk=order_id).first()
     if not order:
         raise ValidationError('积分转单订单不存在')
@@ -1068,7 +1068,6 @@ def after_transfer(order_id, *, phase, allow_addon_completion=False, pending_pay
     from users.receipt_usage_guard import isolated_allocation_state_locked
     from .financial_lock import lock_existing_order_money, lock_order_money
     from .models import (Order, OrderOriginalShareTransfer, OrderPointsFundingAllocation,
-        OrderPointsTransferFundingRelease, OrderPointsTransferFundingRevision, OrderPrestartHandoff,
         OrderSegmentSettlementManifest, OrderPointsRedemption)
     order = Order.objects.select_for_update().filter(pk=order_id).first()
     if not order:
@@ -1934,7 +1933,7 @@ def post_refund_transfer(order_id):
                 or order.providers.filter(settled_at__isnull=False).exists()):
             raise ValidationError('该积分退款后转单资金范围尚未开放')
         if order.refund_records.count() == 2:
-            from .models import OrderAddonPayment, PointsFollowupTransferRevision
+            from .models import PointsFollowupTransferRevision
             if PointsFollowupTransferRevision.objects.filter(order=order).exists():
                 raise ValidationError('二次退款后再次转单尚未接通')
             from .points_transfer_followup_funding import plan_locked

@@ -1,7 +1,6 @@
 from common.fronted_test_support import fronted_root
 """Real payout registration when only its HTTP response is lost."""
 import json
-import os
 import subprocess
 from pathlib import Path
 

@@ -1,10 +1,8 @@
 """Rebalance allocated store funding alongside an ordinary add-on follow-up."""
-from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
 from .models import NegotiationFollowupLink, OrderAddonFundingRelease, OrderAddonFundingReleaseRun
-from .points_checkout_test import require_isolated_checkout
 from .points_funding_allocation import PointsFundingAllocationError, plan_release
 
 

@@ -1,5 +1,4 @@
 """Platform inspection of consumption-point decisions needing evidence."""
-from django.conf import settings
 from collections.abc import Mapping
 from uuid import UUID
 

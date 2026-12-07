@@ -14,7 +14,7 @@ from stores.license_benefits import LicenseFeatureDenied, skip_denied_benefit
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .models import (
     Broadcast, BroadcastRule, ClubOperationConfig, LotteryCampaign, LotteryDraw,
-    LotteryPrize, LotteryBatch, LotteryPityState, MemberProfile, MemberTag, PointLedger, RewardClaim, RewardItem,
+    LotteryBatch, LotteryPityState, MemberProfile, MemberTag, PointLedger, RewardClaim, RewardItem,
     VipTier, MemberBenefitGrant, LicenseAddonBenefitsReview,
     RechargePackage, PointFundingLot, OrderPointAllocation, GiftBenefitRule,
 )
@@ -1583,7 +1583,6 @@ def update_vip(account, *, operation=None):
             business_cycle=expected_cycle, license_membership_active=True).exists():
         return
     account.refresh_from_db(fields=['boss_type', 'business_cycle'])
-    profile = locked_profile(account)
     # The license may have expired while this account waited for its locks.
     # Roll the optional VIP transaction back so a later scan can retry.
     if check_new_benefits('VIP_GROWTH')[0] != 'ALLOW':

@@ -290,7 +290,6 @@ class ReservationPointsTest(ReservationApiTestBase):
                        SERVICE_POINTS_SETTLEMENT_TESTING=True, SERVICE_POINTS_CONSUMPTION_TESTING=True,
                        REQUIRE_ORDER_EVIDENCE_IMAGES=True)
     def test_completed_reservation_waits_for_full_funding_before_income_or_vip(self):
-        from django.utils import timezone
         from engagement.confirmation import process_order
         from engagement.models import ConsumptionConfirmation
         from orders.models import OrderPointsSettlement

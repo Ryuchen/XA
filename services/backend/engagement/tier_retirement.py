@@ -3,17 +3,16 @@ import hashlib
 import json
 
 from django.core import signing
-from django.db.models import F, Q
+from django.db.models import F
 from rest_framework.exceptions import ValidationError
 from stores.context import current_store
 from stores.db import transaction
 
-from club_accounts.models import ClubAccount, LegacyAccountMap
+from club_accounts.models import ClubAccount
 from console.models import AdminAuditLog
 from coupons.models import Coupon, UserCoupon, VipMonthlyCouponGrant
 from engagement.models import ClubOperationConfig, VipTier
 from engagement.services import completed_consumption
-from users.models import CustomUser
 from .vip_threshold_change import _audit_actor, _audit_body
 
 SALT = 'engagement.tier-retirement.v1'
@@ -93,7 +92,7 @@ def retire_tier(tier, token, request, *, locked_account_ids=None):
     accounts, facts = _facts(tier)
     if expected != {'store': _store(), 'tier': tier.pk, 'digest': facts['digest']}:
         raise ValidationError('等级、老板或已发券已变化，请重新核对')
-    from .vip_transition import freeze_existing_vip_terms, resume_guard_available as transition_guard_available
+    from .vip_transition import resume_guard_available as transition_guard_available
     if not transition_guard_available():
         raise ValidationError('本店会员权益规则不可用，请先联系平台核对')
     operation = ClubOperationConfig.objects.get(pk=1)

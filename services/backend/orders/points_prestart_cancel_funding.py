@@ -57,7 +57,7 @@ def record_locked(points_refund, facts):
         return None
     if not transaction.get_connection().in_atomic_block or not current_store():
         raise ValidationError('取消补资释放必须在本店订单事务中执行')
-    redemption, refund = points_refund.redemption, points_refund.refund
+    redemption = points_refund.redemption
     if (facts['order_id'] != redemption.order_id or facts['buyer_id'] != redemption.ledger.account_id
             or not points_refund.is_final or points_refund.equivalent_units != redemption.deal_units
             or points_refund.coin_units != redemption.paid_units

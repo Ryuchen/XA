@@ -1,9 +1,7 @@
 """Whole-order fixed commissions: configuration, official purchase and snapshots."""
-from datetime import timedelta
 
 from django.db.models import Sum
 from django.test import override_settings
-from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations

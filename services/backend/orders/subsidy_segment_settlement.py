@@ -1,7 +1,6 @@
 """Isolated test path for platform-funded, transferred safety-box earnings."""
 from dataclasses import asdict, dataclass, replace
 
-from django.conf import settings
 from django.db.models import F
 from stores.db import transaction
 

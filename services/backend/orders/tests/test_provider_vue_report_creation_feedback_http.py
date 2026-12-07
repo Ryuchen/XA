@@ -1,7 +1,6 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import fronted_root
 """A stale report picker shows an actual rejection in the active dialog."""
 import json
-import os
 import subprocess
 from pathlib import Path
 

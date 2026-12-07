@@ -10,8 +10,7 @@ from rest_framework.test import APIClient
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from engagement.models import MemberProfile, PointLedger
-from orders.models import (AfterSale, Order, OrderApplication, OrderPointsFundingAction, OrderPointsFundingAllocation,
-                           OrderPointsSettlement, OrderPointsSettlementFunding, OrderProvider, PointsNegotiationTerms)
+from orders.models import (AfterSale, Order, OrderApplication, OrderPointsFundingAction, OrderPointsSettlement, OrderPointsSettlementFunding, OrderProvider, PointsNegotiationTerms)
 from orders.points_negotiation_preview import funding_after_refund, preview_locked
 from orders.tests.factories import make_console_user, make_provider, make_service, make_user
 from orders.tests import test_points_checkout_integration
@@ -629,7 +628,6 @@ class PointsNegotiationPreviewTwoStoreTests(TestCase):
         import tempfile
         from datetime import timedelta
         from uuid import uuid4
-        from django.utils import timezone
         from engagement.models import ConsumptionConfirmation
         from orders.models import OrderPointsRefundSettlementPerson, OrderRefund
         from orders.services import settle_order
@@ -2951,7 +2949,6 @@ class PointsNegotiationMixedFundingReleaseTests(TestCase):
         import tempfile
         from datetime import timedelta
         from uuid import uuid4
-        from django.utils import timezone
         from engagement.confirmation import aftersale_deadline, process_order
         from stores import test_platform_pass_repayment as platform_tests
         with tempfile.TemporaryDirectory() as media, override_settings(MEDIA_ROOT=media):

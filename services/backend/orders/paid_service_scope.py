@@ -46,7 +46,8 @@ def acceptance_error(profile, order, *, club_rules_enabled=None, allow_refund_re
                                               lock_refund_recovery=lock_refund_recovery, refund_deficits=refund_deficits)
     from django.core.exceptions import ObjectDoesNotExist
     try:
-        order.paid_service_scope
+        # 只用来判断关联记录是否存在，不取值。
+        _ = order.paid_service_scope
     except ObjectDoesNotExist:
         return profile.order_acceptance_error(order, provider_gender=order.provider_gender,
                                               club_rules_enabled=club_rules_enabled, allow_refund_recovery=allow_refund_recovery,

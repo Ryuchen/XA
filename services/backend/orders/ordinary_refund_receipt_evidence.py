@@ -147,7 +147,7 @@ def verified_shares(execution):
         previous_segment__attribution__order=refund.order).order_by('created_at', 'pk').first()
     if first_transfer and execution.termination_processed_at and execution.termination_processed_at < first_transfer.created_at:
         from .ordinary_positive_pretransfer import verify as verify_positive_pretransfer
-        verified = verify_positive_pretransfer(refund.order, before=first_transfer.created_at)
+        verified = verify_positive_pretransfer(refund.order, before=first_transfer.created_at)[0]
         if verified.pk != execution.pk:
             raise ValidationError('退款前转单的原协商身份异常')
         return list(verified.shares.select_related('assignment', 'wallet_transaction__wallet',

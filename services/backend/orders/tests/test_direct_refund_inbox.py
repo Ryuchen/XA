@@ -2,7 +2,6 @@ import base64
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
 from datetime import datetime
 from threading import Barrier
 from types import SimpleNamespace

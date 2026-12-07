@@ -1,7 +1,6 @@
 from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
 """Real provider redemption and staff cancellation while its Vue page stays open."""
 import json
-import os
 import subprocess
 from datetime import timedelta
 from pathlib import Path
@@ -9,7 +8,7 @@ from pathlib import Path
 from django.conf import settings
 from django.test import override_settings
 from django.utils import timezone
-from rest_framework.test import APIClient, APITransactionTestCase
+from rest_framework.test import APIClient
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens

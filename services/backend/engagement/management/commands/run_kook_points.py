@@ -12,8 +12,7 @@ from urllib.request import Request, urlopen
 from stores.conf import settings
 from django.core.management.base import BaseCommand
 from django.db import close_old_connections
-from django.utils import timezone
-from engagement.models import KookBinding, KookPointsConfig
+from engagement.models import KookPointsConfig
 from engagement.kook_points import checkpoint, enabled_config, process_event, reset_presence
 from integrations.kook_config import get_kook_config
 

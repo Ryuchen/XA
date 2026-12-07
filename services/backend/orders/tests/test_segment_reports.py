@@ -3,14 +3,13 @@ from unittest import skipUnless
 from datetime import timedelta
 
 from django.test import override_settings
-from django.utils import timezone
 from rest_framework.test import APITransactionTestCase
 
-from orders.models import (Order, OrderParticipationSegment, OrderSegmentReport,
+from orders.models import (OrderParticipationSegment, OrderSegmentReport,
                            OrderSegmentReportSubmission)
 from orders.tests import test_prestart_handoff as fixture
 from orders.tests import test_release_flow as flow
-from wallet.models import ProviderReport, Transaction
+from wallet.models import Transaction
 
 
 @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,

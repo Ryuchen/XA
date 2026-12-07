@@ -54,7 +54,6 @@ from wallet.models import (
     Transaction,
     Wallet,
     WithdrawRequest,
-    get_commission_rate,
 )
 from wallet.money import (COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units,
                           legacy_coin_units_to_hundredths)

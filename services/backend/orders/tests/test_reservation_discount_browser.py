@@ -1,6 +1,5 @@
 """Both reservation interfaces use the isolated ASGI and temporary database."""
 import json
-import json
 import os
 import urllib.parse
 import urllib.request

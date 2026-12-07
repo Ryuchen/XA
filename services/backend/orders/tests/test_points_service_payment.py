@@ -100,7 +100,6 @@ class ServicePointsReceiptTests(TestCase):
 
     def test_each_usage_switch_blocks_order_payment_until_resumed(self):
         import json
-        from engagement.models import PointFundingLot
         from engagement.points_usage import lock_usage
         for field in ('points_enabled', 'redemption_enabled', 'shop_enabled', 'lottery_enabled'):
             with self.subTest(field=field):

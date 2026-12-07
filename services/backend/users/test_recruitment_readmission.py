@@ -1,5 +1,4 @@
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
 from time import monotonic, sleep
 from unittest import skipUnless
 from unittest.mock import patch

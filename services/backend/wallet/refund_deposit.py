@@ -6,7 +6,7 @@ real deposit recovery ledger lines of the same refund; current legacy refund
 flows are not automatically opted in until their source priority is updated.
 """
 from django.conf import settings
-from django.db.models import Q, Sum
+from django.db.models import Q
 from stores.db import transaction
 
 from .settlement_clocks import require_clock
@@ -507,7 +507,7 @@ def _charge_refund_deposit(*, refund, profile, amount, operator, operator_accoun
     from orders.refunds import authorized_refund
     from orders.models import Order, OrderRefund, OrderAddonRefund
     from users.models import EscortProfile
-    from .models import CashDepositTopup, Wallet
+    from .models import CashDepositTopup
     if (not authorized_refund(operator_account) or not operator_account.is_active or not operator_account.can_login
             or not refund.pk
             or not profile.pk or not profile.account_id or type(amount) is not int or amount <= 0

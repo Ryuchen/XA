@@ -112,9 +112,9 @@ class KookClient:
             if 400 <= exc.code < 500:
                 raise KookError(f'KOOK 拒绝请求（HTTP {exc.code}）') from None
             raise KookDeliveryUnknown('KOOK 响应异常，请核对频道消息') from None
-        except (URLError, TimeoutError, OSError) as exc:
+        except (URLError, TimeoutError, OSError):
             raise KookDeliveryUnknown('KOOK 响应未确认，请核对频道消息') from None
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError):
             raise KookDeliveryUnknown('KOOK 返回了无法解析的响应') from None
 
         if not isinstance(body, dict) or not isinstance(body.get('code'), int):

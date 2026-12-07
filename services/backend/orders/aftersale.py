@@ -10,7 +10,7 @@ from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers
-from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
+from identifiers.serializers import EntityNumberModelSerializer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.decorators import action

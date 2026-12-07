@@ -1,7 +1,6 @@
 from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
 """An open provider profile follows actual earnings-to-deposit settlement."""
 import json
-import os
 import subprocess
 from datetime import timedelta
 from pathlib import Path
@@ -9,7 +8,6 @@ from pathlib import Path
 from django.conf import settings
 from django.test import override_settings
 from django.utils import timezone
-from rest_framework.test import APITransactionTestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens

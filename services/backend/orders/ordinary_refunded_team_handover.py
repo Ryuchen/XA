@@ -206,7 +206,7 @@ def verify(handover):
     from .addon_payment import verify_receipt
     from .addon_intents import _commission
     from .addon_offers import AddonSelectionError
-    from .models import NegotiationExecution, OrderPointsFundingAllocation, OrderAddonFundingReleaseRun
+    from .models import NegotiationExecution, OrderAddonFundingReleaseRun
     from .ordinary_refund_receipt_evidence import verified_shares
 
     payment, order = handover.payment, handover.payment.intent.order

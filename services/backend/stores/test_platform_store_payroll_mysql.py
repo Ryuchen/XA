@@ -142,7 +142,6 @@ class PlatformStorePayrollConfirmMySQLTests(test_platform_store_payroll.Platform
     @override_settings(NEGOTIATION_PROPOSAL_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True,
                        KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
     def test_platform_confirmation_applies_real_cross_month_refund_deduction(self):
-        from datetime import timedelta
         from console import test_payroll_late_activity as fixture_module
         from console.payroll_models import PayrollRefundApplication, PayrollRefundDeduction
         from orders.models import Order, OrderStatusLog

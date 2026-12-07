@@ -5,7 +5,6 @@ from django.test import override_settings
 from unittest.mock import patch
 from django.db import DatabaseError
 
-from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user
 from console.models import AdminAuditLog
 from coupons.models import VipMonthlyCutover

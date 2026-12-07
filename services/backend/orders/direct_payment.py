@@ -23,7 +23,7 @@ from wallet.receipts import fingerprint_for
 from wallet.services import get_wallet
 
 from .direct_payment_models import DirectPaymentIntent
-from .models import KookDispatchRecord, Order, OrderStatusLog
+from .models import Order, OrderStatusLog
 from .serializers import CreateOrderSerializer
 from .settlement import compute_split
 from .state_machine import IllegalTransitionError, log_only

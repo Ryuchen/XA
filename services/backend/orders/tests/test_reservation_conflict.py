@@ -22,7 +22,6 @@ from datetime import timedelta
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
-from club_accounts.models import ClubAccount
 from club_accounts.services import (
     get_or_create_account_for_legacy_user,
     link_legacy_relations,

@@ -1185,7 +1185,6 @@ class CouponAvailabilityNativeHTTPTest(LiveServerTestCase):
     @override_settings(ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True)
     def test_vip_grant_refreshes_open_coupon_page_only_for_owner(self):
         import os
-        from tempfile import TemporaryDirectory
         if os.environ.get('XA_CHECKIN_REDIS_REALTIME') != '1':
             self.skipTest('requires isolated Redis and ASGI')
         from engagement.models import ClubOperationConfig, VipTier

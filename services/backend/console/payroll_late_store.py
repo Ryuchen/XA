@@ -2,7 +2,6 @@
 from collections import defaultdict
 from datetime import timedelta
 
-from django.utils import timezone
 
 from .payroll_calculation import round_ratio
 from .payroll_models import PayrollRun, PayrollSeparationSettlement

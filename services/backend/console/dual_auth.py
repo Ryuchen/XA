@@ -11,7 +11,6 @@ from club_accounts.models import ClubAccount
 from club_accounts.tokens import issue_account_tokens
 from stores.admin_entry import AdminLoginError, _active_store, _account, _username, login_context
 from stores.context import store_context
-from stores.db import transaction
 from stores.models import Store
 from users.password_login import (PasswordSmsError, resend_password_sms, sms_payload,
     start_password_sms, verify_password_sms)

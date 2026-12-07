@@ -10,7 +10,7 @@ from club_accounts.tokens import issue_account_tokens
 from orders.models import AfterSale, Order
 from orders.tests.factories import make_console_user, make_provider, make_service, make_service_category, make_user
 from wallet.income import release_due_income as _release_due_income
-from wallet.models import IncomeHold, SystemConfig, Transaction
+from wallet.models import IncomeHold, Transaction
 from wallet.services import get_wallet
 from wallet.settlement_clocks import trusted_test_clock
 

@@ -30,7 +30,7 @@ from orders.tests.factories import (
     make_user,
     make_wallet,
 )
-from orders.models import Order, OrderProvider, OrderStatusLog
+from orders.models import Order, OrderStatusLog
 from promotions.models import Promotion
 from users.models import EscortLevel, EscortProfile
 from wallet.models import (

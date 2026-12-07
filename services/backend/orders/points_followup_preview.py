@@ -10,7 +10,7 @@ from rest_framework.exceptions import ValidationError
 from engagement.models import OrderFundingAllocation
 from stores.db import transaction
 from .models import (AfterSale, Order, OrderPointsFundingAllocation, OrderPointsFundingRelease, OrderPointsRefundSettlement,
-                     OrderProvider, OrderSegmentFinancialSnapshot, PointsNegotiationPosting)
+                     OrderProvider, PointsNegotiationPosting)
 from .points_checkout_test import require_isolated_checkout
 from .points_funding_evidence import verify_order_funding
 from .points_refunded_funding import plan_refunded_order

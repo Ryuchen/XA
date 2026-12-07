@@ -194,7 +194,7 @@ def preview(round_id, candidate_ids):
         from .grab_round_opening import cutoff_bounds
         cutoff_lower, cutoff = cutoff_bounds(round_, 'OPEN')
     else:
-        cutoff_lower = cutoff = round_.deadline
+        cutoff = round_.deadline
     if database_now - timedelta(microseconds=precision_us) <= cutoff:
         raise ValueError('抢单窗口尚未结束')
     parsed, seen, uncertain = [], set(), []

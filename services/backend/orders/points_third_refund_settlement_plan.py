@@ -137,7 +137,6 @@ def build_locked(order_id, *, now=None, allow_finalized=False, funding_only=Fals
                         raise SettlementError('转出加购尚待确认接替')
         latest_transfer = transfer_events[-1] if transfer_events else None
         facts = deepcopy(latest_transfer.snapshot['facts'] if latest_transfer else transfer.snapshot['facts'])
-        target = latest_transfer.transfer.next_segment if latest_transfer else transfer.transfer.next_segment
         targets = [transfer.transfer.next_segment] + [event.transfer.next_segment for event in transfer_events]
         for segment in targets:
             selected = [item for item in facts['segments'] if item.get('id') == segment.pk]
@@ -196,7 +195,6 @@ def _third_addon_events_locked(order, version):
 
 def _addon_history_locked(order, version):
     """Pick the real last add-on event strictly before this refund."""
-    from .models import OrderAddonPayment, OrderAddonRefund, OrderAddonHandover
     from .points_transfer_followup_addon_version import latest_run_locked
     posting, transfer = version.posting, version.transfer_revision
     events = _third_addon_events_locked(order, version)

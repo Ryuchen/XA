@@ -1,6 +1,5 @@
 """Post-reemployment monthly performance, attributed to actual plan intervals."""
 from collections import defaultdict
-from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from .payroll_calculation import month_bounds, round_ratio

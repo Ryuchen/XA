@@ -261,13 +261,12 @@ def resolve_locked(review_id, *, request_id, actor_id, outcome, reason, points, 
     from club_accounts.models import ClubAccount
     from .models import ClubOperationConfig, KookBinding, KookOnlineInterval
     from .kook_online_queue import replay_waiting, sync_cursor, verify_cursor
-    from .kook_online_rules import earned, initial_rule
+    from .kook_online_rules import initial_rule
     from .services import change_points, locked_profile
     head = KookManualOnlineReview.objects.filter(pk=review_id).values('account_id').first()
     if not head:
         raise ValidationError('人工在线来源不存在')
     account = ClubAccount.objects.select_for_update().filter(pk=head['account_id']).first()
-    config = KookPointsConfig.objects.select_for_update().filter(pk=1).first()
     binding = KookBinding.objects.select_for_update().filter(account_id=head['account_id']).first()
     row_head = KookManualOnlineReview.objects.filter(pk=review_id).values('cursor_id').first()
     cursor = KookOnlineCursor.objects.select_for_update().get(pk=row_head['cursor_id'])

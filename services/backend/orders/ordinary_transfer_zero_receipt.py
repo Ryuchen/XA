@@ -12,7 +12,7 @@ def verify(execution):
         verify_execution_plan(execution)
     except ValueError as exc:
         raise ValidationError('零退款逐段承担凭证异常') from exc
-    from .models import OrderOriginalShareTransfer, OrderTransferNegotiationEvidence
+    from .models import OrderTransferNegotiationEvidence
     from .negotiation_execution import _allocation_hash
     from .negotiation_proposals import _decisions, _verified
     from .negotiation_transfer_evidence import _digest

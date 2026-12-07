@@ -13,13 +13,12 @@ from orders.models import Order, ExperienceUse, AfterSale, ServiceItem
 from coupons.models import Coupon, UserCoupon
 from coupons.claims import claim
 from coupons.benefits import grant_periodic, issue, restore_order_coupons
-from orders.purchase_benefits import prepare_purchase, lock_purchase, record_paid_benefits
+from orders.purchase_benefits import prepare_purchase
 from wallet.models import ProviderReport
 from users.models import BossType
-from .models import VipTier, ConsumptionConfirmation, RewardItem, RewardClaim, MemberProfile, MemberBenefitGrant, RetirementAudit, MemberTag
+from .models import VipTier, ConsumptionConfirmation, RewardItem, RewardClaim, MemberProfile, MemberBenefitGrant, RetirementAudit
 from .services import completed_consumption, update_vip
 from .confirmation import process_order, refresh_report_clock
-from .retirement import retire
 
 
 @override_settings(GRAB_SINGLE_WINDOW_ENABLED=True, GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True,

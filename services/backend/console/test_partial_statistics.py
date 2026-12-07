@@ -8,9 +8,9 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from engagement.models import ConsumptionConfirmation
 from engagement.services import completed_consumption
 from engagement.tasks import confirm_due_consumption
-from orders.models import Order,OrderProvider,OrderRefund,ServiceCategory
+from orders.models import OrderProvider,OrderRefund
 from orders.tests import test_partial_refunds as fixtures
-from orders.tests.factories import make_order,make_service
+from orders.tests.factories import make_order
 from users.companion_picker import companion_service_amounts
 from users.companion_shortcuts import recent_provider_ids
 from wallet.models import ProviderReport,Transaction

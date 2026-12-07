@@ -55,7 +55,7 @@ def calculation_locked(order, case, refund_units):
             from .ordinary_positive_pretransfer import verify as verify_positive_pretransfer
             from django.core.exceptions import ValidationError as DjangoValidationError
             try:
-                first_execution = verify_positive_pretransfer(order, before=transfer.created_at)
+                first_execution = verify_positive_pretransfer(order, before=transfer.created_at)[0]
             except DjangoValidationError as exc:
                 raise ValidationError('转单前正退款原协商待核对') from exc
     if not first_execution or not first_execution.termination_processed_at:

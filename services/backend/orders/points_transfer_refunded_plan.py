@@ -9,7 +9,6 @@ from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
 from .models import Order, OrderSegmentReport
-from .points_checkout_test import require_isolated_checkout
 from .points_funding_plan import PointsFundingPlanError
 from .segment_settlement_plan import PersonAmount, SegmentAmount, SegmentSettlementPlan
 from .settlement import SettlementError

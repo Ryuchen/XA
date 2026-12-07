@@ -11,7 +11,7 @@ from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 
 
 @dataclass(frozen=True)

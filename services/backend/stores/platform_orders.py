@@ -18,7 +18,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
 
 from orders.direct_payment_models import DirectPaymentIntent
-from orders.models import AfterSale, Order, OrderStatusLog, Reservation
+from orders.models import AfterSale, Order, OrderStatusLog
 from orders.pool_visibility import pending_deadline_expired
 from wallet.settlement_display import order_settlement_status, prepare_order_settlement_display
 

@@ -2,7 +2,6 @@ import os
 from unittest import skipUnless
 from django.test import override_settings
 from rest_framework.test import APITestCase, APIClient
-from rest_framework.exceptions import ValidationError
 from orders.models import Gameplay, Order
 from orders.serializers import ServiceItemSerializer
 from orders.gameplay import validate_service_gameplay

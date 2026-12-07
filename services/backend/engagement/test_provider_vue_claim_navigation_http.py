@@ -1,4 +1,4 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import fronted_root
 """Real staff claim notices and redemption keep their selected record in Vue.
 
 Run browser acceptance with an isolated file-backed SQLite or MySQL database:
@@ -6,7 +6,6 @@ the live server and browser make concurrent requests, and Django's shared
 in-memory SQLite test connection can be closed while requests are still active.
 """
 import json
-import os
 import subprocess
 from datetime import timedelta
 from pathlib import Path

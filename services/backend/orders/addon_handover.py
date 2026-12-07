@@ -1583,7 +1583,7 @@ def _verify_same_seat_main_refund(order, payment):
         if not first_transfer or execution.termination_processed_at >= first_transfer.created_at:
             raise ValidationError(error)
         try:
-            if verify_pretransfer(order, before=first_transfer.created_at).pk != execution.pk:
+            if verify_pretransfer(order, before=first_transfer.created_at)[0].pk != execution.pk:
                 raise ValidationError(error)
         except DjangoValidationError as exc:
             raise ValidationError(error) from exc

@@ -6,7 +6,6 @@ from uuid import uuid4
 
 from django.conf import settings
 import os
-from unittest import skipUnless
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 

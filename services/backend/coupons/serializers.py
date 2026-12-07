@@ -1,6 +1,6 @@
 from rest_framework import serializers
 from rest_framework.exceptions import APIException
-from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
+from identifiers.serializers import EntityNumberModelSerializer
 from wallet.money import LEGACY_COIN_UNITS, convert_coin_units, submitted_coin_units
 
 from .models import Coupon, UserCoupon

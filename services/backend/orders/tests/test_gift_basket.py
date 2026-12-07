@@ -1,5 +1,4 @@
 from datetime import timedelta
-from unittest.mock import patch
 from django.utils import timezone
 from rest_framework.test import APITestCase
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations

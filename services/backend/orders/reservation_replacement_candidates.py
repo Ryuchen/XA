@@ -15,7 +15,7 @@ from users.qualifications import (
 )
 from wallet.config_amounts import config_coin_units
 
-from .models import Reservation, ReservationSeat, ReservationSeatEvent, ServiceItem
+from .models import Reservation, ReservationSeat, ServiceItem
 from .reservation_deadlines import due
 from .reservation_services import ACTIVE_STATUS_LIST, ReservationError, find_conflicting_reservations
 from .reservation_team import _validate_provider

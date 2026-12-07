@@ -9,7 +9,7 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user
-from orders.models import (GameCategory, Order, OrderProvider, OrderRefund,
+from orders.models import (GameCategory, Order, OrderRefund,
                            OrderOriginalAttribution, OrderParticipationSegment)
 from orders.tests.factories import make_order, make_provider, make_service, make_service_category, make_user
 from users.companion_picker import companion_service_amounts, recent_service_amounts

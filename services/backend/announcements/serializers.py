@@ -1,5 +1,4 @@
-from rest_framework import serializers
-from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
+from identifiers.serializers import EntityNumberModelSerializer
 
 from .models import Announcement
 

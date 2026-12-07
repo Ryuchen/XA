@@ -1,4 +1,3 @@
-from django.utils import timezone
 from django.test import override_settings
 from rest_framework.test import APIClient, APITestCase
 from rest_framework.exceptions import ValidationError
@@ -6,7 +5,6 @@ from club_accounts.models import ClubAccount
 from orders.models import ServiceCategory
 from orders.tests.factories import make_user, make_wallet, make_service, make_console_user, make_order
 from users.models import BossType
-from wallet.models import RechargeRecord
 from coupons.models import Coupon, UserCoupon
 from coupons.benefits import issue, applies_to
 from .tests import mapped

@@ -1,13 +1,11 @@
 """Settle the remaining person and final destinations of an add-on follow-up."""
 from datetime import timedelta
 
-from django.conf import settings
 from django.db.models import F, Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
-from .points_checkout_test import require_isolated_checkout
 from .settlement import SettlementError
 
 

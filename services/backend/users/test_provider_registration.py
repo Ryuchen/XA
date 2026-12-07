@@ -1,6 +1,5 @@
 from datetime import timedelta
 from io import BytesIO, StringIO
-from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 

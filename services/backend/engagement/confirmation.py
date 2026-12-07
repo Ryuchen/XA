@@ -6,7 +6,6 @@ from django.utils import timezone
 from orders.models import Order
 from orders.notifier import notify_order_update
 from wallet.book_write_gate import admit_wallet_write
-from wallet.models import ProviderReport
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from .models import ConsumptionConfirmation
 

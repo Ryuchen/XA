@@ -19,7 +19,7 @@ from orders.tests.factories import (
 )
 from stores.closure_clock import CLOCK_SOURCE, ControlClockEvidence, ControlClockUnavailable
 from stores.context import resolve_store, store_context
-from stores.models import PlatformAccount, Store, StoreClosureEvent, StoreClosureNotice
+from stores.models import PlatformAccount, StoreClosureEvent, StoreClosureNotice
 from stores.tests_hosts import xinan_store
 from users.models import EscortProfile
 from wallet.models import Wallet

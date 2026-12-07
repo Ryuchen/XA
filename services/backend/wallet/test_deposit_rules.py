@@ -9,7 +9,7 @@ from club_accounts.tokens import issue_account_tokens
 from console.models import AdminMembership
 from wallet.club_rules import DEPOSIT_PERCENT_KEY, deposit_rules
 from wallet.income import hold_provider_income, release_due_income as _release_due_income
-from wallet.models import Wallet, Transaction, IncomeHold, SystemConfig, get_platform_wallet
+from wallet.models import Transaction, IncomeHold, SystemConfig, get_platform_wallet
 from wallet.settlement_clocks import trusted_test_clock
 
 

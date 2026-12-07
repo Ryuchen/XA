@@ -8,7 +8,6 @@ from unittest.mock import patch
 from django.db import connection
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
-from django.utils import timezone
 from rest_framework.test import APITransactionTestCase
 
 from orders.models import (

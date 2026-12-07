@@ -226,7 +226,6 @@ class PlatformLicenseActivatorView(_PlatformLicenseBase):
     def _change(self, request, pk, account_id, active):
         if not self.allowed(request):
             return self.denied()
-        from django.conf import settings
         from django.db import transaction
         from club_accounts.models import ClubAccount
         from console.permissions import is_console_account

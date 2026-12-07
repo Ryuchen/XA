@@ -6,7 +6,6 @@ from django.contrib.auth import get_user_model
 from django.conf import settings
 from django.utils import timezone
 from rest_framework.test import APITestCase
-from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
 

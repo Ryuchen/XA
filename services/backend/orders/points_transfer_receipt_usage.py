@@ -38,13 +38,10 @@ def historical_plan(facts, redemption, paid, through):
 
 def facts(row):
     from users.receipt_usage_sources import _digest
-    from .models import (OrderAddonPayment, OrderPointsFundingAllocation, OrderPointsTransferFundingRelease,
-                         OrderPointsTransferFundingRevision)
+    from .models import (OrderAddonPayment, OrderPointsFundingAllocation, OrderPointsTransferFundingRelease)
     from .points_transfer_refund_evidence import _facts_current_read
     from .points_transfer_revision import _digest as revision_digest
     from .points_funding_allocation import plan_rebalance, PointsFundingAllocationError
-    from .points_funding_plan import plan_service_funding, PointsFundingPlanError
-    from .settlement import ProviderShare
     from engagement.funding_wallet import validate_order_funding_sources
     from rest_framework.exceptions import ValidationError as RestValidationError
     from types import SimpleNamespace

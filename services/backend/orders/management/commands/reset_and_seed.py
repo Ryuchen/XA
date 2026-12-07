@@ -113,7 +113,7 @@ class Command(BaseCommand):
         # ---------------- 系统数据重建 ----------------
         roles = self._rebuild_roles()
         self._rebuild_platform_account(User)
-        superuser = self._rebuild_superuser(User, roles['super_admin'])
+        self._rebuild_superuser(User, roles['super_admin'])
 
         # ---------------- 3 客服（分绑运营/财务/客服） ----------------
         cs_specs = [

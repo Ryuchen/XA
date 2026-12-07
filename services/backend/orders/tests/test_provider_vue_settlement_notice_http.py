@@ -1,7 +1,6 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import fronted_root
 """Approval messages describe posted, frozen and deposit amounts without claiming availability."""
 import json
-import os
 import shutil
 import subprocess
 from datetime import timedelta

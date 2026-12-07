@@ -13,7 +13,6 @@ from common.mysql_test_support import mysql_locking_statements, require_disposab
 from console import test_payroll_late_activity as salary_fixture
 from console.payroll_event_barrier import lock_payment_refund_events
 from console.payroll_models import PayrollEventBarrier, PayrollLock, PayrollSeparationSettlement
-from orders.models import Order
 from orders.tests import test_dispatch_real_workflow
 from stores.context import resolve_store, store_context
 from stores.db import transaction

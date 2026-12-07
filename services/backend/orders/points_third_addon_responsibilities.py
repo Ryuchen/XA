@@ -1,5 +1,4 @@
 """Unpaid add-on shares after an actual third main refund."""
-from rest_framework.exceptions import ValidationError
 
 
 def current(payment, *, lock=False, before=None, with_share_id=False, exclude_refund_id=None):

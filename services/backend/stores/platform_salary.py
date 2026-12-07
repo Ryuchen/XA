@@ -15,7 +15,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 from .context import store_context
 from .hosts import is_admin_host
 from .models import (PlatformAccount, PlatformAuditEvent, PlatformRoleGrant,
-                     PlatformSalaryConfirmation, PlatformSalaryPeriod, PlatformSalaryPlan, PlatformSalarySupplement, Store)
+                     PlatformSalaryConfirmation, PlatformSalaryPeriod, PlatformSalaryPlan, PlatformSalarySupplement)
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication, account_for_token
 from .platform_permissions import platform_may, platform_stores_for, require_live_platform_access
 

@@ -1,6 +1,5 @@
 from datetime import timedelta
 
-from users.qualifications import service_skill
 from rest_framework import serializers
 from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
 from django.contrib.auth import get_user_model
@@ -1528,16 +1527,9 @@ class CreateOrderSerializer(serializers.Serializer):
         attrs['required_provider_count'] = service.fulfillment_provider_count
         if attrs['provider_gender'] != 'ANY' and service.service_type != 'COMPANION':
             raise serializers.ValidationError('仅陪玩服务可选择男陪或女陪')
-        original_amount = service.price * attrs.get('game_rounds', 1) * service.billing_provider_count
 
-        # 老板分级折扣：discount_rate=100 表示原价
-        boss_type = account.boss_type
-        if boss_type and boss_type.is_active:
-            boss_rate = boss_type.discount_rate
-        else:
-            boss_rate = 100
-        from coupons.benefits import effective_boss_rate
-        boss_rate = effective_boss_rate(account)
+        # 老板分级折扣由 coupons.benefits.effective_boss_rate 统一推导，
+        # 这里只做入参校验，不再本地重复计算一份无人使用的折扣值。
 
         # A specified provider is a direct arrangement. Unspecified requests
         # enter the pool unless the buyer explicitly chooses voice audition.
@@ -1635,7 +1627,6 @@ class CreateOrderSerializer(serializers.Serializer):
         attrs['support_contact'] = selected_card(attrs.get('support_contact_id'))
 
         from .purchase_benefits import is_experience, prepare_purchase
-        from .pricing import resolve_commission_rate
         reservation_minutes = self.context.get('reservation_minutes')
         token = attrs.get('discount_selection_token')
         discount_enabled = getattr(settings, 'DISCOUNT_COMBINATIONS_PAYMENT_ENABLED', False)

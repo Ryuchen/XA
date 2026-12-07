@@ -4,7 +4,6 @@ from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
 from .models import Order, OrderOriginalShareTransfer, PointsNegotiationPosting
-from .points_checkout_test import require_isolated_checkout
 
 
 def verify_locked(order, *, include_release=False):

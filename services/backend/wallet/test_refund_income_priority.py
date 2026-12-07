@@ -9,7 +9,6 @@ from unittest.mock import MagicMock, patch
 from django.conf import settings
 from django.db import close_old_connections, connection
 from django.test import TestCase, TransactionTestCase, override_settings
-from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 

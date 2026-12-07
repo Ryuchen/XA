@@ -6,7 +6,6 @@ from django.db import close_old_connections, connections, transaction
 from django.test import skipUnlessDBFeature, override_settings
 from rest_framework.test import APITransactionTestCase
 from club_accounts.services import get_or_create_account_for_legacy_user
-from club_accounts.tokens import issue_account_tokens
 from engagement.confirmation import process_order
 from orders.models import Order, OrderRefund
 from orders.tests import test_settled_refunds as fixture_module

@@ -13,7 +13,7 @@ from engagement.models import OrderFundingAllocation
 from stores.db import transaction
 from .models import (OrderPointsFollowupFundingRevision, OrderPointsFundingAllocation, OrderPointsFundingRelease,
                      OrderPointsRefundSettlement, OrderPointsRefundSettlementPerson,
-                     OrderProvider, OrderSegmentFinancialSnapshot, PointsNegotiationPosting)
+                     OrderProvider, PointsNegotiationPosting)
 from .points_checkout_test import require_isolated_checkout
 from .points_funding_allocation import PointsFundingAllocationError
 from .points_funding_evidence import verified_order_allocations_locked

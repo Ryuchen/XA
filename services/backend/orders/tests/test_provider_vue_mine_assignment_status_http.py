@@ -1,13 +1,11 @@
 from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
 """Provider status reacts to real staff assignment, rejection and own status changes."""
 import json
-import os
 import subprocess
 from pathlib import Path
 
 from django.conf import settings
 from django.test import override_settings
-from rest_framework.test import APITransactionTestCase
 
 from club_accounts.tokens import issue_account_tokens
 from orders.tests import test_release_flow as flow

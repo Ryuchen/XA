@@ -1,5 +1,4 @@
-import calendar
-from datetime import datetime, timedelta
+from datetime import timedelta
 from stores.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -99,7 +98,7 @@ def issue(account, key, *, name, rate, quantity=1, scope='ALL', variant='', limi
 @transaction.atomic
 @skip_denied_benefit
 def grant_periodic(account):
-    from engagement.models import ClubOperationConfig, VipTier, MemberProfile
+    from engagement.models import ClubOperationConfig, VipTier
     from engagement.services import config, locked_profile
     if account.account_type != 'BOSS' or not config().vip_enabled:
         return

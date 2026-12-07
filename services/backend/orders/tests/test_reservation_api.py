@@ -16,7 +16,6 @@ from django.utils import timezone
 from django.test import override_settings
 from rest_framework.test import APITestCase
 
-from club_accounts.models import ClubAccount
 from club_accounts.services import (
     get_or_create_account_for_legacy_user,
     link_legacy_relations,

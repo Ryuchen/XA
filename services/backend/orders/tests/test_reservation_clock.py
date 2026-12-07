@@ -4,16 +4,14 @@ SQLite is an explicit test seam only.  Production timing is covered by the
 separate real-MySQL module; these tests never claim SQLite is a trusted clock.
 """
 from datetime import datetime, timedelta, timezone as dt_timezone
-from types import SimpleNamespace
 from unittest.mock import patch
 
-from django.db import connection
 from django.test import TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from club_accounts.tokens import issue_account_tokens
-from orders.models import Reservation, ReservationClockReceipt, ReservationSeatEvent
+from orders.models import Reservation, ReservationClockReceipt
 from orders.reservation_clock import (
     ClockSample,
     ClockConflict,
@@ -24,7 +22,6 @@ from orders.reservation_clock import (
     valid_bounds,
 )
 from orders.reservation_expiration import expire_due_reservations
-from orders.reservation_services import create_reservation
 from orders.reservation_team import create_team_reservation, decide, replace
 from orders.tests.factories import make_provider, make_service
 from orders.tests.test_reservation_api import ReservationApiTestBase, prepare_reservation_payment, slot

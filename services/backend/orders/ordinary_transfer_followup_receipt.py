@@ -20,7 +20,7 @@ def verify(run, witness_receipt_id):
     from users.receipt_usage_sources import _addon_release_facts, _require_current_unlocked_reads, order_facts
     from wallet.models import Transaction
     from .addon_funding_history import combined_at
-    from .models import (NegotiationExecution, OrderAddonFundingRelease, OrderAddonPayment,
+    from .models import (OrderAddonFundingRelease, OrderAddonPayment,
                          OrderOriginalShareTransfer, OrderPointsFundingAllocation, OrdinaryTransferFollowupRound)
     from .ordinary_followup_receipt import _allocation_source
     from .ordinary_refund_receipt_evidence import _verify_direct_deposit
@@ -57,7 +57,7 @@ def verify(run, witness_receipt_id):
         first_transfer = OrderOriginalShareTransfer.objects.filter(previous_segment__attribution__order=order).order_by('created_at', 'pk').first()
         if positive_pretransfer:
             from .ordinary_positive_pretransfer import verify as verify_positive_pretransfer
-            verified_first = verify_positive_pretransfer(order, before=first_transfer.created_at) if first_transfer else None
+            verified_first = verify_positive_pretransfer(order, before=first_transfer.created_at)[0] if first_transfer else None
         else:
             verified_first = verify_pretransfer_zero(order, before=first_transfer.created_at) if first_transfer else None
         if not verified_first or verified_first.pk != row.previous_id:

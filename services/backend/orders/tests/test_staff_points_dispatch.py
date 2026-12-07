@@ -12,7 +12,6 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from console.capacity_config import save_capacity
 from console.grab_config import save_grab_window
-from coupons.models import UserCoupon
 from engagement.models import PointFundingLot
 from orders.models import Order, OrderPointsRedemption, OrderPointsRefund, OrderStatusLog
 from orders.tests import test_points_redemption_preview as quote_fixture

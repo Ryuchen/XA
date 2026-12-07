@@ -3,7 +3,7 @@ from uuid import uuid4
 
 from django.test import override_settings
 from django.utils import timezone
-from rest_framework.test import APITestCase, APITransactionTestCase, APIClient
+from rest_framework.test import APITransactionTestCase, APIClient
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens

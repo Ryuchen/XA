@@ -11,7 +11,6 @@
    污染提现口径的统计与对账。
 """
 
-from django.test import override_settings
 from rest_framework.test import APITestCase
 
 from uuid import uuid4

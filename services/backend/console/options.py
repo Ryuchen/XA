@@ -6,7 +6,7 @@ from rest_framework.views import APIView
 
 from club_accounts.models import ClubAccount, LegacyAccountMap
 from announcements.models import Announcement
-from orders.models import GameCategory, Gameplay, Order, ServiceCategory, ServiceItem
+from orders.models import GameCategory, Gameplay, ServiceCategory, ServiceItem
 from engagement.models import ClubContent
 from orders.catalog import skill_service_q
 from users.models import BossType, EscortLevel, EscortProfile, CustomUser

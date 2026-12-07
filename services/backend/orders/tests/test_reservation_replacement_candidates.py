@@ -12,7 +12,7 @@ from rest_framework.test import APIClient, APITestCase
 from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
-from orders.models import Order, Reservation, ReservationSeat, ReservationSeatEvent
+from orders.models import Order, Reservation, ReservationSeatEvent
 from orders.reservation_services import create_reservation
 from orders.reservation_team import create_team_reservation, decide
 from orders.tests.factories import make_console_user, make_order, make_provider, make_service, make_user, make_wallet

@@ -5,7 +5,6 @@ from uuid import uuid4
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import transaction as django_transaction
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 

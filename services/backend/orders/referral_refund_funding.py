@@ -3,7 +3,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from stores.db import transaction
 
-from .models import (Order, OrderRefund, ReferralRefundFunding, ReferralRefundFundingAction,
+from .models import (Order, ReferralRefundFunding, ReferralRefundFundingAction,
                      ReferralRefundFundingRelease)
 
 

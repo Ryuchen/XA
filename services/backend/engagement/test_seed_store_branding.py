@@ -7,7 +7,7 @@ from django.test import TestCase, override_settings
 
 from engagement.models import BroadcastRule, LotteryCampaign
 from engagement.services import default_broadcast_template
-from stores.context import current_store, resolve_store, store_context
+from stores.context import current_store, store_context
 from stores.tests_hosts import xinan_store
 
 

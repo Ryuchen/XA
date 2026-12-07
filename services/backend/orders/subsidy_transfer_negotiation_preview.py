@@ -1,5 +1,4 @@
 """Read-only evidence for a transferred free safety-box negotiation."""
-from django.conf import settings
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction

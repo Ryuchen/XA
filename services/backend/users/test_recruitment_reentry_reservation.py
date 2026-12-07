@@ -8,7 +8,6 @@ from django.utils import timezone
 from rest_framework.test import APIClient, APITestCase
 
 from club_accounts.models import ClubAccount
-from console.recruitment_admission import PERMISSIONS
 from console.reservation_deadlines import save_deadlines
 from orders.models import Reservation, ReservationClockReceipt, ReservationStatusLog
 from orders.tests.factories import make_service

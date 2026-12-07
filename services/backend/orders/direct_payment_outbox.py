@@ -7,7 +7,6 @@ import logging
 import uuid
 from datetime import timedelta
 
-from stores.conf import settings
 from stores.db import transaction
 from django.utils import timezone
 

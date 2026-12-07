@@ -1,12 +1,11 @@
 from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
 """A real staff reply reaches the provider message-center entry and chat."""
 import json
-import os
 import subprocess
 from pathlib import Path
 
 from django.conf import settings
-from django.test import TransactionTestCase, override_settings
+from django.test import override_settings
 from rest_framework.test import APIClient
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations

@@ -1,5 +1,5 @@
 """Recover control audit from committed store withdrawal facts, never money."""
-from django.db import DatabaseError, transaction
+from django.db import transaction
 
 from .context import store_context
 from .models import PlatformAccount, PlatformAuditEvent, PlatformWithdrawalAuditReceipt, Store

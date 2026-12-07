@@ -16,8 +16,7 @@ from rest_framework.exceptions import ValidationError
 from stores.context import current_database, current_store
 from stores.db import connection, transaction
 from .models import (Order, OrderOriginalAttribution, OrderOriginalShareTransfer, OrderParticipationSegment,
-    OrderPointsFundingAction, OrderPointsFundingAllocation, OrderPointsFundingRelease, OrderPointsRefund,
-    OrderPointsSettlement, OrderPointsSettlementFunding, OrderPointsRefundSettlementFunding, OrderPointsTransferFundingRelease,
+    OrderPointsFundingAction, OrderPointsFundingAllocation, OrderPointsFundingRelease, OrderPointsSettlement, OrderPointsSettlementFunding, OrderPointsRefundSettlementFunding, OrderPointsTransferFundingRelease,
     OrderRefund, OrderSegmentFinancialSnapshot, Reservation, ReservationPointsCancelFundingEvidence,
     ReservationPointsCancelFundingRelease)
 from .points_checkout_test import require_isolated_checkout

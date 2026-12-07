@@ -8,7 +8,7 @@ from django.test import override_settings
 from rest_framework.test import APIClient, APITransactionTestCase
 
 from club_accounts.tokens import issue_account_tokens
-from orders.models import LegacyClockCutover, Order
+from orders.models import LegacyClockCutover
 from orders.tests import test_legacy_clock_cutover as fixture
 from wallet.models import Transaction
 

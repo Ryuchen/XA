@@ -14,7 +14,6 @@ from club_accounts.services import get_or_create_account_for_legacy_user, link_l
 from club_accounts.tokens import issue_account_tokens
 from engagement.models import MemberProfile, RewardItem
 from orders.tests.factories import make_console_user, make_provider, make_service, make_service_category, make_user
-from orders.tests.test_release_flow import screenshot
 from wallet.models import RechargeRecord, Transaction
 from wallet.services import get_wallet
 

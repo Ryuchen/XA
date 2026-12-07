@@ -8,7 +8,6 @@ import hashlib
 import json
 from datetime import datetime
 
-from django.conf import settings
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 

@@ -52,7 +52,7 @@ def refunded_reproposal_scope(order, payment, facts, handover=None):
 def source_locked(order, payment, target_account_id, *, pending_handover_id=None, require_active_source=False):
     from django.db.models import Q
     from .addon_handover import current_responsibilities
-    from .models import (OrderAddonHandover, OrderPointsTransferFollowupFundingRevision,
+    from .models import (OrderPointsTransferFollowupFundingRevision,
                          OrderProvider, OrderProviderCompletionFact, OrderParticipationSegment,
                          PointsNegotiationPosting, PointsHandoverRefundInvalidation, OrderPointsFundingAllocation)
     from .points_transfer_followup_funding import plan_locked

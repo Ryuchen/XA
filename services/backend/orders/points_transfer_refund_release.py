@@ -11,7 +11,6 @@ from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
 from .models import OrderPointsFundingAllocation, OrderPointsFundingRelease, OrderPointsFundingReleaseEvidence
-from .points_checkout_test import require_isolated_checkout
 from .points_funding_allocation import PointsFundingAllocationError, plan_release
 from .points_funding_release import _digest, first_release_hash_matches
 from .points_negotiation_preview import funding_after_refund

@@ -168,7 +168,6 @@ def lock_transfer_snapshot(order, catalog_service, *, provider=None):
     The caller holds the order and service rows and takes the category lock in
     the same order as the configuration writer. No money is settled here.
     """
-    from django.conf import settings
     from stores.db import transaction
     from .models import GameCategory, GameCommissionProfile, OrderPaidServiceScope
     from .prestart_handoff import _purchased_service

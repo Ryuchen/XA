@@ -3,7 +3,7 @@ from rest_framework.response import Response
 from wallet.models import ProviderReport
 from .models import Order, OrderProvider
 from .state_machine import transition, IllegalTransitionError
-from .services import complete_fulfillment, push_message_safe
+from .services import complete_fulfillment
 from .notifier import notify_order_update
 from .settlement import SettlementError
 

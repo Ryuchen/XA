@@ -1,0 +1,33 @@
+# 后端静态检查：只开「几乎不可能误报」的规则，作为 CI 门禁。
+#
+# 为什么不用 ruff 默认规则集：0.17 的默认集合已远超 pyflakes，
+# 在现有代码上一次跑出 1 万多条（I001 排序、RUF012 类属性等），
+# 会让门禁失去意义。这里显式列出要守的规则，新增规则须经评审后再加。
+#
+# 为什么不直接开整个 B（bugbear）：B023 / B905 在现有代码里有数百条，
+# 属于「值得看但不是本次范围」的存量，先不纳入门禁，避免一次性冻结大额存量。
+
+target-version = "py313"
+line-length = 120
+include = ["*.py"]
+extend-exclude = ["*/migrations/*"]
+
+[lint]
+select = [
+    "F",      # Pyflakes：未定义名、未使用导入/变量、重复定义、f-string 占位
+    "B018",   # bugbear：无意义表达式（例如只写了一个变量名，什么也没做）
+    "E9",     # 语法/IO/缩进等硬错误
+]
+
+[lint.per-file-ignores]
+# 测试里为了覆盖异常分支，偶尔会先构造后不用；这类仍需人工判断，不在门禁里拦。
+"**/tests/**" = ["F841"]
+"**/test_*.py" = ["F841"]
+"**/conftest.py" = ["F401"]
+# settings 派生文件刻意 `from .settings import *`，沿用既有 noqa 写法。
+# 这些模块里显式引用父配置的符号会被 F405 误报，属于该写法的固有噪声。
+"config/*settings*.py" = ["F405"]
+
+[lint.isort]
+# 保留仓库既有的 import 分组习惯（本项目未启用 isort 规则，此处仅防误改）。
+combine-as-imports = true

@@ -2,7 +2,6 @@ import copy
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import DatabaseError
 from django.test import TestCase, override_settings
 from rest_framework.exceptions import ValidationError

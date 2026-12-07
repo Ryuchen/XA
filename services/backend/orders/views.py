@@ -8,7 +8,7 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
 from stores.db import transaction
 from stores.context import current_currency_name
-from django.db.models import Avg, Count, F, Prefetch, Q, Sum, prefetch_related_objects
+from django.db.models import Avg, Count, Prefetch, Q, prefetch_related_objects
 from django.utils import timezone
 from rest_framework import serializers as rest_serializers
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -20,7 +20,7 @@ from rest_framework.views import APIView
 from club_accounts.models import ClubAccount, LegacyAccountMap
 from club_accounts.permissions import IsClubAccountAuthenticated, resolve_club_account
 from console.permissions import HasConsolePerm, get_account_permissions
-from users.models import EscortProfile, EscortSchedule
+from users.models import EscortProfile
 from wallet.book_snapshot import wallet_book_read
 from wallet.models import IdempotencyKey, ProviderReport, Transaction, get_platform_wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
@@ -56,7 +56,6 @@ from .services import (
     push_message_safe as _push_message_safe,
     refund_to_customer as _refund_to_customer,
     schedule_auto_cancel as _schedule_auto_cancel,
-    settle_order,
     complete_fulfillment,
     sync_single_provider_share,
 )
@@ -740,7 +739,6 @@ class CreateOrderView(APIView):
         provider_accounts = serializer.validated_data['provider_accounts']
         support_contact = serializer.validated_data.get('support_contact')
         user_coupon = serializer.validated_data.get('user_coupon')
-        commission_rate = serializer.validated_data['commission_rate']
         inviter = serializer.validated_data.get('inviter')
         provider_account = provider_accounts[0] if provider_accounts else None
         inviter_account = serializer.validated_data['inviter_account']

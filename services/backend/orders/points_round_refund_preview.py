@@ -5,7 +5,7 @@ caller holds the same order/money transaction until its proposal is stored.
 """
 from dataclasses import asdict
 
-from django.db.models import Q, Sum
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
@@ -14,12 +14,8 @@ from stores.db import transaction
 def preview_locked(case_id, *, refund_equivalent_units, _allow_unsettled_addons=True):
     from .financial_lock import lock_order_money
     from .models import (AfterSale, Order, OrderAddonPayment, OrderParticipationSegment,
-                         OrderSegmentPersonSettlement, OrderSegmentSettlementManifest,
-                         PointsFollowupTransferRevision, OrderPointsFundingReleaseEvidence,
                          OrderOriginalShareTransfer)
     from .points_transfer_refund_access import permits
-    from .points_transfer_followup_funding import plan_locked
-    from .points_followup_transfer_revision import verify_locked
     from .points_funding_plan import PointsFundingPlanError
     from .points_service_refund import _plan
     from .points_negotiation_preview import funding_after_refund

@@ -15,7 +15,7 @@ from orders.tests.factories import make_service
 from orders.tests import test_multi_transferred_team_refunds as multi
 from orders.tests.test_report_realtime import RecordingLayer
 from users.models import EscortProfile, ProviderQualification
-from wallet.models import IncomeHold, Transaction
+from wallet.models import IncomeHold
 
 
 INCOMES = (787,2700,1350,2362,1800,1001)

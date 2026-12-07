@@ -2,8 +2,7 @@ import uuid
 from decimal import ROUND_HALF_UP, Decimal
 
 from django.conf import settings
-from django.db import IntegrityError, models
-from stores.db import transaction
+from django.db import models
 from stores.context import current_currency_name
 
 from .money import COIN_UNIT_CHOICES, LEGACY_COIN_UNITS, coin_cash_parts, convert_coin_units, submitted_coin_units

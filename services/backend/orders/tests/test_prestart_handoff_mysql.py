@@ -8,7 +8,7 @@ from django.test import TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
-from orders.models import Order, OrderPrestartHandoff, OrderProvider
+from orders.models import OrderPrestartHandoff, OrderProvider
 from orders.tests.factories import make_console_user, make_order, make_provider, make_user
 
 

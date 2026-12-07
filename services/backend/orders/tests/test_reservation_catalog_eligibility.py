@@ -1,5 +1,4 @@
 """Reservation creation follows the existing catalog and skill contracts."""
-from datetime import timedelta
 from unittest.mock import patch
 
 from django.test import override_settings

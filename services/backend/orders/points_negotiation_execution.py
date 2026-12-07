@@ -88,7 +88,6 @@ def _verify_transfer_terms_from_facts(posting, facts, history):
 
 
 def verify_participants(posting):
-    from .models import OrderSegmentFinancialSnapshot
     rows = posting.participants
     from .points_native_transfer_refund import signed
     if signed(posting.proposal):

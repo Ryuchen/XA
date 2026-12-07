@@ -18,7 +18,6 @@ from stores.db import transaction
 from .models import (Order, OrderOriginalAttribution, OrderOriginalShareTransfer,
                      OrderParticipationSegment, OrderSegmentFinancialCoverage,
                      OrderSegmentFinancialSnapshot, OrderSegmentTransferBasis)
-from .points_checkout_test import require_isolated_checkout
 from .points_transfer_refund_preview import preview_locked
 
 

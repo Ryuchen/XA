@@ -1,4 +1,4 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import current_http, fronted_root
 """Actual two-provider handoff reaches both Vue pages and all order parties."""
 import json
 import os

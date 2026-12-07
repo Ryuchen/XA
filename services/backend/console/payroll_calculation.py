@@ -4,11 +4,11 @@ import hashlib
 import json
 import os
 from collections import defaultdict
-from datetime import date, datetime, time, timedelta, timezone as datetime_timezone
+from datetime import datetime, time, timedelta, timezone as datetime_timezone
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
-from django.db.models import CharField, DateTimeField, Exists, F, OuterRef, Q, Subquery, Sum
+from django.db.models import CharField, DateTimeField, Exists, OuterRef, Q, Subquery, Sum
 from django.db.models.fields.json import KT
 from django.db.models.functions import Cast, Coalesce
 from django.utils import timezone
@@ -879,7 +879,6 @@ def operating_roi(first, last, *, include_platform_service_fees=False):
     # payment/refund events. Use them only when the two periods coincide;
     # otherwise show the real revenue and leave ROI pending reconciliation.
     from engagement.models import OrderFundingAllocation
-    from orders.models import OrderAddonPayment, OrderRefund
     from orders.models import OrderOriginalShareTransfer, OrderPrestartHandoff
     cohort_ids = {row.pk for row in rows if row.amount > 0}
     cost_review = (set(revenue['invalid_order_ids']) | set(revenue['invalid_points_order_ids'])

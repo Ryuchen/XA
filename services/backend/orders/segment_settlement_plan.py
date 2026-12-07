@@ -131,7 +131,7 @@ def build_segment_settlement_plan(order, *, now=None, allow_recorded=False, _all
                 from .ordinary_positive_pretransfer import verify as verify_positive_pretransfer
                 from django.core.exceptions import ValidationError as DjangoValidationError
                 try:
-                    has_agreement = bool(verify_positive_pretransfer(order, before=transfer.created_at))
+                    has_agreement = verify_positive_pretransfer(order, before=transfer.created_at)[0] is not None
                 except DjangoValidationError:
                     _fail('转单前退款原协商待核对')
         if not has_agreement:

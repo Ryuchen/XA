@@ -86,7 +86,7 @@ def capture(handover, refund):
                     from .ordinary_positive_pretransfer import verify as verify_first
                 else:
                     from .ordinary_zero_pretransfer import verify as verify_first
-                verified = verify_first(order, before=transfer.created_at)
+                verified = verify_first(order, before=transfer.created_at)[0]
                 if not verified or verified.pk != first.pk:
                     raise ValidationError('待确认接替原协商与转单不一致')
         else:

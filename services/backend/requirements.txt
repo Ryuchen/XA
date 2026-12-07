@@ -14,3 +14,6 @@ Pillow>=10.0,<12
 cryptography>=46,<51
 qrcode==8.2
 mutagen>=1.47,<2
+
+# 后端静态检查门禁（CI 用），规则集见 services/backend/ruff.toml。
+ruff==0.17.6

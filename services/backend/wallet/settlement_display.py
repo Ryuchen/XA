@@ -3,8 +3,7 @@ from collections import defaultdict
 
 from django.conf import settings
 from django.db.models import BooleanField, Case, Count, Exists, F, OuterRef, Q, Sum, Value, When, prefetch_related_objects
-from rest_framework import serializers
-from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
+from identifiers.serializers import EntityNumberListSerializer
 from identifiers.services import prime_entity_numbers
 
 from club_accounts.models import LegacyAccountMap

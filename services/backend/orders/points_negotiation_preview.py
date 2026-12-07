@@ -20,7 +20,7 @@ from users.models import EscortProfile
 from wallet.models import Transaction
 
 from .models import (AfterSale, Order, OrderPointsFundingAllocation, OrderPointsSettlement, OrderProvider,
-                     OrderSegmentFinancialSnapshot, PointsNegotiationTerms)
+                     PointsNegotiationTerms)
 from .points_checkout_test import require_isolated_checkout, settlement_enabled
 from .points_funding_allocation import PointsFundingAllocationError, plan_release
 from .points_funding_evidence import verify_order_funding

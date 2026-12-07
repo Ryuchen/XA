@@ -58,7 +58,7 @@ def verify_locked(order):
             raise ValidationError('转单前协商凭证缺失')
         from django.core.exceptions import ValidationError as DjangoValidationError
         try:
-            previous = verify_pretransfer(order, before=transfer.created_at)
+            previous = verify_pretransfer(order, before=transfer.created_at)[0]
         except DjangoValidationError as exc:
             raise ValidationError('转单前协商凭证待核对') from exc
         if not previous or previous.pk != marker:

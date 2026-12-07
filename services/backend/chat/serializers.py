@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
+from identifiers.serializers import EntityNumberModelSerializer
 
 from common.media import build_media_url
 from .models import ChatMessage, ChatSession

@@ -70,7 +70,6 @@ def verify_followup_person_locked(order, revision, share, assignment):
     B's report was approved before this aftersale. Its audited payout remains
     unchanged; the separately agreed refund share proves the reduced credit.
     """
-    from .services import missing_report_evidence
     settlement = OrderPointsRefundSettlement.objects.select_for_update().filter(posting=revision.posting).first()
     people = list(OrderPointsRefundSettlementPerson.objects.select_for_update().filter(settlement=settlement)
                   .select_related('report', 'income_transaction__wallet', 'segment')) if settlement else []

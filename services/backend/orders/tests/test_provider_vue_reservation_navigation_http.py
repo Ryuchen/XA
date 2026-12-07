@@ -1,7 +1,6 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import fronted_root
 """Navigation between real reservations preserves the selected route."""
 import json
-import os
 import subprocess
 from datetime import timedelta
 from pathlib import Path

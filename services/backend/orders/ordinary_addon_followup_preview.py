@@ -5,11 +5,9 @@ a refund; agreement and execution re-read it under the same order lock.
 """
 from dataclasses import dataclass
 
-from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
-from .points_checkout_test import require_isolated_checkout
 from .settlement import SettlementError
 
 

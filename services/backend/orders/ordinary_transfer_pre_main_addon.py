@@ -143,7 +143,7 @@ def capture(run):
     from .addon_funding_history import combined_at
     from .addon_payment import verify_receipt
     from .addon_refund_share_allocation import verify as verify_shares
-    from .models import OrderAddonPayment, OrderOriginalShareTransfer, OrderSegmentFinancialSnapshot
+    from .models import OrderAddonPayment, OrderSegmentFinancialSnapshot
     from .ordinary_refund_receipt_evidence import _verify_direct_deposit
     from .points_funding_plan import plan_service_funding
     from .ordinary_transfer_event_scope import segment_lines_at

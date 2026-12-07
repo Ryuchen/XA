@@ -113,16 +113,8 @@ def record_payment_locked(payment, before):
 
 def verify_payment_current_read(run):
     """Check payment-time paid rows without re-entering the funding replay."""
-    from datetime import timedelta
-    from types import SimpleNamespace
-    from django.conf import settings
-    from django.utils.dateparse import parse_datetime
-    from wallet.models import Transaction
     from .addon_payment import verify_receipt
-    from .models import OrderSegmentPersonSettlement, PointsNegotiationPosting, PointsVoluntaryPaidPaymentEvidence
-    from .points_transfer_paid_addons import verify as verify_addons
-    from .segment_settlement import _hash, _report_versions, _valid_tx
-    from .settlement import SettlementError
+    from .models import PointsVoluntaryPaidPaymentEvidence
     evidence = PointsVoluntaryPaidPaymentEvidence.objects.filter(funding_run=run).first()
     if not evidence:
         return None
@@ -185,7 +177,7 @@ def verify_historical_paid(order, paid, cutoff, manifest_id):
     from django.conf import settings
     from django.utils.dateparse import parse_datetime
     from wallet.models import Transaction
-    from .models import OrderSegmentPersonSettlement, PointsNegotiationPosting
+    from .models import OrderSegmentPersonSettlement
     from .points_transfer_paid_addons import verify as verify_addons
     from .segment_settlement import _hash, _report_versions, _valid_tx
     from .settlement import SettlementError

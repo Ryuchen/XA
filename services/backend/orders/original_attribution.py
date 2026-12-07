@@ -51,7 +51,7 @@ def _attribution(order):
             from django.core.exceptions import ValidationError as DjangoValidationError
             from .ordinary_positive_pretransfer import verify as verify_positive_pretransfer
             try:
-                if not verify_positive_pretransfer(order, before=timezone.now()):
+                if verify_positive_pretransfer(order, before=timezone.now())[0] is None:
                     return None
             except DjangoValidationError:
                 return None

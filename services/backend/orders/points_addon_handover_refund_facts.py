@@ -204,8 +204,6 @@ def first_refund_facts(refund, *, receipt_id=None, _memo=None):
             or proposal.payment_id != payment.pk or payment.intent.order_id != order.pk
             or proposal.status != 'ACCEPTED' or proposal.amount != refund.amount):
         raise ValidationError('接替后退款事件范围待核对')
-    prior_own = [item for item in earlier if item.payment_id == payment.pk
-                 and item.created_at < handovers[-1].accepted_at]
     try:
         if team_run:
             from .addon_funding_release import verify_run

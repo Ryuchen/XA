@@ -136,7 +136,7 @@ class NegotiationExecutionPostingTests(APITestCase):
     def test_exception_after_boss_credit_rolls_back_all_funds_and_receipts(self):
         from unittest.mock import patch
         from engagement.models import OrderFundingAllocation, PointFundingLot
-        from wallet.models import RefundDepositDeficit, get_platform_wallet
+        from wallet.models import RefundDepositDeficit
         from orders.models import NegotiationExecution
         boss = get_wallet(user=self.boss, account=self.boss_account)
         player = get_wallet(user=self.a, account=self.a_account)
@@ -277,7 +277,6 @@ class NegotiationExecutionPostingTests(APITestCase):
         self.assertEqual((allocation['amount'], allocation['retained'], allocation['settled']), (0, 4000, True))
 
     def test_full_refund_restores_eligible_coupon_and_records_result(self):
-        from coupons.models import UserCoupon
         from orders.tests.factories import make_user_coupon
         player = get_wallet(user=self.a, account=self.a_account)
         player.balance = 6000; player.save(update_fields=['balance'])

@@ -18,7 +18,6 @@ from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import get_account_permissions, is_console_account
 from users.models import EscortProfile
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units, submitted_coin_units
-from wallet.models import Transaction
 from wallet.settlement_clocks import require_clock
 from .amount_contract import order_amount_units
 from .financial_lock import lock_existing_order_money

@@ -148,7 +148,7 @@ def verify_original_addons(order, settlement, person, boundary, *, receipt_id=No
 
 
 def verify_current(posting, release, *, receipt_id=None):
-    from .models import (OrderAddonPayment, OrderProvider, OrderPointsSettlement,
+    from .models import (OrderProvider, OrderPointsSettlement,
                          OrderOriginalShareTransfer,
                          PointsFirstRefundPaidPersonEvidence)
     from .points_service_participation import service_snapshots

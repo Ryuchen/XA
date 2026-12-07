@@ -1,7 +1,6 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import fronted_root
 """A real review notice and new report keep their correct browser location."""
 import json
-import os
 import subprocess
 from pathlib import Path
 

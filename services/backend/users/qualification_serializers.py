@@ -2,7 +2,7 @@ import json
 from collections.abc import Mapping
 from stores.db import transaction
 from rest_framework import serializers
-from identifiers.serializers import EntityNumberModelSerializer, EntityNumberListSerializer
+from identifiers.serializers import EntityNumberModelSerializer
 from orders.models import GameCategory
 from wallet.config_amounts import canonical_config_amounts, config_coin_units
 from .models import ProviderQualification

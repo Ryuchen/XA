@@ -14,7 +14,6 @@ from datetime import timedelta
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from club_accounts.models import ClubAccount
 from club_accounts.services import get_or_create_account_for_legacy_user
 from console.ban_utils import BAN_LOCKED_FIELDS
 from console.models import AccountBan, AdminAuditLog

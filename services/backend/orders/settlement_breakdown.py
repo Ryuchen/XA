@@ -26,7 +26,6 @@ from .addon_funding_models import OrderAddonSettlement, OrderSegmentAddonSettlem
 from .addon_payment_models import OrderAddonPayment
 from .models import (
     Order,
-    OrderProvider,
     OrderSegmentFinancialSnapshot,
     OrderSegmentPersonSettlement,
     OrderSegmentReport,

@@ -1,6 +1,5 @@
 from django.db import IntegrityError
 from stores.db import transaction
-from django.db.models import F
 from django.utils import timezone
 from rest_framework.response import Response
 from rest_framework.views import APIView

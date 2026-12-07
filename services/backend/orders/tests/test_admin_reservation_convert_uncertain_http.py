@@ -10,7 +10,7 @@ from club_accounts.services import get_or_create_account_for_legacy_user, link_l
 from club_accounts.tokens import issue_account_tokens
 from orders.models import Order
 from orders.tests.factories import make_console_user, make_provider, make_service, make_user, make_wallet
-from wallet.models import Transaction, Wallet
+from wallet.models import Transaction
 
 
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,

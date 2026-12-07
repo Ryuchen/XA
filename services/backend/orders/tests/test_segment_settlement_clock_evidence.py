@@ -50,7 +50,6 @@ class SegmentSettlementClockEvidenceTest(APITransactionTestCase):
     prepare = fixture.SegmentSettlementPlanTest.prepare
     act = fixture.SegmentSettlementPlanTest.act
     review = fixture.SegmentSettlementPlanTest.review
-    finished_order = fixture.SegmentSettlementPlanTest.finished_order
     submit_and_approve = fixture.SegmentSettlementPlanTest.submit_and_approve
 
     def finished_order(self):

@@ -1,4 +1,4 @@
-from common.fronted_test_support import ReactLiveHTTPTestCase, current_http, fronted_root
+from common.fronted_test_support import current_http, fronted_root
 """The outgoing and incoming providers read their handoff in current React controls."""
 import json
 import os

@@ -71,7 +71,7 @@ def record_locked(order, transfer, *, source_kind='TRANSFER', source_id=None):
         from .ordinary_positive_pretransfer import verify as verify_positive_pretransfer
         from django.core.exceptions import ValidationError as DjangoValidationError
         try:
-            positive_pretransfer = verify_positive_pretransfer(order, before=first_transfer.created_at)
+            positive_pretransfer = verify_positive_pretransfer(order, before=first_transfer.created_at)[0]
         except DjangoValidationError as exc:
             raise ValidationError('转单前正退款凭证待核对') from exc
     if (not permits(order, allow_addon_refund=True, allow_addon_handover=True)
@@ -259,7 +259,7 @@ def verify_locked(revision):
         first_transfer = OrderOriginalShareTransfer.objects.filter(
             previous_segment__attribution__order_id=revision.order_id).order_by('created_at', 'pk').first()
         try:
-            first_positive = verify_positive_pretransfer(revision.order, before=first_transfer.created_at) if first_transfer else None
+            first_positive = verify_positive_pretransfer(revision.order, before=first_transfer.created_at)[0] if first_transfer else None
         except DjangoValidationError as exc:
             raise ValidationError('转单前正退款凭证异常') from exc
         if not first_positive or first_positive.pk != positive_id or positive_id not in revision.snapshot.get('receipts', []):

@@ -17,7 +17,6 @@ from club_accounts.tokens import issue_account_tokens
 from common.mysql_test_support import require_disposable_mysql
 from console.models import AdminAuditLog, AdminMembership, AdminRole
 from console.store_roles import ORDER_EXPORT_AUDIT_FINANCE, ORDER_EXPORT_AUDIT_VIEW
-from orders.models import Order
 from orders.tests.factories import make_console_user, make_order, make_service, make_user
 from stores.context import resolve_store, store_context
 from stores.license_codes import _activate_after_verified_store_auth, issue

@@ -8,7 +8,7 @@ from stores.db import transaction
 from django.conf import settings
 from django.utils import timezone
 
-from .models import KookDispatchRecord, Order
+from .models import Order
 
 
 @shared_task

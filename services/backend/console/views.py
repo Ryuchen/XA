@@ -70,9 +70,7 @@ from orders.services import (
     refresh_escort_status,
     refund_to_customer,
     schedule_auto_cancel as _schedule_auto_cancel,
-    settle_order,
     complete_fulfillment,
-    sync_single_provider_share,
     approve_order_report,
 )
 from orders.notifier import notify_order_update, notify_report_update, notify_evaluation_update
@@ -91,8 +89,6 @@ from wallet.book_snapshot import wallet_book_read
 from wallet.config_amounts import config_coin_units
 from wallet.models import (
     COMMISSION_RATE_KEY,
-    MIN_WITHDRAW_AMOUNT_KEY,
-    WITHDRAW_TAX_RATE_KEY,
     DisposeRecord,
     ProviderReport,
     RechargeRecord,
@@ -100,20 +96,16 @@ from wallet.models import (
     Transaction,
     Wallet,
     WithdrawRequest,
-    get_commission_rate,
-    get_min_withdraw_amount,
     get_platform_wallet,
-    get_withdraw_tax_rate,
 )
 from wallet.services import WalletAddressingError, claim_fund_write, get_wallet, peek_fund_write
 from wallet.receipts import fund_success, recover_fund_result
 from common.media import build_media_url
 
 from .ban_utils import active_ban_for, apply_ban, lift_ban
-from .deposit_refund import refund_deposit
 from .dashboard import DashboardRangeSerializer, player_order_metrics
 from .mixins import EnvelopeViewSetMixin, WalletBookReadViewSetMixin
-from .models import AccountBan, AdminAuditLog, AdminMembership, AdminRole
+from .models import AccountBan
 from .permissions import (
     PERMISSION_GROUPS,
     IsConsoleUser,
@@ -2092,7 +2084,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if positive_before_first_hint and not in_flight_refund:
                     from orders.ordinary_positive_pretransfer import verify as verify_positive_pretransfer
                     try:
-                        positive_execution = verify_positive_pretransfer(locked_order, before=timezone.now())
+                        positive_execution = verify_positive_pretransfer(locked_order, before=timezone.now())[0]
                         in_flight_refund = bool(positive_execution)
                     except DjangoValidationError as exc:
                         raise IllegalTransitionError('转单前退款原协商待核对') from exc
@@ -2237,7 +2229,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             previous_segment__attribution__order=locked_order).order_by('created_at', 'pk').first()
                         try:
                             prior_execution = positive_execution or verify_positive_pretransfer(locked_order,
-                                before=earlier_transfer.created_at if earlier_transfer else timezone.now())
+                                before=earlier_transfer.created_at if earlier_transfer else timezone.now())[0]
                             if len(prior_execution.proposal.affected_accounts) == 1:
                                 closed_account = prior_execution.proposal.affected_accounts[0]
                                 from orders.transfer_limit import verified_terminated_segment
@@ -2734,7 +2726,6 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         """
         from orders.pricing import (
             resolve_active_promotion,
-            resolve_commission_rate_with_source,
             promotion_available_for_new_order,
         )
 
@@ -2760,7 +2751,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             data = quote(service,amount,profile=escort_profile,promotion=promotion,override=override_from(request.query_params))
         except PricingError as exc:
             return Response({'code':400,'msg':str(exc)},status=400)
-        rate, source = data['commission_rate'],data['commission_source']
+        source = data['commission_source']
         label_map = {
             'promotion': f'活动定价（{promotion.title}）' if promotion else '活动定价',
             'level': f'等级抽成（{escort_profile.level.name}）'

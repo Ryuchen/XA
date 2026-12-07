@@ -9,7 +9,6 @@ from rest_framework.test import APIClient, APITransactionTestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
-from orders.models import Order
 from orders.tests import test_release_flow as flow
 from orders.tests.factories import make_provider
 from orders.tests import test_negotiated_transfer_refund

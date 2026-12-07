@@ -1,16 +1,8 @@
 """A catalog import cannot reclassify a completed service or gift order."""
-import io
-import json
-import subprocess
-from pathlib import Path
 
 from django.test import override_settings
 from rest_framework.test import APITestCase
-from common.mysql_test_support import call_test_catalog_import
 
-from orders.management.commands.seed_club_catalog import CATALOG
-from orders.models import Order
-from orders.tests.factories import make_service, make_service_category
 from orders.tests import test_release_flow as release_flow
 
 
