@@ -8,8 +8,8 @@
 
 | 目录 | 定位 | 内容 | 维护规则 |
 | --- | --- | --- | --- |
-| [prd/](prd/README.md) | 需求基线 | 01–36 编号 PRD：业务规则、产品决策、差距与验收、源码复核 | 业务规则以用户最新决定为准；决策编号 D 不复用 |
-| [development/](development/README.md) | 研发方案与进度 | 01–27 编号主文档＋[topics/](development/topics/README.md) 领域专题＋追踪生成脚本 | 进度单一口径：16/18/19；专题按领域归档 |
+| [prd/](prd/README.md) | 需求基线 | 截至 PRD 40：业务规则、产品决策、差距与验收、源码复核 | 业务规则以用户最新决定为准；决策编号 D 不复用 |
+| [development/](development/README.md) | 研发方案与进度 | 截至开发 32 的编号主文档、[SPEC](development/SPEC.md)＋[topics/](development/topics/README.md) 领域专题＋追踪生成脚本 | 进度单一口径：16/18/19；专题按领域归档 |
 | [architecture/](architecture/README.md) | 架构设计 | 当前设计基线（SaaS 目标架构、重构计划）＋历史参考（早期架构/ER/时序） | 历史资料不代表已实现；新设计入当前基线区 |
 | [ops/](ops/README.md) | 运维与执行记录 | deployment/ 部署方案、integrations/ 外部接入、records/  dated 执行记录、场景夹具目录 | 记录命名带日期；可执行配置在仓库 `deploy/`，本目录只放文档 |
 | [history/](history/README.md) | 历史归档 | 被取代的旧 PRD、旧审计、旧 UI 评审；设计资料与视觉方向记录归档（design-20261117、design-directions-20261117）；只读追溯 | 只归档不删除；不得作为当前实现或验收依据 |
@@ -36,14 +36,14 @@ Wiki 由代码与文档生成；目录结构调整后建议在 Qoder Knowledge C
 - **后端研发**：AGENTS.md → development/README → 01 架构多租户 → 09 契约工作包 → 16 进度 → 18 剩余任务 → 对应 topics 领域专题。
 - **前端开发**：fronted/README 与 DESIGN.md → prd/34 模块闭环 → prd/08 页面接口追踪 → development/13 事件契约。
 - **测试/验收**：development/10 测试发布回滚 → prd/07 T 场景 → development/11 追踪 → fronted/verification-matrix。
-- **运维/发布**：deploy/README → ops/deployment/RELEASE_READINESS → ops/deployment/TENCENT_DEPLOYMENT_PLAN → development/26 M8 门禁。
+- **运维/发布**：[发布说明](ops/deployment/RELEASE_READINESS.md) → [开发 10 的逐店上线](development/10-测试发布与回滚.md#4-逐店上线)。只在追溯时查历史部署。
 - **新成员**：根 README → 本文件 → development/26 总体规划 → development/27 SDLC 流程 → CONTRIBUTING。
 
 ## 4. 文档格式标准（企业级）
 
 ### 4.1 命名与编号
 
-- **编号主文档**：`NN-中文标题.md`（prd 01–36、development 01–27）。编号只增不改不复用；缺号（development 20/21）保留空缺，不重排既有编号。prd 原 33 号重复（SaaS License 与历史切换方案），历史切换方案已于 2026-11-17 改号 36，SaaS License 保留 33（AGENTS.md 引用路径不变）。
+- **编号主文档**：`NN-中文标题.md`（编号现状看各目录索引）。编号只增不改不复用；缺号（development 20/21）保留空缺，不重排既有编号。prd 原 33 号重复（SaaS License 与历史切换方案），历史切换方案已于 2026-11-17 改号 36，SaaS License 保留 33（AGENTS.md 引用路径不变）。
 - **领域专题**：`development/topics/<领域>/<场景名>.md`，场景名直述业务行为（如"双陪预约换人确认当前席位"）；领域划分见 topics/README。
 - **执行记录**：`<主题>-YYYYMMDD.md`，归 ops/records/；方案类不带日期，归 deployment/、integrations/ 或对应主目录。
 - **历史归档**：被取代资料移入 history/ 对应子类，保留原文件名。

@@ -43,7 +43,7 @@ VIP、充值赠送、活动优惠及动态结算在本次作为价目说明导�
 
 ## 重复导入
 
-导入命令允许 `DEBUG=True` 的 SQLite 测试库，或设置 `XA_LOCAL_VALIDATION=true` 且数据库/账号均为 `xa_verify`、主机为 `db` 的专用 MySQL 容器，默认只检查。用 `catalog_key` 更新，不重复创建同一报价。携带素材目录时复用内容哈希命名的本地媒体；不携带时保留已有封面。
+导入命令允许 `DEBUG=True` 的 SQLite 测试库，或设置 `XA_LOCAL_VALIDATION=true` 且数据库/账号均为 `xa_verify`、主机为 `db` 的专用 MySQL 容器，默认只检查。用 `catalog_key` 更新，不重复创建同一报价。 商品首次导入才用来源的上架状态；重复导入保留本店已设置的上架或下架状态。携带素材目录时复用内容哈希命名的本地媒体；不携带时保留已有封面。
 
 ```powershell
 $env:PYTHONPATH='G:\Github\XA\.tools;G:\Github\XA\services\backend'

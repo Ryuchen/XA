@@ -53,6 +53,7 @@ CapabilityBoundingSet=~CAP_SYS_TIME
 | 启动、查看状态、打开入口 | `./deploy/dev.sh Up` · `./deploy/dev.sh Status` · `./deploy/dev.sh Open` |
 | 重启后端与 Celery、重载网关 | `./deploy/dev.sh RestartBackend` · `./deploy/dev.sh Reload` |
 | 日常快速回归 | `./deploy/dev.sh Test` |
+| 两店订单和资金检查（复用隔离 MySQL） | `./deploy/dev.sh Test funds` |
 | 本机联调，先确认五入口，再跑双店和三端回归 | `./deploy/dev.sh Test integration` |
 | 五入口、控制库和两店库、Worker | `./deploy/dev.sh Verify` |
 | 五入口 Playwright 与 Vite HMR | `./deploy/dev.sh Verify --hmr` |
@@ -67,6 +68,10 @@ CapabilityBoundingSet=~CAP_SYS_TIME
 开发用的控制库、声浪店库和兴安店库分别由 `control-db`、`store-a-db` 和 `store-b-db` 承载。MySQL 回归另用 `db`，测试账号只授予所需测试 schema 权限。Django 生成的 `test_xa_test_…` 由测试运行器管理。同类 MySQL 回归串行复用专用库。单库入口默认执行预约数据库时钟，双店入口默认执行预约转单行锁专项。部分历史测试要求自己的独立数据库注册方式，应按对应专题的命令执行。测试进程使用独立的缓存、消息通道和媒体目录。
 
 独立数据库容器可用于已登记的控制库或单店故障演练。当前 `Verify` 仅验证容器、域名和基础服务可用性。首版单列公众号微信 H5、短信及线下收付款的真实验收。KOOK 与企业微信集成在后续付费模块中单独排期。
+
+**订单和资金日常检查**：用 `Test funds` 一次运行两条已选的用例，覆盖两店派单、重复请求、钱包精度切换后正常发钱，以及混合付款部分退款后保留应发金额。共用专用 Docker 测试库，在同一轮完成；每条用例仍重新准备自己的数据。不要把此命令当成真实 Celery、浏览器或发布验收。
+
+**需要从空库检验时**：改数据库迁移、切分支导致迁移记录不一致或准备发布，按 [CI 的空 MySQL 检查](../.github/workflows/ci.yml) 和[逐店上线清单](../docs/development/10-测试发布与回滚.md#4-逐店上线)另起一次性数据库。不要清本机已有开发库或删掉日常保留的测试库。
 
 日常回归、本机联调和发布验收按[项目测试清单](../docs/development/10-测试发布与回滚.md)执行。同一轮测试可把多个 Django 模块作为一个命令的参数，复用数据库初始化。测试之间需要不同设置或不同实际渠道时，分别留证。
 

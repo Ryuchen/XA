@@ -1,6 +1,6 @@
 # 贡献指南
 
-开始前阅读 [AGENTS.md](AGENTS.md)，核对 `git status` 并保留他人尚未提交的修改。当前只负责三端后端和接口，现有前端由其他开发维护；不开展视觉重设计。
+开始前阅读 [AGENTS.md](AGENTS.md)，核对改动范围和未提交修改。默认后端负责三端接口、前端团队维护页面；用户明确指派前端任务时，可在授权范围内修改，不自行改变公共契约或重做全局视觉。契约变化仍由相关负责人确认。
 
 ## 源码与工具
 
@@ -15,7 +15,7 @@ Node.js 使用 22.12+。根工具使用 `package.json` 指定的 pnpm；三端�
 
 仓库根目录执行 `./deploy/dev.sh Up|Status|Verify`。后端修改后使用 `RestartBackend`，代理修改后使用 `Reload`；三端与后端使用同一套本机 Docker 编排。资源准备与环境边界见 [deploy/README.md](deploy/README.md)。
 
-前端常规检查入口为 `./deploy/dev.sh TestFrontend`，包括类型检查、共享模块测试和三端构建。旧 `build:mini`、`style:check`、`release:check`、`build:release` 不再作为当前检查入口。
+局部前端变更按 [DESIGN.md](DESIGN.md) 验真实页面、受影响状态及定向检查。跨端共享改动或需要三端验证时，用 `./deploy/dev.sh TestFrontend` 跑类型检查、共享测试和三端构建。旧 `build:mini`、`style:check`、`release:check`、`build:release` 不作为现行入口。
 
 后端使用隔离测试配置与独立数据库，按受影响业务选择真实接口、资金、权限、重试和并发测试。数据库迁移须保留；首次部署仍执行结构迁移和平台、门店配置初始化。本机开发库不清空或重建，不接触生产资金、真实客户和真实消息接收人。
 

@@ -6,7 +6,7 @@
 | --- | --- |
 | `docker-compose.remote.yml` + `docker-compose.release.yml` | 自带 MySQL 的发布编排与正式环境覆盖配置 |
 | `docker-compose.managed.yml` | 外部 MySQL 发布编排，不与自带数据库的文件叠加 |
-| `docker-compose.yml` + `docker-compose.web.yml` | 历史容器联调配置；当前日常开发使用 `deploy/dev.ps1` |
+| `docker-compose.yml` + `docker-compose.web.yml` | 历史容器联调配置；当前日常开发使用 [`deploy/dev.sh`](../README.md#日常命令) 与独立本机编排 |
 
 正式发布通过 `deploy/deploy-release.sh` 选择数据库模式，并从 `deploy/release.env.example` 或 `deploy/managed.env.example` 准备私有配置。发布脚本要求明确的源码提交和镜像标签，不生成真实凭证。三端静态镜像分别使用 `boss`、`provider`、`admin` 构建参数，并由 `deploy/Caddyfile` 按门店域名和路径路由。
 

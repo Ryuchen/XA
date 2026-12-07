@@ -6,11 +6,11 @@
 
 | 位置 | 内容 |
 | --- | --- |
-| [deployment/](deployment/) | 部署与发布方案：[RELEASE_READINESS](deployment/RELEASE_READINESS.md)（上线清单）、[TENCENT_DEPLOYMENT_PLAN](deployment/TENCENT_DEPLOYMENT_PLAN.md)、[MANAGED_MYSQL_DEPLOYMENT](deployment/MANAGED_MYSQL_DEPLOYMENT.md)、腾讯云历史实机记录、更新/重置部署与本机容量/部署验证 |
+| [deployment/](deployment/) | 部署与发布方案：[RELEASE_READINESS](deployment/RELEASE_READINESS.md)（现行门禁入口，附历史记录）、[TENCENT_DEPLOYMENT_PLAN](deployment/TENCENT_DEPLOYMENT_PLAN.md)、[MANAGED_MYSQL_DEPLOYMENT](deployment/MANAGED_MYSQL_DEPLOYMENT.md)、腾讯云历史实机记录、更新/重置部署与本机容量/部署验证 |
 | [integrations/](integrations/) | 外部接入：WECHAT_FORMAL_SETUP_20260930（微信正式配置）、KOOK/企微客服配置、[INTEGRATION_CREDENTIALS](integrations/INTEGRATION_CREDENTIALS.md)、后端集成记录 |
-| [records/](records/) | 带日期的执行、联调、审计与整理记录（55 份）；命名 `<主题>-YYYYMMDD.md`；本次目录整理审计见 [docs-restructure-20261117](records/docs-restructure-20261117.md) |
+| [records/](records/) | 带日期的执行、联调、审计与整理记录；命名 `<主题>-YYYYMMDD.md`；本次目录整理审计见 [docs-restructure-20261117](records/docs-restructure-20261117.md) |
 | 场景夹具目录（13 个） | 2026-10 资金/玩法场景联调夹具与记录成对保存：checkout-selection、partial-refund、settled-refund、transferred-team-refund、multi-transferred-team-refund、fixed-multi-transferred-team-refund、team-partial-refund、team-order-e2e、multi-companion-selection、order-commission-mode、lottery-full-flow、lottery-gacha、lottery-ten-guarantee（均带 -20261020/-20261021 日期） |
-| [local-wsl-fixed-endpoints.md](local-wsl-fixed-endpoints.md) | 本机 WSL 固定端点登记（活跃环境参考） |
+| [local-wsl-fixed-endpoints.md](local-wsl-fixed-endpoints.md) | 历史 WSL 固定端点登记；现行开发使用 [Mac Docker](../../deploy/README.md) |
 | mobile-inventory-generator.py | 移动端页面清单生成脚本（历史工具，配合 records/ 清单记录使用） |
 
 ## 使用规则
