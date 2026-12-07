@@ -90,6 +90,11 @@ test_frontend() {
     'sh /opt/esports-local/install-deps.sh && npm run typecheck && npm test && npm run build'
 }
 
+# 后端静态检查，规则集见 services/backend/ruff.toml，与 CI 的 ruff check 同一入口。
+lint_backend() {
+  compose run --rm dependencies sh -c 'pip install -q ruff==0.17.6 && cd /opt/esports-local/services/backend && ruff check .'
+}
+
 test_backend() {
   local profile="$1" test_settings
   local -a run_options=()
@@ -181,9 +186,10 @@ case "$action" in
     ;;
   Test) test_suite "$@" ;;
   TestFrontend) test_frontend ;;
+  LintBackend) lint_backend ;;
   TestSQLite|TestMigrations|TestMySQL|TestMulti) test_backend "$action" "$@" ;;
   *)
-    echo '用法为 deploy/dev.sh Up|Status|Down|Logs|RestartBackend|Reload|Verify [--hmr]|Open|Manage|Sms|Test [quick|funds|integration]|TestFrontend|TestSQLite|TestMigrations|TestMySQL|TestMulti' >&2
+    echo '用法为 deploy/dev.sh Up|Status|Down|Logs|RestartBackend|Reload|Verify [--hmr]|Open|Manage|Sms|Test [quick|funds|integration]|TestFrontend|LintBackend|TestSQLite|TestMigrations|TestMySQL|TestMulti' >&2
     exit 2
     ;;
 esac

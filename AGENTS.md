@@ -73,6 +73,7 @@ XA 是供第三方电竞陪玩门店入驻经营的多租户 SaaS，覆盖开店
 | 检查模型与迁移是否一致 | `./deploy/dev.sh Manage makemigrations --check --dry-run` |
 | 单库 MySQL 和双店回归 | `./deploy/dev.sh TestMySQL [测试路径]`、`./deploy/dev.sh TestMulti [测试路径]` |
 | 前端类型、共享测试、三端构建 | `./deploy/dev.sh TestFrontend` |
+| 后端静态检查（与 CI 的 `ruff check` 同规则） | `./deploy/dev.sh LintBackend` |
 
 - **按风险选验证层。** 纯文档改动核对决定出处、相对链接、命令入口和 `git diff --check`。业务切片用 SQLite 验规则，迁移测试验结构。用 `config.mysql_test_settings` 验行锁和并发，双店专项用 `config.multitenant_mysql_test_settings` 验同一数字 ID 在两家店的隔离。场景脚本由对应 Django 测试驱动，再用真实接口或浏览器留录。三端分别登记读取（R）、写入（W）、权限与异常（E）、隔离与资金（F）。微信、短信及线下渠道另列实测记录。[测试矩阵](docs/development/10-测试发布与回滚.md) · [CI](.github/workflows/ci.yml) · [场景入口](scripts/README.md) · [三端验收矩阵](fronted/verification-matrix.md)
 - **只用登记的隔离资源。** MySQL 登记库名须以 `xa_test_` 开头，同时核对 Django 派生的 `test_xa_test_…` 测试库及其归属。使用真实业务代码、接口和数据库，外部依赖可用隔离替身并标明替代范围。禁止伪造授权、验证码、收付款成功，禁止触及生产资金、真实客户和真实消息接收人。保护本机既有开发库、共享 Redis 和其他 WSL 项目，禁止清空、重建或全局停机。

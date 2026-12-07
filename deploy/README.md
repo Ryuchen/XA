@@ -59,6 +59,7 @@ CapabilityBoundingSet=~CAP_SYS_TIME
 | 五入口 Playwright 与 Vite HMR | `./deploy/dev.sh Verify --hmr` |
 | Django 和迁移一致性 | `./deploy/dev.sh Manage check` · `./deploy/dev.sh Manage makemigrations --check --dry-run` |
 | 前端测试、类型检查、三端构建 | `./deploy/dev.sh TestFrontend` |
+| 后端静态检查（未使用导入/变量、重复定义、未定义名） | `./deploy/dev.sh LintBackend` |
 | SQLite 或完整迁移专项 | `./deploy/dev.sh TestSQLite [测试路径]` · `./deploy/dev.sh TestMigrations [测试路径]` |
 | MySQL 单库与双店专项 | `./deploy/dev.sh TestMySQL [测试路径]` · `./deploy/dev.sh TestMulti [双店专项路径]` |
 | 查日志、停止本项目 | `./deploy/dev.sh Logs [服务…]` · `./deploy/dev.sh Down` |
