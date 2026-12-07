@@ -15,10 +15,9 @@ from common.compliance import (
     normalize_rules, rules_sha256,
 )
 from common.api_envelope import error_response
-from .hosts import is_admin_host
+from .platform_gate import PlatformAdminGateMixin, can_access
 from .models import ComplianceRuleState, ComplianceRuleVersion, PlatformAuditEvent, Store, StoreContentComplianceReceipt
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
-from .platform_permissions import platform_may
 
 
 def _version_data(row):
@@ -88,15 +87,12 @@ def _locked_current_state(account):
     return state
 
 
-class PlatformComplianceBase(APIView):
+class PlatformComplianceBase(PlatformAdminGateMixin, APIView):
     authentication_classes = [PlatformAuthentication]
     permission_classes = [IsPlatformAuthenticated]
 
-    def allowed(self, request, action):
-        return is_admin_host(request.get_host()) and platform_may(request.platform_account, action)
-
-    def denied(self):
-        return error_response(403, 'PLATFORM_FORBIDDEN', '需要平台超级管理员权限')
+    def allowed(self, request, action='stores:manage'):
+        return can_access(request, action)
 
     def unavailable(self):
         return error_response(503, 'COMPLIANCE_RULES_UNAVAILABLE', '内容合规规则暂不可用，请稍后重试')

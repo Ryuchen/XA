@@ -35,11 +35,10 @@ from wallet.withdraw_rules import (WithdrawConfigChanged, lock_withdraw_rules,
 from wallet.settlement_clocks import current_rules as current_clock_rules
 
 from common.api_envelope import error_response
-from .hosts import is_admin_host
+from .platform_gate import PlatformAdminGateMixin
 from .models import PlatformAuditEvent, Store
 from .platform_accounts import AccountChangeError, _locked_actor
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
-from .platform_permissions import platform_may
 
 _VIEW_PERMISSIONS = {'dictionary:view', 'dictionary:edit', 'order:view', 'deposit_rule:view',
                      'deposit_rule:edit', 'withdraw:view', 'withdraw:config',
@@ -94,16 +93,10 @@ def _store(pk, *, lock=False):
     return store
 
 
-class PlatformSetupBase(APIView):
+class PlatformSetupBase(PlatformAdminGateMixin, APIView):
     authentication_classes = [PlatformAuthentication]
     permission_classes = [IsPlatformAuthenticated]
 
-    def allowed(self, request):
-        return is_admin_host(request.get_host()) and platform_may(request.platform_account, 'stores:manage')
-
-    @staticmethod
-    def denied():
-        return error_response(403, 'PLATFORM_FORBIDDEN', '需要平台超级管理员权限')
 
     def mutate(self, request, pk, action, change):
         if not self.allowed(request):

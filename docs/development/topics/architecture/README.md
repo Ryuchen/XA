@@ -163,7 +163,8 @@ created_at = models.DateTimeField(auto_now_add=True)
 | A-12 | JSON 响应外壳归一：`errorCode` 手写字典、`_response`、`fail`、`finalize_response` 多份实现收敛到 `common/` | 高 | 中 | 已完成（60 处进基线，见 A-15） |
 | A-15 | 60 处响应的 `code` 与 HTTP 状态不同（如 `code: 409` 配 `status=200`），统一要改对外契约 | 中 | 中（需产品确认） | **待确认** |
 | A-13 | 序列化器里的图片 URL 拼接（`get_image_url` ×4、`_file_url`/`_abs_url`） | 低 | 低 | 已评估，不改（见下） |
-| A-14 | 77 组重复函数体，其中 `__init__`（8+7 组）、`allowed`/`denied`（4+3 组）是错误类与权限判定的样板 | 中 | 中 | 待办 |
+| A-14 | 77 组重复函数体 | 中 | 中 | 进行中（平台准入已收口，见第 4 轮） |
+| A-16 | 平台后台准入：`is_admin_host + platform_may` 判定散在 6 个文件 | 高 | 低 | 已完成（第 4 轮） |
 
 ### 4.8 A-13 评估结论：不改
 
@@ -174,6 +175,10 @@ created_at = models.DateTimeField(auto_now_add=True)
 - `console/serializers.py:367` 的 `_abs_url`
 
 它们只差参数形态（有的从 `self.context` 取 request，有的显式传）。按 Deletion Test：删掉包装层，`build_media_url` 的调用会散回十几个调用点，复杂性从「一个短名字」扩散成「每处都要拼 request」，这不划算。**结论：保留，不视为技术债。** 唯一仍要盯的是别再有第二条实现（比如某处自己拼 `settings.MEDIA_URL`），这条已经由「为什么不走 `build_media_url`」的评审口径覆盖。
+
+### 4.9 平台后台准入另一处（A-16，第 4 轮已收口）
+
+「本域独立授权平台超管 + 某权限」的判定在 6 个文件里各写了一遍，被拒时的 403 响应也有三种拼法。见第 4 轮记录。
 
 ## 6. 每轮执行约定
 
@@ -247,6 +252,27 @@ created_at = models.DateTimeField(auto_now_add=True)
 **未覆盖 / 待确认**：剩下 60 处是 `code` 与 HTTP 状态不一致的响应（A-15），统一会改对外契约，需产品确认后再动。`fail()` 的域内默认码保留为各模块一行包装，理由是「默认归哪类错误」是域概念。
 
 **关于 commit 粒度**：第 2 轮和第 3 轮改了同一批文件（先改摘要再改响应壳），本轮合并为一个 commit。若强行拆开，第一个 commit 里的文件会引用第二个 commit 才引入的模块，历史上任意一个中间提交都跑不起来——那比「两轮一个 commit」更糟。从第 4 轮起每轮单独提交。
+
+### 第 4 轮：平台后台准入收口（A-16）
+
+**做法**：新建 `services/backend/stores/platform_gate.py`：`is_admin_host + platform_may` 判定只在这里写一次，对外是 `can_access(request, action)`、`allowed_for(account, request, action)`、`denied_response()` 和 `PlatformAdminGateMixin`（子类用 `gate_action` 换权限）。
+
+**为什么是这两个函数而不是一个**：多数视图的判定对象是 `request.platform_account`，但 H5 合约和平台总账先把 token 换成 `actor`（还带锁），判定对象不是 request 上的那个。`allowed_for(account, request, action)` 覆盖后者，`can_access` 就是它的特例——两个函数内部只走一份判定。
+
+**行为变化**：`_PlatformLicenseBase.denied()` 原先回两键 `{'code': 403, 'msg': ...}`，统一后回三键（多 `errorCode: PLATFORM_FORBIDDEN`）。这是加字段、不改状态码，随「错误体只走 `error_response`」一并对齐；仍在用两键的老接口（门店域名、门店媒体、平台总账）**只换判定、不动响应体**，改响应体属于对外契约变更，另立任务。
+
+**结果**：
+
+| 指标 | 收口前 | 收口后 |
+| --- | --- | --- |
+| `is_admin_host + platform_may` 手写判定 | 6 处 / 6 文件 | 0 处（`check_platform_gate.py` 守住） |
+| 被拒 403 的拼法 | 3 种 | 判定走 `denied_response()`；仅响应体尚未统一的 4 处保留原样 |
+
+**验证**：`stores.test_platform_store_management`、`test_platform_store_setup`、`test_platform_compliance`、`test_logo_upload`、`test_license_activation_api`、`test_h5_contracts`、`test_platform_salary` 共 77 项，改动后与干净 HEAD 基线**同为 77 跑 / 13 失败 / 3 跳过**（失败全是既有：门店初始化需要真实门店库、平台总账需要锁行）。`ruff`、`compileall` 通过。临时把一处判定写回手写形式，`check_platform_gate.py` 退出码 1。
+
+**同步评估的邻近项**：
+- A-13（图片 URL 拼接）：读代码后否掉，理由见 4.8。
+- A-04（`common/` 的测试文件「归位」）：不改。本仓库主流就是「测试贴着被测模块放」（`wallet/serializers.py` 旁有测试、`stores/test_*.py` 一堆），`common/test_*.py` 正好测 `common/*.py`，符合约定；唯一越界的是 `common/test_access_redaction.py`（测的是 `config/serve.py`），下一轮挪到 `config/`。
 
 ## 8. 决策记录
 

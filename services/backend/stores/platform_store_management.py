@@ -7,22 +7,16 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from common.api_envelope import error_response
-from .hosts import is_admin_host
+from .platform_gate import PlatformAdminGateMixin
 from .models import PlatformAuditEvent
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
-from .platform_permissions import platform_may
 from .views import StoreDetailView, StoreManageView, StoreResumeProvisionView
 
 
-class PlatformStoreManagementBase(APIView):
+class PlatformStoreManagementBase(PlatformAdminGateMixin, APIView):
     authentication_classes = [PlatformAuthentication]
     permission_classes = [IsPlatformAuthenticated]
 
-    def allowed(self, request):
-        return is_admin_host(request.get_host()) and platform_may(request.platform_account, 'stores:manage')
-
-    def denied(self):
-        return error_response(403, 'PLATFORM_FORBIDDEN', '需要平台超级管理员权限')
 
     def perform(self, request, action, callback, *, slug='', target_id=''):
         if not self.allowed(request):

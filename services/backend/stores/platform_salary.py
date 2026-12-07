@@ -13,10 +13,10 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
 
 from .context import store_context
-from .hosts import is_admin_host
 from .models import (PlatformAccount, PlatformAuditEvent, PlatformRoleGrant,
                      PlatformSalaryConfirmation, PlatformSalaryPeriod, PlatformSalaryPlan, PlatformSalarySupplement)
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication, account_for_token
+from .platform_gate import allowed_for, can_access
 from .platform_permissions import platform_may, platform_stores_for, require_live_platform_access
 
 
@@ -33,10 +33,6 @@ def amount(value):
     if type(value) is not int or not 0 <= value <= 10**12:
         raise ValueError('薪资金额须为非负整数分')
     return value
-
-
-def can_access(request, action):
-    return is_admin_host(request.get_host()) and platform_may(request.platform_account, action)
 
 
 def locked_actor_and_target(request, action, target_id):
@@ -379,7 +375,7 @@ class PlatformLedgerView(APIView):
             actor = account_for_token(request.auth)
         except TokenError:
             return Response({'code': 403, 'msg': '无平台总账权限'}, status=403)
-        if not is_admin_host(request.get_host()) or not platform_may(actor, 'platform_ledger:view'):
+        if not allowed_for(actor, request, 'platform_ledger:view'):
             return Response({'code': 403, 'msg': '无平台总账权限'}, status=403)
         total_cost = store_cost + public_salary if complete else None
         profit = store_profit - public_salary if complete else None

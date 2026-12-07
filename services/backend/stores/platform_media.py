@@ -7,12 +7,11 @@ from rest_framework.views import APIView
 
 from common.api_envelope import error_response
 from .context import store_context
-from .hosts import is_admin_host
 from .media import save_store_background_upload, save_store_logo_upload
 from .models import PlatformAuditEvent
 from .platform_accounts import AccountChangeError, _locked_actor
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
-from .platform_permissions import platform_may
+from .platform_gate import can_access
 from .platform_store_setup import PlatformSetupBase, SetupError, _store
 
 
@@ -31,7 +30,7 @@ class PlatformStoreLogoUploadView(APIView):
     permission_classes = [IsPlatformAuthenticated]
 
     def post(self, request):
-        if not is_admin_host(request.get_host()) or not platform_may(request.platform_account, 'stores:manage'):
+        if not can_access(request):
             return Response({'code': 403, 'msg': '需要平台超级管理员权限'}, status=403)
         upload = _validated_image(request)
         try:

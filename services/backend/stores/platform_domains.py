@@ -13,7 +13,7 @@ from .hosts import DEFAULT_HOST_BINDINGS, is_admin_host
 from .models import PlatformAuditEvent, StoreDomain, StoreRoutingRevision
 from .platform_accounts import AccountChangeError, _locked_actor
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
-from .platform_permissions import platform_may
+from .platform_gate import can_access
 from .platform_store_setup import SetupError, _store
 
 
@@ -44,7 +44,7 @@ class PlatformStoreDomainsView(APIView):
     permission_classes = [IsPlatformAuthenticated]
 
     def allowed(self, request):
-        return is_admin_host(request.get_host()) and platform_may(request.platform_account, 'stores:manage')
+        return can_access(request)
 
     def get(self, request, pk):
         if not self.allowed(request):

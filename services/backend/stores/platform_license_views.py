@@ -7,7 +7,7 @@ from django.utils.dateparse import parse_datetime
 from rest_framework.views import APIView
 
 from common.api_envelope import json_response
-from .hosts import is_admin_host
+from .platform_gate import PlatformAdminGateMixin
 from .license_codes import LicenseCodeError, issue, reissue, void
 from .models import Store, StoreLicenseActivatorGrant, StoreLicenseCode
 from .platform_accounts import AccountChangeError, _locked_actor
@@ -36,15 +36,10 @@ def _serialize_platform_code(row):
             'activated_by_account_id': row.activated_by_id}
 
 
-class _PlatformLicenseBase(APIView):
+class _PlatformLicenseBase(PlatformAdminGateMixin, APIView):
     authentication_classes = [PlatformAuthentication]
     permission_classes = [IsPlatformAuthenticated]
 
-    def allowed(self, request):
-        return is_admin_host(request.get_host()) and platform_may(request.platform_account, 'stores:manage')
-
-    def denied(self):
-        return json_response({'code': 403, 'msg': '需要平台超级管理员权限'}, 403)
 
 
 class PlatformStoreLicensesView(_PlatformLicenseBase):

@@ -22,7 +22,8 @@
     "verify:frontend": "pnpm run typecheck && pnpm run lint:frontend && pnpm run test:frontend && pnpm run build:all",
     "check:layering": "python3 scripts/check_backend_layering.py",
     "check:digests": "python3 scripts/check_canonical_digests.py",
-    "check:envelope": "python3 scripts/check_canonical_envelope.py"
+    "check:envelope": "python3 scripts/check_canonical_envelope.py",
+    "check:gate": "python3 scripts/check_platform_gate.py"
   },
   "devDependencies": {
     "playwright": "^1.64.1"

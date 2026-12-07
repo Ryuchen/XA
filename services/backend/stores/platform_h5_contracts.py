@@ -10,11 +10,10 @@ from rest_framework_simplejwt.exceptions import TokenError
 from console.pagination import ConsolePagination
 
 from common.api_envelope import NoStoreCacheMixin, error_response
+from .platform_gate import allowed_for
 from . import h5_contracts
-from .hosts import is_admin_host
 from .platform_accounts import AccountChangeError
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication, account_for_token
-from .platform_permissions import platform_may
 
 
 class PlatformH5ContractBase(NoStoreCacheMixin, APIView):
@@ -23,7 +22,7 @@ class PlatformH5ContractBase(NoStoreCacheMixin, APIView):
 
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
-        if not is_admin_host(request.get_host()) or not platform_may(request.platform_account, 'stores:manage'):
+        if not allowed_for(request.platform_account, request):
             raise h5_contracts.H5ContractError('需要平台超级管理员权限', 403, 'PLATFORM_FORBIDDEN')
 
     def handle_exception(self, exc):
@@ -49,11 +48,10 @@ class PlatformH5QuoteView(PlatformH5ContractBase):
         response = paginator.get_paginated_response([h5_contracts.contract_summary(row, now) for row in page])
         try:
             actor = account_for_token(request.auth)
-            allowed = platform_may(actor, 'stores:manage')
             request.auth.check_exp(current_time=jwt_utils.aware_utcnow())
         except TokenError as exc:
             raise AccountChangeError('平台登录已失效，请重新登录', 401) from exc
-        if not allowed:
+        if not allowed_for(actor, request):
             raise h5_contracts.H5ContractError('需要平台超级管理员权限', 403, 'PLATFORM_FORBIDDEN')
         return response
 
