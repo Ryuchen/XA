@@ -17,6 +17,8 @@ import sys
 import pymysql
 pymysql.install_as_MySQLdb()
 
+from common.booleans import parse_token
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -25,11 +27,16 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
 
 def env_bool(name, default=False):
-    """Read a conventional boolean environment variable safely."""
-    value = os.environ.get(name)
-    if value is None:
+    """Read a conventional boolean environment variable safely.
+
+    认哪种写法由 `common/booleans.py` 统一定义，配置侧不再另抄一份。
+    环境变量存在但写法认不出（含空串）时按「关闭」处理：拼错一个变量名不该
+    把闸门打开，`default` 只在变量完全没设置时生效。
+    """
+    raw = os.environ.get(name)
+    if raw is None:
         return default
-    return value.strip().lower() in {'1', 'true', 'yes', 'on'}
+    return parse_token(raw) is True
 
 
 # Local development remains zero-config, while every deploy-time value can be
@@ -230,6 +237,9 @@ POINTS_REDEMPTION_PREVIEW_ENABLED = env_bool('POINTS_REDEMPTION_PREVIEW_ENABLED'
 SERVICE_ORDER_POINTS_RECEIPT_ENABLED = env_bool('SERVICE_ORDER_POINTS_RECEIPT_ENABLED', False)
 ORDER_TRAFFIC_ENABLED = env_bool('ORDER_TRAFFIC_ENABLED', True)
 PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED = env_bool('PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False)
+# 薪酬退款核算闸门：默认关。打开前须让所有收付款写入方与薪酬确认共用同一
+# 门店串行屏障并做并发验证（见 console/payroll_calculation.py）。
+PAYROLL_REFUND_ACCOUNTING_ENABLED = env_bool('PAYROLL_REFUND_ACCOUNTING_ENABLED', False)
 WALLET_BOOK_WRITE_GATE_ENABLED = env_bool('WALLET_BOOK_WRITE_GATE_ENABLED', False)
 WALLET_HUNDREDTHS_API_ENABLED = env_bool('WALLET_HUNDREDTHS_API_ENABLED', False)
 # These capabilities remain closed until final integration, but their formal

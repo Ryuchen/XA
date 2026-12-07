@@ -911,7 +911,7 @@ class PlatformServiceFeeTests(APITransactionTestCase):
         self.exercise_operating_fee_cost()
 
     @skipUnlessDBFeature('has_select_for_update')
-    @override_settings(PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True)
+    @override_settings(PAYROLL_REFUND_ACCOUNTING_ENABLED=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True)
     def test_operating_roi_adds_the_fee_once_to_each_complete_cost_total(self):
         self.exercise_operating_fee_cost(verify_totals=True)
 

@@ -1,4 +1,5 @@
 from django.db import IntegrityError
+from common.params import truthy
 from stores.db import transaction
 from django.utils import timezone
 from rest_framework.response import Response
@@ -75,7 +76,7 @@ class MyCouponListView(APIView):
         qs = UserCoupon.objects.filter(account=request.account, business_cycle=request.account.business_cycle).select_related('coupon', 'account')
 
         usable = request.query_params.get('usable')
-        if usable in ('1', 'true', 'True'):
+        if truthy(usable):
             from orders.purchase_benefits import usable_coupons
             qs = usable_coupons(request.account).select_related('account')
             amount = request.query_params.get('amount')

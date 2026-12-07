@@ -116,3 +116,41 @@ class LegacyErrorBodyBaselineTest(unittest.TestCase):
                 if is_pure:
                     offenders.append(f'{rel}:{node.lineno}')
         self.assertEqual(offenders, [], '纯外壳转发请直接用 common.api_envelope，不要再包一层。')
+
+
+class BooleanParsingTest(unittest.TestCase):
+    """开关写法只许在 `common/booleans.py` 定义，别处不再自建对照表。
+
+    同一个开关，前端可能传 `1` / `'true'` / `'True'`；迁移前各视图各写一套判断，
+    接受的写法互不相同（有的认 `yes`，有的只认 `'true'/'True'`）。现在统一走
+    `common.params.truthy()` / `require_flag()`，字面量在 `common/booleans.py`。
+    """
+
+    #: 允许出现对照表的文件（定义处本身）。
+    ALLOWED = {'common/booleans.py'}
+
+    def test_no_local_boolean_token_tables(self):
+        import re
+        pattern = re.compile(r"in \{?'(1|true|True)',")
+        offenders = []
+        for rel, tree in _iter_modules():
+            if str(rel) in self.ALLOWED:
+                continue
+            source = (BASE_DIR / rel).read_text(encoding='utf-8')
+            for lineno, line in enumerate(source.splitlines(), 1):
+                if pattern.search(line):
+                    offenders.append(f'{rel}:{lineno}')
+        self.assertEqual(
+            offenders, [],
+            '开关写法请用 common.params.truthy()/require_flag()，字面量在 common/booleans.py。',
+        )
+
+    def test_no_local_truthy_helper_definitions(self):
+        offenders = []
+        for rel, tree in _iter_modules():
+            if str(rel) == 'common/params.py':
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name in ('_truthy', '_is_truthy'):
+                    offenders.append(f'{rel}:{node.lineno}')
+        self.assertEqual(offenders, [], '本地 truthy 帮手请直接改用 common.params.truthy()。')

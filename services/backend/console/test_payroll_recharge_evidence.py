@@ -15,7 +15,7 @@ from wallet.services import get_wallet
 @skipUnless(connection.vendor == 'mysql',
             '工资确认依赖 MySQL 工资事件屏障（18-盘点工资屏障待联调）；本模块同时作为 barrier_mysql 簇夹具')
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, REQUIRE_RECHARGE_PROOF=False, ALLOWED_HOSTS=['*'],
-                   PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True)
+                   PAYROLL_REFUND_ACCOUNTING_ENABLED=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True)
 class PayrollRechargeEvidenceTest(TestCase):
     def setUp(self):
         # TransactionTestCase can flush data migrations from the reusable test schema.
@@ -71,7 +71,7 @@ class PayrollRechargeEvidenceTest(TestCase):
         self.assertFalse(preview['can_confirm'])
         self.assertTrue(any('未知充值业绩' in warning for warning in preview['warnings']))
 
-    @override_settings(PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True)
+    @override_settings(PAYROLL_REFUND_ACCOUNTING_ENABLED=True)
     def test_valid_recharge_with_internal_refund_accounting_enabled(self):
         response = self.attribute()
         self.assertEqual(response.status_code, 201, response.data)

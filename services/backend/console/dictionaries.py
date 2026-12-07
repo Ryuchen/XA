@@ -1,5 +1,6 @@
 """Allowlisted operational dictionaries and a catalog of existing rule editors."""
 from django.db import IntegrityError
+from common.params import parse_flag
 from stores.db import transaction
 from django.db.models import Count, Q
 from rest_framework import serializers
@@ -134,9 +135,10 @@ class DictionaryItemViewSet(CatalogMutationMixin, EnvelopeViewSetMixin, ModelVie
             qs = qs.filter(Q(name__icontains=keyword) | Q(code__icontains=keyword))
         active = self.request.query_params.get('is_active')
         if active not in (None, ''):
-            if active not in ('true', 'false', '1', '0'):
+            parsed = parse_flag(active)
+            if parsed is None:
                 raise ValidationError('启用状态无效')
-            qs = qs.filter(is_active=active in ('true', '1'))
+            qs = qs.filter(is_active=parsed)
         return qs.order_by('type', 'sort_order', 'id')
 
 

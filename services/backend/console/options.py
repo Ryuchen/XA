@@ -9,6 +9,7 @@ from announcements.models import Announcement
 from orders.models import GameCategory, Gameplay, ServiceCategory, ServiceItem
 from engagement.models import ClubContent
 from orders.catalog import skill_service_q
+from common.params import truthy
 from users.models import BossType, EscortLevel, EscortProfile, CustomUser
 from .models import AdminRole
 from .pagination import ConsolePagination
@@ -80,7 +81,7 @@ class FormOptionsView(APIView):
                                | Q(escort_no__icontains=keyword) | Q(account__account_no__icontains=keyword))
         else:
             if active not in (None, ''):
-                qs = qs.filter(is_active=str(active).lower() in ('true', '1'))
+                qs = qs.filter(is_active=truthy(active))
             if keyword:
                 field = 'title' if resource in ('announcements', 'club-content') else 'name'
                 qs = qs.filter(**{field + '__icontains': keyword})

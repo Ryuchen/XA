@@ -10,7 +10,7 @@ from orders.tests.test_staff_team_dispatch import screenshot
 from wallet.models import Transaction
 
 
-@override_settings(PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True, ORIGINAL_ATTRIBUTION_ENABLED=True,
+@override_settings(PAYROLL_REFUND_ACCOUNTING_ENABLED=True, ORIGINAL_ATTRIBUTION_ENABLED=True,
                    SEGMENT_ECONOMICS_CAPTURE_ENABLED=True, SEGMENT_STANDARD_TRANSFER_ENABLED=True,
                    PRESTART_SCOPE_SNAPSHOT_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
                    ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True,

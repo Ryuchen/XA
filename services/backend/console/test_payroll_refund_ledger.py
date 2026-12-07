@@ -2,7 +2,6 @@ from datetime import timedelta
 from unittest import skipUnless
 from unittest.mock import patch
 
-from django.core.exceptions import ImproperlyConfigured
 
 from django.db import connection
 from django.test import SimpleTestCase, TestCase, override_settings
@@ -28,21 +27,36 @@ from wallet.services import get_wallet
 
 
 class PayrollRefundConfigurationTest(SimpleTestCase):
-    @override_settings(PAYROLL_REFUND_ACCOUNTING_ENABLED=None, PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=False)
-    def test_deployable_flag_and_invalid_value(self):
-        with patch.dict('os.environ', {'PAYROLL_REFUND_ACCOUNTING_ENABLED': 'true'}):
-            self.assertTrue(refund_accounting_enabled())
-        with patch.dict('os.environ', {'PAYROLL_REFUND_ACCOUNTING_ENABLED': 'false'}):
-            self.assertFalse(refund_accounting_enabled())
-        with patch.dict('os.environ', {'PAYROLL_REFUND_ACCOUNTING_ENABLED': 'invalid'}):
-            with self.assertRaises(ImproperlyConfigured):
-                refund_accounting_enabled()
+    """退款核算闸门只有 settings 一个来源：默认关，测试与运维显式打开。
+
+    迁移前这里有三层兜底（settings → 进程环境变量 → INTERNAL_TESTING），
+    环境变量在进程里改一次就换一套口径；现在环境变量只在加载 settings 时
+    解析一次（`config.settings.env_bool`），运行期以 settings 为准。
+    """
+
+    @override_settings(PAYROLL_REFUND_ACCOUNTING_ENABLED=False)
+    def test_default_is_off(self):
+        self.assertFalse(refund_accounting_enabled())
+
+    @override_settings(PAYROLL_REFUND_ACCOUNTING_ENABLED=True)
+    def test_override_settings_turns_it_on(self):
+        self.assertTrue(refund_accounting_enabled())
+
+    def test_env_bool_uses_shared_token_table(self):
+        from config.settings import env_bool
+
+        with patch.dict('os.environ', {'XA_TEST_FLAG': 'true'}):
+            self.assertTrue(env_bool('XA_TEST_FLAG', False))
+        with patch.dict('os.environ', {'XA_TEST_FLAG': 'no'}):
+            self.assertFalse(env_bool('XA_TEST_FLAG', True))
+        with patch.dict('os.environ', {'XA_TEST_FLAG': 'invalid'}):
+            self.assertFalse(env_bool('XA_TEST_FLAG', False))
 
 
 @skipUnless(connection.vendor == 'mysql',
             '工资确认依赖 MySQL 工资事件屏障（18-盘点工资屏障待联调）；本模块同时作为 barrier_mysql 簇夹具')
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'], LICENSE_ACCOUNT_ADMISSION_ENABLED=False,
-                   PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True)
+                   PAYROLL_REFUND_ACCOUNTING_ENABLED=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True)
 class PayrollRefundLedgerTest(TestCase):
     def setUp(self):
         self.f = fixture_module.LateActivityPayrollTest(methodName='test_confirmed_month_late_exam_and_aftersale_paid_once_using_original_terms')
@@ -180,7 +194,7 @@ class PayrollRefundLedgerTest(TestCase):
 @skipUnless(connection.vendor == 'mysql',
             '工资确认依赖 MySQL 工资事件屏障（18-盘点工资屏障待联调）；本模块同时作为 barrier_mysql 簇夹具')
 @override_settings(LICENSE_ACCOUNT_ADMISSION_ENABLED=False, NEGOTIATION_PROPOSAL_ENABLED=True, REFUND_DEPOSIT_DEFICIT_ENABLED=True,
-                   PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True,
+                   PAYROLL_REFUND_ACCOUNTING_ENABLED=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True,
                    LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'], KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class PayrollActualRefundIntegrationTest(TestCase):
     def test_real_consensual_refund_produces_source_for_internal_ledger(self):

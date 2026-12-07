@@ -11,7 +11,7 @@ from orders.tests import test_points_service_refund
 
 @skipUnless(connection.vendor == 'mysql',
             '工资确认依赖 MySQL 工资事件屏障（18-盘点工资屏障待联调）；本模块同时作为 barrier_mysql 簇夹具')
-@override_settings(PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True, SERVICE_ORDER_POINTS_RECEIPT_ENABLED=True,
+@override_settings(PAYROLL_REFUND_ACCOUNTING_ENABLED=True, SERVICE_ORDER_POINTS_RECEIPT_ENABLED=True,
                    POINTS_USAGE_SWITCHES_ENABLED=True, PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True,
                    LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'])
 class PointsRefundPayrollFlowTest(TestCase):

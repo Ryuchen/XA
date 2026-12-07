@@ -3916,7 +3916,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 }, format='json')
                 self.assertEqual((assigned.status_code, assigned.data['code']), (201, 0), assigned.data)
                 PayrollEventBarrier.objects.get_or_create(pk=1)
-                with override_settings(PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True,
+                with override_settings(PAYROLL_REFUND_ACCOUNTING_ENABLED=True,
                                        PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True):
                     paid_roi = ok(operator.get('/api/admin/operating-roi/', {'start_date': paid_day, 'end_date': paid_day}))
                     refund_roi = ok(operator.get('/api/admin/operating-roi/', {

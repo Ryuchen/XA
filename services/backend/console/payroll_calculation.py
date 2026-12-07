@@ -1,11 +1,9 @@
 """Explicit payroll snapshots and matching operating cost/revenue cohorts."""
 import calendar
-import os
 from collections import defaultdict
 from datetime import datetime, time, timedelta, timezone as datetime_timezone
 
 from django.conf import settings
-from django.core.exceptions import ImproperlyConfigured
 from django.db.models import CharField, DateTimeField, Exists, OuterRef, Q, Subquery, Sum
 from django.db.models.fields.json import KT
 from django.db.models.functions import Cast, Coalesce
@@ -39,23 +37,13 @@ class PayrollConflict(APIException):
 
 
 def refund_accounting_enabled():
-    """Opt-in only: the payment/refund event barrier is not yet connected.
+    """薪酬退款核算闸门是否打开。
 
-    Do not enable in production until all payment/refund writers and payroll
-    confirmation share a per-store serialization barrier and are race-tested.
-    The old override exists only for isolated regression tests.
+    默认关闭：打开前须让所有收付款写入方与薪酬确认共用同一门店串行屏障并
+    做并发验证（`config/settings.py` 的 `PAYROLL_REFUND_ACCOUNTING_ENABLED`
+    一项说了算，隔离测试用 `override_settings` 打开）。
     """
-    configured = getattr(settings, 'PAYROLL_REFUND_ACCOUNTING_ENABLED', None)
-    if configured is None:
-        configured = os.environ.get('PAYROLL_REFUND_ACCOUNTING_ENABLED')
-    if configured is None:
-        return bool(getattr(settings, 'PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING', False))
-    if isinstance(configured, bool):
-        return configured
-    if isinstance(configured, str) and configured.lower() in ('1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'):
-        return configured.lower() in ('1', 'true', 'yes', 'on')
-    raise ImproperlyConfigured('PAYROLL_REFUND_ACCOUNTING_ENABLED must be a boolean')
-
+    return bool(getattr(settings, 'PAYROLL_REFUND_ACCOUNTING_ENABLED', False))
 
 def fingerprint(value):
     return digest(value, ascii_safe=False, stringify_unknown=True)

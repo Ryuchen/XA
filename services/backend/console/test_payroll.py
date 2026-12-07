@@ -32,7 +32,7 @@ def moment(day=15, hour=12, month=10):
 @skipUnless(connection.vendor == 'mysql',
             '工资确认与暂估完整度依赖 MySQL 工资事件屏障（18-盘点工资屏障待联调）；本模块为 Real MySQL 集成层，与同簇 barrier_mysql 模块一致')
 @override_settings(LOGIN_OTP_REQUIRED=True, LEGACY_FORCE_AUTH_COMPAT=False,
-                   PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True,
+                   PAYROLL_REFUND_ACCOUNTING_ENABLED=True,
                    PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED=True,
                    KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class PayrollWorkflowTest(APITestCase):

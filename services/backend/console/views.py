@@ -10,6 +10,7 @@ from django.conf import settings
 from django.db import IntegrityError
 from stores.db import transaction
 from stores.context import current_currency_name
+from common.params import parse_flag, truthy
 from django.db.models import Case, CharField, Count, Exists, F, IntegerField, Max, OuterRef, Q, Subquery, Sum, Value, When
 from django.db.models.functions import Coalesce, TruncDate
 from django.http import Http404
@@ -210,10 +211,6 @@ def _legacy_user_id_from_account_id(account_id):
     if mapped and Wallet.objects.filter(user_id=mapped, account__isnull=False).exclude(account_id=account_id).exists():
         return None
     return mapped
-
-
-def _truthy(value):
-    return str(value).lower() in ('1', 'true', 'yes')
 
 
 # ---------------- 仪表盘 ----------------
@@ -628,7 +625,7 @@ def _do_ban(request, account, *, role):
     if expires_at is not None and expires_at <= timezone.now():
         return Response({'code': 400, 'msg': '自动解封时间必须晚于当前时间'}, status=400)
 
-    force = _truthy(request.data.get('force', False))
+    force = truthy(request.data.get('force', False))
     if force and not _actor_has_perm(request, 'user:ban_force'):
         return Response(
             {'code': 403, 'msg': '无强制封禁权限（user:ban_force）'}, status=403,
@@ -820,7 +817,7 @@ class UserViewSet(EnvelopeViewSetMixin, ModelViewSet):
             qs = qs.filter(phone__icontains=phone)
         is_active = self.request.query_params.get('is_active')
         if is_active is not None and is_active != '':
-            qs = qs.filter(is_active=_truthy(is_active))
+            qs = qs.filter(is_active=truthy(is_active))
         return qs
 
     @action(detail=True, methods=['post'])
@@ -1033,7 +1030,7 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
             qs = qs.filter(status=status_filter.upper())
         verified = self.request.query_params.get('is_verified')
         if verified is not None and verified != '':
-            qs = qs.filter(is_verified=_truthy(verified))
+            qs = qs.filter(is_verified=truthy(verified))
         account_username = self.request.query_params.get('account_username')
         if account_username is not None:
             account_username = account_username.strip()
@@ -1137,7 +1134,7 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
     @action(detail=True, methods=['post'])
     def verify(self, request, pk=None):
         profile = self.get_object()
-        profile.is_verified = _truthy(request.data.get('is_verified', True))
+        profile.is_verified = truthy(request.data.get('is_verified', True))
         profile.save(update_fields=['is_verified'])
         return Response({'code': 0, 'data': self.get_serializer(profile).data})
 
@@ -4028,7 +4025,7 @@ class EvaluationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             qs = qs.filter(score=score)
         low_rating = self.request.query_params.get('low_rating')
         if low_rating is not None:
-            if low_rating not in ('1', 'true', 'True'):
+            if parse_flag(low_rating) is not True:
                 raise rest_serializers.ValidationError({'low_rating': '仅支持筛选低星评价'})
             qs = qs.filter(voided_at__isnull=True).filter(
                 Q(score__lte=2) | Q(skill_score__lte=2) | Q(attitude_score__lte=2)
@@ -4039,7 +4036,7 @@ class EvaluationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 raise rest_serializers.ValidationError({'low_rating_aftersale_state': '低星售后状态无效'})
             qs = qs.filter(low_rating_aftersale_state=aftersale_state)
         only_unreplied = self.request.query_params.get('only_unreplied')
-        if only_unreplied in ('1', 'true', 'True'):
+        if truthy(only_unreplied):
             qs = qs.filter(reply_content='', voided_at__isnull=True)
         if self.request.query_params.get('exclude_direct_test') == '1':
             qs = qs.filter(order__direct_payment__isnull=True)
@@ -5608,7 +5605,7 @@ class ChatSessionViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 | Q(user__nickname__icontains=keyword)
             )
         only_unread = self.request.query_params.get('only_unread')
-        if only_unread in ('1', 'true', 'True'):
+        if truthy(only_unread):
             qs = qs.filter(unread_support__gt=0)
         return qs
 
@@ -5904,7 +5901,7 @@ class CouponViewSet(WalletBookReadViewSetMixin, ModelViewSet):
             qs = qs.select_for_update()
         is_active = self.request.query_params.get('is_active')
         if is_active is not None and is_active != '':
-            qs = qs.filter(is_active=_truthy(is_active))
+            qs = qs.filter(is_active=truthy(is_active))
         return qs
 
     def _admit_coupon_write(self, request):
@@ -6301,7 +6298,7 @@ class CheckinProgressViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             qs = qs.filter(year=year)
         if month:
             qs = qs.filter(month=month)
-        if full in ('1', 'true', 'True'):
+        if truthy(full):
             qs = qs.filter(full_attendance_awarded=True)
         return qs
 
@@ -6413,7 +6410,7 @@ class GameCategoryViewSet(CatalogMutationMixin, EnvelopeViewSetMixin, ModelViewS
         ).order_by('sort_order', 'id')
         active = self.request.query_params.get('is_active')
         if active not in (None, ''):
-            qs = qs.filter(is_active=_truthy(active))
+            qs = qs.filter(is_active=truthy(active))
         return qs
 
     def perform_destroy(self, instance):
@@ -6513,7 +6510,7 @@ class EscortLevelViewSet(CatalogMutationMixin, EnvelopeViewSetMixin, ModelViewSe
         qs = EscortLevel.objects.all().order_by('sort_order', 'id')
         is_active = self.request.query_params.get('is_active')
         if is_active is not None and is_active != '':
-            qs = qs.filter(is_active=_truthy(is_active))
+            qs = qs.filter(is_active=truthy(is_active))
         return qs
 
     @action(detail=True, methods=['get'], url_path='deletion-impact')
@@ -6562,7 +6559,7 @@ class PromotionViewSet(EnvelopeViewSetMixin, ModelViewSet):
         )
         is_active = self.request.query_params.get('is_active')
         if is_active is not None and is_active != '':
-            qs = qs.filter(is_active=_truthy(is_active))
+            qs = qs.filter(is_active=truthy(is_active))
         scope = self.request.query_params.get('scope')
         if scope:
             qs = qs.filter(scope=scope.upper())
@@ -6613,7 +6610,7 @@ class AuditionLinkViewSet(EnvelopeViewSetMixin, ModelViewSet):
         ).order_by('-created_at', '-id')
         is_active = self.request.query_params.get('is_active')
         if is_active is not None and is_active != '':
-            qs = qs.filter(is_active=_truthy(is_active))
+            qs = qs.filter(is_active=truthy(is_active))
         keyword = self.request.query_params.get('keyword')
         if keyword:
             qs = qs.filter(Q(title__icontains=keyword) | Q(remark__icontains=keyword))
@@ -6808,7 +6805,7 @@ class MessageViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             return Response({'code': 400, 'msg': '消息类型无效'}, status=400)
         if len(title) > 100 or len(preview) > 255:
             return Response({'code': 400, 'msg': '标题最多 100 字，摘要最多 255 字'}, status=400)
-        broadcast = _truthy(request.data.get('broadcast', False))
+        broadcast = truthy(request.data.get('broadcast', False))
         raw_audience = request.data.get('audience') or ''
         if not isinstance(raw_audience, str):
             return Response({'code': 400, 'msg': '接收角色无效'}, status=400)
@@ -7145,7 +7142,7 @@ class AdminMembershipViewSet(EnvelopeViewSetMixin, ModelViewSet):
                 if 'roles' in data:
                     instance.roles.set(data['roles'])
                 if 'is_active' in data:
-                    instance.is_active = _truthy(data.get('is_active'))
+                    instance.is_active = truthy(data.get('is_active'))
                     membership_fields.append('is_active')
             if membership_fields:
                 instance.save(update_fields=membership_fields)

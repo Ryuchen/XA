@@ -412,6 +412,49 @@ class DomainError(Exception):
 
 **顺带收尾（A-04 余项）**：`common/test_access_redaction.py` 测的是 `config/serve.py` 的 `RedactedServer`（只是用了 `common` 的 formatter 作依赖），`git mv` 到 `config/test_access_redaction.py`，模块名随之改为 `config.test_access_redaction`。
 
+### 第 8 轮：开关口径归一（A-17）
+
+**同一类输入，四种判法**：查询串/请求体里的布尔开关，迁移前各视图自己判：
+
+| 写法 | 所在位置 | 认哪些值 |
+| --- | --- | --- |
+| `_truthy(v)` | `console/views.py`（11 处调用） | `'1' / 'true' / 'yes'`（小写） |
+| `v in ('1', 'true', 'True')` | `coupons/views.py`、`console/views.py`（3 处） | 只认这 3 个字面量，`'TRUE'`、`'yes'` 都不认 |
+| `str(v).lower() in ('true', '1')` | `console/options.py` | `'1' / 'true'` |
+| `v in ('true', 'false', '1', '0')` | `console/dictionaries.py` | 认 4 个，其余报「启用状态无效」 |
+
+前端换个大小写、或某个页面传 `yes`，筛选结果就变，从外部看不出是哪套在生效。
+
+**做法**：新建两个模块，一个存字面量、一个给两档判断口径。
+
+- `services/backend/common/booleans.py`：`TRUE_TOKENS` / `FALSE_TOKENS` / `parse_token()`。
+  不依赖 Django/DRF，配置加载期也能引用，所以 `config/settings.py::env_bool` 也改用它——
+  环境变量的布尔解析从此只有一份（原来 settings 里手写 `in {'1','true','yes','on'}`）。
+- `services/backend/common/params.py`：`truthy(value, default=False)` 宽松档、
+  `parse_flag(value)` 严格档（返回 `True/False/None`，认不出给 None）。
+
+**为什么严格档不直接抛错**：两个调用方的错误体形状不同且都是既有契约——`console/dictionaries.py`
+抛的是非字段错误 `['启用状态无效']`，`console/views.py` 的 `low_rating` 抛的是字段错误
+`{'low_rating': ...}`。让 `parse_flag` 只做判断、由调用方按自己的形状报错，才不用改对外契约。
+
+**顺带收口：薪酬退款核算闸门的三层兜底**（`console/payroll_calculation.py::refund_accounting_enabled`）。
+原来是 settings → 进程环境变量 → `PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING` 三层，
+后两层还各有一份手写布尔解析，且 `PAYROLL_REFUND_ACCOUNTING_ENABLED` 在 `config/settings.py` 里根本没定义。
+现在只在 `config/settings.py` 定义一次（`env_bool`，默认关，附打开前的并发验证要求），运行期只认 settings；
+15 个测试文件的 `PAYROLL_REFUND_ACCOUNTING_INTERNAL_TESTING=True` 一并改名，旧名字删除。
+
+**`env_bool` 的语义要说清**：环境变量**没设置**才用 `default`；设置了但写法认不出（含空串）按「关」处理——
+拼错一个变量名不该把闸门打开。这一点与迁移前一致，已在测试里钉住。
+
+**防回归**（并入 `config/test_architecture_baseline.py`，零容忍）：
+
+- 除 `common/booleans.py` 外，源码里不许再出现 `in {'1' / 'true'` 这类对照表；
+- 不许再定义本地 `_truthy` / `_is_truthy`。
+
+**验证**：新增 `common/test_params.py` 7 项；`console` 713 项 9F+10E、`coupons` 113 项 1F、
+`wallet` 823 项 13F+28E、`stores` 760 项 26F+25E、`orders` 三个薪酬相关模块 70 项 28F——
+失败集合与基线**逐条相同**；守卫 5 项通过；`ruff` 全绿。
+
 ## 8. 决策记录
 
 每个收口掉的「唯一权威实现」配一份 ADR，写清背景、决策、被否决的方案和一致性规则，避免后人重新长出一套平行实现。
