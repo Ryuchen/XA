@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { coinUnit } from "@xa/shared"
 import { toast } from "sonner"
 import { request } from "@/api/request"
@@ -17,21 +17,30 @@ function hundredths(value: string): number | null {
   return Number.isSafeInteger(result) ? result : null
 }
 
+function emptyDraft(source: { group_point_hundredths: number | null; group_coin_units: number | null; max_ratio_basis_points: number | null } | null) {
+  return {
+    source: source as unknown,
+    points: !source || source.group_point_hundredths == null ? "" : String(source.group_point_hundredths / 100),
+    coins: !source || source.group_coin_units == null ? "" : String(source.group_coin_units / 10),
+    ratio: !source || source.max_ratio_basis_points == null ? "" : String(source.max_ratio_basis_points / 100),
+  }
+}
+
 export default function PointsRedemptionConfig() {
   const auth = useAdminAuth()
   const result = useLoad(async () => (await request({ url: "/config/points-redemption/" })).data)
-  const [points, setPoints] = useState("")
-  const [coins, setCoins] = useState("")
-  const [ratio, setRatio] = useState("")
   const [confirm, setConfirm] = useState(false)
   const [blocked, setBlocked] = useState("")
-  useEffect(() => {
-    if (!result.data) return
-    setPoints(result.data.group_point_hundredths == null ? "" : String(result.data.group_point_hundredths / 100))
-    setCoins(result.data.group_coin_units == null ? "" : String(result.data.group_coin_units / 10))
-    setRatio(result.data.max_ratio_basis_points == null ? "" : String(result.data.max_ratio_basis_points / 100))
-    setBlocked("")
-  }, [result.data])
+  // 编辑草稿与读取到的版本绑定：版本一变就回落到服务端值，等同原来在 effect 里回填。
+  // 已回填的版本不再保存草稿，所以重新读取后 blocked 自然解除，不会让页面一直锁定。
+  const [draft, setDraft] = useState<{ source: unknown; points: string; coins: string; ratio: string }>(() => ({ source: undefined, points: "", coins: "", ratio: "" }))
+  const source = result.data || null
+  const saved = source === draft.source ? draft : emptyDraft(source)
+  function update(patch: Partial<Pick<typeof draft, "points" | "coins" | "ratio">>) { setDraft({ ...saved, ...patch }) }
+  const points = saved.points, coins = saved.coins, ratio = saved.ratio
+  const setPoints = (value: string) => update({ points: value })
+  const setCoins = (value: string) => update({ coins: value })
+  const setRatio = (value: string) => update({ ratio: value })
   const pointUnits = hundredths(points)
   const cap = hundredths(ratio)
   const coinUnits = /^[1-9]\d*$/.test(coins) ? Number(coins) * 10 : NaN

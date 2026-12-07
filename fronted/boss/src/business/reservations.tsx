@@ -28,7 +28,7 @@ import {
 import { formatProviderName, ProviderName } from "./provider-name"
 import { ReservationReplacementPanel } from "./reservation-replacement"
 import { requiredAccountFields, validateAccountFields } from "./account-fields"
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 import { Link, useNavigate } from "react-router"
 import { toast } from "sonner"
 import { CalendarClock, ChevronRight, Gamepad2, WalletCards, ShieldCheck, Check, Copy, CalendarCheck2 } from "lucide-react"
@@ -71,6 +71,17 @@ function samePaymentRequest(a: Intent | null, b: Intent | null) {
   return a?.id === b?.id && a?.path === b?.path &&
     a?.attempted === b?.attempted && JSON.stringify(a?.payload) === JSON.stringify(b?.payload)
 }
+
+// 报价及其资金选项：只对生成它的预约有效，切到别的预约时整体回落到空值。
+type QuoteCache = {
+  quote: Row | null
+  units: CoinUnitsPerCoin | undefined
+  loading: boolean
+  enabled: boolean
+  options: Row[]
+  selection: string
+}
+const emptyQuoteCache: QuoteCache = { quote: null, units: undefined, loading: false, enabled: false, options: [], selection: "" }
 
 async function postReservationPayment(original: Intent): Promise<Row> {
   try {
@@ -244,25 +255,41 @@ export function ReservationPage() {
       if (!id) throw new Error("缺少预约编号，请返回预约列表")
       return api.get<any>(`/orders/reservations/${id}/`)
     }, [id, owner]),
-    [quote, setQuote] = useState<Row | null>(null),
-    [fundingUnits, setFundingUnits] = useState<CoinUnitsPerCoin>(),
-    [quoteLoading, setQuoteLoading] = useState(false),
-    [fundingEnabled, setFundingEnabled] = useState(false),
-    [discountOptions, setDiscountOptions] = useState<Row[]>([]),
-    [discountSelection, setDiscountSelection] = useState(""),
+    [quoteCache, setQuoteCache] = useState<{ scope: string; value: QuoteCache }>({ scope: paymentScope, value: emptyQuoteCache }),
     [giftBalance, setGiftBalance] = useState(""),
     [compensationBalance, setCompensationBalance] = useState(""),
     quoteScope = useRef(id),
     mounted = useRef(false),
     [reason, setReason] = useState(""),
-    [intent, setIntent] = useState<Intent | null>(() => readIntent(paymentScope)),
-    [paidIntent, setPaidIntent] = useState<Intent | null>(() => readIntent(paidScope)),
-    [cancelSnapshot, setCancelSnapshot] = useState<ReservationRequestSnapshot>(() =>
-      owner && reservationId ? readReservationRequest(localStorage, cancelRequestKey) : { intent: null, error: "" },
-    ),
+    [intentState, setIntentState] = useState<{ scope: string; value: Intent | null }>({ scope: paymentScope, value: readIntent(paymentScope) }),
+    [paidIntentState, setPaidIntentState] = useState<{ scope: string; value: Intent | null }>({ scope: paidScope, value: readIntent(paidScope) }),
+    [cancelState, setCancelState] = useState<{ key: string; value: ReservationRequestSnapshot }>({ key: cancelRequestKey, value: cancelSnapshotFor(owner, reservationId, cancelRequestKey) }),
     [operationNotice, setOperationNotice] = useState(""),
     { busy, run } = useAction(),
     { confirm, dialog } = useConfirm()
+  // 支付请求与请求快照都按存储位置绑定：换了预约或登录账号，旧值在渲染期自然失效，不必在 effect 里同步清空。
+  // 支付请求与操作提示都按存储位置绑定：换了预约或登录账号，旧值在渲染期自然失效，不必在 effect 里同步清空。
+  const intent = intentState.scope === paymentScope ? intentState.value : readIntent(paymentScope)
+  const paidIntent = paidIntentState.scope === paidScope ? paidIntentState.value : readIntent(paidScope)
+  // 取消请求快照只对当前预约或账号有效：换了预约就回落到空快照，等新预约自己的操作重新写入。
+  const cancelSnapshot = cancelState.key === cancelRequestKey ? cancelState.value : { intent: null, error: "" }
+  const setIntent = (value: Intent | null) => setIntentState({ scope: paymentScope, value })
+  const setPaidIntent = (value: Intent | null) => setPaidIntentState({ scope: paidScope, value })
+  const setCancelSnapshot = (value: ReservationRequestSnapshot) => setCancelState({ key: cancelRequestKey, value })
+  // 报价缓存只对当前预约有效：换了预约就整体回落到空值，不必在 effect 里同步清空。
+  const quoteState = quoteCache.scope === paymentScope ? quoteCache.value : emptyQuoteCache
+  const quote = quoteState.quote, fundingUnits = quoteState.units, quoteLoading = quoteState.loading,
+    fundingEnabled = quoteState.enabled, discountOptions = quoteState.options, discountSelection = quoteState.selection
+  const setQuoteState = (change: Partial<QuoteCache>) => setQuoteCache({
+    scope: paymentScope,
+    value: { ...(quoteCache.scope === paymentScope ? quoteCache.value : emptyQuoteCache), ...change },
+  })
+  const setQuote = (value: Row | null) => setQuoteState({ quote: value })
+  const setQuoteLoading = (value: boolean) => setQuoteState({ loading: value })
+  const setFundingUnits = (value: CoinUnitsPerCoin) => setQuoteState({ units: value })
+  const setFundingEnabled = (value: boolean) => setQuoteState({ enabled: value })
+  const setDiscountOptions = (value: Row[]) => setQuoteState({ options: value })
+  const setDiscountSelection = (value: string) => setQuoteState({ selection: value })
   const reservation = load.data,
     allowed = reservation?.allowed_actions || [],
     confirmedDescription = ordering.issue ? "陪玩已确认时段，当前无法提交成单付款。" : "陪玩已确认时段，核对实时报价后即可成单。",
@@ -277,13 +304,6 @@ export function ReservationPage() {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
-  useEffect(() => {
-    setQuote(null); setQuoteLoading(false); resetQuoteFunding(); setDiscountOptions([]); setDiscountSelection("")
-    setIntent(readIntent(paymentScope))
-    setPaidIntent(readIntent(paidScope))
-    setCancelSnapshot(owner && reservationId ? readReservationRequest(localStorage, cancelRequestKey) : { intent: null, error: "" })
-    setOperationNotice("")
-  }, [id, paymentScope, paidScope, cancelRequestKey])
 
   function paymentSessionIsCurrent() {
     const current = getSession("boss")
@@ -300,9 +320,11 @@ export function ReservationPage() {
     setIntent(readIntent(paymentScope))
     setPaidIntent(readIntent(paidScope))
   }
+  function cancelSnapshotFor(account: string | number | undefined, id: number, key: string): ReservationRequestSnapshot {
+    return account && id ? readReservationRequest(localStorage, key) : { intent: null, error: "" }
+  }
   function resetQuoteFunding() {
-    setFundingUnits(undefined)
-    setFundingEnabled(false)
+    setQuoteState({ units: undefined, enabled: false })
     setGiftBalance("")
     setCompensationBalance("")
   }
@@ -746,13 +768,15 @@ export function ReservationCreatePage() {
     owner = getSession("boss").user?.id,
     pendingKey = `xa:store:${getStoreSlug()}:xa:boss:web:reservation-pending:${owner}`,
     requestKey = reservationRequestStorageKey("boss", owner, "create"),
-    [pending, setPending] = useState(
-      () => sessionStorage.getItem(pendingKey) || "",
-    ),
-    [requestSnapshot, setRequestSnapshot] = useState<ReservationRequestSnapshot>(() =>
-      owner ? readReservationRequest(localStorage, requestKey) : { intent: null, error: "" },
-    ),
-    [requestNotice, setRequestNotice] = useState(""),
+    [pendingState, setPendingState] = useState(() => ({
+      key: pendingKey,
+      value: sessionStorage.getItem(pendingKey) || "",
+    })),
+    [requestState, setRequestState] = useState<{ key: string; value: ReservationRequestSnapshot }>(() => ({
+      key: requestKey,
+      value: owner ? readReservationRequest(localStorage, requestKey) : { intent: null, error: "" },
+    })),
+    [requestNoticeState, setRequestNoticeState] = useState<{ key: string; text: string }>({ key: requestKey, text: "" }),
     [start, setStart] = useState(""),
     [duration, setDuration] = useState("60"),
     [form, setForm] = useState<Row>({
@@ -764,12 +788,15 @@ export function ReservationCreatePage() {
     }),
     { busy, run } = useAction(),
     { confirm, dialog } = useConfirm()
+  // 待提交摘要与请求快照都按存储位置绑定：换了账号或门店，旧值在渲染期自然失效。
+  const pending = pendingState.key === pendingKey ? pendingState.value : sessionStorage.getItem(pendingKey) || ""
+  const requestSnapshot = requestState.key === requestKey ? requestState.value
+    : owner ? readReservationRequest(localStorage, requestKey) : { intent: null, error: "" }
+  const requestNotice = requestNoticeState.key === requestKey ? requestNoticeState.text : ""
+  const setRequestNotice = (text: string) => setRequestNoticeState({ key: requestKey, text })
+  const setPending = (value: string) => setPendingState({ key: pendingKey, value })
+  const setRequestSnapshot = (value: ReservationRequestSnapshot) => setRequestState({ key: requestKey, value })
   const hasPending = !!pending || !!requestSnapshot.intent || !!requestSnapshot.error
-  useEffect(() => {
-    setPending(sessionStorage.getItem(pendingKey) || "")
-    setRequestSnapshot(owner ? readReservationRequest(localStorage, requestKey) : { intent: null, error: "" })
-    setRequestNotice("")
-  }, [pendingKey, requestKey])
   const load = useLoad(
     async () => {
       if (ordering.issue) return null

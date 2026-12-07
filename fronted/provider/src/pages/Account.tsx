@@ -186,6 +186,8 @@ export function MinePage() {
       )
     )
     return () => clearTimeout(timer)
+    // 只在标签过期时间变化时重排定时器；data.reload 是稳定引用，且本就不能在依赖里写 data 本身。
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- data.reload 稳定，补 data 会让定时器随每次渲染重启
   }, [profile?.display_tags])
   async function status(value: string) {
     if (data.loading || data.error || busy) return
@@ -1198,8 +1200,7 @@ export function SkillsPage() {
       groups: await api<Group[]>("/users/escorts/skill-options/"),
       profile: await api<{ service_item_ids: number[] }>("/users/escorts/me/"),
     })),
-    [selected, setSelected] = useState<Set<number>>(new Set()),
-    [saved, setSaved] = useState<Set<number>>(new Set()),
+    [selection, setSelection] = useState<{ base: object; selected: Set<number>; saved: Set<number> } | null>(null),
     [keyword, setKeyword] = useState(""),
     [game, setGame] = useState(""),
     [platform, setPlatform] = useState(""),
@@ -1209,12 +1210,15 @@ export function SkillsPage() {
     [notice, setNotice] = useState(""),
     [confirm, setConfirm] = useState<"clear" | "reload" | null>(null),
     [limit, setLimit] = useState(24)
-  useEffect(() => {
-    if (data.data) {
-      setSelected(new Set(data.data.profile.service_item_ids))
-      setSaved(new Set(data.data.profile.service_item_ids))
-    }
-  }, [data.data])
+  // 已选技能与服务档案都按读取到的档案快照保存：快照换了（重新读取或保存后刷新）就回落到档案值，不需要 effect 回写。
+  const skillBase = data.data?.profile.service_item_ids || []
+  const selected = selection && selection.base === skillBase ? selection.selected : new Set(skillBase)
+  const saved = selection && selection.base === skillBase ? selection.saved : new Set(skillBase)
+  const setSelected = (value: Set<number> | ((current: Set<number>) => Set<number>)) => {
+    const next = typeof value === "function" ? value(selected) : value
+    setSelection({ base: skillBase, selected: next, saved })
+  }
+  const setSaved = (value: Set<number>) => setSelection({ base: skillBase, selected, saved: value })
   const dirty =
       selected.size !== saved.size ||
       [...selected].some((id) => !saved.has(id)),
@@ -1436,9 +1440,8 @@ export function SkillsPage() {
                       onCheckedChange={() =>
                         setSelected((old) => {
                           const next = new Set(old)
-                          next.has(row.id)
-                            ? next.delete(row.id)
-                            : next.add(row.id)
+                          if (next.has(row.id)) next.delete(row.id)
+                          else next.add(row.id)
                           return next
                         })
                       }
@@ -1527,6 +1530,13 @@ type Evaluation = {
   created_at: string
 }
 export function EvaluationsPage() {
+  const [params] = useSearchParams(),
+    focus = evaluationFocus(params)
+  // 切换筛选的订单时整块重建分页与草稿，比在 effect 里逐项清空更直接。
+  return <EvaluationsPageView key={focus || "all"} />
+}
+
+function EvaluationsPageView() {
   const guardView = useViewGuard()
   const [params] = useSearchParams(),
     focus = evaluationFocus(params),
@@ -1542,13 +1552,6 @@ export function EvaluationsPage() {
     [blocked, setBlocked] = useState(false),
     [notice, setNotice] = useState("")
   useRefresh(data.reload, ["order_status_update"])
-  useEffect(() => {
-    setPage(1)
-    setSelected(null)
-    setNotice("")
-    setBusy(false)
-    setBlocked(false)
-  }, [focus])
   async function latest() {
     if (!selected) return
     const currentView = guardView()

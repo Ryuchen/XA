@@ -47,9 +47,9 @@ export default function LoginPage() {
     document.documentElement.classList.toggle("dark", dark)
     return syncThemeColor()
   }, [dark])
+  // 短信重发倒计时属于外部计时器同步：每个短信挑战从 60 秒开始倒数，卸载或挑战失效时清除计时器
   useEffect(() => {
-    if (!challenge) return
-    setCooldown(60)
+    if (!challenge?.smsChallenge) return
     const timer = window.setInterval(() => setCooldown(value => Math.max(0, value - 1)), 1000)
     return () => window.clearInterval(timer)
   }, [challenge?.smsChallenge])
@@ -104,6 +104,7 @@ export default function LoginPage() {
       })
       setChallenge(result)
       setSmsCode("")
+      setCooldown(60)
     } catch (cause) {
       setError(message(cause))
     } finally {
@@ -118,7 +119,7 @@ export default function LoginPage() {
       const result = await anonymous<LoginData>("/users/password-login/", {
         audience: "provider", username: username.trim(), password, verificationMethod: "sms",
       })
-      if (active.current) { setChallenge(result); setSmsCode("") }
+      if (active.current) { setChallenge(result); setSmsCode(""); setCooldown(60) }
     } catch (cause) { if (active.current) setError(message(cause)) }
     finally { if (active.current) setBusy(false) }
   }

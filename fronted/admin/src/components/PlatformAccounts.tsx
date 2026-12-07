@@ -13,15 +13,20 @@ const empty: Draft = { username: "", nickname: "", phone: "", password: "", is_a
 const fieldNames: Record<string, string> = { nickname: "姓名", phone: "手机号", password: "密码", is_active: "账号状态", grants: "职能授权" }
 
 export function PlatformAccounts({ stores }: { stores: Store[] }) {
-  const [accounts, setAccounts] = useState<Account[]>([])
-  const [loading, setLoading] = useState(true)
-  const [hasSnapshot, setHasSnapshot] = useState(false)
+  // 列表读取状态由快照承载：快照带上读取版本，版本一变即回到“读取中”，不用在 effect 里重置。
+  const [snapshot, setSnapshot] = useState<{ version: number; rows: Account[] } | null>(null)
+  const [failure, setFailure] = useState<{ version: number; message: string } | null>(null)
   const [editing, setEditing] = useState<Account | null | undefined>(undefined)
   const [draft, setDraft] = useState<Draft>(empty)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
   const [version, setVersion] = useState(0)
+  const accounts = snapshot && snapshot.version === version ? snapshot.rows : []
+  const failed = failure && failure.version === version ? failure.message : ""
+  const loading = (!snapshot || snapshot.version !== version) && !failed
+  const hasSnapshot = accounts.length > 0
+  const readError = failure && failure.version === version ? failure.message : ""
   const [history, setHistory] = useState<{ username: string; rows: Audit[] } | null>(null)
   const historyRevision = useRef(0)
   const [historyTarget, setHistoryTarget] = useState<Account | null>(null)
@@ -29,10 +34,8 @@ export function PlatformAccounts({ stores }: { stores: Store[] }) {
   const [historyError, setHistoryError] = useState("")
   useEffect(() => {
     let active = true
-    setLoading(true); setError("")
-    platformRequest<{ results: Account[] }>("accounts").then(data => { if (active) { setAccounts(data.results); setHasSnapshot(true) } })
-      .catch(cause => { if (active) setError(cause instanceof Error ? cause.message : "无法读取平台人员") })
-      .finally(() => { if (active) setLoading(false) })
+    platformRequest<{ results: Account[] }>("accounts").then(data => { if (active) { setSnapshot({ version, rows: data.results }); setFailure(null) } })
+      .catch(cause => { if (active) setFailure({ version, message: cause instanceof Error ? cause.message : "无法读取平台人员" }) })
     return () => { active = false }
   }, [version])
   function begin(account: Account | null) {
@@ -80,10 +83,11 @@ export function PlatformAccounts({ stores }: { stores: Store[] }) {
     finally { setBusy(false) }
   }
   return <section className="saas-section space-y-4" aria-label="平台人员管理">
-    <div className="flex items-center justify-between"><h2 className="font-semibold">平台人员</h2><Button type="button" variant="outline" disabled={busy || loading || !hasSnapshot || !!error} onClick={() => begin(null)}>新增平台账号</Button></div>
+    <div className="flex items-center justify-between"><h2 className="font-semibold">平台人员</h2><Button type="button" variant="outline" disabled={busy || loading || !snapshot || !!readError} onClick={() => begin(null)}>新增平台账号</Button></div>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}{notice && <p role="status" className="text-sm">{notice}</p>}
-    <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr className="border-b"><th className="p-2">账号</th><th>姓名</th><th>手机号</th><th>职能与范围</th><th>状态</th><th scope="col" data-table-action className="text-center">操作</th></tr></thead><tbody>{accounts.map(account => <tr key={account.id} className="border-b last:border-0"><td className="p-2">{account.username}</td><td>{account.nickname || "—"}</td><td>{account.phone}{account.is_phone_verified === false && "（未验证）"}</td><td>{account.grants.map(grant => `${grant.role === "SUPER_ADMIN" ? "超级管理员" : "财务"}：${grant.scope_slug === "*" ? "全部门店" : stores.find(store => store.slug === grant.scope_slug)?.name || grant.scope_slug}`).join("；") || "无授权"}</td><td><Status value={account.is_active == null ? undefined : account.is_active ? "ENABLED" : "DISABLED"} label={account.is_active == null ? undefined : account.is_active ? "启用" : "停用"} /></td><td data-table-action><div className="admin-table-actions ml-auto flex flex-wrap items-center justify-end gap-1"><Button actionTone="edit" type="button" variant="ghost" disabled={busy || loading || !!error} onClick={() => begin(account)}>编辑</Button><Button actionTone="history" type="button" variant="ghost" disabled={busy} onClick={() => void showHistory(account)}>记录</Button></div></td></tr>)}{!accounts.length && <tr><td colSpan={6} className="p-3"><DataRegion label="平台人员" loading={loading} hasSnapshot={hasSnapshot} error={error} retry={() => setVersion(value => value + 1)}><span>暂无平台人员</span></DataRegion></td></tr>}</tbody></table></div>
-    {error && hasSnapshot && <p className="text-sm text-muted-foreground">保留上次读取的平台人员列表。<Button type="button" variant="outline" size="sm" onClick={() => setVersion(value => value + 1)}>重试读取</Button></p>}
+    <div className="overflow-x-auto">{readError && !hasSnapshot && <p role="alert" className="py-2 text-sm text-destructive">{readError}</p>}
+    <table className="w-full text-left text-sm"><thead><tr className="border-b"><th className="p-2">账号</th><th>姓名</th><th>手机号</th><th>职能与范围</th><th>状态</th><th scope="col" data-table-action className="text-center">操作</th></tr></thead><tbody>{accounts.map(account => <tr key={account.id} className="border-b last:border-0"><td className="p-2">{account.username}</td><td>{account.nickname || "—"}</td><td>{account.phone}{account.is_phone_verified === false && "（未验证）"}</td><td>{account.grants.map(grant => `${grant.role === "SUPER_ADMIN" ? "超级管理员" : "财务"}：${grant.scope_slug === "*" ? "全部门店" : stores.find(store => store.slug === grant.scope_slug)?.name || grant.scope_slug}`).join("；") || "无授权"}</td><td><Status value={account.is_active == null ? undefined : account.is_active ? "ENABLED" : "DISABLED"} label={account.is_active == null ? undefined : account.is_active ? "启用" : "停用"} /></td><td data-table-action><div className="admin-table-actions ml-auto flex flex-wrap items-center justify-end gap-1"><Button actionTone="edit" type="button" variant="ghost" disabled={busy || loading || !!readError} onClick={() => begin(account)}>编辑</Button><Button actionTone="history" type="button" variant="ghost" disabled={busy} onClick={() => void showHistory(account)}>记录</Button></div></td></tr>)}{!accounts.length && <tr><td colSpan={6} className="p-3"><DataRegion label="平台人员" loading={loading} hasSnapshot={!!snapshot} error={readError} retry={() => setVersion(value => value + 1)}><span>暂无平台人员</span></DataRegion></td></tr>}</tbody></table></div>
+    {readError && hasSnapshot && <p className="text-sm text-muted-foreground">保留上次读取的平台人员列表。<Button type="button" variant="outline" size="sm" onClick={() => setVersion(value => value + 1)}>重试读取</Button></p>}
     {historyTarget && <section className="rounded-md border p-3 text-sm"><div className="flex justify-between"><h3 className="font-medium">{history?.username || historyTarget.username} 的操作记录（最近 100 条）</h3><Button type="button" variant="ghost" onClick={() => { historyRevision.current += 1; setHistory(null); setHistoryTarget(null); setHistoryLoading(false) }}>关闭</Button></div><ul className="divide-y">{(history?.rows || []).map((row, index) => <li className="space-y-1 py-2" key={`${row.created_at}-${index}`}><p>{new Date(row.created_at).toLocaleString()} · {row.actor} · {row.action === "platform.account_created" ? "创建账号" : row.action === "platform.account_updated" ? `修改账号（${(row.detail.changed_fields || []).map(field => fieldNames[field] || field).join("、")}）` : row.action === "auth.otp_enrolled" ? "绑定验证器" : row.action === "platform.bootstrap" ? "初始化账号" : row.action}</p>{row.detail.changed_fields?.includes("grants") && <p className="text-muted-foreground">授权：{showGrants(row.detail.grants_before)} → {showGrants(row.detail.grants_after)}</p>}{row.detail.changed_fields?.includes("is_active") && <p className="text-muted-foreground">账号状态：<Status value={row.detail.is_active == null ? undefined : row.detail.is_active ? "ENABLED" : "DISABLED"} label={row.detail.is_active == null ? undefined : row.detail.is_active ? "启用" : "停用"} /></p>}</li>)}</ul>{!history?.rows.length && <DataRegion label="平台账号操作记录" loading={historyLoading} hasSnapshot={!!history} error={historyError} retry={() => void showHistory(historyTarget)}><p className="py-2 text-muted-foreground">暂无记录</p></DataRegion>}</section>}
     {editing !== undefined && <form onSubmit={save} className="grid max-w-3xl grid-cols-2 gap-4 rounded-lg border bg-card p-4">
       <h3 className="col-span-2 font-medium">{editing ? "编辑平台账号" : "新增平台账号"}</h3>

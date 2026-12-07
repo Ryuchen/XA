@@ -92,10 +92,18 @@ function orderQuery(input: Row) {
 }
 export default function OrdersPage() {
   const [searchParams, setSearchParams] = useSearchParams()
-  const [query, setQuery] = useState<Row>(() =>
-    Object.fromEntries(searchParams.entries())
-  )
-  const [draft, setDraft] = useState<Row>(query)
+  // 查询条件与筛选草稿都跟着地址参数走：参数没变就保留用户正在编辑的草稿。
+  const paramsKey = searchParams.toString()
+  const [queryState, setQueryState] = useState<{ key: string; value: Row }>(() => ({
+    key: paramsKey,
+    value: Object.fromEntries(searchParams.entries()),
+  }))
+  const query = queryState.key === paramsKey ? queryState.value : Object.fromEntries(searchParams.entries())
+  const setQuery = (value: Row) => setQueryState({ key: paramsKey, value })
+  const [draftState, setDraftState] = useState<{ key: string; value: Row }>({ key: paramsKey, value: query })
+  const draft = draftState.key === paramsKey ? draftState.value : query
+  const setDraft = (value: Row | ((current: Row) => Row)) =>
+    setDraftState({ key: paramsKey, value: typeof value === "function" ? value(draft) : value })
   const filters = orderQuery(query)
   const list = useList("orders", filters)
   const auth = useAdminAuth()
@@ -125,35 +133,32 @@ export default function OrdersPage() {
     }
   }
   const listScope = JSON.stringify([auth.revision, filters, list.page, list.pageSize])
-  const previousScope = useRef(listScope)
-  // useList clears its previous response in an effect. Hide it on the filter-change render too.
-  const result = previousScope.current === listScope
+  // useList 会在 effect 里清掉上一次的响应，筛选条件变化的这一帧也按读取中呈现。
+  const shownScope = listScope
+  const result = shownScope === listScope
     ? list
     : { ...list, data: null, rows: [], loading: true, error: "" }
-  useEffect(() => { previousScope.current = listScope }, [listScope])
   const capacity = useLoad(async () => (await request({ url: "/config/provider-capacity/" })).data)
   const grabWindow = useLoad(async () => (await request({ url: "/config/grab-window/" })).data)
-  const [detailId, setDetailId] = useState<number | null>(
+  const [detailIdState, setDetailId] = useState<number | null>(
     Number(searchParams.get("detail")) || null
   )
-  const [operation, setOperation] = useState<{
+  // 详情弹窗跟着地址参数走：参数里带 detail 时以参数为准，否则用用户点开的那一条。
+  const detailId = Number(searchParams.get("detail")) || detailIdState
+  const [operation, setOperationState] = useState<{
     kind: string
     row?: Row
   } | null>(null)
-  useEffect(() => {
-    const next = Object.fromEntries(searchParams.entries())
-    setQuery(next)
-    setDraft(next)
-    if (next.detail) setDetailId(Number(next.detail))
-  }, [searchParams])
+  const setOperation = (value: { kind: string; row?: Row } | null) => setOperationState(value)
   const quickDispatchRequested = searchParams.get("dispatch") === "quick"
   const canDispatch = auth.hasPerm("order:dispatch")
-  useEffect(() => {
-    if (quickDispatchRequested && canDispatch)
-      setOperation({ kind: "dispatch" })
-  }, [quickDispatchRequested, canDispatch])
+  // 带 dispatch=quick 打开时直接进入派单：地址参数只登记一次，用户关掉后不再自动弹出。
+  const [quickDispatchHandled, setQuickDispatchHandled] = useState(false)
+  const orderOperation = quickDispatchRequested && canDispatch && !quickDispatchHandled ? { kind: "dispatch" } : operation
+  const closeOrderOperation = () => setOperation(null)
   useLiveReload(result.reload)
   const closeOperation = () => {
+    if (quickDispatchRequested) setQuickDispatchHandled(true)
     setOperation(null)
     if (searchParams.has("dispatch")) {
       const next = new URLSearchParams(searchParams)
@@ -481,10 +486,10 @@ export default function OrdersPage() {
               }}
             />
           )}
-          {operation && ["timeout", "traffic", "capacity", "grab"].includes(operation.kind) && (
+          {orderOperation && ["timeout", "traffic", "capacity", "grab"].includes(orderOperation.kind) && (
             <OrderConfig
-              kind={operation.kind as "timeout" | "traffic" | "capacity" | "grab"}
-              onClose={() => setOperation(null)}
+              kind={orderOperation.kind as "timeout" | "traffic" | "capacity" | "grab"}
+              onClose={closeOrderOperation}
             />
           )}
           {operation?.kind === "dispatch" && (
@@ -552,15 +557,18 @@ export default function OrdersPage() {
 }
 
 function SegmentSettlementPlan({ orderId, revision }: { orderId: number; revision: Row }) {
-  const [plan, setPlan] = useState<Row | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [feedback, setFeedback] = useState("")
   const generation = useRef(0)
-  useEffect(() => {
-    generation.current += 1
-    setPlan(null); setFeedback(""); setBusy(false)
-    return () => { generation.current += 1 }
-  }, [revision])
+  // 订单数据重新读取后，旧的核对结果与忙碌标记都作废：把状态绑定到当次的订单数据上。
+  const scope = revision
+  const [state, setState] = useState<{ scope: Row; plan: Row | null; busy: boolean; feedback: string }>(
+    { scope, plan: null, busy: false, feedback: "" },
+  )
+  const active = state.scope === scope ? state : { scope, plan: null, busy: false, feedback: "" }
+  const plan = active.plan, busy = active.busy, feedback = active.feedback
+  const setPlan = (value: Row | null) => setState({ ...active, plan: value })
+  const setBusy = (value: boolean) => setState({ ...active, busy: value })
+  const setFeedback = (value: string) => setState({ ...active, feedback: value })
+  useEffect(() => () => { generation.current += 1 }, [])
   async function load() {
     if (busy) return
     const current = generation.current

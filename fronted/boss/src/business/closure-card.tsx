@@ -5,13 +5,12 @@ import {
   useCurrentStore,
   useSession,
 } from "@xa/shared"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { AlertCircle, Megaphone, RefreshCw } from "lucide-react"
 import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
 import { Skeleton } from "../components/ui/skeleton"
 import {
-  beginStoreClosureLoad,
   completeStoreClosureLoad,
   emptyStoreClosureState,
   failStoreClosureLoad,
@@ -105,10 +104,25 @@ export function StoreClosureCard() {
   const scope = storeClosureScope(store, session.revision)
   const [attempt, setAttempt] = useState(0)
   const [state, setState] = useState<StoreClosureState>(() => emptyStoreClosureState(scope))
+  // 加载中与读取范围不匹配时按 beginStoreClosureLoad 的规则直接派生，不必在 effect 里同步置为加载中
+  const requestedRef = useRef(0)
+  const [, setRequestTick] = useState(0)
+  const loading = state.loading || state.scope !== scope
+  // 范围变化时旧快照不属于当前门店或登录态，不能展示
+  const sameScope = state.scope === scope
+  const snapshot = sameScope ? state.snapshot : null
+  const stale = sameScope ? state.stale : false
+  const visible: StoreClosureState = loading
+    ? { scope, snapshot, loading: true, stale, error: null }
+    : state.scope === scope
+      ? state
+      : emptyStoreClosureState(scope)
   useEffect(() => {
+    if (requestedRef.current >= attempt) return
     const controller = new AbortController()
     const sessionRevision = session.revision
-    setState(previous => beginStoreClosureLoad(previous, scope))
+    requestedRef.current = attempt
+    setRequestTick(attempt)
     const current = () => !controller.signal.aborted &&
       getStoreSlug() === store.slug &&
       getSession("boss").revision === sessionRevision
@@ -121,8 +135,7 @@ export function StoreClosureCard() {
       if (current()) setState(previous => failStoreClosureLoad(previous, scope, cause))
     })
     return () => controller.abort()
-  }, [scope, attempt])
-  const visible = state.scope === scope ? state : emptyStoreClosureState(scope)
+  }, [scope, attempt, store, session.revision])
   return (
     <StoreClosureCardView
       state={visible}

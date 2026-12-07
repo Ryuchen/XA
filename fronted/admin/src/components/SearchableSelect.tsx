@@ -48,15 +48,17 @@ export default function SearchableSelect({
   const [open, setOpen] = useState(false)
   const controlId = useId()
   const [search, setSearch] = useState("")
+  // 每次弹出都从空关键词开始：弹出时清空搜索框，交给这次用户操作，不再用 effect 重置
+  function changeOpen(next: boolean) {
+    setOpen(next)
+    if (next) setSearch("")
+  }
   const selected = useMemo(() => (Array.isArray(value) ? value : value ? [value] : []).map(Number), [value])
   const filtered = useMemo(() => {
     const keyword = search.trim().toLocaleLowerCase()
     if (!keyword) return choices
     return choices.filter(row => optionText(row, keyField).toLocaleLowerCase().includes(keyword))
   }, [choices, keyField, search])
-  useEffect(() => {
-    if (open) setSearch("")
-  }, [open])
   useEffect(() => {
     if (!searchSupported) return
     const timer = window.setTimeout(() => onSearch?.(search.trim()), 250)
@@ -76,14 +78,14 @@ export default function SearchableSelect({
       onChange(next, row)
     } else {
       onChange(id, row)
-      setOpen(false)
+      changeOpen(false)
     }
   }
 
   return (
     <div className="space-y-2" data-searchable-select={multiple ? "multiple" : "single"}>
       <Label htmlFor={controlId}>{label}</Label>
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={open} onOpenChange={changeOpen}>
         <PopoverTrigger asChild>
           <Button
             id={controlId}
@@ -128,7 +130,7 @@ export default function SearchableSelect({
                 role="option"
                 aria-selected={value == null || value === ""}
                 className="flex min-h-10 w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm hover:bg-accent"
-                onClick={() => { onChange(null); setOpen(false) }}
+                onClick={() => { onChange(null); changeOpen(false) }}
               >
                 <span className="grid size-4 shrink-0 place-items-center">{(value == null || value === "") && <Check className="size-4 text-primary" />}</span>
                 <span>{allLabel}</span>

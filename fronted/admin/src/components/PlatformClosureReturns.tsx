@@ -160,6 +160,7 @@ export default function PlatformClosureReturns({ store, profile, sessionId, onAu
   const load = useCallback(async () => {
     if (!access.view || denied) return
     const sequence = ++readSequence.current
+    // 余额返还清单来自平台控制库：请求一发起就要清掉上一页的旧错误并进入加载态，这一步渲染期无法得知。
     setLoading(true)
     setError("")
     try {
@@ -174,6 +175,8 @@ export default function PlatformClosureReturns({ store, profile, sessionId, onAu
       if (mounted.current && sequence === readSequence.current) setLoading(false)
     }
   }, [access.view, denied, store.id, page, deny])
+  // 进入页面或切换门店/分页时读取清单；load 已把加载态收敛到一次请求，不会自我触发重复渲染。
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- 挂载/切门店/翻页时读取平台控制库，loading 属于外部读取的开始阶段
   useEffect(() => { void load() }, [load])
 
   const mode = closureReturnsViewMode({

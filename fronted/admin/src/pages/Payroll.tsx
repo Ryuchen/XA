@@ -3,9 +3,9 @@ import {
   Headset, ReceiptText, Send, TrendingUp, UsersRound,
 } from "@/components/ui/icons"
 import { FinancialHeader as PageHeader, FinancialSection, FinancialStats } from "./Financials"
-import { useEffect, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import { useSearchParams } from "react-router"
-import { fundRequest } from "@xa/shared"
+import { ApiError, fundRequest } from "@xa/shared"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
@@ -264,7 +264,7 @@ function PlanEditor({
     row.position,
     row.position_name
   )
-  const change = (key: string, value: any) =>
+  const change = (key: string, value: unknown) =>
     setForm((old) => ({ ...old, [key]: value }))
   return (
     <MutationDialog
@@ -933,21 +933,18 @@ function ActivityEditor({
       ...(byId ? { source_id: initial.source_id } : {}),
     })
   }, [form.kind, query])
+  // 售后归属必须同时锁定来源记录与售后周期：未手填周期时按所选来源推算，回填到表单，不另开 effect 回写。
+  const cycleFromSource = form.kind === "AFTERSALE" && !form.cycle_key && form.source_id
+    ? (sources.data?.filter((item) => String(item.id) === String(form.source_id)) || []).length === 1
+      ? (sources.data?.find((item) => String(item.id) === String(form.source_id))?.cycle_key || "")
+      : ""
+    : ""
   const chosen = sources.data?.find(
     (item) =>
       String(item.id) === String(form.source_id) &&
       (form.kind !== "AFTERSALE" ||
-        String(item.cycle_key || "") === String(form.cycle_key || ""))
+        String(item.cycle_key || cycleFromSource) === String(item.cycle_key || ""))
   )
-  useEffect(() => {
-    if (form.kind !== "AFTERSALE" || form.cycle_key || !form.source_id) return
-    const matching =
-      sources.data?.filter(
-        (item) => String(item.id) === String(form.source_id)
-      ) || []
-    if (matching.length === 1)
-      setForm((old) => ({ ...old, cycle_key: matching[0]?.cycle_key || "" }))
-  }, [sources.data, form.kind, form.source_id, form.cycle_key])
   return (
     <MutationDialog
       title="登记薪资业绩归属"
@@ -979,13 +976,14 @@ function ActivityEditor({
           } else {
             if (!chosen) throw new Error("请选择已核实的业务来源。")
             data.source_id = Number(chosen.id)
-            if (form.kind === "AFTERSALE") data.cycle_key = chosen.cycle_key
+            if (form.kind === "AFTERSALE") data.cycle_key = form.cycle_key || cycleFromSource
           }
         }
         try {
           await fundRequest("admin", "/admin/salary-activities/", data)
-        } catch (cause: any) {
-          if (!cause.status || cause.status >= 500) {
+        } catch (cause) {
+          const status = cause instanceof ApiError ? cause.status : 0
+          if (!status || status >= 500) {
             pendingPayload.current = data
             setUnknown(true)
           }
@@ -1114,7 +1112,9 @@ export function PayrollPage() {
     [month]
   )
   const [configuring, setConfiguring] = useState(false)
-  const [confirming, setConfirming] = useState<Row | null>(null)
+  // 确认弹窗只对点击时的那个核算月份有效：换月后直接视为已关闭，不需要 effect 回写。
+  const [confirmingDraft, setConfirming] = useState<{ month: string; row: Row } | null>(null)
+  const confirming = confirmingDraft && confirmingDraft.month === month ? confirmingDraft.row : null
   const previewSnapshot = preview.data?.month === month ? preview.data : null
   const data: Row = previewSnapshot || {}
   const totals = data?.totals
@@ -1122,9 +1122,6 @@ export function PayrollPage() {
   const nightSource = data.config ? preview : config
   const nightConfigured = !!effectiveNight?.night_start && !!effectiveNight?.night_end
   const nightUnset = effectiveNight?.night_start === null && effectiveNight?.night_end === null
-  useEffect(() => {
-    setConfirming(null)
-  }, [month])
   return (
     <DataPageState
       loading={preview.loading}
@@ -1191,7 +1188,7 @@ export function PayrollPage() {
                   !data?.can_confirm ||
                   data.status === "CONFIRMED"
                 }
-                onClick={() => setConfirming(data)}
+                onClick={() => setConfirming({ month, row: data })}
               >
                 确认本月核算
               </Button>

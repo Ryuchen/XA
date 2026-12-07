@@ -502,7 +502,8 @@ export function WithdrawalsPage() {
   const [unknown, setUnknown] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
-  const [configOpen, setConfigOpen] = useState(false)
+  // 非空即展开提现规则；每次打开换新 key 重新挂载，表单从上次关闭时的输入恢复成服务端配置。
+  const [configRevision, setConfigRevision] = useState<number | null>(null)
   const auth = useAdminAuth()
   useLiveReload(list.reload)
   async function view(row: Row) {
@@ -561,7 +562,7 @@ export function WithdrawalsPage() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => setConfigOpen(true)}
+                onClick={() => setConfigRevision(previous => (previous ?? 0) + 1)}
               >
                 提现规则
               </Button>
@@ -916,8 +917,8 @@ export function WithdrawalsPage() {
               )}
             </MutationDialog>
           )}
-          {configOpen && (
-            <WithdrawConfig onClose={() => setConfigOpen(false)} />
+          {configRevision !== null && (
+            <WithdrawConfig key={configRevision} onClose={() => setConfigRevision(null)} />
           )}
         </div>
       }
@@ -932,14 +933,16 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
   const [form, setForm] = useState<Row>({})
   const units: CoinUnitsPerCoin = result.data?.coin_units_per_coin ?? COIN_UNIT
   const amountStep = units === COIN_UNIT ? 0.1 : 0.01
-  useEffect(() => {
-    if (result.data)
-      setForm({
-        min_amount: amountToCoinNumber(result.data.min_amount, units),
-        balance_threshold: result.data.balance_threshold == null ? "" : amountToCoinNumber(result.data.balance_threshold, units),
-        tax_rate: result.data.tax_rate,
-      })
-  }, [result.data, units])
+  // 表单初始值由 config 派生出算，不另起状态；用户输入只记增量，读取时以增量覆盖派生值。
+  const source = result.data
+  const derived: Row = source
+    ? {
+        min_amount: amountToCoinNumber(source.min_amount, units),
+        balance_threshold: source.balance_threshold == null ? "" : amountToCoinNumber(source.balance_threshold, units),
+        tax_rate: source.tax_rate,
+      }
+    : {}
+  const values: Row = { ...derived, ...form }
   return (
     <MutationDialog
       title="提现规则"
@@ -947,13 +950,13 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
       onClose={onClose}
       disabled={!result.data || result.loading || !!result.error}
       onSubmit={async () => {
-        const minAmount = parseRuleCoinAmount(form.min_amount, units)
-        const threshold = parseRuleCoinAmount(form.balance_threshold, units)
+        const minAmount = parseRuleCoinAmount(values.min_amount, units)
+        const threshold = parseRuleCoinAmount(values.balance_threshold, units)
         if (
           minAmount == null || threshold == null ||
-          !Number.isInteger(form.tax_rate) ||
-          form.tax_rate < 0 ||
-          form.tax_rate > 100
+          !Number.isInteger(values.tax_rate) ||
+          values.tax_rate < 0 ||
+          values.tax_rate > 100
         )
           throw new Error("请检查最低金额、余额门槛和费率。")
         await request({
@@ -962,7 +965,7 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
           data: {
             min_amount: minAmount,
             balance_threshold: threshold,
-            tax_rate: form.tax_rate,
+            tax_rate: values.tax_rate,
             coin_units_per_coin: units,
             expected_version: result.data.version,
           },
@@ -979,14 +982,14 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
           min: 0,
           step: amountStep,
         }}
-        value={form.min_amount}
+        value={values.min_amount}
         onChange={(value) => setForm({ ...form, min_amount: value })}
       />
       <Field
         field={{ key: "balance_threshold", label: coinText("可用余额门槛（浪花）"),
           type: "number", min: 0, step: amountStep, required: true,
           hint: "可用余额须严格大于该值；等于门槛时不能申请。" }}
-        value={form.balance_threshold}
+        value={values.balance_threshold}
         onChange={(value) => setForm({ ...form, balance_threshold: value })}
       />
       <Field
@@ -998,7 +1001,7 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
           max: 100,
           step: 1,
         }}
-        value={form.tax_rate}
+        value={values.tax_rate}
         onChange={(value) => setForm({ ...form, tax_rate: value })}
       />
     </MutationDialog>
@@ -1343,20 +1346,23 @@ function WalletMutation({
   const hasValidAmount = Number.isSafeInteger(enteredAmount) && enteredAmount > 0 && enteredAmount <= 2147483647 * unitsPerFen
   const giftUnits = parseCoinAmount(gift, units)
   useEffect(() => {
-    if (kind !== "recharge") return
-    setBonusQuote(null); setQuoteError("")
-    if (!hasValidAmount) return
+    if (kind !== "recharge" || !hasValidAmount) return
     let active = true
-    request({ url: "/wallets/recharge-quote/", params: { amount: enteredAmount,
-      ...(units === COIN_UNIT ? {} : { coin_units_per_coin: units }) } }).then(result => {
+    // 请求回来时再清空上一次试算，effect 本体不直接改状态。
+    Promise.resolve().then(() => {
       if (!active) return
-      if ((result.data.coin_units_per_coin ?? COIN_UNIT) !== units) {
-        setQuoteError("试算单位与钱包不一致，请重新打开充值窗口。")
-        return
-      }
-      setBonusQuote(result.data)
-      setGift(String(amountToCoinNumber(result.data.gift_amount, units)))
-    }).catch(() => { if (active) setQuoteError("预存试算暂不可用，请检查后台版本和门店档位后重试。") })
+      setBonusQuote(null); setQuoteError("")
+      request({ url: "/wallets/recharge-quote/", params: { amount: enteredAmount,
+        ...(units === COIN_UNIT ? {} : { coin_units_per_coin: units }) } }).then(result => {
+        if (!active) return
+        if ((result.data.coin_units_per_coin ?? COIN_UNIT) !== units) {
+          setQuoteError("试算单位与钱包不一致，请重新打开充值窗口。")
+          return
+        }
+        setBonusQuote(result.data)
+        setGift(String(amountToCoinNumber(result.data.gift_amount, units)))
+      }).catch(() => { if (active) setQuoteError("预存试算暂不可用，请检查后台版本和门店档位后重试。") })
+    })
     return () => { active = false }
   }, [enteredAmount, hasValidAmount, kind, units])
   const currentQuote = hasValidAmount && bonusQuote?.amount === enteredAmount && hasMoneyAmount(bonusQuote.gift_amount) ? bonusQuote : null

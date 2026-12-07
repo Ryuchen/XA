@@ -77,18 +77,18 @@ export default function OrderSettlementBreakdown({ orderId, revision, enabled = 
   enabled?: boolean
 }) {
   const titleId = useId()
-  const [view, setView] = useState<StaffSettlementBreakdownView | null>(null)
+  // 逐段收益以服务端结算快照为准，订单或版本变化即作废旧展示。读取结果只能在请求返回后写入；
+  // 结果与 orderId 一起保存，orderId 不一致时渲染期即回落为空，不需要 effect 先清空旧金额。
+  const [snapshot, setSnapshot] = useState<{ orderId: number; view: StaffSettlementBreakdownView } | null>(null)
+  const view = snapshot && snapshot.orderId === orderId ? snapshot.view : null
   const [error, setError] = useState("")
   const [loading, setLoading] = useState(false)
 
   useEffect(() => {
     if (!enabled) return
     const controller = new AbortController()
-    setView(null)
-    setError("")
-    setLoading(true)
     request({ url: `/orders/${orderId}/settlement-breakdown/`, signal: controller.signal })
-      .then(result => setView(normalizeStaffSettlementBreakdown(result.data, orderId)))
+      .then(result => setSnapshot({ orderId, view: normalizeStaffSettlementBreakdown(result.data, orderId) }))
       .catch(cause => {
         if (!controller.signal.aborted) setError(errorMessage(cause))
       })

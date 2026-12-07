@@ -97,6 +97,12 @@ async function postManualPushRetry(campaign: ManualPushCampaignDetail, recipient
 export default function ManualPushCenter({ canPush, onMessagesChanged }: { canPush: boolean; onMessagesChanged: () => void }) {
   const auth = useAdminAuth()
   const store = useCurrentStore()
+  // 权限代次或门店变化时重挂群发中心：拒绝标记和筛选随组件重新挂载复位，等同原来在 effect 里清空。
+  return <ManualPushCenterBody key={`${store.slug}:${auth.profile?.id}:${auth.revision}`} {...{ canPush, onMessagesChanged }} />
+}
+function ManualPushCenterBody({ canPush, onMessagesChanged }: { canPush: boolean; onMessagesChanged: () => void }) {
+  const auth = useAdminAuth()
+  const store = useCurrentStore()
   const creatorId = Number(auth.profile?.id)
   const context = useMemo(() => ({ storeSlug: store.slug, creatorId }), [store.slug, creatorId])
   const storageKey = `xa:store:${store.slug}:xa:fronted:admin:manual-push:${creatorId}`
@@ -116,19 +122,19 @@ export default function ManualPushCenter({ canPush, onMessagesChanged }: { canPu
   const [actionError, setActionError] = useState("")
   const [pushDenied, setPushDenied] = useState(false)
   const [readDenied, setReadDenied] = useState(false)
-  const [status, setStatus] = useState<"" | ManualPushCampaignFilter>("")
+  const [filters, setFilters] = useState<{ status: "" | ManualPushCampaignFilter; requestId: string; page: number; pageSize: number }>({ status: "", requestId: "", page: 1, pageSize: 10 })
+  // 筛选条件一变就回到第 1 页：页码随筛选条件一并写入，不再用 effect 回退。
+  const status = filters.status, requestIdFilter = filters.requestId, page = filters.page, pageSize = filters.pageSize
+  const setStatus = (value: "" | ManualPushCampaignFilter) => setFilters(old => ({ ...old, status: value, page: 1 }))
+  const setRequestIdFilter = (value: string) => setFilters(old => ({ ...old, requestId: value, page: 1 }))
+  const setPage = (value: number) => setFilters(old => ({ ...old, page: value }))
+  const setPageSize = (value: number) => setFilters(old => ({ ...old, pageSize: value, page: 1 }))
   const [draftRequestId, setDraftRequestId] = useState("")
-  const [requestIdFilter, setRequestIdFilter] = useState("")
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(10)
   const [detailId, setDetailId] = useState<number | null>(null)
 
-  useEffect(() => {
-    setPushDenied(false)
-    setReadDenied(false)
-  }, [auth.revision, store.slug, creatorId])
-  useEffect(() => setPage(1), [status, requestIdFilter, pageSize])
 
+  // 权限代次或门店变化时按新 key 重挂列表：拒绝标记随组件重新挂载复位，等同原来在 effect 里清空。
+  const scopeKey = `${store.slug}:${creatorId}:${auth.revision}`
   const campaigns = useLoad(
     () => fetchCampaigns({
       page,
@@ -139,7 +145,7 @@ export default function ManualPushCenter({ canPush, onMessagesChanged }: { canPu
       if ((cause as { status?: number })?.status === 403) setReadDenied(true)
       throw cause
     }),
-    [store.slug, page, pageSize, status, requestIdFilter],
+    [scopeKey, page, pageSize, status, requestIdFilter],
   )
   const canWrite = canPush && !pushDenied && !readDenied && creatorId > 0
   const mode = manualPushReadMode({
@@ -415,13 +421,20 @@ function ManualPushCampaignDetailView({ campaignId, canWrite, onClose, onChanged
   onPushDenied: () => void
   onReadDenied: () => void
 }) {
-  const [status, setStatus] = useState<"" | ManualPushRecipientFilter>("")
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(10)
-  const [selected, setSelected] = useState<number[]>([])
+  const [filters, setFilters] = useState<{ status: "" | ManualPushRecipientFilter; page: number; pageSize: number }>({ status: "", page: 1, pageSize: 10 })
+  // 筛选条件一变就回到第 1 页：页码随筛选条件一并写入，不再用 effect 回退。
+  const status = filters.status, page = filters.page, pageSize = filters.pageSize
+  const setStatus = (value: "" | ManualPushRecipientFilter) => setFilters(old => ({ ...old, status: value, page: 1 }))
+  const setPage = (value: number) => setFilters(old => ({ ...old, page: value }))
+  const setPageSize = (value: number) => setFilters(old => ({ ...old, pageSize: value, page: 1 }))
+  const [selection, setSelection] = useState<{ failed: number[]; terminal: Set<number> }>({ failed: [], terminal: new Set() })
+  // 逐人记录进入终态后不再保留勾选：渲染期按最新列表派生，不再用 effect 过滤。
+  const selected = selection.failed.filter(id => !selection.terminal.has(id))
+  const checkedIds = new Set(selected)
+  const setSelected = (update: number[] | ((old: number[]) => number[])) => setSelection(old => ({ failed: typeof update === "function" ? update(old.failed.filter(id => !old.terminal.has(id))) : update, terminal: old.terminal }))
   const [retryBusy, setRetryBusy] = useState(false)
   const [retryError, setRetryError] = useState("")
-  const [retryUnknown, setRetryUnknown] = useState(false)
+  const [retryUnknownSource, setRetryUnknownSource] = useState<unknown>(null)
   const result = useLoad(
     () => fetchCampaignStatus({ campaignId, page, pageSize, status }).catch(cause => {
       if ((cause as { status?: number })?.status === 403) onReadDenied()
@@ -429,37 +442,30 @@ function ManualPushCampaignDetailView({ campaignId, canWrite, onClose, onChanged
     }),
     [campaignId, page, pageSize, status],
   )
-  useEffect(() => {
-    setPage(1)
-    setSelected([])
-    setRetryUnknown(false)
-  }, [campaignId, status])
-  useEffect(() => setPage(1), [pageSize])
-  useEffect(() => {
-    if (!result.data || result.error || result.loading) return
-    setRetryUnknown(false)
-    const terminal = new Set(result.data.list.filter(row => !isFailed(row)).map(row => row.id))
-    setSelected(old => old.filter(id => !terminal.has(id)))
-  }, [result.data, result.error, result.loading])
+  // “重试结果未知”只对提交当时的那份列表有效：重新读到新列表后按派生结果自动复位。
+  const retryUnknown = retryUnknownSource !== null && retryUnknownSource === result.data
   const mode = manualPushReadMode({ hasSnapshot: !!result.data, loading: result.loading, error: result.error, itemCount: result.data?.list.length })
   const campaign = result.data?.campaign
   const visibleFailed = result.data?.list.filter(isFailed).map(row => row.id) || []
 
   async function retry() {
     if (!campaign || !canWrite || !selected.length || selected.length > 200 || retryBusy || retryUnknown) return
+    // 提交前拍照本次勾选：提交成功后清空，期间列表重读也不会让已提交的记录回到待选。
+    const retried = checkedIds
     setRetryBusy(true)
     setRetryError("")
+    setRetryUnknownSource(null)
     try {
       await postManualPushRetry(campaign, selected)
       toast.success(`已在原批次 #${campaign.campaign_id} 处理 ${selected.length} 个接收记录；请按最新逐人状态核对`)
-      setSelected([])
+      setSelection(old => ({ failed: old.failed.filter(id => !retried.has(id)), terminal: old.terminal }))
       await result.reload()
       await onChanged()
     } catch (cause) {
       const failure = manualPushWriteFailure(cause)
       if ((cause as { status?: number })?.status === 403) onPushDenied()
       if (failure.kind === "unknown") {
-        setRetryUnknown(true)
+        setRetryUnknownSource(result.data)
         setRetryError(`${manualPushErrorMessage(cause)} 重试结果未知，请先刷新原批次；不会创建新批次，也不要盲目再次提交。`)
       } else setRetryError(manualPushErrorMessage(cause))
     } finally {
@@ -488,7 +494,7 @@ function ManualPushCampaignDetailView({ campaignId, canWrite, onClose, onChanged
                   try { setSelected(updateManualRetrySelection(selected, visibleFailed, true)); setRetryError("") }
                   catch (cause) { setRetryError(manualPushErrorMessage(cause)) }
                 }}>选择本页失败记录</Button>
-                <Button type="button" size="sm" variant="ghost" disabled={!selected.length || retryBusy} onClick={() => setSelected([])}>清空选择</Button>
+                <Button type="button" size="sm" variant="ghost" disabled={!selected.length || retryBusy} onClick={() => setSelection(old => ({ failed: [], terminal: old.terminal }))}>清空选择</Button>
                 <Button type="button" size="sm" onClick={() => void retry()} disabled={!canWrite || !selected.length || retryBusy || retryUnknown || !!result.error}>{retryUnknown ? "先刷新原批次核对" : retryBusy ? "正在处理…" : "重试所选失败记录"}</Button>
               </div>
             </div>

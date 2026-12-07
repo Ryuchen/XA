@@ -98,6 +98,7 @@ export function useRefresh(reload: () => Promise<unknown>, types?: string[]) {
     typeof createRefreshCoordinator
   > | null>(null)
   useRealtime("provider", (event) => coordinator.current?.event(event.type))
+  // 协调器只建一次：刷新回调与过滤条件都从 ref 读取，事件到达时总是用最新一次渲染的闭包。
   useEffect(() => {
     const active = createRefreshCoordinator({
       reload: () => current.current(),

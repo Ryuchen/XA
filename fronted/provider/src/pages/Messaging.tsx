@@ -94,19 +94,24 @@ export function MessagesPage() {
   )
   const navigate = useNavigate(),
     [before, setBefore] = useState<number | null>(null),
-    [rows, setRows] = useState<SiteMessage[]>([]),
     [detail, setDetail] = useState<SiteMessage | null>(null),
     [target, setTarget] = useState<SiteMessage | null>(null),
     [detailError, setDetailError] = useState(""),
     [detailLoading, setDetailLoading] = useState(false),
     [notice, setNotice] = useState(""),
     [busy, setBusy] = useState(false)
+  // 已读回执记在 id 上，渲染时叠加到服务端数据，不用 effect 把列表抄一份进 state。
+  const [known, setKnown] = useState<SiteMessage[]>([])
+  const markRead = (id: number) =>
+    setKnown((old) => [...old.filter((row) => row.id !== id), { id } as SiteMessage])
   const data = useLoad(async () => {
       const first = await api<MessagePage>(
         `/messages/?page=1&page_size=50${before ? `&before=${before}` : ""}`
       )
-      if (before || !rows.length) return first
-      const oldest = rows[rows.length - 1]?.id
+      if (before) return first
+      // 翻页时服务端只返回最后一页；用已有 id 往回找，接上当前列表后停止。
+      const oldest = known.at(-1)?.id
+      if (!oldest) return first
       const messages = [...first.messages]
       let next = first.next_before
       while (next && !messages.some((row) => row.id === oldest)) {
@@ -124,18 +129,6 @@ export function MessagesPage() {
       }
     }, [before]),
     chat = useLoad(() => api<{ unread: number }>("/chat/unread/"))
-  useEffect(() => {
-    if (data.data)
-      setRows((old) =>
-        before
-          ? [
-              ...new Map(
-                [...old, ...data.data!.messages].map((row) => [row.id, row])
-              ).values(),
-            ]
-          : data.data!.messages
-      )
-  }, [data.data])
   useRefresh(async () => {
     setBefore(null)
     await Promise.all([data.reload(), chat.reload()])
@@ -162,9 +155,7 @@ export function MessagesPage() {
       const value = await api<SiteMessage>(`/messages/${item.id}/`)
       if (sequence !== detailSequence.current) return
       setDetail(value)
-      setRows((old) =>
-        old.map((row) => (row.id === item.id ? { ...row, is_read: true } : row))
-      )
+      markRead(item.id)
       void data.reload().catch(() => {})
     } catch (cause) {
       if (sequence === detailSequence.current) setDetailError(message(cause))
@@ -180,7 +171,11 @@ export function MessagesPage() {
       navigate(destination)
     }
   }
-  const visibleRows = rows.length ? rows : data.data?.messages || []
+  const visibleRows = (data.data?.messages || []).map((row) =>
+    row.is_read || !known.some((item) => item.id === row.id)
+      ? row
+      : { ...row, is_read: true }
+  )
   return (
     <div className="space-y-6">
       <PageHeader title="消息中心">
@@ -536,12 +531,15 @@ export function SupportChatPage() {
   const [params, setParams] = useSearchParams(),
     scope = providerChatScope(params)
   const inputScope = useRef(scope)
+  const [items, setItems] = useState<ChatMessage[]>([])
+  // 给 useRefresh 的回调读最新列表用；在 effect 里同步，避免同一帧内读到旧值。
+  const itemsRef = useRef(items)
+  useEffect(() => { itemsRef.current = items }, [items])
   const [input, setInput] = useState(() => readChatDraft("provider", scope)),
     [pending, setPending] = useState<PendingMessage | null>(() =>
       readChatPending<PendingMessage>("provider")
     ),
     [imageFile, setImageFile] = useState<File | null>(null),
-    [items, setItems] = useState<ChatMessage[]>([]),
     [before, setBefore] = useState<number | null>(null),
     [busy, setBusy] = useState(false),
     [notice, setNotice] = useState(""),
@@ -552,18 +550,13 @@ export function SupportChatPage() {
     () => api<History>(`/chat/session/${before ? `?before_id=${before}` : ""}`),
     [before]
   )
+  // 旧消息页只追加历史，然后滚到底并上报已读（和服务端同步已读状态）。
+  const appended = data.data?.messages
   useEffect(() => {
-    if (!data.data) return
-    setItems((old) =>
-      [
-        ...new Map(
-          [...old, ...data.data!.messages].map((row) => [row.id, row])
-        ).values(),
-      ].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id)
-    )
+    if (!appended) return
     if (!before)
       history.current?.scrollTo({ top: history.current.scrollHeight })
-    const unread = data.data.messages
+    const unread = appended
       .filter((row) => row.is_from_support && !row.is_read)
       .map((row) => row.id)
     if (
@@ -578,9 +571,11 @@ export function SupportChatPage() {
           method: "POST",
           data: { message_ids: unread.slice(offset, offset + 200) },
         }).catch(() => {})
-  }, [data.data])
+  }, [appended, before])
   useRefresh(async () => {
-    const known = new Set(items.map((row) => row.id))
+    // 刷新要接上当前列表；items 不放进依赖，改为从本地快照读取最新值。
+    const latest = itemsRef.current
+    const known = new Set(latest.map((row) => row.id))
     let recent = await api<History>("/chat/session/")
     const fetched = [...recent.messages]
     while (
@@ -615,15 +610,19 @@ export function SupportChatPage() {
       )
     }
   }, ["chat_message"])
+  // 草稿落盘是和 localStorage 同步，配额写满提示只能放在这里。
   useEffect(() => {
-    if (inputScope.current !== scope) {
-      inputScope.current = scope
-      setInput(readChatDraft("provider", scope))
-      return
-    }
+    if (inputScope.current !== scope) return
     const saved = saveChatDraft("provider", scope, input)
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 本地存储写入失败要提示用户，无渲染期替代
     if (!saved.saved) setNotice(saved.error!.message)
   }, [input, scope])
+  // 切换会话时读回该会话的草稿（和本地存储同步）。
+  useEffect(() => {
+    if (inputScope.current === scope) return
+    inputScope.current = scope
+    setInput(readChatDraft("provider", scope))
+  }, [scope])
   async function finish(result: ChatMessage, item: PendingMessage) {
     if (result.client_message_id !== item.id) return
     try {

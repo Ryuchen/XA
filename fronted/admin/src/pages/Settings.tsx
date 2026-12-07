@@ -5,7 +5,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { FinancialHeader as PageHeader, FinancialSection, FinancialStats } from "./Financials"
 import { COIN_UNIT, coinText, coinUnit, formatRmb, type CoinUnitsPerCoin } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import { parseRmbFen } from "@xa/shared"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -740,12 +740,18 @@ export function DepositRulesPage() {
   const result = useLoad(
     async () => (await request({ url: "/config/deposit-rules" })).data
   )
-  const [percent, setPercent] = useState(0)
-  const [cashTarget, setCashTarget] = useState("")
-  const [earningsTarget, setEarningsTarget] = useState("")
   const [targetsConfirming, setTargetsConfirming] = useState(false)
   const [needsRefresh, setNeedsRefresh] = useState(false)
   const units: CoinUnitsPerCoin = result.data?.coin_units_per_coin ?? COIN_UNIT
+  // 编辑草稿与读取到的版本绑定：版本一变就回落到服务端值，等同原来在 effect 里回填。
+  // 已回填的版本不再保存草稿，所以重新读取后 needsRefresh 自然解除，不会让页面一直锁定。
+  const [draft, setDraft] = useState<{ source: unknown; percent: number; cash: string; earnings: string } | null>(null)
+  const savedDraft = draft && result.data && draft.source === result.data ? draft
+    : { source: result.data, percent: result.data ? result.data.deposit_percent : 0, cash: result.data ? formatRmb(result.data.cash_target, units) : "", earnings: result.data ? formatRmb(result.data.earnings_target, units) : "" }
+  const percent = savedDraft.percent, cashTarget = savedDraft.cash, earningsTarget = savedDraft.earnings
+  const setPercent = (value: number) => setDraft({ ...savedDraft, percent: value })
+  const setCashTarget = (value: string) => setDraft({ ...savedDraft, cash: value })
+  const setEarningsTarget = (value: string) => setDraft({ ...savedDraft, earnings: value })
   const cashRaw = parseDepositTarget(cashTarget, units)
   const earningsRaw = parseDepositTarget(earningsTarget, units)
   const locked =
@@ -755,14 +761,7 @@ export function DepositRulesPage() {
     !result.data ||
     !auth.hasPerm("deposit_rule:edit")
   const [confirming, setConfirming] = useState(false)
-  useEffect(() => {
-    if (result.data) {
-      setPercent(result.data.deposit_percent)
-      setCashTarget(formatRmb(result.data.cash_target, units))
-      setEarningsTarget(formatRmb(result.data.earnings_target, units))
-      setNeedsRefresh(false)
-    }
-  }, [result.data, units])
+  // 保存过程不锁页面；结果待核对时才锁定（随重新读取的版本自动解除）。
   return (
     <DataPageState
       loading={result.loading}
@@ -903,11 +902,15 @@ export function DepositRulesPage() {
 function GiftSettlementClocks() {
   const auth = useAdminAuth()
   const result = useLoad(async () => (await request({ url: "/config/settlement-clocks" })).data)
-  const [aftersale, setAftersale] = useState(""), [freeze, setFreeze] = useState("")
   const [confirming, setConfirming] = useState(false), [needsRefresh, setNeedsRefresh] = useState(false)
-  useEffect(() => {
-    if (result.data) { setAftersale(String(result.data.aftersale_hours)); setFreeze(String(result.data.income_freeze_hours)); setNeedsRefresh(false) }
-  }, [result.data])
+  // 编辑草稿与读取到的版本绑定：版本一变就回落到服务端值，等同原来在 effect 里回填。
+  // 已回填的版本不再保存草稿，所以重新读取后 needsRefresh 自然解除。
+  const [draft, setDraft] = useState<{ source: unknown; aftersale: string; freeze: string } | null>(null)
+  const saved = draft && result.data && draft.source === result.data ? draft
+    : { source: result.data, aftersale: result.data ? String(result.data.aftersale_hours) : "", freeze: result.data ? String(result.data.income_freeze_hours) : "" }
+  const aftersale = saved.aftersale, freeze = saved.freeze
+  const setAftersale = (value: string) => setDraft({ ...saved, aftersale: value })
+  const setFreeze = (value: string) => setDraft({ ...saved, freeze: value })
   const valid = /^\d+$/.test(aftersale) && /^\d+$/.test(freeze) && Number(aftersale) <= 8760 && Number(freeze) <= 8760
   const locked = result.loading || !!result.error || !result.data || needsRefresh || !auth.hasPerm("deposit_rule:edit")
   return <PageDataContext.Provider value={{ loading: result.loading, hasSnapshot: !!result.data, error: result.error, retry: result.reload, noticeTarget: "region" }}><FinancialSection title="售后与收益冻结时限" description="新礼物及服务订单付款时保存时限；礼物的两段时间同时计算，普通服务的收益冻结改造仍在进行。已成交订单按各自原规则处理。" icon={Clock3}>
@@ -927,33 +930,42 @@ function GiftSettlementClocks() {
       }} />}
   </FinancialSection></PageDataContext.Provider>
 }
+// 服务端通行证规则 → 可编辑草稿（价格换成输入框用的数值），等同于原来在 effect 里重建的草稿。
+function passDraft(data: Row | null): Row | null {
+  if (!data) return null
+  return {
+    ...data,
+    products: data.products.map((item: Row) => ({
+      ...item,
+      price_input: amountToCoinNumber(item.daily_price, data.coin_units_per_coin),
+    })),
+  }
+}
 export function PassesPage() {
   const auth = useAdminAuth()
   const [saving, setSaving] = useState(false)
-  const [saveError, setSaveError] = useState("")
   const [needsRefresh, setNeedsRefresh] = useState(false)
   const config = useLoad(
     async () => (await request({ url: "/config/provider-pass" })).data
   )
-  const [draft, setDraft] = useState<Row | null>(null)
+  // 规则草稿与读取到的版本绑定：版本一变就回落到服务端值，等同原来在 effect 里重建草稿。
+  // 已回填的版本不再保存草稿，所以重新读取后 needsRefresh 自然解除。
+  // 另外，草稿由本页编辑或保存流程（提交、失败、重新读取、删除档位）写过时才保留；账本变动触发的后台重读不会覆盖草稿。
+  const [draftState, setDraftState] = useState<{ local: boolean; saveError: string; source: unknown; draft: Row | null } | null>(null)
+  const savedDraft = draftState && draftState.source === (config.data || null) ? draftState.draft : passDraft(config.data)
+  const keep = (patch: Partial<{ saveError: string; draft: Row | null }>) => setDraftState({ local: draftState?.local ?? false, saveError: draftState?.saveError ?? "", source: config.data || null, draft: savedDraft, ...patch })
+  const draft = draftState?.local && draftState.draft ? draftState.draft : savedDraft
+  const setDraft = (update: Row | null | ((old: Row | null) => Row | null | null)) => keep({ draft: typeof update === "function" ? update(draft) : update })
+  const saveError = draftState?.saveError ?? ""
+  const setSaveError = (message: string) => keep({ saveError: message })
   const [query, setQuery] = useState<Row>({ keyword: "", tier: "" })
   const list = useList("pass-purchases", query)
   const units: CoinUnitsPerCoin = draft?.coin_units_per_coin ?? COIN_UNIT
   // Purchases change the ledger, while the editable rule draft stays intact.
   useLiveReload(list.reload)
-  useEffect(() => {
-    if (config.data) {
-      setNeedsRefresh(false)
-      setSaveError("")
-      setDraft({
-        ...config.data,
-        products: config.data.products.map((item: Row) => ({
-          ...item,
-          price_input: amountToCoinNumber(item.daily_price, config.data.coin_units_per_coin),
-        })),
-      })
-    }
-  }, [config.data])
+  // 重新读取后旧草稿自动失效，保存失败的提示随之清掉（只清提示，不派生业务状态）。
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- 读取到新配置时清掉上一次的保存失败提示
+  useEffect(() => { if (config.data) setDraftState(state => state ? { ...state, saveError: "" } : state) }, [config.data])
   return (
     <div className="fin-page space-y-4">
       <PageHeader
@@ -1232,18 +1244,21 @@ export function PassesPage() {
   )
 }
 
+// 服务端费率配置 → 表单草稿，等同于原来在 effect 里回填的表单值。
+function feeForm(data: Row | null): Row {
+  return {
+    merchant_id: data?.merchant_id || "",
+    appid: data?.appid || "",
+    rate_percent: data?.rate_percent || "",
+    fee_basis: data?.fee_basis || "",
+    rounding: data?.rounding || "",
+  }
+}
 export function PaymentFeePage() {
   const auth = useAdminAuth()
   const config = useLoad(
     async () => (await request({ url: "/config/payment-fee/" })).data
   )
-  const [form, setForm] = useState<Row>({
-    merchant_id: "",
-    appid: "",
-    rate_percent: "",
-    fee_basis: "",
-    rounding: "",
-  })
   const [historyPage, setHistoryPage] = useState(1)
   const history = useLoad(
     async () =>
@@ -1256,36 +1271,27 @@ export function PaymentFeePage() {
     [historyPage, config.data?.revision]
   )
   const [amount, setAmount] = useState("")
-  const [preview, setPreview] = useState<Row | null>(null)
-  const [previewBusy, setPreviewBusy] = useState(false)
+  // 试算结果跟随基础配置与待核对的保存结果：基座一变，旧试算自动作废，等同原来在 effect 里清空。
+  const [previewState, setPreviewState] = useState<{ basis: object | null; value: Row | null; busy: boolean } | null>(null)
   const [needsRefresh, setNeedsRefresh] = useState(false)
   const configLocked = config.loading || !config.data || !!config.error || needsRefresh
   const configured = config.data?.configured
   const configReadState = typeof configured === "boolean" ? undefined : !config.data && config.loading ? "loading" : !config.data && config.error ? "error" : "unread"
-  const previewGeneration = useRef(0)
-  useEffect(() => {
-    ++previewGeneration.current
-    setPreview(null)
-    setPreviewBusy(false)
-    return () => {
-      ++previewGeneration.current
-    }
-  }, [config.data, config.loading, config.error, needsRefresh])
+  // 试算代次用对象承载：每次清空或重开试算都换一个新代次，回包按代次判断是否仍有效。
+  const [previewGeneration, setPreviewGeneration] = useState<object>({})
+  const previewBasis = config.data || null
+  const preview = previewState && previewState.basis === previewBasis ? previewState.value : null
+  const previewBusy = !!previewState && previewState.basis === previewBasis && previewState.busy
+  const setPreview = (value: Row | null) => setPreviewState({ basis: previewBasis, value, busy: previewBusy })
+  const setPreviewBusy = (busy: boolean) => setPreviewState({ basis: previewBasis, value: preview, busy })
   const [error, setError] = useState("")
   const [confirming, setConfirming] = useState(false)
-  useEffect(() => {
-    if (config.data) {
-      setForm({
-        merchant_id: config.data.merchant_id || "",
-        appid: config.data.appid || "",
-        rate_percent: config.data.rate_percent || "",
-        fee_basis: config.data.fee_basis || "",
-        rounding: config.data.rounding || "",
-      })
-      setPreview(null)
-      setNeedsRefresh(false)
-    }
-  }, [config.data])
+  // 表单草稿与读取到的版本绑定：版本一变就回落到服务端值，等同原来在 effect 里回填。
+  // 已回填的版本不再保存草稿，所以重新读取后 needsRefresh 自然解除。
+  const [formDraft, setFormDraft] = useState<{ source: unknown; form: Row } | null>(null)
+  const savedForm = formDraft && config.data && formDraft.source === config.data ? formDraft.form : feeForm(config.data)
+  const form = savedForm
+  const setForm = (update: (old: Row) => Row) => setFormDraft({ source: config.data, form: update(savedForm) })
   const fields: FormField[] = [
     { key: "merchant_id", label: "微信商户号", required: true, maxLength: 32, hint: "仅保存商户标识，不保存支付密钥" },
     { key: "appid", label: "应用 AppID", required: true, maxLength: 32 },
@@ -1403,7 +1409,8 @@ export function PaymentFeePage() {
                             !config.data?.configured
                           )
                             return
-                          const generation = ++previewGeneration.current
+                          const generation = {}
+                          setPreviewGeneration(generation)
                           setError("")
                           setPreview(null)
                           setPreviewBusy(true)
@@ -1418,13 +1425,12 @@ export function PaymentFeePage() {
                                 data: { service_fen: fen },
                               })
                             ).data
-                            if (generation === previewGeneration.current)
+                            if (generation === previewGeneration)
                               setPreview(result)
                           } catch (cause: any) {
-                            if (generation === previewGeneration.current)
-                              setError(cause.message)
+                            setError(cause.message)
                           } finally {
-                            if (generation === previewGeneration.current)
+                            if (generation === previewGeneration)
                               setPreviewBusy(false)
                           }
                         }}

@@ -71,8 +71,6 @@ export function PlatformCompliance({ stores }: { stores: Store[] }) {
 
   useEffect(() => {
     let active = true
-    setDirectoryLoading(true)
-    setDirectoryError("")
     platformRequest<unknown>(`compliance-rules?page=${rulesPage}&page_size=${PAGE_SIZE}`)
       .then(value => {
         if (!active) return
@@ -86,24 +84,12 @@ export function PlatformCompliance({ stores }: { stores: Store[] }) {
   }, [directoryRevision, rulesPage])
 
   useEffect(() => {
-    if (!storeId) {
-      setReceipts(null)
-      setReceiptsError("")
-      setReceiptsLoading(false)
-      return
-    }
-    let active = true
+    // 未选门店、所选门店已不在目录时不需要读取，状态由下方渲染期派生给出
     const store = stores.find(item => String(item.id) === storeId)
-    if (!store) {
-      setReceipts(null)
-      setReceiptsError("所选门店已不在当前平台目录中，请重新选择门店。")
-      setReceiptsLoading(false)
-      return
-    }
+    if (!storeId || !store) return
+    let active = true
     const params = new URLSearchParams({ page: String(page), page_size: String(PAGE_SIZE) })
     if (field) params.set("field_name", field)
-    setReceiptsLoading(true)
-    setReceiptsError("")
     platformRequest<unknown>(`store-management/${storeId}/content-compliance-receipts?${params}`)
       .then(value => {
         if (!active) return
@@ -127,20 +113,31 @@ export function PlatformCompliance({ stores }: { stores: Store[] }) {
   )
   const current = directory?.current || null
   const selectedStore = stores.find(item => String(item.id) === storeId)
+  // 加载中与目录失配的提示直接按当前门店派生，不再由 effect 回写状态
+  const receiptsLoadingShown = receiptsLoading || (!!storeId && !receipts && !receiptsError)
+  const receiptsErrorShown = selectedStore ? receiptsError : storeId ? "所选门店已不在当前平台目录中，请重新选择门店。" : ""
   const totalPages = receipts ? Math.max(1, Math.ceil(receipts.count / PAGE_SIZE)) : 1
   const nextDraftVersion = nextComplianceDraftVersion(directory)
 
+  function beginRulesLoad() {
+    setDirectoryLoading(true)
+    setDirectoryError("")
+  }
+
   function retryRules() {
+    beginRulesLoad()
     setDirectoryRevision(value => value + 1)
   }
 
   function reloadRules() {
+    beginRulesLoad()
     setRulesPage(1)
     setDirectoryRevision(value => value + 1)
   }
 
   function changeRulesPage(next: number) {
     if (!directory || next < 1 || next > Math.max(1, Math.ceil(directory.count / directory.pageSize)) || next === directory.page) return
+    beginRulesLoad()
     setRulesPage(next)
   }
 
@@ -217,10 +214,15 @@ export function PlatformCompliance({ stores }: { stores: Store[] }) {
     if (draftUncertain) reloadRules()
   }
 
-  function changePage(next: number) {
-    setPage(next)
+  function beginReceiptsLoad() {
     setReceipts(null)
+    setReceiptsLoading(true)
     setReceiptsError("")
+  }
+
+  function changePage(next: number) {
+    beginReceiptsLoad()
+    setPage(next)
   }
 
   return (
@@ -289,14 +291,14 @@ export function PlatformCompliance({ stores }: { stores: Store[] }) {
       <section className="saas-section" aria-labelledby="compliance-receipts-title">
         <div><h2 id="compliance-receipts-title">门店内容合规回执</h2><p className="saas-note">按门店核对留痕，不展示门店正文。内容摘要用于关联原记录，命中项和豁免项用于复核当次保存。</p></div>
         <div className="mt-4 grid gap-3 md:grid-cols-[minmax(220px,1fr)_minmax(180px,280px)_auto]">
-          <label className="space-y-1 text-sm"><span>门店</span><select className="saas-select w-full" value={storeId} onChange={event => { setStoreId(event.target.value); setPage(1); setReceipts(null); setReceiptsError("") }}><option value="">请选择门店</option>{stores.map(store => <option key={store.id} value={store.id}>{store.name}（{store.slug}）</option>)}</select></label>
-          <label className="space-y-1 text-sm"><span>内容字段</span><select className="saas-select w-full" value={field} onChange={event => { setField(event.target.value as "" | ComplianceField); setPage(1); setReceipts(null); setReceiptsError("") }}><option value="">全部字段</option>{COMPLIANCE_FIELDS.map(item => <option key={item} value={item}>{complianceFieldLabels[item]}</option>)}</select></label>
-          <Button type="button" variant="outline" className="self-end" disabled={!storeId || receiptsLoading} onClick={() => setReceiptRevision(value => value + 1)}>重新读取</Button>
+          <label className="space-y-1 text-sm"><span>门店</span><select className="saas-select w-full" value={storeId} onChange={event => { setStoreId(event.target.value); beginReceiptsLoad(); setPage(1) }}><option value="">请选择门店</option>{stores.map(store => <option key={store.id} value={store.id}>{store.name}（{store.slug}）</option>)}</select></label>
+          <label className="space-y-1 text-sm"><span>内容字段</span><select className="saas-select w-full" value={field} onChange={event => { setField(event.target.value as "" | ComplianceField); beginReceiptsLoad(); setPage(1) }}><option value="">全部字段</option>{COMPLIANCE_FIELDS.map(item => <option key={item} value={item}>{complianceFieldLabels[item]}</option>)}</select></label>
+          <Button type="button" variant="outline" className="self-end" disabled={!storeId || receiptsLoadingShown} onClick={() => setReceiptRevision(value => value + 1)}>重新读取</Button>
         </div>
-        {!selectedStore && <p className="mt-4 text-sm text-muted-foreground">选择门店后读取本店回执。</p>}
-        {receiptsError && <div role="alert" className="mt-4 space-y-2 text-sm text-destructive"><p>{receiptsError}</p>{receipts && <p>当前保留上次读取结果。<Button type="button" variant="outline" size="sm" onClick={() => setReceiptRevision(value => value + 1)}>重试读取</Button></p>}</div>}
-        {receiptsLoading && receipts && <p role="status" className="mt-3 text-sm text-muted-foreground">正在刷新门店回执，当前保留上次读取结果。</p>}
-        {selectedStore && <div className="overflow-x-auto" aria-busy={receiptsLoading}>
+        {!storeId && <p className="mt-4 text-sm text-muted-foreground">选择门店后读取本店回执。</p>}
+        {receiptsErrorShown && <div role="alert" className="mt-4 space-y-2 text-sm text-destructive"><p>{receiptsErrorShown}</p>{receipts && <p>当前保留上次读取结果。<Button type="button" variant="outline" size="sm" onClick={() => setReceiptRevision(value => value + 1)}>重试读取</Button></p>}</div>}
+        {receiptsLoadingShown && receipts && <p role="status" className="mt-3 text-sm text-muted-foreground">正在刷新门店回执，当前保留上次读取结果。</p>}
+        {selectedStore && <div className="overflow-x-auto" aria-busy={receiptsLoadingShown}>
           <table className="saas-table">
             <thead><tr><th scope="col">保存时间</th><th scope="col">字段</th><th scope="col">规则版本</th><th scope="col">命中 / 豁免</th><th scope="col">内容摘要</th><th scope="col">操作者</th></tr></thead>
             <tbody>
@@ -308,11 +310,11 @@ export function PlatformCompliance({ stores }: { stores: Store[] }) {
                 <td><code className="break-all text-xs" title={item.contentSha256}>{item.contentSha256}</code></td>
                 <td><span className="block">{item.actorLabel || "未知操作者"}</span><span className="block text-xs text-muted-foreground">{item.actorType}{item.actorId ? ` · ${item.actorId}` : ""}</span></td>
               </tr>)}
-              {!receipts?.results.length && <tr><td colSpan={6}><DataRegion label="门店内容合规回执" loading={receiptsLoading} hasSnapshot={!!receipts} error={receiptsError} retry={() => setReceiptRevision(value => value + 1)}><span>{receipts ? "该门店暂无符合筛选条件的合规回执。" : "等待读取门店回执。"}</span></DataRegion></td></tr>}
+              {!receipts?.results.length && <tr><td colSpan={6}><DataRegion label="门店内容合规回执" loading={receiptsLoadingShown} hasSnapshot={!!receipts} error={receiptsErrorShown} retry={() => setReceiptRevision(value => value + 1)}><span>{receipts ? "该门店暂无符合筛选条件的合规回执。" : "等待读取门店回执。"}</span></DataRegion></td></tr>}
             </tbody>
           </table>
         </div>}
-        {receipts && <div className="mt-4 flex items-center justify-between gap-3 text-sm text-muted-foreground"><span>共 {receipts.count} 条 · 第 {page} / {totalPages} 页</span><div className="flex gap-2"><Button type="button" variant="outline" size="sm" disabled={!receipts.previous || receiptsLoading} onClick={() => changePage(Math.max(1, page - 1))}>上一页</Button><Button type="button" variant="outline" size="sm" disabled={!receipts.next || receiptsLoading} onClick={() => changePage(page + 1)}>下一页</Button></div></div>}
+        {receipts && <div className="mt-4 flex items-center justify-between gap-3 text-sm text-muted-foreground"><span>共 {receipts.count} 条 · 第 {page} / {totalPages} 页</span><div className="flex gap-2"><Button type="button" variant="outline" size="sm" disabled={!receipts.previous || receiptsLoadingShown} onClick={() => changePage(Math.max(1, page - 1))}>上一页</Button><Button type="button" variant="outline" size="sm" disabled={!receipts.next || receiptsLoadingShown} onClick={() => changePage(page + 1)}>下一页</Button></div></div>}
       </section>
 
       {publishing && <MutationDialog title={`发布规则 v${publishing.version}`} description={`该版本包含 ${publishing.rules.length} 条规则。发布后不可修改，后续门店内容保存将按此版本校验并留痕。`} submitText="确认发布" disabled={publishUncertain || writeDenied} onClose={closePublish} onSubmit={publish}>

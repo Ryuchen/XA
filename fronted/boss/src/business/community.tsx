@@ -47,41 +47,35 @@ import { EmptySurface } from "./visual-states"
 export function MembershipPage() {
   const store = useCheckinStore()
   const load = useLoad(() => api.get<any>("/club/me/")),
-    [selected, setSelected] = useState<string[]>([]),
-    [dirty, setDirty] = useState(false),
-    [birthday, setBirthday] = useState(""),
-    [birthdayDirty, setBirthdayDirty] = useState(false),
+    // 标签和生日只记用户改过的草稿，未改时直接读服务端值，不再在 effect 里回填。
+    [selectedDraft, setSelectedDraft] = useState<string[] | null>(null),
+    [birthdayDraft, setBirthdayDraft] = useState(""),
     [tier, setTier] = useState(""),
     { busy, run } = useAction(),
     { confirm, dialog } = useConfirm()
-  useEffect(() => {
-    if (!load.data) return
-    if (!dirty) setSelected(load.data.selected_tags || [])
-    if (!birthdayDirty) setBirthday(load.data.birthday || "")
-    setTier(
-      (value) =>
-        value || String(load.data.vip?.id || load.data.tiers?.[0]?.id || "")
-    )
-  }, [load.data])
-  const member = load.data,
-    shownTier = rows(member?.tiers).find((item) => String(item.id) === tier),
+  const member: Row | undefined = load.data
+  const selected: string[] = selectedDraft ?? (member?.selected_tags || [])
+  const dirty = selectedDraft !== null
+  const birthday = member?.birthday ? String(member.birthday) : birthdayDraft
+  const tierValue =
+    tier || String(member?.vip?.id || member?.tiers?.[0]?.id || "")
+  const shownTier = rows(member?.tiers).find((item) => String(item.id) === tierValue),
     vipLevel = Math.min(6, Math.max(1, Number(member?.vip?.level) || 1)),
     vipMaterial = ["冰蓝亚克力", "雾银亚克力", "淡金亚克力", "晶铂亚克力", "极光亚克力", "曜黑亚克力"][vipLevel - 1]
   async function update(payload: Row) {
     await api.patch("/club/me/", payload)
-    if ("selected_tags" in payload) setDirty(false)
-    if ("birthday" in payload) setBirthdayDirty(false)
+    if ("selected_tags" in payload) setSelectedDraft(null)
+    if ("birthday" in payload) setBirthdayDraft("")
     load.reload()
   }
   function toggle(key: string) {
     if (selected.includes(key))
-      setSelected((values) => values.filter((item) => item !== key))
-    else if (selected.length < 5) setSelected((values) => [...values, key])
+      setSelectedDraft(selected.filter((item) => item !== key))
+    else if (selected.length < 5) setSelectedDraft([...selected, key])
     else {
       toast.error("最多展示 5 个标签")
       return
     }
-    setDirty(true)
   }
   return (
     <>
@@ -111,7 +105,7 @@ export function MembershipPage() {
                   <div className="boss-member-tier">
                     <Choice
                       label="查看等级权益"
-                      value={tier}
+                      value={tierValue}
                       onChange={setTier}
                       options={rows(member.tiers).map((item) => ({
                         value: item.id,
@@ -191,8 +185,7 @@ export function MembershipPage() {
                   <Button
                     variant="ghost"
                     onClick={() => {
-                      setSelected(member.selected_tags || [])
-                      setDirty(false)
+                      setSelectedDraft(null)
                     }}
                   >
                     恢复已保存标签
@@ -209,10 +202,7 @@ export function MembershipPage() {
                   label="生日"
                   type="date"
                   value={birthday}
-                  onChange={(value) => {
-                    setBirthday(value)
-                    setBirthdayDirty(true)
-                  }}
+                  onChange={(value) => setBirthdayDraft(value)}
                   disabled={busy || !!member.birthday}
                   hint={
                     member.birthday
@@ -265,13 +255,11 @@ export function CheckinPage() {
   const store = useCheckinStore()
   const load = useLoad(() => api.get<any>("/users/checkin/")), calendar = load.data
   const [busy, setBusy] = useState(false), [refreshing, setRefreshing] = useState(false), [makeupDay, setMakeupDay] = useState<number | null>(null), [issue, setIssue] = useState(""), [feedback, setFeedback] = useState("")
-  const [recovery, setRecovery] = useState<{ scope: string; intent: Intent | null } | null>(null)
   const cycle = calendar?.account_business_cycle
   const scope = Number.isSafeInteger(cycle) && cycle > 0 ? `checkin:${cycle}` : ""
-  const pending = recovery?.scope === scope ? recovery.intent : null
-  useEffect(() => {
-    setRecovery(scope ? { scope, intent: readIntent(scope) } : null)
-  }, [scope, store.slug])
+  // 待核对的签到回执挂在当前 scope 上；换 scope 自然落空，不用 effect 同步。
+  const [recovery, setRecovery] = useState<{ scope: string; intent: Intent | null }>({ scope: "", intent: null })
+  const pending = recovery.scope === scope ? recovery.intent : null
   const busyRef = useRef(false)
   const checked: number[] = calendar?.checked_days || [], available: number[] = calendar?.makeup_available_days || [], blanks = calendar ? new Date(calendar.year, calendar.month - 1, 1).getDay() : 0
   const spendMissing = calendar ? Math.max(0, calendar.daily_spend_required - calendar.today_spend) : 0
@@ -416,7 +404,7 @@ export function CouponsPage() {
     catch (error: any) { if (!error?.status || error.status >= 500) setClaimIssue("领取结果待确认，请先查看我的券，避免重复领取。"); throw error }
     finally { load.reload() }
   }
-  async function useCoupon(item: Row) {
+  async function openCouponServices(item: Row) {
     const current = rows(await api.get("/coupons/mine/?usable=1")).find(
       (row) => row.id === item.id
     )
@@ -475,7 +463,7 @@ export function CouponsPage() {
                     busy || status !== "UNUSED" || load.loading || !!load.error
                   }
                   onClick={() =>
-                    void run(() => useCoupon(item), "").catch(() => {})
+                    void run(() => openCouponServices(item), "").catch(() => {})
                   }
                 >
                   查看可用服务
@@ -1152,27 +1140,22 @@ export function ClaimPage() {
       if (!id) throw new Error("权益编号无效，请从权益记录重新进入")
       return api.get<any>(`/club/claims/${id}/`)
     }, [id]),
-    [details, setDetails] = useState<Row>({}),
-    [baseline, setBaseline] = useState<Row>({}),
-    [dirty, setDirty] = useState(false),
-    [conflict, setConflict] = useState(false),
+    // 只存用户改过的草稿；未改时直接读服务端最新资料，冲突在渲染期比对，不再用 effect 回写。
+    [draft, setDraft] = useState<{ details: Row; baseline: Row } | null>(null),
+    [discardedDetails, setDiscardedDetails] = useState<Row | null>(null),
     { busy, run } = useAction(),
     { confirm, dialog } = useConfirm()
-  useEffect(() => {
-    if (!load.data) return
-    const current = load.data.details || {}
-    if (!dirty) {
-      setDetails(current)
-      setBaseline(current)
-      setConflict(false)
-    } else if (stableDetails(current) === stableDetails(details)) {
-      setDirty(false)
-      setBaseline(current)
-      setConflict(false)
-    } else setConflict(stableDetails(current) !== stableDetails(baseline))
-  }, [load.data])
-  const claim = load.data,
-    editable = claim && (claim.status === "PENDING" || claim.tag_editable),
+  const claim = load.data
+  const latest = claim?.details || {}
+  const dirty =
+    !!draft && stableDetails(latest) !== stableDetails(draft.details)
+  const details = dirty && draft ? draft.details : latest
+  const baseline = dirty && draft ? draft.baseline : latest
+  const conflict =
+    dirty && !!claim && stableDetails(latest) !== stableDetails(draft.baseline) &&
+    discardedDetails !== latest
+  function dropDraft() { setDraft(null); setDiscardedDetails(latest) }
+  const editable = claim && (claim.status === "PENDING" || claim.tag_editable),
     fields =
       claim?.kind_snapshot === "PHYSICAL"
         ? ["recipient", "phone", "address", "note"]
@@ -1197,10 +1180,8 @@ export function ClaimPage() {
         details,
         expected_details: baseline,
       })
-      setDetails(result.details || {})
-      setBaseline(result.details || {})
-      setDirty(false)
-      setConflict(false)
+      setDraft(null)
+      setDiscardedDetails(null)
       load.setData(result)
     } catch (error) {
       load.reload()
@@ -1332,10 +1313,9 @@ export function ClaimPage() {
                       key={key}
                       label={claimLabels[key]}
                       value={details[key] || ""}
-                      onChange={(value) => {
-                        setDirty(true)
-                        setDetails((current) => ({ ...current, [key]: value }))
-                      }}
+                      onChange={(value) =>
+                        setDraft({ details: { ...details, [key]: value }, baseline })
+                      }
                       multiline={["address", "note"].includes(key)}
                       disabled={busy || !editable}
                       maxLength={
@@ -1381,10 +1361,7 @@ export function ClaimPage() {
                           confirm: "使用最新资料",
                           variant: "destructive",
                           action: async () => {
-                            setDirty(false)
-                            setDetails(claim.details || {})
-                            setBaseline(claim.details || {})
-                            setConflict(false)
+                            dropDraft()
                             load.reload()
                           },
                         })

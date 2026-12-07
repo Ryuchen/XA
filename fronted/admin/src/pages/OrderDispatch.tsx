@@ -49,15 +49,18 @@ export default function DispatchDialog({
   const [reviewed, setReviewed] = useState(false)
   const [originalReview] = useState(pendingDispatch)
   const [unknown, setUnknown] = useState(!!originalReview)
-  const pending = useRef<Row | null>(originalReview?.originalPayload ?? null)
+  // 待核对的扣款请求需要参与渲染（能否重试、提示文案），因此存成 state；逻辑内即时读写用局部变量。
+  const [pending, setPending] = useState<Row | null>(originalReview?.originalPayload ?? null)
   const sequence = useRef(0)
   const alive = useRef(true)
   const owner = useRef(getSession("admin").revision)
   useEffect(() => {
     alive.current = true
+    // 卸载后让仍在途的试算回执失效：只改 sequence 自身，与 cleanup 时机无关。
+    const sequenceRef = sequence
     return () => {
       alive.current = false
-      ++sequence.current
+      ++sequenceRef.current
     }
   }, [])
   const current = (id: number) =>
@@ -118,10 +121,10 @@ export default function DispatchDialog({
       setDiscountOptions(data.discount_options || [])
       setDiscountToken(data.discount_selection_token || "")
       setQuote({ ...data, coin_units_per_coin: units, selected: selected ?? serviceFundingSelection(0, 0, units) })
-    } catch (cause: any) {
+    } catch (cause) {
       if (current(id)) {
         if (cause instanceof ApiError && cause.errorCode === "WALLET_UNIT_CHANGED") resetQuoteFunding()
-        setDiscountOptions([]); setDiscountToken(""); setError(cause.message || "试算未完成，请重试。")
+        setDiscountOptions([]); setDiscountToken(""); setError(cause instanceof Error ? cause.message : "试算未完成，请重试。")
       }
     } finally {
       if (current(id)) setQuoting(false)
@@ -141,7 +144,7 @@ export default function DispatchDialog({
       description="代老板确认扣款后，订单进入抢单池，由系统自动分配陪玩。"
       onClose={onClose}
       submitText={unknown ? "核对原扣款请求" : "确认扣款并派单"}
-      disabled={unknown ? !pending.current : (
+      disabled={unknown ? !pending : (
         !quote || !reviewed || quoting || invalidAccountFields ||
         quote.balance_sufficient === false || missingPaymentConfirmation
       )}
@@ -151,11 +154,11 @@ export default function DispatchDialog({
             return
           const existing = pendingDispatch()
           if (existing) {
-            pending.current = existing.originalPayload ?? null
+            setPending(existing.originalPayload ?? null)
             setUnknown(true)
             throw new Error("有一笔代下单结果待核对，请先查看原请求。")
           }
-          pending.current = {
+          setPending({
             client_request_id: requestId("dispatch"),
             customer_id: form.customer_id,
             service_id: form.service_id,
@@ -172,18 +175,19 @@ export default function DispatchDialog({
             ...(quote.funding_selection_enabled ? quote.selected : {}),
             ...((fundingEnabled || quote.discount_selection_enabled)
               ? {boss_confirmation: String(form.bossConfirmation).trim()} : {}),
-          }
+          })
         }
-        if (!pending.current) return
+        if (!pending) return
         try {
-          await reviewedFundRequest(dispatchPath, pending.current, unknown ? "resume" : "capture")
-          pending.current = null
+          await reviewedFundRequest(dispatchPath, pending, unknown ? "resume" : "capture")
+          setPending(null)
           toast.success("已扣款，订单等待系统分配")
           onSaved()
-        } catch (cause: any) {
+        } catch (cause) {
+          const status = cause instanceof ApiError ? cause.status : 0
           if (isDispatchQuoteConflict(cause) ||
-              (!unknown && cause.status >= 400 && cause.status < 500 && ![408, 409, 429].includes(cause.status))) {
-            pending.current = null
+              (!unknown && status >= 400 && status < 500 && ![408, 409, 429].includes(status))) {
+            setPending(null)
             setUnknown(false)
             setQuote(null)
             setReviewed(false)
@@ -342,7 +346,7 @@ export default function DispatchDialog({
         </FormSection>
       </div>
       {unknown && (
-        <Feedback message={pending.current
+        <Feedback message={pending
           ? "提交结果未确认。可核对原扣款请求，系统会用同一编号恢复已提交的结果。"
           : "原扣款请求无法从此窗口恢复，请核对订单和钱包流水。"} />
       )}

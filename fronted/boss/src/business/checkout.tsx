@@ -1,6 +1,6 @@
 import { COIN_UNIT, HUNDREDTH_COIN_UNIT, coinText, coinUnit, legacyServiceUnitPrice, useCurrentStore, type CoinUnitsPerCoin } from "@xa/shared"
 import { getStoreSlug } from "@xa/shared"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Link, useNavigate } from "react-router"
 import { toast } from "sonner"
 import { getSession } from "@xa/shared"
@@ -170,24 +170,18 @@ export function CheckoutPage() {
           String(draft.provider_ids || "")
       )
     ),
-    [quote, setQuote] = useState<Row | null>(null),
+    [quoteDraft, setQuoteDraft] = useState<{ key: string; value: Row | null } | null>(null),
     [fundingEnabled, setFundingEnabled] = useState(false),
     [fundingUnits, setFundingUnits] = useState<CoinUnitsPerCoin>(COIN_UNIT),
-    [discountState, setDiscountState] = useState<"loading" | "legacy" | "ready" | "error">("loading"),
-    [discountPreview, setDiscountPreview] = useState<{ options: Row[]; units: CoinUnitsPerCoin }>({ options: [], units: COIN_UNIT }),
-    [discountKey, setDiscountKey] = useState(""),
-    [discountError, setDiscountError] = useState(""),
-    [quoteError, setQuoteError] = useState(""),
+    [discountRead, setDiscountRead] = useState<{ key: string; state: "loading" | "legacy" | "ready" | "error"; preview: { options: Row[]; units: CoinUnitsPerCoin }; selectedKey: string; error: string }>({ key: "", state: "loading", preview: { options: [], units: COIN_UNIT }, selectedKey: "", error: "" }),
+    [quoteErrorDraft, setQuoteErrorDraft] = useState<{ key: string; value: string } | null>(null),
     [quoting, setQuoting] = useState(false),
     [intent, setIntent] = useState<Intent | null>(() => readIntent("order")),
     [storageError, setStorageError] = useState(""),
-    initialized = useRef(false),
     quoteSeq = useRef(0),
     discountSeq = useRef(0),
     { busy, run } = useAction(),
     { confirm, dialog } = useConfirm()
-  const quoteUnits = quote?.coin_units_per_coin ?? COIN_UNIT
-  const discountOptions = discountPreview.options
   const load = useLoad(async () => {
     if (!serviceId) throw new Error("请先在服务目录选择套餐")
     const [service, me, coupons, contacts, traffic, providers] =
@@ -218,8 +212,30 @@ export function CheckoutPage() {
       providers,
     }
   }, [serviceId, ids.join(","), form.gender])
+  // 优惠组合按"套餐 + 局数"这条读取 key 落位：key 一变，上一轮的组合状态在渲染期自动回落为读取中。
+  const discountReadKey = `${serviceId ?? ""}:${String(form.rounds)}`
+  // 报价读取只用派生值：form 整体进依赖会让每次输入重放读取。
+  const quoteProviderLimit = providerLimit(load.data?.service)
+  const quoteFundingEnabled = fundingEnabled
+  const quoteFundingUnits = fundingUnits
+  const quoteGiftBalance = form.giftBalance
+  const quoteCompensationBalance = form.compensationBalance
+  const quoteProviderCount = ids.length
+  const activeDiscount = discountRead.key === discountReadKey ? discountRead : null
+  const discountLegacy = !!load.data?.service && (!!load.data.service.experience_kind || load.data.service.service_type === "EXPERIENCE")
+  const discountState = !load.data?.service ? ("loading" as const) : discountLegacy ? ("legacy" as const) : activeDiscount ? activeDiscount.state : ("loading" as const)
+  const discountPreview = activeDiscount ? activeDiscount.preview : { options: [], units: COIN_UNIT }
+  const discountKey = activeDiscount ? activeDiscount.selectedKey : ""
+  const discountError = activeDiscount ? activeDiscount.error : ""
+  // 组合状态按读取 key 落位：不同 key 的结果互不覆盖，key 没变就合并到已有状态上。
+  const setDiscount = useCallback((key: string, next: Partial<{ state: "loading" | "legacy" | "ready" | "error"; preview: { options: Row[]; units: CoinUnitsPerCoin }; selectedKey: string; error: string }>) =>
+    setDiscountRead((current: typeof discountRead) => ({
+      ...(current.key === key ? current : { key, state: "loading" as const, preview: { options: [], units: COIN_UNIT }, selectedKey: "", error: "" }),
+      ...next,
+    })), [])
   const service = load.data?.service,
     limit = providerLimit(service),
+    discountOptions = discountPreview.options,
     shortcutGender =
       service?.service_type === "COMPANION" ? form.gender : "ANY",
     payload = useMemo(() => {
@@ -253,6 +269,17 @@ export function CheckoutPage() {
       }
       return result
     }, [form, ids, serviceId, service, limit, fundingEnabled, fundingUnits, discountState, discountOptions, discountKey])
+  const payloadKey = useMemo(() => JSON.stringify(payload), [payload])
+  // 报价、报价错误按"下单参数 + 套餐读取结果 + 优惠组合状态"这条读取 key 落位：条件一变旧结果自然回落为 null，
+  // 不必在 effect 里同步清空；"取不到报价原因"（充值金额不合规等）在每个 key 内只提示一次。
+  const quoteKey = `${payloadKey}|${load.data ? "1" : ""}|${load.loading}|${load.error}|${discountState}`
+  const quote = quoteDraft && quoteDraft.key === quoteKey ? quoteDraft.value : null
+  const quoteUnits = quote?.coin_units_per_coin ?? COIN_UNIT
+  const quoteErrorState = quoteErrorDraft && quoteErrorDraft.key === quoteKey ? quoteErrorDraft.value : ""
+  const quoteError = quoteErrorState
+  // 报价与报价错误都按读取 key 落位：不同 key 的结果互不覆盖，key 没变就替换。
+  const setQuote = useCallback((key: string, value: Row | null) => setQuoteDraft({ key, value }), [])
+  const setQuoteError = useCallback((key: string, value: string | ((old: string) => string)) => setQuoteErrorDraft((current: { key: string; value: string } | null) => ({ key, value: typeof value === "function" ? value(current?.key === key ? current.value : "") : value })), [])
   const shortcuts = useLoad(
     () =>
       serviceId
@@ -277,6 +304,57 @@ export function CheckoutPage() {
     else if (ids.length < limit) setIds((current) => [...current, provider.id])
     else toast.error("已选齐两位陪玩，请先取消一位再选择")
   }
+  // 读取到套餐后校正表单：读取 key 变了才填默认资料并把固定局数收为 1；性别与固定局数随时按套餐校正。
+  const loadKey = load.data ? String(load.data.service.id ?? "") + ":" + ids.join(",") + ":" + form.gender : ""
+  const [adjustKey, setAdjustKey] = useState("")
+  const coupons = load.data?.coupons
+  useEffect(() => {
+    if (!load.data) return
+    const current = load.data
+    const switched = adjustKey !== loadKey
+    if (switched) {
+      // 套餐读取回来后把资料/局数/优惠券同步进本地表单，属于外部读取结果同步，没有渲染期派生写法。
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- 套餐读取结果同步进本地表单
+      setAdjustKey(loadKey)
+      const profile =
+        rows(current.me.game_profiles).find(
+          (item) => item.game_category === current.service.game_category
+        ) || {}
+      setForm((value) => ({
+        ...value,
+        region: value.region || profile.region || "",
+        nickname: value.nickname || profile.nickname || "",
+        uid: value.uid || profile.uid || "",
+        rounds: fixedRounds(current.service) ? 1 : value.rounds,
+      }))
+    }
+    if (current.service.service_type !== "COMPANION" && form.gender !== "ANY")
+      setForm((value) => ({ ...value, gender: "ANY" }))
+    if (!switched && fixedRounds(current.service))
+      // 固定局数的套餐只允许 1 局
+      setForm((value) =>
+        Number(value.rounds) === 1 ? value : { ...value, rounds: 1 }
+      )
+    if (
+      Number(form.coupon) &&
+      !current.coupons.some((item) => item.id === Number(form.coupon))
+    ) {
+      setForm((value) => ({ ...value, coupon: 0 }))
+      setQuoteErrorDraft({ key: quoteKey, value: "所选优惠券已不可用，请核对新报价" })
+    }
+    if (
+      ["NEW_VALUE", "DAILY_VALUE"].includes(current.service.experience_kind) &&
+      !Number(form.coupon) &&
+      current.coupons.length
+    ) {
+      const firstCoupon = current.coupons[0]
+      setForm((value) => ({ ...value, coupon: firstCoupon ? firstCoupon.id : "" }))
+    }
+    // 加进依赖的只有 loadKey/adjustKey/quoteKey/coupons：loadKey 是字符串且取值有限，
+    // adjustKey 在校正后即等于 loadKey，不会自激；form 只作为 setForm 的入参读取，
+    // 放进依赖会在加载后每次输入都重放校正，与改动前的行为不一致。
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 由 loadKey 驱动的一次性校正，form 只作入参
+  }, [loadKey, adjustKey, quoteKey, coupons])
   useEffect(() => {
     try {
       sessionStorage.setItem(
@@ -288,75 +366,35 @@ export function CheckoutPage() {
     }
   }, [form, ids, draftKey])
   useEffect(() => {
-    if (!load.data) return
-    const current = load.data
-    if (current.service.service_type !== "COMPANION" && form.gender !== "ANY")
-      setForm((value) => ({ ...value, gender: "ANY" }))
-    if (!initialized.current) {
-      const profile =
-        rows(current.me.game_profiles).find(
-          (item) => item.game_category === current.service.game_category
-        ) || {}
-      initialized.current = true
-      setForm((value) => ({
-        ...value,
-        region: value.region || profile.region || "",
-        nickname: value.nickname || profile.nickname || "",
-        uid: value.uid || profile.uid || "",
-        rounds: fixedRounds(current.service) ? 1 : value.rounds,
-      }))
-    } else if (fixedRounds(current.service))
-      setForm((value) =>
-        Number(value.rounds) === 1 ? value : { ...value, rounds: 1 }
-      )
-    if (
-      Number(form.coupon) &&
-      !current.coupons.some((item) => item.id === Number(form.coupon))
-    ) {
-      setForm((value) => ({ ...value, coupon: 0 }))
-      setQuoteError("所选优惠券已不可用，请核对新报价")
-    }
-    if (
-      ["NEW_VALUE", "DAILY_VALUE"].includes(current.service.experience_kind) &&
-      !Number(form.coupon) &&
-      current.coupons.length
-    ) {
-      const firstCoupon = current.coupons[0]
-      setForm((value) => ({ ...value, coupon: firstCoupon ? firstCoupon.id : "" }))
-    }
-  }, [load.data])
-  useEffect(() => {
-    if (!service || !serviceId) return
+    // 套餐与局数已并进 discountReadKey，这里只判断有没有套餐；体验单/体验价为固定专价，读取期直接按 legacy 派生。
+    if (!service) return
     const seq = ++discountSeq.current
-    setDiscountState("loading"); setDiscountError(""); setDiscountPreview({ options: [], units: COIN_UNIT }); setDiscountKey("")
-    if (service.experience_kind || service.service_type === "EXPERIENCE") {
-      setDiscountState("legacy")
-      return
-    }
-    api.post<any>("/orders/discount-options-preview/", {service_id:Number(serviceId), game_rounds:Number(form.rounds)})
+    if (service.experience_kind || service.service_type === "EXPERIENCE") return
+    api.post<any>("/orders/discount-options-preview/", {service_id:Number(discountReadKey.split(":")[0]), game_rounds:Number(discountReadKey.split(":")[1])})
       .then(result => {
         if (seq !== discountSeq.current) return
-        if (!result.applicable || !result.payment_selection_enabled) { setDiscountState("legacy"); return }
+        if (!result.applicable || !result.payment_selection_enabled) { setDiscount(discountReadKey, { state: "legacy" }); return }
         if (!Array.isArray(result.options) || !result.options.some((item:Row) => item.key === result.recommended_key && item.selection_token))
           throw new Error("优惠组合无法确认，请重新进入页面")
         const units = result.coin_units_per_coin ?? COIN_UNIT
         if (units !== COIN_UNIT && units !== HUNDREDTH_COIN_UNIT) throw new Error("优惠组合金额单位无法确认，请重试")
-        setDiscountPreview({ options: result.options, units }); setDiscountKey(result.recommended_key); setDiscountState("ready")
+        setDiscount(discountReadKey, { state: "ready", preview: { options: result.options, units }, selectedKey: result.recommended_key })
       })
       .catch((error: any) => {
         if (seq !== discountSeq.current) return
-        if (error?.status === 404 && (!error.errorCode || error.errorCode === "DISCOUNT_PREVIEW_DISABLED")) setDiscountState("legacy")
-        else { setDiscountError(error.message || "优惠组合读取失败"); setDiscountState("error") }
+        if (error?.status === 404 && (!error.errorCode || error.errorCode === "DISCOUNT_PREVIEW_DISABLED")) setDiscount(discountReadKey, { state: "legacy" })
+        else setDiscount(discountReadKey, { error: error.message || "优惠组合读取失败", state: "error" })
       })
-    return () => { ++discountSeq.current }
-  }, [serviceId, form.rounds, service?.id, service?.experience_kind, service?.service_type])
+    const ownSeq = seq
+    return () => { if (discountSeq.current === ownSeq) discountSeq.current += 1 }
+  }, [service, discountReadKey, setDiscount])
   useEffect(() => {
-    setQuote(null)
+    // 条件变化后 quoteKey 随之变化，上一个报价在渲染期自动回落为 null，这里不必同步清空。
     if (!service || load.loading || load.error || discountState === "loading" || discountState === "error") return
     const seq = ++quoteSeq.current
     const timer = window.setTimeout(async () => {
       setQuoting(true)
-      setQuoteError("")
+      setQuoteError(quoteKey, "")
       try {
         if (
           !Number.isInteger(payload.game_rounds) ||
@@ -364,38 +402,39 @@ export function CheckoutPage() {
           payload.game_rounds > 99
         )
           throw new Error("购买数量须为 1 至 99 的整数")
-        if (ids.length && ids.length !== limit)
-          throw new Error(`请选齐 ${limit} 位陪玩，或改为平台安排`)
+        if (quoteProviderCount && quoteProviderCount !== quoteProviderLimit)
+          throw new Error(`请选齐 ${quoteProviderLimit} 位陪玩，或改为平台安排`)
         if (load.data?.providers.some((item) => !item.can_order))
           throw new Error("所选陪玩当前不可接单，请重新选择")
-        if (fundingEnabled && [form.giftBalance, form.compensationBalance].some((value) =>
-          !/^\d*$/.test(String(value)) || !Number.isSafeInteger(Number(value || 0) * fundingUnits) ||
-          Number(value || 0) * fundingUnits > 2147483647 * (fundingUnits / COIN_UNIT)))
+        if (quoteFundingEnabled && [quoteGiftBalance, quoteCompensationBalance].some((value) =>
+          !/^\d*$/.test(String(value)) || !Number.isSafeInteger(Number(value || 0) * quoteFundingUnits) ||
+          Number(value || 0) * quoteFundingUnits > 2147483647 * (quoteFundingUnits / COIN_UNIT)))
           throw new Error("赠送和赔付余额须填写非负整数店币")
         const result = await api.post<any>("/orders/quote/", payload)
         if (seq === quoteSeq.current) {
           setFundingUnits(result.coin_units_per_coin === HUNDREDTH_COIN_UNIT ? HUNDREDTH_COIN_UNIT : COIN_UNIT)
           setFundingEnabled(result.funding_selection_enabled === true)
         }
-        if (!ids.length && !validTimeout(result.pending_timeout_minutes))
+        if (!quoteProviderCount && !validTimeout(result.pending_timeout_minutes))
           throw new Error("待接单时限无法确认，请刷新报价")
-        if (seq === quoteSeq.current) setQuote(result)
+        if (seq === quoteSeq.current) setQuote(quoteKey, result)
       } catch (error: any) {
         if (seq === quoteSeq.current) {
-          if (error?.errorCode === "WALLET_UNIT_CHANGED" && fundingEnabled) setFundingEnabled(false)
-          setQuoteError(error.message)
+          if (error?.errorCode === "WALLET_UNIT_CHANGED" && quoteFundingEnabled) setFundingEnabled(false)
+          setQuoteError(quoteKey, error.message)
         }
       } finally {
         if (seq === quoteSeq.current) setQuoting(false)
       }
     }, 350)
+    const ownSeq = seq
     return () => {
-      ++quoteSeq.current
+      if (quoteSeq.current === ownSeq) quoteSeq.current += 1
       window.clearTimeout(timer)
     }
-  }, [JSON.stringify(payload), load.data, load.loading, load.error, discountState])
+  }, [payload, payloadKey, load.data, load.loading, load.error, discountState, quoteProviderLimit, quoteFundingEnabled, quoteFundingUnits, quoteGiftBalance, quoteCompensationBalance, quoteProviderCount, service, setQuote, setQuoteError, quoteKey])
   function update(key: string, value: any) {
-    setQuote(null)
+    setQuote(quoteKey, null)
     setForm((current) => ({ ...current, [key]: value }))
   }
   function syncIntent() {
@@ -416,12 +455,12 @@ export function CheckoutPage() {
     } catch (error) {
       const code = (error as { errorCode?: string })?.errorCode
       if (code === "H5_ORDER_NOT_ALLOWED" || code === "H5_ENTITLEMENT_UNAVAILABLE") {
-        setQuote(null)
+        setQuote(quoteKey, null)
         window.dispatchEvent(new Event("xa:store-updated"))
       }
       if (code === "WALLET_UNIT_CHANGED" || code === "WALLET_PAYMENT_UNAVAILABLE") {
         storeIntent("order", null)
-        setQuote(null)
+        setQuote(quoteKey, null)
         load.reload()
       }
       throw error
@@ -699,7 +738,7 @@ export function CheckoutPage() {
                   {discountState === "ready" ? <Choice
                     label="优惠组合"
                     value={discountKey}
-                    onChange={(value) => {setQuote(null); setDiscountKey(String(value))}}
+                    onChange={(value) => setDiscount(discountReadKey, { selectedKey: String(value) })}
                     options={discountOptions.map(item => ({value:item.key, label:`${item.label} · 实付 ${money(item.amount, discountPreview.units)} ${coinUnit()}${item.key === discountOptions[0]?.key ? "（推荐）" : ""}`}))}
                   /> : <Choice
                     label="优惠券"
@@ -895,8 +934,8 @@ export function CheckoutPage() {
                   }
                   onClick={() =>
                     void run(prepare, "").catch((error) => {
-                      setQuote(null)
-                      setQuoteError(error.message)
+                      setQuote(quoteKey, null)
+                      setQuoteError(quoteKey, error.message)
                       syncIntent()
                     })
                   }

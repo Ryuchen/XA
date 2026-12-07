@@ -26,15 +26,15 @@ export default function CatalogImage({
       return ""
     }
   })()
-  const [url, setUrl] = useState(protectedSource ? "" : src)
+  const [loaded, setLoaded] = useState({ source: src, url: protectedSource ? "" : src })
   const [failed, setFailed] = useState(false)
   const [attempt, setAttempt] = useState(0)
+  // 图片地址变了就当场回落到初始状态，不必等 effect 里再 setState 触发二次渲染。
+  const url = loaded.source === src ? loaded.url : protectedSource ? "" : src
   useEffect(() => {
     let active = true
     let objectUrl = ""
     const revision = getSession("admin").revision
-    setFailed(false)
-    setUrl(protectedSource ? "" : src)
     if (!protectedSource) return () => { active = false }
     const valid = () => active && getSession("admin").revision === revision
     async function read() {
@@ -55,7 +55,7 @@ export default function CatalogImage({
         if (!blob.type.startsWith("image/")) throw new Error("图片格式不可用")
         if (!valid()) return
         objectUrl = URL.createObjectURL(blob)
-        setUrl(objectUrl)
+        setLoaded({ source: src, url: objectUrl })
         return
       }
     }

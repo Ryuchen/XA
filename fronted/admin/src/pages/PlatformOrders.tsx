@@ -166,21 +166,40 @@ function PlatformOrdersView({
   const filters = parsed.value?.filters ?? EMPTY_FILTERS
   const page = parsed.value?.page ?? 1
   const queryKey = parsed.value ? buildPlatformOrderQuery(filters, page) : ""
+  // 筛选草稿、表单错误和详情面板都按地址栏参数（searchKey）区分来源：参数变化后
+  // 自动回落到新的默认值，清空详情，不再用 effect 回写状态。
+  const [draftSource, setDraftSource] = useState(searchKey)
   const [draft, setDraft] = useState<PlatformOrderFilters>(filters)
+  const shownDraft = draftSource === searchKey ? draft : filters
+  const changeDraft = useCallback(
+    (next: PlatformOrderFilters) => {
+      setDraftSource(searchKey)
+      setDraft(next)
+    },
+    [searchKey]
+  )
+  const [errorSource, setErrorSource] = useState(searchKey)
   const [formError, setFormError] = useState("")
+  const shownFormError = errorSource === searchKey ? formError : ""
+  const changeFormError = useCallback(
+    (next: string) => {
+      setErrorSource(searchKey)
+      setFormError(next)
+    },
+    [searchKey]
+  )
+  const [detailSource, setDetailSource] = useState(searchKey)
   const [detailTarget, setDetailTarget] = useState<PlatformOrder | null>(null)
+  const shownDetail = detailSource === searchKey ? detailTarget : null
+  const changeDetail = useCallback(
+    (order: PlatformOrder | null) => {
+      setDetailSource(searchKey)
+      setDetailTarget(order)
+    },
+    [searchKey]
+  )
   const returnFocus = useRef<HTMLElement | null>(null)
   const filterId = useId()
-
-  useEffect(() => {
-    try {
-      setDraft(parsePlatformOrderSearch(searchKey).filters)
-      setFormError("")
-    } catch {
-      setDraft(EMPTY_FILTERS)
-    }
-    setDetailTarget(null)
-  }, [searchKey])
 
   const loadPage = useCallback(async () => {
     if (!queryKey) throw new Error("筛选条件无效，未发起订单读取")
@@ -207,37 +226,37 @@ function PlatformOrdersView({
     canReadPlatformOrderStore(profile, store.slug)
   )
   const directoryError = storesError || directory.error
-  const activeCount = Object.values(draft).filter(Boolean).length
+  const activeCount = Object.values(shownDraft).filter(Boolean).length
 
   const closeDetail = useCallback(() => {
-    setDetailTarget(null)
-  }, [])
+    changeDetail(null)
+  }, [changeDetail])
 
   function openDetail(order: PlatformOrder) {
     returnFocus.current =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null
-    setDetailTarget(order)
+    changeDetail(order)
   }
 
   function applyFilters(event: FormEvent) {
     event.preventDefault()
     try {
-      const next = platformOrderSearchWithFilters(searchKey, draft)
-      setFormError("")
+      const next = platformOrderSearchWithFilters(searchKey, shownDraft)
+      changeFormError("")
       if (next !== searchKey) setParams(next)
       else retry()
     } catch (cause) {
-      setFormError(
+      changeFormError(
         cause instanceof Error ? cause.message : "筛选条件无效，请检查后重试。"
       )
     }
   }
 
   function clearFilters() {
-    setDraft(EMPTY_FILTERS)
-    setFormError("")
+    changeDraft(EMPTY_FILTERS)
+    changeFormError("")
     setParams({})
   }
 
@@ -258,11 +277,11 @@ function PlatformOrdersView({
               订单号或老板昵称
               <Input
                 id={`${filterId}-keyword`}
-                value={draft.keyword}
+                value={shownDraft.keyword}
                 maxLength={100}
                 placeholder="输入订单号或老板昵称"
                 onChange={(event) =>
-                  setDraft({ ...draft, keyword: event.target.value })
+                  changeDraft({ ...shownDraft, keyword: event.target.value })
                 }
               />
             </label>
@@ -271,11 +290,11 @@ function PlatformOrdersView({
               <select
                 id={`${filterId}-store`}
                 className="saas-select"
-                value={draft.store}
+                value={shownDraft.store}
                 disabled={storesLoading || !!directoryError}
                 aria-describedby={`${filterId}-store-state`}
                 onChange={(event) =>
-                  setDraft({ ...draft, store: event.target.value })
+                  changeDraft({ ...shownDraft, store: event.target.value })
                 }
               >
                 <option value="">全部授权门店</option>
@@ -302,10 +321,10 @@ function PlatformOrdersView({
           <select
             id={`${filterId}-source`}
             className="saas-select"
-            value={draft.source}
+            value={shownDraft.source}
             onChange={(event) =>
-              setDraft({
-                ...draft,
+              changeDraft({
+                ...shownDraft,
                 source: event.target.value as PlatformOrderFilters["source"],
               })
             }
@@ -325,10 +344,10 @@ function PlatformOrdersView({
           <select
             id={`${filterId}-status`}
             className="saas-select"
-            value={draft.status}
+            value={shownDraft.status}
             onChange={(event) =>
-              setDraft({
-                ...draft,
+              changeDraft({
+                ...shownDraft,
                 status: event.target.value as PlatformOrderFilters["status"],
               })
             }
@@ -348,10 +367,10 @@ function PlatformOrdersView({
           <select
             id={`${filterId}-payment`}
             className="saas-select"
-            value={draft.payment}
+            value={shownDraft.payment}
             onChange={(event) =>
-              setDraft({
-                ...draft,
+              changeDraft({
+                ...shownDraft,
                 payment: event.target.value as PlatformOrderFilters["payment"],
               })
             }
@@ -367,9 +386,9 @@ function PlatformOrdersView({
           </select>
         </label>
       </AdminFilters>
-      {formError && (
+      {shownFormError && (
         <p role="alert" className="mt-3 text-sm text-destructive">
-          {formError}
+          {shownFormError}
         </p>
       )}
       <p
@@ -598,9 +617,9 @@ function PlatformOrdersView({
           onChange={changePage}
         />
       </div>
-      {detailTarget && (
+      {shownDetail && (
         <PlatformOrderDetailDrawer
-          target={detailTarget}
+          target={shownDetail}
           returnFocus={returnFocus}
           onClose={closeDetail}
         />
@@ -840,8 +859,8 @@ function useKeyedRead<T>(
     initialKeyedRead<T>
   )
   const [revision, setRevision] = useState(0)
-  const loaderRef = useRef(loader)
-  loaderRef.current = loader
+  // 效果里直接使用本次渲染的 loader，依赖 key/revision 已覆盖重新读取的时机；
+  // 调用方用 useCallback 稳定 loader，因此不会因每次渲染都不同而重复请求。
   const retry = useCallback(() => setRevision((value) => value + 1), [])
 
   useEffect(() => {
@@ -851,8 +870,7 @@ function useKeyedRead<T>(
     }
     let active = true
     dispatch({ type: "start", key })
-    loaderRef
-      .current()
+    loader()
       .then((data) => {
         if (active) dispatch({ type: "success", key, data })
       })
@@ -868,7 +886,7 @@ function useKeyedRead<T>(
     return () => {
       active = false
     }
-  }, [enabled, key, revision])
+  }, [enabled, key, loader, revision])
 
   const visible = state.key === key ? state : initialKeyedRead<T>(key)
   return [

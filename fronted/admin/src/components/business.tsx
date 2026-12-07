@@ -3,6 +3,7 @@ import {
   useContext,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -300,44 +301,71 @@ export function useLoad<T>(
   dependencies: unknown[] = []
 ) {
   const { revision } = useSession("admin")
-  const [data, setData] = useState<T | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState("")
-  const currentLoader = useRef(loader)
-  currentLoader.current = loader
   const sequence = useRef(0)
-  const mounted = useRef(false)
+  // 读取范围（登录态 + 调用方依赖）按内容比对：范围变了就回落到空数据，不必在 effect 里同步清场
+  const scopeKey = JSON.stringify([revision, dependencies])
+  const [state, setState] = useState({
+    scope: "",
+    data: null as T | null,
+    loading: true,
+    error: "",
+  })
+  const applied = state.scope === scopeKey
+  // 读取结果连同"发起读取时的范围"一起保存，不在 effect 里同步写状态
   const reload = useCallback(async () => {
     const current = ++sequence.current
-    if (mounted.current) {
-      setLoading(true)
-      setError("")
-    }
+    const scope = scopeKey
+    const write = (patch: { data?: T | null; loading?: boolean; error?: string }) =>
+      setState((old) => ({ ...old, scope, ...patch }))
+    write({ data: null, loading: true, error: "" })
     try {
-      const result = await currentLoader.current()
-      if (mounted.current && current === sequence.current) setData(result)
+      const result = await loader()
+      if (current === sequence.current) write({ data: result, loading: false })
     } catch (cause) {
-      if (mounted.current && current === sequence.current)
-        setError(errorMessage(cause))
-    } finally {
-      if (mounted.current && current === sequence.current) setLoading(false)
+      if (current === sequence.current)
+        write({ error: errorMessage(cause), loading: false })
     }
-  }, [])
+  }, [loader, scopeKey])
   useEffect(() => {
-    mounted.current = true
-    setData(null)
     void reload()
-    return () => {
-      mounted.current = false
-      ++sequence.current
-    }
-  }, [reload, revision, ...dependencies])
-  return { data, loading, error, reload, setData }
+  }, [reload])
+  return {
+    data: applied ? state.data : null,
+    loading: !applied || state.loading,
+    error: applied ? state.error : "",
+    reload,
+    // 兼容旧调用：直接写入数据；需要清空时请用 reload()
+    setData: (
+      value: T | null | ((old: T | null) => T | null)
+    ) =>
+      setState((old) => {
+        const current = old.scope === scopeKey ? old.data : null
+        return {
+          ...old,
+          scope: scopeKey,
+          data: typeof value === "function" ? (value as (old: T | null) => T | null)(current) : value,
+        }
+      }),
+  }
 }
 export function useList(resource: string, query: Row = {}) {
-  const [page, setPage] = useState(1)
+  const [pageState, setPageState] = useState({ key: "", page: 1 })
   const [pageSize, setPageSize] = useState(10)
   const key = JSON.stringify(query)
+  // 资源、查询条件或每页数量变了就从第 1 页重新开始：标记对不上时直接按第 1 页渲染
+  const pageKey = JSON.stringify([resource, key, pageSize])
+  const page = pageState.key === pageKey ? pageState.page : 1
+  const setPage = useCallback(
+    (next: number | ((value: number) => number)) =>
+      setPageState((old) => ({
+        key: pageKey,
+        page:
+          typeof next === "function"
+            ? next(old.key === pageKey ? old.page : 1)
+            : next,
+      })),
+    [pageKey]
+  )
   const result = useLoad(
     async () =>
       (
@@ -348,9 +376,6 @@ export function useList(resource: string, query: Row = {}) {
       ).data,
     [resource, key, page, pageSize]
   )
-  useEffect(() => {
-    setPage(1)
-  }, [key, resource, pageSize])
   return {
     ...result,
     page,
@@ -858,11 +883,16 @@ export function OptionPicker({
   const filterMode = useContext(AdminFilterContext)
   const emptyLabel = allLabel ?? (filterMode ? "全部" : "请选择")
   const [keyword, setKeyword] = useState("")
-  const [optionPage, setOptionPage] = useState(1)
+  const [optionPageState, setOptionPageState] = useState({ key: "", page: 1 })
   const searchSupported = endpoint !== "/club-rewards/"
-  useEffect(
-    () => setOptionPage(1),
-    [resource, endpoint, keyword, JSON.stringify(query)]
+  // 搜索词或查询条件变化时回到第 1 页：标记对不上时直接按第 1 页渲染
+  const queryKey = JSON.stringify(query)
+  const optionKey = JSON.stringify([resource, endpoint, keyword, queryKey])
+  const optionPage = optionPageState.key === optionKey ? optionPageState.page : 1
+  const setOptionPage = useCallback(
+    (next: number) =>
+      setOptionPageState({ key: optionKey, page: next }),
+    [optionKey]
   )
   const result = useLoad(
     async () =>
@@ -877,7 +907,7 @@ export function OptionPicker({
           },
         })
       ).data,
-    [resource, endpoint, keyword, optionPage, JSON.stringify(query)]
+    [resource, endpoint, keyword, optionPage, queryKey]
   )
   const availabilityCallback = useRef(onAvailabilityChange)
   availabilityCallback.current = onAvailabilityChange
@@ -952,8 +982,8 @@ export function OptionPicker({
           page: optionPage,
           total: Number(result.data?.total),
           loading: result.loading,
-          onPrevious: () => setOptionPage(page => page - 1),
-          onNext: () => setOptionPage(page => page + 1),
+          onPrevious: () => setOptionPage(optionPage - 1),
+          onNext: () => setOptionPage(optionPage + 1),
         } : undefined}
       />
       <Feedback message={result.error} retry={result.reload} />
@@ -1261,15 +1291,24 @@ export function EditDialog({
   onSave: (values: Row) => Promise<void>
   children?: ReactNode
 }) {
-  const [values, setValues] = useState<Row>(initial)
+  // 每次打开都从传入的初始值开始：草稿以打开后的初始值为标记，标记对不上就用初始值
+  const [edited, setEdited] = useState<{ initial: Row; values: Row } | null>(
+    null
+  )
+  const values = useMemo(
+    () => (edited && edited.initial === initial ? edited.values : { ...initial }),
+    [edited, initial]
+  )
+  const setValues = (update: Row | ((draft: Row) => Row)) =>
+    setEdited((old) => {
+      const draft = old && old.initial === initial ? old.values : { ...initial }
+      return {
+        initial,
+        values: typeof update === "function" ? update(draft) : update,
+      }
+    })
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
-  useEffect(() => {
-    if (open) {
-      setValues({ ...initial })
-      setError("")
-    }
-  }, [open, initial])
   async function save(event: React.FormEvent) {
     event.preventDefault()
     if (saving) return

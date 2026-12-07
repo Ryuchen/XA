@@ -1,15 +1,14 @@
 {
   "admin": {
-    "no-empty": 8,
-    "@typescript-eslint/no-explicit-any": 134,
+    "no-empty": 7,
+    "@typescript-eslint/no-floating-promises": 237,
+    "@typescript-eslint/no-explicit-any": 128,
     "react-hooks/error-boundaries": 13,
     "no-irregular-whitespace": 6,
-    "react-hooks/set-state-in-effect": 63,
-    "react-hooks/refs": 25,
-    "react-hooks/exhaustive-deps": 23,
+    "react-hooks/refs": 13,
     "no-useless-escape": 1,
-    "preserve-caught-error": 5,
     "@typescript-eslint/no-unused-vars": 1,
+    "preserve-caught-error": 4,
     "no-control-regex": 3,
     "react-hooks/purity": 2,
     "react-hooks/immutability": 1,
@@ -17,20 +16,16 @@
   },
   "boss": {
     "@typescript-eslint/no-explicit-any": 126,
-    "react-hooks/immutability": 1,
-    "react-hooks/exhaustive-deps": 23,
-    "react-hooks/set-state-in-effect": 26,
-    "react-hooks/rules-of-hooks": 1,
-    "react-hooks/refs": 63,
-    "react-hooks/static-components": 2,
+    "@typescript-eslint/no-floating-promises": 23,
+    "react-hooks/refs": 61,
     "preserve-caught-error": 2
   },
   "provider": {
-    "react-hooks/exhaustive-deps": 23,
-    "react-hooks/set-state-in-effect": 21,
+    "@typescript-eslint/no-floating-promises": 34,
     "react-hooks/refs": 7,
+    "react-hooks/set-state-in-effect": 1,
+    "react-hooks/exhaustive-deps": 5,
     "react-hooks/purity": 4,
-    "@typescript-eslint/no-unused-expressions": 1,
     "no-extra-boolean-cast": 1,
     "@typescript-eslint/no-unused-vars": 1
   }

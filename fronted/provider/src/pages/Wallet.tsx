@@ -168,6 +168,15 @@ export function WalletPage() {
   const guardView = useViewGuard()
   const recoveryTitle = useId()
   const chosenVersion = useRef<{ id: number; version: number } | null>(null)
+  // 重新读取钱包后核对选中的收款账户是否仍是同一版本
+  const chosenAccount = (items: Account[]) => {
+    const chosen = chosenVersion.current
+    if (!open || !chosen) return
+    if (items.some((row) => row.id === chosen.id && row.version === chosen.version)) return
+    chosenVersion.current = null
+    setAccountId("")
+    setIssue("收款账户已变化，请重新选择并核对。")
+  }
   const [params, setParams] = useSearchParams(),
     tab = params.get("tab") || "transactions",
     focus = params.get("withdraw_id"),
@@ -238,7 +247,10 @@ export function WalletPage() {
   )
   useRefresh(async () => {
     if (!busy) {
-      await data.reload()
+      // 重新读取后核对选中的收款账户版本（此前由 effect 从读取结果推算，改为在这里比对）
+      const latest = await data.reload()
+      const items = (latest as { accounts?: Account[] } | null)?.accounts
+      if (items) chosenAccount(items)
       if (open) await quote.reload()
     }
   }, ["wallet_update", "withdraw_account_update", "withdraw_status_update", "order_status_update"])
@@ -255,30 +267,13 @@ export function WalletPage() {
       void data.reload().catch(() => {})
     }
   })
-  useEffect(() => {
-    setPage(1)
-  }, [tab])
   const overview = data.data?.overview,
     accounts = data.data?.accounts || [],
-    account = accounts.find((row) => String(row.id) === accountId),
     q = quote.data
   const restriction = q?.withdrawal_restricted === true ? q : overview
   const restrictionMessage = restriction?.withdrawal_restricted === true
     ? restriction.withdrawal_restriction_reason || "售后核对期间暂缓提现" : ""
-  useEffect(() => {
-    const chosen = chosenVersion.current
-    if (
-      open &&
-      chosen &&
-      (!account ||
-        account.id !== chosen.id ||
-        account.version !== chosen.version)
-    ) {
-      chosenVersion.current = null
-      setAccountId("")
-      setIssue("收款账户已变化，请重新选择并核对。")
-    }
-  }, [data.data, open, accountId])
+  const account = accounts.find((row) => String(row.id) === accountId)
   const payoutFen = withdrawalPayoutFen(q)
   const validQuote =
     !!q &&
@@ -344,19 +339,22 @@ export function WalletPage() {
       reloadPending()
       setOpen(false)
       setAmount("")
+      setPage(1)
       setParams({ tab: "withdraw" })
       setNotice("提现申请已提交")
-      void data.reload().catch(() => {})
+      void data.reload().then((latest) => chosenAccount((latest as { accounts?: Account[] } | null)?.accounts || [])).catch(() => {})
     } catch (cause) {
       if (!currentView()) return
       const failure = cause as Failure
       if (failure.errorCode === "WITHDRAW_QUOTE_CHANGED") {
         setIssue("提现规则已更新，请重新试算并核对。")
-        await data.reload().catch(() => {})
+        const latest = await data.reload().catch(() => null)
+        chosenAccount((latest as { accounts?: Account[] } | null)?.accounts || [])
         await quote.reload().catch(() => {})
       } else if (failure.errorCode === "WITHDRAWAL_AFTERSALE_HOLD") {
         setIssue("售后核对期间暂缓提现。")
-        await data.reload().catch(() => {})
+        const latest = await data.reload().catch(() => null)
+        chosenAccount((latest as { accounts?: Account[] } | null)?.accounts || [])
         await quote.reload().catch(() => {})
       } else if (failure.errorCode === "PAYEE_CHANGED") {
         setAccountId("")
@@ -405,8 +403,8 @@ export function WalletPage() {
       reloadPending()
       setRecovery(null)
       setNotice(recovery.kind === "apply" ? "已核对原提现申请" : "已核对原取消操作")
-      if (tab === "withdraw" && focus === String(id)) void data.reload().catch(() => {})
-      else setParams({ tab: "withdraw", withdraw_id: String(id) })
+      if (tab === "withdraw" && focus === String(id)) void data.reload().then((latest) => chosenAccount((latest as { accounts?: Account[] } | null)?.accounts || [])).catch(() => {})
+      else { setPage(1); setParams({ tab: "withdraw", withdraw_id: String(id) }) }
     } catch (cause) {
       if (currentView()) setRecoveryIssue(message(cause))
     } finally {
@@ -888,22 +886,35 @@ export function WithdrawalAccountsPage() {
     setIssue("")
     setConflict(false)
   }
-  useEffect(() => {
+  // 账户数据每次重新载入都换一个标记：标记对不上说明数据变过，需要核对草稿是否过期
+  const [accountsRevision, setAccountsRevision] = useState(data.data)
+  if (accountsRevision !== data.data) setAccountsRevision(data.data)
+  const accountsFresh = accountsRevision === data.data
+  const [openedFromQuery, setOpenedFromQuery] = useState(false)
+  const staleDraft =
+    accountsFresh &&
+    !!editor &&
+    !!data.data &&
+    (() => {
+      const latest = data.data.find((row) => row.payee_method === editor.method)
+      return (
+        (latest?.id || 0) !== editor.id ||
+        (latest?.version || 0) !== editor.version
+      )
+    })()
+  const conflictShown = conflict || staleDraft
+  const issueShown =
+    staleDraft && !conflict
+      ? "账户已在其他位置更新，草稿已保留，请核对后重新载入。"
+      : issue
+  // 从其他页面带 ?method= 进来时自动打开对应账户：数据首次到齐的那次渲染里直接记下，不再用 effect 同步
+  if (!accountsFresh && data.data && !openedFromQuery) {
     const method = params.get("method")
-    if (data.data && ["WECHAT", "ALIPAY", "BANK"].includes(method || ""))
-      edit(method!)
-  }, [!!data.data])
-  useEffect(() => {
-    if (!editor || !data.data) return
-    const latest = data.data.find((row) => row.payee_method === editor.method)
-    if (
-      (latest?.id || 0) !== editor.id ||
-      (latest?.version || 0) !== editor.version
-    ) {
-      setConflict(true)
-      setIssue("账户已在其他位置更新，草稿已保留，请核对后重新载入。")
+    if (["WECHAT", "ALIPAY", "BANK"].includes(method || "")) {
+      setOpenedFromQuery(true)
+      edit(method as string)
     }
-  }, [data.data])
+  }
   useRefresh(async () => {
     if (!busy) await data.reload()
   }, ["withdraw_account_update"])
@@ -1044,14 +1055,14 @@ export function WithdrawalAccountsPage() {
         title={`${editor ? methodLabel(editor.method) : ""}收款账户`}
         description="收款资料变更不影响已提交提现的原账户快照。"
         busy={busy}
-        disabled={conflict || !name.trim() || !number.trim() || data.loading}
+        disabled={conflictShown || !name.trim() || !number.trim() || data.loading}
         onClose={() => setEditor(null)}
         onConfirm={() => void save()}
         label="保存账户"
       >
         <Notice error>
-          {issue}
-          {conflict && (
+          {issueShown}
+          {conflictShown && (
             <Button
               variant="link"
               onClick={async () => {
@@ -1170,15 +1181,20 @@ function ScopedPassPage() {
   const selectedPriceChanged = !!product && !!data.data &&
     (product.coin_units_per_coin !== units ||
       data.data.products.find(row => row.tier === product.tier)?.daily_price !== product.daily_price)
-  useEffect(() => {
+  // 换套餐就清掉上一个套餐的积分报价结果：在打开/关闭套餐的入口里清，不再用 effect 重置
+  function clearPointQuote() {
     pointQuoteSeq.current++
     setPointInput(""); setPointQuote(null); setPointError(""); setPointQuoting(false)
-  }, [product?.tier])
+  }
+  function chooseProduct(row: PassProduct | null) {
+    clearPointQuote()
+    setProduct(row)
+  }
   useEffect(() => {
     const changed = () => { void pending.reload().catch(() => {}) }
     window.addEventListener("storage", changed)
     return () => window.removeEventListener("storage", changed)
-  }, [pending.reload])
+  }, [pending])
   function refreshRecords() {
     setHistoryVersion(version => version + 1)
     return data.reload().catch(() => {})
@@ -1198,7 +1214,7 @@ function ScopedPassPage() {
       if (current()) setNotice({ text: message(cause), tone: "info" })
     } finally {
       if (current()) {
-        setProduct(null)
+        chooseProduct(null)
         setRefundId(null)
         await Promise.all([pending.reload().catch(() => {}), refreshRecords()])
         if (current()) setBusy(false)
@@ -1356,7 +1372,7 @@ function ScopedPassPage() {
                       (!data.data!.points_payment_available && data.data!.balance < row.daily_price) ||
                       !!data.data!.purchase_block_reason
                     }
-                    onClick={() => setProduct({ ...row, coin_units_per_coin: units })}
+                    onClick={() => chooseProduct({ ...row, coin_units_per_coin: units })}
                   >
                     {data.data!.purchase_block_reason
                       ? "暂不可购买"
@@ -1374,7 +1390,7 @@ function ScopedPassPage() {
         open={!!product}
         title="确认采购通行证"
         description="从钱包扣款，请核对档位、价格及实际生效时间。"
-        onClose={() => setProduct(null)}
+        onClose={() => chooseProduct(null)}
         onConfirm={() => void buy()}
         busy={busy}
         disabled={needsCheck || data.loading || !!data.error || !!data.data?.purchase_block_reason ||

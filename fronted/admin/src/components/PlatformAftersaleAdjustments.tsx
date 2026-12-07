@@ -55,6 +55,8 @@ export function PlatformAftersaleAdjustments({ stores, revision }: { stores: Pla
       return { pending, error: "" }
     }
     catch { return { pending: [], error: "原审核记录无法读取，请先核对已有审核结果。" } }
+    // storageVersion 只用来在本地原审核记录变化后重新读取，不参与计算
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, store, storageVersion])
   const [status, setStatus] = useState<Status>("PENDING")
   const [page, setPage] = useState(1)

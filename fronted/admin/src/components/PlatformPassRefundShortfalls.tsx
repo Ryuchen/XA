@@ -1,6 +1,6 @@
 import { PlatformReadStatus, PlatformStoreStatus } from "@/components/PlatformStoreStatus"
 import { DataRegion, DataValue } from "@/components/page-data-state"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { amountToXaCoin, formatDateTime } from "@/lib/format"
 import { platformRequest } from "@/lib/platform-session"
@@ -21,40 +21,44 @@ type Detail = {
 }
 
 export function PlatformPassRefundShortfalls({ revision }: { revision: number }) {
-  const [summary, setSummary] = useState<Summary | null>(null)
   const [selected, setSelected] = useState("")
   const [page, setPage] = useState(1)
   const [detailSnapshot, setDetail] = useState<Detail | null>(null)
   const detail = detailSnapshot?.readKey === `${selected}:${page}` ? detailSnapshot : null
-  const [error, setError] = useState("")
-  const [detailError, setDetailError] = useState("")
-  const [loading, setLoading] = useState(true)
-  const [detailLoading, setDetailLoading] = useState(false)
   const [summaryReadVersion, setSummaryReadVersion] = useState(0)
   const [detailReadVersion, setDetailReadVersion] = useState(0)
-  const detailSelection = useRef("")
+  // 每次读取换一个 key，结果按 key 落位；key 对不上时在渲染期回落为 null / 读取中，不必在 effect 里同步清空。
+  const [summaryRead, setSummaryRead] = useState<{ key: string; data: Summary | null; error: string }>({ key: "", data: null, error: "" })
+  const summaryKey = `${revision}:${summaryReadVersion}`
+  const summary = summaryRead.key === summaryKey ? summaryRead.data : null
+  const error = summaryRead.key === summaryKey ? summaryRead.error : ""
+  const [detailRead, setDetailRead] = useState<{ key: string; error: string }>({ key: "", error: "" })
+  // 明细结果按 selected:page 落位（与页面读取口径一致），revision 只用于触发重新读取。
+  const detailKey = `${selected}:${page}:${revision}:${detailReadVersion}`
+  const detailError = selected && detailRead.key === detailKey ? detailRead.error : ""
+  const [summaryLoadedKey, setSummaryLoadedKey] = useState("")
+  const [detailLoadedKey, setDetailLoadedKey] = useState("")
+  const loading = summaryLoadedKey !== summaryKey
+  const detailLoading = !!selected && (detailLoadedKey !== detailKey || detail === null) && !detailError
 
   useEffect(() => {
     let current = true
-    setLoading(true); setError("")
     platformRequest<Summary>("pass-refund-shortfalls")
-      .then(data => { if (current) setSummary(data) })
-      .catch(cause => { if (current) { setError(cause instanceof Error ? cause.message : "读取失败") } })
-      .finally(() => { if (current) setLoading(false) })
+      .then(data => { if (current) setSummaryRead({ key: summaryKey, data, error: "" }) })
+      .catch(cause => { if (current) setSummaryRead({ key: summaryKey, data: null, error: cause instanceof Error ? cause.message : "读取失败" }) })
+      .finally(() => { if (current) setSummaryLoadedKey(summaryKey) })
     return () => { current = false }
-  }, [revision, summaryReadVersion])
+  }, [summaryKey])
   useEffect(() => {
-    if (!selected) { setDetail(null); setDetailError(""); detailSelection.current = ""; return }
+    if (!selected) return
     let current = true
-    const selection = `${selected}:${page}`
-    if (detailSelection.current !== selection) { setDetail(null); detailSelection.current = selection }
-    setDetailError(""); setDetailLoading(true)
+    const key = detailKey
     platformRequest<Detail>(`pass-refund-shortfalls/${encodeURIComponent(selected)}?page=${page}`)
       .then(data => { if (current) setDetail({ ...data, readKey: `${selected}:${page}` }) })
-      .catch(cause => { if (current) setDetailError(cause instanceof Error ? cause.message : "读取失败") })
-      .finally(() => { if (current) setDetailLoading(false) })
+      .catch(cause => { if (current) setDetailRead({ key, error: cause instanceof Error ? cause.message : "读取失败" }) })
+      .finally(() => { if (current) setDetailLoadedKey(key) })
     return () => { current = false }
-  }, [selected, page, revision, detailReadVersion])
+  }, [detailKey, selected, page])
 
   return <section className="saas-section space-y-4" aria-labelledby="pass-shortfalls-title">
     <h2 id="pass-shortfalls-title" className="text-lg font-semibold">通行证退款待补资金</h2>

@@ -33,7 +33,7 @@ import {
   updateProviderStatus,
   useRealtime,
 } from "@xa/shared"
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { Link, useParams, useSearchParams } from "react-router"
 import {
   AlertCircle,
@@ -258,6 +258,7 @@ const tabs = [
   { id: "completed", label: "已完成" },
   { id: "cancelled", label: "已取消" },
 ]
+const tabIds = new Set(tabs.map((item) => item.id))
 const members = (row: Application) =>
   row.members
     .map((member) =>
@@ -837,10 +838,11 @@ export function OrdersPage() {
   const session = useSession("provider"),
     [params, setParams] = useSearchParams(),
     [tab, setTab] = useState("pending"),
+    // 订单标签可能来自地址栏而不是有效标签：直接按有效标签读取和展示，不需要 effect 回写 state。
+    activeTab = tabIds.has(tab) ? tab : "grabbed",
     [page, setPage] = useState(1),
     [search, setSearch] = useState(""),
     [query, setQuery] = useState(""),
-    [pageReady, setPageReady] = useState(false),
     [backgroundLoads, setBackgroundLoads] = useState(0),
     [manualRefreshing, setManualRefreshing] = useState(false),
     [detailId, setDetailId] = useState<number | null>(null),
@@ -873,7 +875,7 @@ export function OrdersPage() {
         page: 1,
         page_size: 20,
       }
-    if (tab === "pending")
+    if (activeTab === "pending")
       return {
         list: await api<Order[]>(
           "/orders/orders/?status=pending&role=provider"
@@ -883,12 +885,12 @@ export function OrdersPage() {
         page_size: 20,
       }
     return api(
-      `/orders/orders/?status=${tab}&role=provider&page=${page}&page_size=20&q=${encodeURIComponent(query)}`
+      `/orders/orders/?status=${activeTab}&role=provider&page=${page}&page_size=20&q=${encodeURIComponent(query)}`
     )
-  }, [focus, tab, page, query, store.slug, session.revision])
-  useEffect(() => {
-    if (data.data != null) setPageReady(true)
-  }, [data.data])
+  }, [focus, activeTab, page, query, store.slug, session.revision])
+  // 首屏是否已读到订单：直接由读取结果派生（一读到就不再回落），不需要 effect 回写。
+  const pageReady = data.data != null
+  // data 每次渲染都是新对象，依赖它会让 reloadOrderList 始终变化；其中只有 reload 是真正用到的稳定引用。
   const reloadOrderList = useCallback(async () => {
     setBackgroundLoads((count) => count + 1)
     try {
@@ -896,18 +898,20 @@ export function OrdersPage() {
     } finally {
       setBackgroundLoads((count) => Math.max(0, count - 1))
     }
+    // 只用 data.reload（稳定引用）；data 本身每次渲染都变，补进依赖会让这个回调失去缓存意义。
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- data.reload 由 useLoad 稳定返回，补 data 会让回调每渲染重建
   }, [data.reload])
   const stats = useLoad(() => api<Stats>("/users/provider-stats/"))
   useEffect(() => {
-    if (focus || tab === "pending") return
+    if (focus || activeTab === "pending") return
     const timer = window.setTimeout(() => {
       setPage(1)
       setQuery(search.trim())
     }, 250)
     return () => window.clearTimeout(timer)
-  }, [search, tab, focus])
+  }, [search, activeTab, focus])
   const visibleOrders =
-    tab === "pending" && !focus
+    activeTab === "pending" && !focus
       ? (data.data?.list || []).filter((order) =>
           [
             order.order_no,
@@ -921,21 +925,15 @@ export function OrdersPage() {
             .includes(search.trim().toLocaleLowerCase())
         )
       : data.data?.list || []
-  const hasOrderSearch = !focus && Boolean((tab === "pending" ? search : query).trim())
-  const inPool = !focus && tab === "pending"
+  const hasOrderSearch = !focus && Boolean((activeTab === "pending" ? search : query).trim())
+  const inPool = !focus && activeTab === "pending"
   function selectOrderTab(value: string) {
     setParams({})
     setSearch("")
     setQuery("")
     setPage(1)
-    setTab(value)
+    setTab(tabIds.has(value) ? value : "grabbed")
   }
-  useEffect(() => {
-    if (!tabs.some((item) => item.id === tab)) {
-      setTab("grabbed")
-      setPage(1)
-    }
-  }, [tab])
   const providerProfile = useLoad(() =>
     api<{ is_verified: boolean }>("/users/escorts/me/")
   )
@@ -1006,7 +1004,7 @@ export function OrdersPage() {
         },
         guardView()
       ),
-    [data.data, busy, focus, tab, page, query, reloadOrderList, guardView]
+    [data.data, busy, focus, activeTab, page, query, reloadOrderList, guardView]
   )
   const needsTeam =
     action?.kind === "grab" &&
@@ -1305,7 +1303,7 @@ export function OrdersPage() {
             ariaLabel="订单状态"
             columns={5}
             items={tabs.map((item) => ({ value: item.id, label: item.label }))}
-            value={!focus ? tab : ""}
+            value={!focus ? activeTab : ""}
             onChange={selectOrderTab}
           />
           {!focus && (
@@ -1314,7 +1312,7 @@ export function OrdersPage() {
               value={search}
               onValueChange={setSearch}
               placeholder={
-                tab === "pending" ? "搜索订单号、服务或老板" : "搜索订单号"
+                activeTab === "pending" ? "搜索订单号、服务或老板" : "搜索订单号"
               }
               ariaLabel="搜索陪玩订单"
             />
@@ -1327,11 +1325,11 @@ export function OrdersPage() {
                 <h2 className="text-base font-semibold">
                   {focus
                     ? "关联订单"
-                    : tabs.find((item) => item.id === tab)?.label || "我的订单"}
+                    : tabs.find((item) => item.id === activeTab)?.label || "我的订单"}
                 </h2>
                 {data.data && (
                   <p className="mt-1 text-xs text-muted-foreground">
-                    {tab === "pending" && !focus
+                    {activeTab === "pending" && !focus
                       ? visibleOrders.length
                       : data.data.total}{" "}
                     笔订单
@@ -2103,6 +2101,13 @@ type Detail = {
   selection_reason?: string
 }
 export function ApplicationDetailPage() {
+  const { orderId } = useParams()
+  const application = useSearchParams()[0].get("application")
+  // 换订单或换报名时整块重建状态（提示、确认、录音），比在 effect 里逐项清空更直接。
+  return <ApplicationDetailPageView key={`${orderId || ""}:${application || ""}`} />
+}
+
+function ApplicationDetailPageView() {
   const guardView = useViewGuard()
   const { orderId } = useParams(),
     [params, setParams] = useSearchParams(),
@@ -2132,11 +2137,6 @@ export function ApplicationDetailPage() {
       [orderId, id]
     )
   useRefresh(data.reload, ["order_status_update"])
-  useEffect(() => {
-    setNotice("")
-    setConfirm(false)
-    setRecording(null)
-  }, [orderId, id])
   async function act(action: string) {
     if (busy || data.loading || data.error) {
       setNotice("请先重新读取报名状态。")
@@ -2347,12 +2347,12 @@ export function ReservationsPage() {
     id = Number(params.get("id")),
     requestKey = reservationRequestStorageKey("provider", session.user?.id, id || "create"),
     [cursor, setCursor] = useState<Cursor | null>(null),
-    [rows, setRows] = useState<Reservation[]>([]),
+    [rowsState] = useState<Reservation[]>([]),
     [action, setAction] = useState(""),
     [reason, setReason] = useState(""),
     [busy, setBusy] = useState(false),
     [notice, setNotice] = useState(""),
-    [requestSnapshot, setRequestSnapshot] = useState<ReservationRequestSnapshot>(() =>
+    [requestSnapshotState, setRequestSnapshotState] = useState<ReservationRequestSnapshot>(() =>
       id && session.user?.id ? readReservationRequest(localStorage, requestKey) : { intent: null, error: "" },
     ),
     data = useLoad(async () => {
@@ -2369,25 +2369,27 @@ export function ReservationsPage() {
       )
       return { detail: null, page }
     }, [id, cursor])
-  useEffect(() => {
-    setAction("")
-    setReason("")
-    setNotice("")
-    setCursor(null)
-    setRequestSnapshot(id && session.user?.id ? readReservationRequest(localStorage, requestKey) : { intent: null, error: "" })
-  }, [id, requestKey])
-  useEffect(() => {
-    if (data.data?.page)
-      setRows((old) =>
-        cursor
-          ? [
-              ...new Map(
-                [...old, ...data.data!.page!.items].map((row) => [row.id, row])
-              ).values(),
-            ]
-          : data.data!.page!.items
-      )
-  }, [data.data])
+  // 原请求按预约读取：与 requestKey 绑定保存，key 变了渲染期直接回落，不需要 effect 回写。
+  const readRequest = () => id && session.user?.id
+    ? readReservationRequest(localStorage, requestKey)
+    : { intent: null, error: "" }
+  const [requestDraft, setRequestDraftState] = useState(() => ({ key: requestKey, value: requestSnapshotState }))
+  const requestValue = requestDraft.key === requestKey ? requestDraft.value : readRequest()
+  const setRequestSnapshot = (value: ReservationRequestSnapshot) => { setRequestDraftState({ key: requestKey, value }); setRequestSnapshotState(value) }
+  // 预约列表按读取到的分页快照合并：快照换了就在渲染期按 cursor 重新累计，不需要 effect 回写。
+  const reservationPage = data.data?.page
+  const [mergedRows] = useState<{ base: object; items: Reservation[] } | null>(null)
+  const reservationRows = useMemo(
+    () => {
+      if (!reservationPage) return rowsState
+      if (mergedRows && mergedRows.base === reservationPage) return mergedRows.items
+      return cursor
+        ? [...new Map([...rowsState, ...reservationPage.items].map((row) => [row.id, row])).values()]
+        : reservationPage.items
+    },
+    [reservationPage, mergedRows, cursor, rowsState]
+  )
+  // 列表只由服务端分页快照派生，不再需要用 setter 回写；setRowsState 仅保留快照落库前的占位。
   useRefresh(async () => {
     if (!busy) {
       setCursor(null)
@@ -2395,16 +2397,16 @@ export function ReservationsPage() {
     }
   }, ["reservation_status_update"])
   const detail = data.data?.detail
-  const pendingRequest = requestSnapshot.intent
-  const requestBlocked = !!requestSnapshot.error || !!pendingRequest?.review || !!pendingRequest?.blocked
+  const pendingRequest = requestValue.intent
+  const requestBlocked = !!requestValue.error || !!pendingRequest?.review || !!pendingRequest?.blocked
   async function act(original?: ReservationRequestIntent) {
     const selected = original?.action || action
     if (!id || busy || !session.user?.id || !["confirm", "reject", "cancel"].includes(selected)) return
     if (!original && (
-      !detail || data.loading || data.error || requestSnapshot.intent || requestSnapshot.error ||
+      !detail || data.loading || data.error || requestValue.intent || requestValue.error ||
       !detail.allowed_actions.includes(selected)
     )) return
-    if (original && requestSnapshot.intent?.decisionKey !== original.decisionKey) return
+    if (original && requestValue.intent?.decisionKey !== original.decisionKey) return
     setBusy(true)
     setNotice("")
     try {
@@ -2470,12 +2472,12 @@ export function ReservationsPage() {
         )}
       </PageHeader>
       <Notice>{notice}</Notice>
-      {(pendingRequest || requestSnapshot.error) && (
+      {(pendingRequest || requestValue.error) && (
         <Notice error={requestBlocked}>
           <div className="space-y-2">
             <strong>{requestBlocked ? "预约结果待核对" : "预约结果未知"}</strong>
             {pendingRequest && <p>原操作：{reservationRequestActionLabel(pendingRequest.action)}；请求编号 {pendingRequest.decisionKey}</p>}
-            <p>{requestSnapshot.error || (requestBlocked
+            <p>{requestValue.error || (requestBlocked
               ? "原请求已保留，不能换号或修改决定。请刷新预约或联系客服核对。"
               : "原请求已保留，可同号重试；不要改成其他决定。")}</p>
             <div className="flex flex-wrap gap-2">
@@ -2503,7 +2505,7 @@ export function ReservationsPage() {
         loading={data.loading}
         error={data.error}
         reload={() => data.reload().catch(() => {})}
-        empty={!detail && !rows.length}
+        empty={!detail && !reservationRows.length}
         emptyTitle="暂无预约"
         emptyDescription="老板预约后，档期与游戏要求会显示在这里。"
         emptyAction={<Button variant="outline" className="h-11" asChild><Link to={id ? "/reservations" : "/orders"}>{id ? "查看我的预约" : "返回接单工作台"}</Link></Button>}
@@ -2515,7 +2517,7 @@ export function ReservationsPage() {
               : "grid items-start gap-4 md:grid-cols-2"
           }
         >
-          {(detail ? [detail] : rows).map((row) => {
+          {(detail ? [detail] : reservationRows).map((row) => {
             const content = (
               <>
                 <div className="flex items-start justify-between gap-3">
@@ -2588,7 +2590,7 @@ export function ReservationsPage() {
                         .map((value) => (
                           <Button
                             key={value}
-                            disabled={busy || !!pendingRequest || !!requestSnapshot.error}
+                            disabled={busy || !!pendingRequest || !!requestValue.error}
                             variant={
                               value === "confirm" ? "default" : "outline"
                             }

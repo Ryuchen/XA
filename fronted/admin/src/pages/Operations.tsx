@@ -1437,10 +1437,6 @@ function TierEditor({
   })
   const [initialDraft] = useState(() => JSON.stringify(form))
   const [optionReady, setOptionReady] = useState<Record<string, boolean>>({})
-  const [retirement, setRetirement] = useState<Row | null>(null)
-  const [retirementError, setRetirementError] = useState("")
-  const [recalculation, setRecalculation] = useState<Row | null>(null)
-  const [recalculationError, setRecalculationError] = useState("")
   const retiring = Boolean(row.id && row.active && !form.active)
   const reactivating = Boolean(row.id && !row.active && form.active)
   const creatingActive = Boolean(!row.id && form.active)
@@ -1466,30 +1462,37 @@ function TierEditor({
     ...(canConfigurePoints ? { points_rate: Number(form.points_rate) } : {}),
   }
   const creationPayload = JSON.stringify(tierData)
+  // 影响核对结果按"这次核对实际发起的条件"打标：条件变了就自动回到未核对状态，无需在 effect 里清场
+  const retirementScope = JSON.stringify([retiring, canRetireSafely, row.id])
+  const [retirementPreview, setRetirementPreview] = useState<{ scope: string; data: Row | null; error: string } | null>(null)
+  const retirement = retirementScope === retirementPreview?.scope ? retirementPreview.data : null
+  const retirementError = retirementScope === retirementPreview?.scope ? retirementPreview.error : ""
   useEffect(() => {
     let current = true
-    setRetirement(null)
-    setRetirementError("")
-    if (retiring && canRetireSafely) {
-      request({ url: `/vip-tiers/${row.id}/retirement-preview/` })
-        .then((result) => { if (current) setRetirement(result.data) })
-        .catch(() => { if (current) setRetirementError("无法核对停用影响，请关闭后重试") })
-    }
+    // 只在确实需要核对停用影响时请求，并且不在 effect 里同步写状态
+    if (!retiring || !canRetireSafely) return
+    request({ url: `/vip-tiers/${row.id}/retirement-preview/` })
+      .then((result) => { if (current) setRetirementPreview({ scope: retirementScope, data: result.data, error: "" }) })
+      .catch(() => { if (current) setRetirementPreview({ scope: retirementScope, data: null, error: "无法核对停用影响，请关闭后重试" }) })
     return () => { current = false }
-  }, [retiring, canRetireSafely, row.id])
+  }, [retiring, canRetireSafely, row.id, retirementScope])
+  const recalculationScope = JSON.stringify([
+    needsRecalculation, thresholdChanged, reactivating, creatingActive, creationPayload, canRecalculateThreshold, retiring,
+    row.id, thresholdValue, thresholdValid, units, form.boss_type,
+  ])
+  const [recalculationPreview, setRecalculationPreview] = useState<{ scope: string; data: Row | null; error: string } | null>(null)
+  const recalculation = recalculationScope === recalculationPreview?.scope ? recalculationPreview.data : null
+  const recalculationError = recalculationScope === recalculationPreview?.scope ? recalculationPreview.error : ""
   useEffect(() => {
     let current = true
-    setRecalculation(null)
-    setRecalculationError("")
-    if (needsRecalculation && canRecalculateThreshold && !retiring && !(reactivating && thresholdChanged) && thresholdValid && (!creatingActive || !!form.boss_type)) {
-      const data = creatingActive ? JSON.parse(creationPayload) : reactivating ? { active: true } : { consumption_threshold: thresholdValue, coin_units_per_coin: units }
-      const url = creatingActive ? "/vip-tiers/creation-preview/" : `/vip-tiers/${row.id}/recalculation-preview/`
-      request({ url, method: "POST", data })
-        .then((result) => { if (current) setRecalculation(result.data) })
-        .catch((error) => { if (current) setRecalculationError(errorMessage(error)) })
-    }
+    if (!needsRecalculation || !canRecalculateThreshold || retiring || (reactivating && thresholdChanged) || !thresholdValid || (creatingActive && !form.boss_type)) return
+    const data = creatingActive ? JSON.parse(creationPayload) : reactivating ? { active: true } : { consumption_threshold: thresholdValue, coin_units_per_coin: units }
+    const url = creatingActive ? "/vip-tiers/creation-preview/" : `/vip-tiers/${row.id}/recalculation-preview/`
+    request({ url, method: "POST", data })
+      .then((result) => { if (current) setRecalculationPreview({ scope: recalculationScope, data: result.data, error: "" }) })
+      .catch((error) => { if (current) setRecalculationPreview({ scope: recalculationScope, data: null, error: errorMessage(error) }) })
     return () => { current = false }
-  }, [needsRecalculation, thresholdChanged, reactivating, creatingActive, creationPayload, canRecalculateThreshold, retiring, row.id, thresholdValue, thresholdValid, units, form.boss_type])
+  }, [needsRecalculation, thresholdChanged, reactivating, creatingActive, creationPayload, canRecalculateThreshold, retiring, row.id, thresholdValue, thresholdValid, units, form.boss_type, recalculationScope])
   const availability = (key: string) => (ready: boolean) =>
     setOptionReady((old) =>
       old[key] === ready ? old : { ...old, [key]: ready }
@@ -3266,32 +3269,34 @@ function OperationConfig() {
   const result = useLoad(
     async () => (await request({ url: "/club-config/" })).data
   )
-  const [form, setForm] = useState<Row>({})
+  // 未编辑时表单直接取最新读取结果（含金额换算）；保存被拦下后强制以本地草稿为准
+  const [edited, setEdited] = useState<Row | null>(null)
   const [saveBlocked, setSaveBlocked] = useState(false)
-  const [resumePreview, setResumePreview] = useState<Row | null>(null)
-  const [resumeError, setResumeError] = useState("")
-  useEffect(() => {
-    if (result.data) {
-      setForm({
-        ...result.data,
-        vip_min_single_recharge: amountToCoinNumber(result.data.vip_min_single_recharge),
-      })
-      setSaveBlocked(false)
-    }
-  }, [result.data])
+  const loadedForm = result.data && {
+    ...result.data,
+    vip_min_single_recharge: amountToCoinNumber(result.data.vip_min_single_recharge),
+  }
+  const form: Row = saveBlocked && edited ? edited : loadedForm ?? edited ?? {}
+  const setForm = (update: Row | ((draft: Row) => Row)) => setEdited((old) => {
+    const draft = old ?? loadedForm ?? {}
+    return typeof update === "function" ? update(draft) : update
+  })
   const resuming = result.data?.vip_enabled === false && form.vip_enabled === true &&
     result.data?.vip_threshold_recalculation_enabled === true
+  // 重新启用核对结果按"发起核对时的条件"打标，条件变回无需核对时自动回到未核对状态
+  const resumeScope = JSON.stringify([resuming])
+  const [resumePreview, setResumePreview] = useState<{ scope: string; data: Row | null; error: string } | null>(null)
+  const resumeChecking = resuming && resumePreview?.scope !== resumeScope
+  const resume = resumePreview?.scope === resumeScope ? resumePreview.data : null
+  const resumeError = resumePreview?.scope === resumeScope ? resumePreview.error : ""
   useEffect(() => {
     let current = true
-    setResumePreview(null)
-    setResumeError("")
-    if (resuming) {
-      request({ url: "/club-config/vip-resume-preview/" })
-        .then((response) => { if (current) setResumePreview(response.data) })
-        .catch((error) => { if (current) setResumeError(errorMessage(error)) })
-    }
+    if (!resuming) return
+    request({ url: "/club-config/vip-resume-preview/" })
+      .then((response) => { if (current) setResumePreview({ scope: resumeScope, data: response.data, error: "" }) })
+      .catch((error) => { if (current) setResumePreview({ scope: resumeScope, data: null, error: errorMessage(error) }) })
     return () => { current = false }
-  }, [resuming])
+  }, [resuming, resumeScope])
   const dirty =
     !!result.data &&
     [
@@ -3362,8 +3367,8 @@ function OperationConfig() {
             />
           )}
           {resuming && <p className="rounded border p-3 text-sm" role="status">
-            {resumeError || (resumePreview
-              ? `启用后重算 ${resumePreview.affected_count} 位老板；${resumePreview.baseline_known ? `新达等级权益 ${resumePreview.candidate_upgrade_rewards} 项将按规则发放${resumePreview.manual_review_count ? `，另有 ${resumePreview.manual_review_count} 项待核对` : ""}` : `${resumePreview.manual_review_count} 项历史权益需要人工核对，不会自动补发`}。`
+            {resumeError || (resume
+              ? `启用后重算 ${resume.affected_count} 位老板；${resume.baseline_known ? `新达等级权益 ${resume.candidate_upgrade_rewards} 项将按规则发放${resume.manual_review_count ? `，另有 ${resume.manual_review_count} 项待核对` : ""}` : `${resume.manual_review_count} 项历史权益需要人工核对，不会自动补发`}。`
               : "正在核对 VIP 重新启用的影响…")}
           </p>}
           {<>
@@ -3375,8 +3380,8 @@ function OperationConfig() {
                   <div className="overflow-hidden rounded-lg border">
                     {result.data?.vip_enabled && !form.vip_enabled && result.data?.vip_coupon_protection_enabled &&
                       <p className="border-b p-3 text-xs">停用时固化本店未用券的当前适用条款；已发且未过期的券继续有效。</p>}
-                    {resuming && resumePreview && <p className="border-b p-3 text-xs">
-                      {resumePreview.baseline_known ? `将重算 ${resumePreview.affected_count} 位老板并按新达等级发放权益。` : `将重算 ${resumePreview.affected_count} 位老板，${resumePreview.manual_review_count} 项历史权益列入人工核对。`}
+                    {resuming && resume && <p className="border-b p-3 text-xs">
+                      {resume.baseline_known ? `将重算 ${resume.affected_count} 位老板并按新达等级发放权益。` : `将重算 ${resume.affected_count} 位老板，${resume.manual_review_count} 项历史权益列入人工核对。`}
                     </p>}
                     {changedFields.map(([key = "", label = ""], index) => (
                       <div
@@ -3394,7 +3399,7 @@ function OperationConfig() {
                     ))}
                   </div>
                 }
-                submitDisabled={!dirty || (resuming && !resumePreview?.token)}
+                submitDisabled={!dirty || (resuming && resumeChecking) || (resuming && !resume?.token)}
                 renderFields={(locked) => (
                   <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
                     <OperationConfigFields
@@ -3472,13 +3477,7 @@ function OperationConfig() {
                     </aside>
                   </div>
                 )}
-                onReset={() =>
-                  result.data &&
-                  setForm({
-                    ...result.data,
-                    vip_min_single_recharge: amountToCoinNumber(result.data.vip_min_single_recharge),
-                  })
-                }
+                onReset={() => setEdited(null)}
                 sections={[
                   {
                     title: "积分与会员",
@@ -3558,7 +3557,7 @@ function OperationConfig() {
                       method: "PUT",
                       data: {
                         ...data,
-                        ...(resuming ? { vip_resume_token: resumePreview?.token } : {}),
+                        ...(resuming ? { vip_resume_token: resume?.token } : {}),
                         vip_min_single_recharge: Math.round(
                           data.vip_min_single_recharge * 10
                         ),
@@ -3644,7 +3643,22 @@ export function CheckinPage() {
   const config = useLoad(
     async () => (await request({ url: "/config/checkin" })).data
   )
-  const [form, setForm] = useState<Row>({})
+  // 未编辑时表单直接取最新读取结果（含门槛金额换算），编辑后以本地草稿为准
+  const [edited, setEdited] = useState<Row | null>(null)
+  const loadedForm: Row | null = config.data && {
+    ...config.data,
+    daily_coin: config.data.daily_spend_required == null
+      ? ""
+      : amountToCoinNumber(config.data.daily_spend_required, config.data.coin_units_per_coin),
+    makeup_coin: config.data.makeup_card_spend_required == null
+      ? ""
+      : amountToCoinNumber(config.data.makeup_card_spend_required, config.data.coin_units_per_coin),
+  }
+  const form: Row = edited ?? loadedForm ?? {}
+  const setForm = (update: Row | ((draft: Row) => Row)) => setEdited((old) => {
+    const draft = old ?? loadedForm ?? {}
+    return typeof update === "function" ? update(draft) : update
+  })
   const units: CoinUnitsPerCoin = form.coin_units_per_coin ?? COIN_UNIT
   const [month, setMonth] = useState<Row>({
     year: new Date().getFullYear(),
@@ -3652,18 +3666,6 @@ export function CheckinPage() {
   })
   const progress = useList("checkin-progress", month)
   useLiveReload(progress.reload)
-  useEffect(() => {
-    if (config.data)
-      setForm({
-        ...config.data,
-        daily_coin: config.data.daily_spend_required == null
-          ? ""
-          : amountToCoinNumber(config.data.daily_spend_required, config.data.coin_units_per_coin),
-        makeup_coin: config.data.makeup_card_spend_required == null
-          ? ""
-          : amountToCoinNumber(config.data.makeup_card_spend_required, config.data.coin_units_per_coin),
-      })
-  }, [config.data])
   const giftSpec: ResourceSpec = {
     resource: "checkin-gifts",
     title: "签到礼物",

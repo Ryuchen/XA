@@ -116,7 +116,7 @@ export function OrdersPage() {
   const hasFilters = Boolean(status || giftsOnly)
   useEffect(
     () => schedulePendingOrderRefresh("boss", visible, load.reload),
-    [load.data, giftsOnly, status, load.reload]
+    [load.data, giftsOnly, status, load.reload, visible]
   )
   return (
     <>
@@ -159,15 +159,8 @@ export function OrderPage() {
     [aftersaleProvider, setAftersaleProvider] = useState("ALL"),
     [cancelReason, setCancelReason] = useState(""),
     [orderDialog, setOrderDialog] = useState<"cancel" | "aftersale" | null>(null),
-    [score, setScore] = useState(""),
-    [dimensions, setDimensions] = useState<Row>({
-      skill_score: "",
-      attitude_score: "",
-      communication_score: "",
-    }),
-    [content, setContent] = useState(""),
-    [anonymous, setAnonymous] = useState(false),
-    [target, setTarget] = useState(""),
+    [editedTarget, setEditedTarget] = useState(""),
+    // 评价草稿按对象区分，切换对象直接读对应草稿，不再用 effect 往表单状态里回填。
     [drafts, setDrafts] = useState<Record<string, Row>>({}),
     { busy, run, error: actionError, clearError } = useAction(),
     { confirm, dialog } = useConfirm()
@@ -216,40 +209,29 @@ export function OrderPage() {
       schedulePendingOrderRefresh("boss", order ? [order] : [], load.reload),
     [order, id, load.reload]
   )
-  useEffect(() => {
-    if (
-      targets.length &&
-      !targets.some((item) => targetKey(item) === target && !item.reviewed)
-    )
-      setTarget(
-        targets.find((item) => !item.reviewed)
-          ? targetKey(targets.find((item) => !item.reviewed)!)
-          : ""
-      )
-  }, [order])
-  useEffect(() => {
-    const draft = drafts[target]
-    setScore(String(draft?.score || ""))
-    setContent(draft?.content || "")
-    setAnonymous(!!draft?.anonymous)
-    setDimensions({
-      skill_score: draft?.skill_score || "",
-      attitude_score: draft?.attitude_score || "",
-      communication_score: draft?.communication_score || "",
-    })
-  }, [target])
+  // 当前评价对象：手动选过且仍未评价就用它，否则落到第一个未评价的陪玩。
+  const pendingTarget = targets.find((item) => !item.reviewed)
+  const target =
+    editedTarget && targets.some((item) => targetKey(item) === editedTarget && !item.reviewed)
+      ? editedTarget
+      : pendingTarget
+        ? targetKey(pendingTarget)
+        : ""
+  const draft = drafts[target] ?? {}
+  const score = String(draft.score || "")
+  const content = String(draft.content || "")
+  const anonymous = !!draft.anonymous
+  const dimensions: Row = {
+    skill_score: draft.skill_score || "",
+    attitude_score: draft.attitude_score || "",
+    communication_score: draft.communication_score || "",
+  }
   const editEvaluation = (patch: Row) => {
-    const draft = { score, content, anonymous, ...dimensions, ...patch }
-    if (target) setDrafts((value) => ({ ...value, [target]: draft }))
-    if (patch.score != null) setScore(patch.score)
-    if (patch.content != null) setContent(patch.content)
-    if (patch.anonymous != null) setAnonymous(patch.anonymous)
-    if (
-      ["skill_score", "attitude_score", "communication_score"].some(
-        (key) => key in patch
-      )
-    )
-      setDimensions((value) => ({ ...value, ...patch }))
+    if (!target) return
+    setDrafts((value) => ({
+      ...value,
+      [target]: { score, content, anonymous, ...dimensions, ...patch },
+    }))
   }
   async function mutation(path: string, payload: Row = {}) {
     try {
@@ -376,14 +358,6 @@ export function OrderPage() {
       ),
       content: content.trim(),
       is_anonymous: anonymous,
-    })
-    setContent("")
-    setScore("")
-    setAnonymous(false)
-    setDimensions({
-      skill_score: "",
-      attitude_score: "",
-      communication_score: "",
     })
     setDrafts((value) => {
       const next = { ...value }
@@ -539,7 +513,7 @@ export function OrderPage() {
                         )
                       }}
                     >
-                      {targets.length > 0 && <div><p className="boss-order-evaluation-label">选择评价对象</p><div className="boss-order-evaluation-targets">{targets.map(item => <Button type="button" key={targetKey(item)} variant={targetKey(item) === target && !item.reviewed ? "default" : "outline"} disabled={item.reviewed || busy} aria-pressed={targetKey(item) === target && !item.reviewed} onClick={() => setTarget(targetKey(item))}>{item.name || item.provider_name || item.nickname ? <ProviderName value={item.name || item.provider_name || item.nickname} /> : "本次陪玩"}{item.reviewed && " · 已评价"}</Button>)}</div></div>}
+                      {targets.length > 0 && <div><p className="boss-order-evaluation-label">选择评价对象</p><div className="boss-order-evaluation-targets">{targets.map(item => <Button type="button" key={targetKey(item)} variant={targetKey(item) === target && !item.reviewed ? "default" : "outline"} disabled={item.reviewed || busy} aria-pressed={targetKey(item) === target && !item.reviewed} onClick={() => setEditedTarget(targetKey(item))}>{item.name || item.provider_name || item.nickname ? <ProviderName value={item.name || item.provider_name || item.nickname} /> : "本次陪玩"}{item.reviewed && " · 已评价"}</Button>)}</div></div>}
                       <Choice label="综合评分" value={score} disabled={busy}
                         onChange={value => editEvaluation({ score: value })}
                         options={[{ value: "", label: "请选择" }, ...[5, 4, 3, 2, 1].map(value => ({ value, label: value + " 分" }))]} />

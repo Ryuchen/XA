@@ -44,9 +44,9 @@ export function NegotiationProposalEditor({ticket, onClose, onSaved}: {ticket:Ro
   const auth = useAdminAuth()
   const key = `xa:negotiation:${getStoreSlug()}:${getSession("admin").user?.id}:${ticket.id}`
   const [pending, setPending] = useState<Pending | "invalid" | null>(() => readPending(key))
-  const [refund, setRefund] = useState("")
-  const [explanation, setExplanation] = useState("")
-  const [initialized, setInitialized] = useState(false)
+  // 输入各自记一份增量，默认值由服务端读回的上次方案派生，不需要在 effect 里灌初值。
+  const [refundInput, setRefund] = useState<string | undefined>(undefined)
+  const [explanationInput, setExplanation] = useState<string | undefined>(undefined)
   const [retrying, setRetrying] = useState(false)
   const [retryError, setRetryError] = useState("")
   const [funding, setFunding] = useState<{ amount: number; units: CoinUnitsPerCoin; preview: FundingPreview } | null>(null)
@@ -54,6 +54,10 @@ export function NegotiationProposalEditor({ticket, onClose, onSaved}: {ticket:Ro
   const [fundingError, setFundingError] = useState("")
   const fundingSequence = useRef(0)
   const loaded = useLoad<Row>(async () => (await request<Row>({url:endpoint(ticket.id)})).data, [ticket.id])
+  const previous = loaded.data?.proposal
+  const proposedRefund = previous ? String(toCoin(previous.refund_units, previous.coin_units_per_coin ?? COIN_UNIT)) : ""
+  const refund = refundInput ?? proposedRefund
+  const explanation: string = explanationInput ?? previous?.explanation ?? ""
   const precise = loaded.data?.coin_units_per_coin === HUNDREDTH_COIN_UNIT
   const units = precise ? HUNDREDTH_COIN_UNIT : COIN_UNIT
   const unitParams = precise ? {coin_units_per_coin: HUNDREDTH_COIN_UNIT} : {}
@@ -67,16 +71,6 @@ export function NegotiationProposalEditor({ticket, onClose, onSaved}: {ticket:Ro
   const estimate = useLoad<Row | null>(async () => refundUnits === null || !loaded.data ? null : (await request<Row>({
     url:`/aftersales/${ticket.id}/negotiation-preview/`, params:{refund_units:refundUnits, ...unitParams}})).data,
     [ticket.id, refundUnits, units, Boolean(loaded.data)])
-  useEffect(() => {
-    if (!loaded.data || initialized) return
-    const current = loaded.data.proposal
-    if (current) {
-      setRefund(String(toCoin(current.refund_units, current.coin_units_per_coin ?? COIN_UNIT)))
-      setExplanation(current.explanation || "")
-    }
-    setInitialized(true)
-  }, [loaded.data, initialized])
-  const previous = loaded.data?.proposal
   const idsValid = ids.length > 0 && ids.every(id => Number.isSafeInteger(id) && id > 0) && new Set(ids).size === ids.length
   const locked = !!pending || loaded.loading || !!loaded.error || !loaded.data
   const terms: Row[] = estimate.data?.refund_units === refundUnits &&

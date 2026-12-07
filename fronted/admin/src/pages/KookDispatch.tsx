@@ -5,7 +5,7 @@ import {
 } from "@/pages/Catalog"
 import { Switch } from "@/components/ui/switch"
 import { Radio, ListOrdered, History } from "@/components/ui/icons"
-import { useEffect, useState } from "react"
+import { useMemo, useState } from "react"
 import { randomUuid } from "@xa/shared"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -25,6 +25,19 @@ import { DataRegion, DataValue } from "@/components/page-data-state"
 import { formatDateTime } from "@/lib/format"
 
 const api = "/config/kook-dispatch/"
+// 服务端配置 → 可编辑草稿，等同于原来在 effect 里重建的表单值。
+function toForm(data: Row): Row {
+  return {
+    revision: data.revision,
+    enabled: data.enabled,
+    bot_token: "",
+    clear_token: false,
+    auto_new_orders: data.auto_new_orders,
+    auto_rejected_orders: data.auto_rejected_orders,
+    provider_order_url: data.provider_order_url,
+    routes: data.routes,
+  }
+}
 const statuses: Row = {
   SENT: "发送成功",
   FAILED: "明确失败",
@@ -34,34 +47,22 @@ const statuses: Row = {
 export default function KookDispatchPage() {
   const auth = useAdminAuth()
   const result = useLoad(async () => (await request({ url: api })).data)
-  const [form, setForm] = useState<Row | null>(null)
-  const [baseline, setBaseline] = useState("")
+  const [draft, setDraft] = useState<{ source: unknown; form: Row } | null>(null)
   const [route, setRoute] = useState<Row | null>(null)
   const [action, setAction] = useState<{ kind: string; route?: Row } | null>(
     null
   )
   const [blocked, setBlocked] = useState("")
   const [probeKeys, setProbeKeys] = useState<Record<string, string>>({})
-  useEffect(() => {
-    if (result.data) {
-      const data = result.data
-      const value = {
-        revision: data.revision,
-        enabled: data.enabled,
-        bot_token: "",
-        clear_token: false,
-        auto_new_orders: data.auto_new_orders,
-        auto_rejected_orders: data.auto_rejected_orders,
-        provider_order_url: data.provider_order_url,
-        routes: data.routes,
-      }
-      setForm(value)
-      setBaseline(JSON.stringify(value))
-      setBlocked("")
-    }
-  }, [result.data])
+  // 编辑草稿与读取到的配置绑定：配置一变就回落到服务端值时，等同原来在 effect 里重建表单。
+  // 已回填过的配置不再保存草稿，所以重新读取后 blocked 自然解除，不会让页面一直锁定。
+  const savedData = result.data || null
+  const sourceForm = useMemo(() => (savedData ? toForm(savedData) : null), [savedData])
+  const form: Row | null = sourceForm && draft && draft.source === savedData ? draft.form : sourceForm
+  const setForm = (update: (old: Row | null) => Row | null) => setDraft({ source: savedData, form: update(form) as Row })
   const review = useSourceReviewState("/admin/config/kook-dispatch/")
-  const dirty = !!form && JSON.stringify(form) !== baseline
+  // 与上次保存（或服务端）的值对比，保存成功后由 result.setData 给出新的基准。
+  const dirty = !!form && !!sourceForm && JSON.stringify(form) !== JSON.stringify(sourceForm)
   const saved = result.data
   const missing = !saved && result.loading ? "loading" : !saved && result.error ? "error" : "unread"
   const editable =
@@ -73,6 +74,7 @@ export default function KookDispatchPage() {
     !review.locked
   function change(key: string, value: any) {
     setForm((old) => (old ? { ...old, [key]: value } : old))
+    setBlocked("")
   }
   function condition(row: Row) {
     return (

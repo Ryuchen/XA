@@ -121,44 +121,53 @@ export function useLoad<T = any>(
   live = true
 ) {
   const guest = useGuestData()
-  const [data, setData] = useState<T | null>(null),
-    [loading, setLoading] = useState(true),
-    [error, setError] = useState("")
-  const [version, setVersion] = useState(0),
-    generation = useRef(0),
-    current = useRef(loader),
-    scope = useRef([...deps])
-  const scopeChanged =
-    scope.current.length !== deps.length ||
-    deps.some((value, index) => !Object.is(value, scope.current[index]))
-  current.current = guest ? () => Promise.resolve(null as T) : loader
-  const reload = useCallback(() => setVersion((value) => value + 1), [])
+  const [version] = useState(0),
+    read = useCallback(
+      () => (guest ? Promise.resolve(null as T) : loader()),
+      [guest, loader]
+    )
+  const generation = useRef(0)
+  const [run, setRun] = useState(() => ({
+    scope: "",
+    data: null as T | null,
+    loading: true,
+    error: "",
+  }))
+  // 读取范围按内容比对：范围变了就回落到空数据（含加载中），不必在 effect 里同步清场
+  const scopeKey = JSON.stringify([guest, deps])
+  const scopeChanged = run.scope !== scopeKey
+  const reload = useCallback(
+    () => setRun((prev) => ({ ...prev, scope: scopeKey })),
+    [scopeKey]
+  )
   useEffect(() => {
     const seq = ++generation.current
     let active = true
-    if (scopeChanged) {
-      scope.current = [...deps]
-      setData(null)
+    const current = () => active && seq === generation.current
+    const update = (next: (prev: typeof run) => typeof run) => {
+      if (current()) setRun(next)
     }
-    setLoading(true)
-    setError("")
-    const read = current.current
+    const begin = (prev: typeof run) => ({
+      ...prev,
+      scope: scopeKey,
+      loading: true,
+      error: "",
+    })
     Promise.resolve()
+      .then(() => update(begin))
       .then(read)
-      .then((result) => {
-        if (active && seq === generation.current) setData(result)
-      })
-      .catch((reason) => {
-        if (active && seq === generation.current)
-          setError(reason?.message || "读取失败，请重试")
-      })
-      .finally(() => {
-        if (active && seq === generation.current) setLoading(false)
-      })
+      .then((result) => update((prev) => ({ ...prev, data: result })))
+      .catch((reason) =>
+        update((prev) => ({
+          ...prev,
+          error: reason?.message || "读取失败，请重试",
+        }))
+      )
+      .finally(() => update((prev) => ({ ...prev, loading: false })))
     return () => {
       active = false
     }
-  }, [...deps, version])
+  }, [scopeKey, version, read])
   useEffect(() => {
     if (!live) return
     window.addEventListener("boss:changed", reload)
@@ -174,10 +183,24 @@ export function useLoad<T = any>(
     }
   }, [reload, live])
   return {
-    data: scopeChanged ? null : data,
-    setData,
-    loading: scopeChanged || loading,
-    error: scopeChanged ? "" : error,
+    data: scopeChanged ? null : run.data,
+    setData: useCallback(
+      (next: T | null | ((prev: T | null) => T | null)) =>
+        setRun((prev) => {
+          const old = prev.scope === scopeKey ? prev.data : null
+          return {
+            ...prev,
+            scope: scopeKey,
+            data:
+            typeof next === "function"
+              ? (next as (prev: T | null) => T | null)(old)
+              : next,
+          }
+        }),
+      [scopeKey]
+    ),
+    loading: scopeChanged || run.loading,
+    error: scopeChanged ? "" : run.error,
     reload,
   }
 }
@@ -353,17 +376,19 @@ export function State({
   )
 }
 export function ActionFeedback() {
-  const [error, setError] = useState("")
   const location = useLocation()
+  // 提示绑定在产生它的那次路由上：换页后旧提示不再展示，不必在 effect 里重置
+  const [message, setMessage] = useState<{ key: string; text: string }>(() => ({ key: "", text: "" }))
+  const error = message.key === location.key ? message.text : ""
+  const setError = (text: string) => setMessage({ key: location.key, text })
   useEffect(() => {
-    setError("")
-  }, [location.key])
-  useEffect(() => {
-    const update = (event: Event) =>
-      setError((event as CustomEvent<string>).detail || "")
+    const update = (event: Event) => {
+      const text = (event as CustomEvent<string>).detail || ""
+      setMessage((old) => (old.text === "" && !text ? old : { key: location.key, text }))
+    }
     window.addEventListener("boss:action-feedback", update)
     return () => window.removeEventListener("boss:action-feedback", update)
-  }, [])
+  }, [location.key])
   return error ? (
     <div role="alert" className="boss-action-error">
       <AlertCircle size={20} aria-hidden="true" />
@@ -815,8 +840,9 @@ export function Image({
   width?: number
   height?: number
 }) {
-  const [failed, setFailed] = useState(false)
-  useEffect(() => setFailed(false), [src])
+  // 失败标记记下出错的地址：地址换了自然回到可加载状态，不必在 effect 里重置
+  const [failedSrc, setFailedSrc] = useState("")
+  const failed = failedSrc === src
   return src && !failed ? (
     <img
       className={className}
@@ -825,7 +851,7 @@ export function Image({
       width={width}
       height={height}
       loading="lazy"
-      onError={() => setFailed(true)}
+      onError={() => setFailedSrc(src)}
     />
   ) : (
     <div

@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { toast } from "sonner"
 import { request } from "@/api/request"
 import { Feedback, Field, MutationDialog, OptionPicker, RefreshButton, useLoad, type Row } from "@/components/business"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { ApiError } from "@xa/shared"
 import { useAdminAuth } from "@/lib/auth"
 
 const fields = [["game_region", "游戏大区"], ["game_nickname", "游戏昵称"], ["game_uid", "游戏 UID"]] as const
@@ -12,17 +13,19 @@ export default function OrderAccountFields({ onClose }: { onClose: () => void })
   const auth = useAdminAuth()
   const [scope, setScope] = useState("game")
   const [target, setTarget] = useState<number | null>(null)
-  const [selected, setSelected] = useState<string[] | null>([])
+  const [selectedState, setSelectedState] = useState<string[] | null>([])
   const [confirm, setConfirm] = useState(false)
-  const [blocked, setBlocked] = useState("")
   const result = useLoad<Row | null>(async () => target
     ? (await request<Row>({ url: `/config/order-account-fields/${scope}/${target}/` })).data : null, [scope, target])
   const data = result.data?.scope === scope && Number(result.data?.target?.id) === Number(target) ? result.data : null
-  useEffect(() => {
-    if (!data) return
-    setSelected(data.fields === null ? null : [...data.fields])
-    setBlocked("")
-  }, [data])
+  // 保存被拦下的提示按规则快照保存：切换到其他目标或重新读取后自动消失。
+  const [blockedSnapshot, setBlockedSnapshot] = useState<{ data: Row; message: string } | null>(null)
+  const blocked = blockedSnapshot && blockedSnapshot.data === data ? blockedSnapshot.message : ""
+  const setBlocked = (message: string) => setBlockedSnapshot(data ? { data, message } : null)
+  // 勾选结果按读取到的规则快照保存：快照变化（切目标、重新读取或保存后刷新）时自动回落为该版本的规则，不需要 effect 回写。
+  const [draft, setDraft] = useState<{ data: Row; fields: string[] | null } | null>(null)
+  const selected = draft && draft.data === data ? draft.fields : data ? (data.fields === null ? null : [...data.fields]) : selectedState
+  const setSelected = (value: string[] | null) => { setSelectedState(value); if (data) setDraft({ data, fields: value }) }
   const changed = !!data && (data.version === 0 || JSON.stringify(selected) !== JSON.stringify(data.fields))
   const locked = result.loading || !!result.error || !!blocked || !data || !auth.hasPerm("dictionary:edit")
   return <>
@@ -57,8 +60,8 @@ export default function OrderAccountFields({ onClose }: { onClose: () => void })
           const response = await request<Row>({url: `/config/order-account-fields/${scope}/${target}/`, method: "PUT",
             data: {version: data.version, fields: selected}})
           result.setData(response.data); toast.success("资料规则已保存")
-        } catch (error: any) {
-          setBlocked(error.status === 409 ? "规则已变化，请刷新后重新核对。" : "保存结果未确认，请刷新后核对。")
+        } catch (error) {
+          setBlocked(error instanceof ApiError && error.status === 409 ? "规则已变化，请刷新后重新核对。" : "保存结果未确认，请刷新后核对。")
           throw error
         }
       }} />}

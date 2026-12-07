@@ -29,13 +29,20 @@ const receiptStatuses: Record<string, string> = {
 }
 
 export function PlatformWithdrawals({ revision, financeScopes }: { revision: number; financeScopes: string[] }) {
-  const [stores, setStores] = useState<StoreRow[]>([]), [store, setStore] = useState("")
+  const [store, setStore] = useState("")
   const [scope, setScope] = useState<"open" | "history" | "legacy">("open"), [page, setPage] = useState(1)
   const [snapshot, setData] = useState<Page | null>(null), [reload, setReload] = useState(0)
   const readKey = `${revision}:${reload}:${store}:${scope}:${page}`
   const data = snapshot?.readKey === readKey ? snapshot : null
   const [loading, setLoading] = useState(false)
-  const [storesLoading, setStoresLoading] = useState(true), [storesKnown, setStoresKnown] = useState(false), [storesError, setStoresError] = useState("")
+  // 门店目录按读取轮次落位：轮次没变就用读到的那一份，不必在 effect 里同步清空。
+  const [storesRead, setStoresRead] = useState<{ round: string; stores: StoreRow[]; error: string } | null>(null)
+  // 读取轮次由 revision/reload 组合成 key 派生，重新读取时 key 变化，旧目录自动回落为读取中。
+  const storesRound = `${revision}:${reload}`
+  const stores = storesRead?.round === storesRound ? storesRead.stores : []
+  const storesError = storesRead?.round === storesRound ? storesRead.error : ""
+  const storesKnown = storesRead?.round === storesRound && !storesRead.error
+  const storesLoading = !storesRead || storesRead.round !== storesRound
   const [error, setError] = useState(""), [busy, setBusy] = useState(false)
   const [action, setAction] = useState<(WithdrawalIntent & { submitted: boolean; resumed?: boolean }) | null>(null)
   const [actionError, setActionError] = useState("")
@@ -61,21 +68,14 @@ export function PlatformWithdrawals({ revision, financeScopes }: { revision: num
     (financeScopes.includes("*") || financeScopes.includes(item.store)) && stores.some(row => row.slug === item.store)) : []
   useEffect(() => {
     let alive = true
-    setStoresLoading(true); setStoresError("")
     const request = platformRequest<{ stores: StoreRow[] }>("withdrawals")
     storesRequest.current = request
-    request.then(result => { if (alive) { setStores(result.stores); setStoresKnown(true) } })
-      .catch(cause => {
-        if (!alive) return
-        setStores([])
-        setStoresKnown(false)
-        setStoresError(cause instanceof Error ? cause.message : "读取失败")
-      })
-      .finally(() => { if (alive) setStoresLoading(false) })
+    request
+      .then(result => { if (alive) setStoresRead({ round: storesRound, stores: result.stores, error: "" }) })
+      .catch(cause => { if (alive) setStoresRead({ round: storesRound, stores: [], error: cause instanceof Error ? cause.message : "读取失败" }) })
     return () => { alive = false }
-  }, [revision, reload])
+  }, [revision, reload, storesRound])
   useEffect(() => {
-    setData(null)
     const storeRead = storesRequest.current
     if (!store || !storeRead) return
     let alive = true

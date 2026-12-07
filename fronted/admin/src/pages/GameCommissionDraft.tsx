@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import { getSession } from "@xa/shared"
 import { toast } from "sonner"
 import { request } from "@/api/request"
@@ -83,15 +83,22 @@ function GameCommissionEditor({ game, gameplays, onClose, onSaved }: { game: Row
   const auth = useAdminAuth()
   const owner = useRef(getSession("admin").revision)
   const result = useLoad(async () => (await request<Row>({ url: `/config/game-commissions/${game.id}/` })).data)
-  const [form, setForm] = useState<Draft>(emptyDraft)
-  const [original, setOriginal] = useState("")
+  // 草稿由接口数据渲染期派生：进入编辑或重新读取后，表单自动回到最新读取结果，无需在 effect 里同步
+  const [edited, setEdited] = useState<{ source: Row | null; form: Draft; original: string } | null>(null)
   const [blocked, setBlocked] = useState("")
-  useEffect(() => {
-    if (!result.data) return
-    const data = result.data.configuration
-    const next: Draft = data ? { game: data.game, companion: data.rules.companion ?? "", grind: data.rules.grind ?? "", scopes: data.rules.scopes || [] } : emptyDraft()
-    setForm(next); setOriginal(JSON.stringify(next)); setBlocked("")
-  }, [result.data])
+  const loaded = result.data
+  const loadedDraft = (source: Row | null): Draft => {
+    const data = source?.configuration
+    return data ? { game: data.game, companion: data.rules.companion ?? "", grind: data.rules.grind ?? "", scopes: data.rules.scopes || [] } : emptyDraft()
+  }
+  const derivedDraft = loadedDraft(loaded)
+  const fresh = { source: loaded, form: derivedDraft, original: JSON.stringify(derivedDraft) }
+  const form = edited && edited.source === loaded ? edited.form : fresh.form
+  const original = edited && edited.source === loaded ? edited.original : fresh.original
+  const setForm = (update: Draft | ((old: Draft) => Draft)) => setEdited((old) => {
+    const draft = old && old.source === loaded ? old.form : fresh.form
+    return { source: loaded, form: typeof update === "function" ? update(draft) : update, original: old && old.source === loaded ? old.original : fresh.original }
+  })
   const dirty = !!original && JSON.stringify(form) !== original
   const valid = !!form.game && (form.game === "DELTA"
     ? form.scopes.length <= 300 && form.scopes.every((row) => !!row.provider_kind && requiredRate(row.rate))
@@ -129,6 +136,7 @@ function GameCommissionEditor({ game, gameplays, onClose, onSaved }: { game: Row
     <Feedback message={result.error || blocked} />
     {(blocked || result.error) && <Button type="button" size="sm" variant="outline" disabled={result.loading} onClick={() => {
       if (dirty && !window.confirm("重新读取会清除尚未保存的填写内容，是否继续？")) return
+      setBlocked("")
       void result.reload()
     }}>重新读取草稿</Button>}
     {result.data && <>

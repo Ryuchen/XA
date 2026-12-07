@@ -8,7 +8,7 @@ import {
 } from "@xa/shared"
 import { renewPrivateMedia } from "@xa/shared"
 import { chatDraftKey, readChatDraft, saveChatDraft } from "@xa/shared"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { Link, useNavigate, useSearchParams } from "react-router"
 import { useSession } from "@xa/shared"
 import { toast } from "sonner"
@@ -47,9 +47,13 @@ function destination(message: Row) {
   return bossMessageDestination(message) || (delegationId ? delegationDetailPath(delegationId) : "")
 }
 const noticeLabels: Row = { ORDER: "订单", SYSTEM: "系统", SUPPORT: "客服", PROMOTION: "活动" }
-const contentIcon = (kind: string) => kind === "HOT" ? Trophy : kind === "RIGHTS" ? Crown : kind === "POINT_RULES" ? Trophy : kind === "ORDER_RULES" ? FileCheck2 : kind === "PROVIDER_RULES" ? Headphones : kind === "RULES" || kind === "AFTERSALE_RULES" ? ShieldCheck : BookOpenText
 const contentKindLabels: Row = { ORDER_RULES: "下单规范", PROVIDER_RULES: "陪玩规范", AFTERSALE_RULES: "售后规范" }
-function ContentKindIcon({ kind }: { kind: string }) { const Icon = contentIcon(kind); return <Icon size={18} /> }
+const contentIconComponents: Record<string, typeof Headphones> = { HOT: Trophy, RIGHTS: Crown, POINT_RULES: Trophy, ORDER_RULES: FileCheck2, PROVIDER_RULES: Headphones, AFTERSALE_RULES: ShieldCheck, RULES: ShieldCheck }
+// 图标组件在模块顶层按内容类型选定，组件内只按类型取组件，不在渲染期新建组件。
+function ContentKindIcon({ kind, size = 18 }: { kind: string; size?: number }) {
+  const Icon = contentIconComponents[kind] || BookOpenText
+  return <Icon size={size} />
+}
 function ReadingHeader({ title, category, time, kind }: { title: string; category: string; time?: string; kind?: string }) {
   return <header className="boss-reading-header" data-kind={kind}><div><FileText size={14} /><span>{category}</span></div><h1>{title}</h1>{time && <p><CalendarDays size={14} />发布于 {time}</p>}</header>
 }
@@ -202,7 +206,6 @@ export function ContentPage() {
     )
   const item = id ? load.data : null,
     displayKind = item?.kind || kind,
-    ContentIcon = contentIcon(displayKind),
     requestedOrigin = query.get("from") || "",
     originKey = contentOrigins[requestedOrigin]
       ? requestedOrigin
@@ -216,7 +219,7 @@ export function ContentPage() {
     listTarget = queryUrl("/club-content", { kind: listKind, from: originKey })
   return <><BackLink to={id ? listTarget : origin.path}>{id ? "内容目录" : origin.label}</BackLink>{!id && <Title title={titles[kind] || "俱乐部内容"} description={kind === "HOT" ? "新活动在最前面，往期精彩也在这里" : kind === "RIGHTS" ? "每一份支持，都有专属回应" : kind === "POINT_RULES" ? "积累热爱，也清楚每一次兑换" : "下单、服务与售后，都有清楚依据"} />}
     <State {...load} empty={!id && !visible.length}>{item ? <article className="boss-public-reading"><ReadingHeader kind={displayKind} title={item.title} category={titles[displayKind] || "俱乐部规范"} time={date(item.starts_at || item.created_at)} />{item.image_url && <a className="boss-content-poster" href={item.image_url} target="_blank" rel="noopener noreferrer" aria-label={"查看" + item.title + "大图"}><Image src={item.image_url} alt={item.title} /></a>}{displayKind === "HOT" && !item.image_url && <Panel><p className="boss-reading-empty">活动海报准备中</p></Panel>}<Panel title="完整说明" className="boss-reading-body">{item.content ? <RichContent html={item.content} /> : <p className="boss-reading-empty">正文准备中，请稍后刷新查看。</p>}</Panel></article> : <>
-      <section className="boss-public-overview"><ContentIcon size={24} /><div><h2>{kind === "HOT" ? "每场相遇，都值得记录" : kind === "RIGHTS" ? "把偏爱，写成清楚的权益" : kind === "POINT_RULES" ? "每一分，都有来处与去向" : "每一步，都有明确说明"}</h2><p>{kind === "HOT" ? "近期活动与往期回顾" : "公开内容 · 无需登录"}</p></div></section>
+      <section className="boss-public-overview"><ContentKindIcon kind={displayKind} size={24} /><div><h2>{kind === "HOT" ? "每场相遇，都值得记录" : kind === "RIGHTS" ? "把偏爱，写成清楚的权益" : kind === "POINT_RULES" ? "每一分，都有来处与去向" : "每一步，都有明确说明"}</h2><p>{kind === "HOT" ? "近期活动与往期回顾" : "公开内容 · 无需登录"}</p></div></section>
       <section className={kind === "HOT" ? "boss-activities-list" : "boss-public-directory"}><div className="boss-public-directory-heading"><h2>{kind === "HOT" ? "活动目录" : "内容目录"}</h2><span>共 {visible.length} 篇</span></div>{visible.map(item => <Link className="boss-public-content-row" to={queryUrl("/club-content", { id: item.id, kind: item.kind || kind, from: originKey })} key={item.id}>{kind === "HOT" ? <Image src={item.image_url} alt="" className="boss-activity-thumb" /> : <span className="boss-public-content-icon"><ContentKindIcon kind={item.kind || kind} /></span>}<span>{kind === "RULES" && <em className="boss-public-kind">{contentKindLabels[item.kind] || "俱乐部规范"}</em>}<strong>{item.title}</strong>{item.summary && <p>{item.summary}</p>}<small><CalendarDays size={12} />{date(item.starts_at || item.created_at)}</small></span><ChevronRight size={16} /></Link>)}</section>
       {kind === "HOT" && <div className="boss-actions"><Button variant="outline" disabled={page <= 1 || load.loading} onClick={() => setPage(value => value - 1)}>上一页</Button><span>第 {page} 页</span><Button variant="outline" disabled={rows(load.data).length < 30 || load.loading} onClick={() => setPage(value => value + 1)}>下一页</Button></div>}
     </>}</State>
@@ -345,10 +348,10 @@ function ChatConversation() {
     orderId = query.get("order_id"),
     guest = useGuestData(),
     draftKey = guest ? "boss-guest" : chatDraftKey("boss", orderId || "")
-  const [content, setContent] = useState(() =>
+  const [contentState, setContentState] = useState(() =>
       guest ? "" : readChatDraft("boss", orderId || "")
     ),
-    [items, setItems] = useState<Row[]>([]),
+    [itemsState, setItemsState] = useState<Row[]>([]),
     [historyCursor, setHistoryCursor] = useState<number | null>(null),
     [hasMore, setHasMore] = useState(false),
     [historyBrowsing, setHistoryBrowsing] = useState(false),
@@ -362,7 +365,10 @@ function ChatConversation() {
     { busy, run } = useAction(),
     { confirm, dialog } = useConfirm(),
     historyRef = useRef<HTMLDivElement>(null)
-  const contentScope = useRef(draftKey)
+  // 草稿按会话单元保存：换订单/换会话单元时渲染期即回落为该单元的草稿，不需要在 effect 里回写。
+  const [draft, setDraft] = useState(() => ({ key: draftKey, value: contentState }))
+  const content = draft.key === draftKey ? draft.value : guest ? "" : readChatDraft("boss", orderId || "")
+  const setContent = (value: string) => { setDraft({ key: draftKey, value }); setContentState(value) }
   const load = useLoad(() => api.get<any>("/chat/session/")),
     context = useLoad(
       () =>
@@ -373,25 +379,31 @@ function ChatConversation() {
       false
     )
   useEffect(() => {
-    setContent(guest ? "" : readChatDraft("boss", orderId || ""))
-  }, [draftKey, guest])
-  useEffect(() => {
     if (guest) return
-    if (contentScope.current !== draftKey) {
-      contentScope.current = draftKey
-      return
-    }
     const saved = saveChatDraft("boss", orderId || "", content)
+    // 草稿写入本地存储属于外部系统同步，写入结果只能在写入后得知；失败提示随本次写入返回。
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 外部系统同步：写草稿失败需提示，无渲染期替代写法
     if (!saved.saved) setAttachmentError(saved.error!.message)
+    // 写入当前订单的草稿：orderId 只用于拼存储键，且已完整体现在 draftKey 中，故不单列依赖。
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- orderId 只通过 draftKey 影响草稿，draftKey 已在依赖里
   }, [content, draftKey, guest])
+  // 会话消息按读取到的会话快照合并：快照换了（重新读取）就在渲染期按新快照累计，不需要 effect 回写。
+  const [merged, setMerged] = useState<{ base: Row; items: Row[] } | null>(null)
+  const session = load.data
+  const items = useMemo(
+    () => (session ? (merged && merged.base === session ? merged.items : mergeMessages([] as Row[], rows(session.messages))) : itemsState),
+    [session, merged, itemsState]
+  )
+  const setItems = (value: Row[] | ((current: Row[]) => Row[])) => {
+    const next = typeof value === "function" ? value(items) : value
+    setItemsState(next)
+    if (session) setMerged({ base: session, items: next })
+  }
   useEffect(() => {
-    if (!load.data) return
-    setItems((current) => mergeMessages(current, rows(load.data.messages)))
-    if (!initialized.current) {
-      initialized.current = true
-      setHistoryCursor(load.data.next_before_id || null)
-      setHasMore(!!load.data.has_more)
-    }
+    if (!load.data || initialized.current) return
+    initialized.current = true
+    setHistoryCursor(load.data.next_before_id || null)
+    setHasMore(!!load.data.has_more)
   }, [load.data])
   useEffect(() => {
     if (
@@ -416,7 +428,7 @@ function ChatConversation() {
           await api.post("/chat/read/", {
             message_ids: ids.slice(offset, offset + 200),
           })
-        setItems((current) =>
+        setItemsState((current) =>
           current.map((item) =>
             ids.includes(item.id) ? { ...item, is_read: true } : item
           )

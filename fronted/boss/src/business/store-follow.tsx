@@ -106,12 +106,14 @@ function FollowControl({ storeSlug, loginId }: { storeSlug: string; loginId: str
     }
   }, [key, loginId, storeSlug])
 
+  // 挂载即核对关注状态：先 setView 再发请求，属外部系统同步，没有渲染期可替代写法。
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 首次读取门店关注状态，必须在挂载后发起请求
     void check()
-    return () => {
-      inFlight.current?.abort()
-      inFlight.current = null
-    }
+  }, [check])
+  useEffect(() => () => {
+    inFlight.current?.abort()
+    inFlight.current = null
   }, [check])
 
   if (view.kind === "loading") {

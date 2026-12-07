@@ -22,7 +22,7 @@ import {
 } from "./OrderRecordVisual"
 import { coinText, coinUnit } from "@xa/shared"
 import { DataRegion, DataValue } from "@/components/page-data-state"
-import { useEffect, useId, useState } from "react"
+import { useId, useState } from "react"
 import { rmbToRawAmount } from "@xa/shared"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -2296,23 +2296,22 @@ export function RegistrationsPage() {
     [id]
   )
   const [action, setAction] = useState<"approve" | "reject" | null>(null)
-  const [review, setReview] = useState<Row>({
-    level_id: null,
-    identity_confirmed: false,
-    deposit_confirmed: false,
-    deposit_yuan: 0,
-    review_note: "",
-  })
-  useEffect(() => {
-    if (current.data)
-      setReview({
+  // 审核草稿按登记单序号绑定：换一张登记单就回落到服务端的初始值，等同原来在 effect 里回填。
+  const [reviewDraft, setReviewDraft] = useState<{ id: unknown; data: Row } | null>(null)
+  const reviewDefaults: Row = current.data
+    ? {
         level_id: current.data.level || null,
         identity_confirmed: false,
         deposit_confirmed: false,
         deposit_yuan: current.data.deposit_required / 100,
         review_note: current.data.review_note || "",
-      })
-  }, [current.data?.id])
+      }
+    : { level_id: null, identity_confirmed: false, deposit_confirmed: false, deposit_yuan: 0, review_note: "" }
+  const review: Row = reviewDraft && reviewDraft.id === id ? reviewDraft.data : reviewDefaults
+  // 与 useState 的 setter 用法保持一致：既接受新对象，也接受基于当前草稿的更新函数。
+  function setReview(update: Row | ((old: Row) => Row)) {
+    setReviewDraft({ id, data: typeof update === "function" ? update(review) : update })
+  }
   const auth = useAdminAuth()
   useLiveReload(list.reload)
   return (

@@ -234,14 +234,19 @@ export default function RefundDialog({
       if (current(id)) setBusy(false)
     }
   }
+  // 首次挂载时自动试算（挂起核对原退款时不发起）；preview 只在事件/异步回调里调用
   useEffect(() => {
+    const started = sequence
     alive.current = true
     if (!pending) void preview(true)
     return () => {
       alive.current = false
-      ++sequence.current
+      ++started.current
     }
-  }, [])
+  // preview 每次渲染都是新函数，且依赖大量 props/state；补进依赖会随输入反复自动试算并改变行为。
+  // 这里只需要在挂载/挂起状态变化时试算一次，沿用 sequence/alive 守卫，故显式禁用本条。
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- 见上一行：只在挂载与挂起状态变化时试算一次
+  }, [pending])
   const eligible = !segmentMode && (subsidy
     ? quote?.recovery_available
     : quote?.eligible && !quote?.evidence_error && !quote?.shortfalls?.length && !giftCaseRequired)

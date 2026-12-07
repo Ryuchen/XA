@@ -72,13 +72,22 @@ function SupportHeader(props: Parameters<typeof PageHeader>[0]) {
 
 export function EvaluationsPage() {
   const [params] = useSearchParams()
-  const [draft, setDraft] = useState<Row>({
+  // 筛选草稿和生效条件都跟着地址栏参数走：参数没变保留用户改动，参数变了自动回落为新的地址栏条件。
+  const paramsKey = params.toString()
+  const [formState, setFormState] = useState<{ key: string; draft: Row; query: Row } | null>(null)
+  const fromParams = {
     keyword: "",
     only_unreplied: "",
     score: "",
     ...Object.fromEntries(params.entries()),
-  })
-  const [query, setQuery] = useState(draft)
+  } as Row
+  const activeForm = formState && formState.key === paramsKey ? formState : null
+  const draft = activeForm ? activeForm.draft : fromParams
+  const setDraft = (update: Row | ((old: Row) => Row)) =>
+    setFormState(() => ({ key: paramsKey, draft: typeof update === "function" ? update(draft) : update, query: activeForm ? activeForm.query : draft }))
+  const setQuery = (next: Row) =>
+    setFormState({ key: paramsKey, draft: activeForm ? activeForm.draft : draft, query: next })
+  const query = activeForm ? activeForm.query : draft
   const list = useList("evaluations", query)
   const [operation, setOperation] = useState<{
     kind: "reply" | "delete"
@@ -87,16 +96,6 @@ export function EvaluationsPage() {
   const [content, setContent] = useState("")
   const [blocked, setBlocked] = useState(false)
   const auth = useAdminAuth()
-  useEffect(() => {
-    const next = {
-      keyword: "",
-      only_unreplied: "",
-      score: "",
-      ...Object.fromEntries(params.entries()),
-    }
-    setDraft(next)
-    setQuery(next)
-  }, [params])
   useLiveReload(list.reload)
   return (
     <DataPageState
@@ -477,9 +476,11 @@ export function ChatPage() {
     keyword,
     only_unread: unreadOnly ? "1" : "",
   })
-  const [sessionId, setSessionId] = useState<number | null>(
-    Number(params.get("session_id")) || null
-  )
+  // 当前会话跟着地址栏走：地址栏没 session_id 时用点选的会话。
+  const linkedSessionId = Number(params.get("session_id")) || null
+  const [pickedSessionId, setPickedSessionId] = useState<number | null>(null)
+  const sessionId = linkedSessionId || pickedSessionId
+  const setSessionId = setPickedSessionId
   const [sessionInfo, setSessionInfo] = useState<Row | null>(null)
   const [receivers, setReceivers] = useState<Row[]>([])
   const [target, setTarget] = useState("")
@@ -509,7 +510,9 @@ export function ChatPage() {
   const bottom = useRef<HTMLDivElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const browsing = useRef(false)
-  const [historyBrowsing, setHistoryBrowsing] = useState(false)
+  const [browsingState, setBrowsingState] = useState<{ session: number | null; value: boolean }>({ session: null, value: false })
+  const historyBrowsing = browsingState.session === sessionId && browsingState.value
+  const setHistoryBrowsing = (value: boolean) => setBrowsingState({ session: sessionId, value })
   const auth = useAdminAuth()
   const pendingKey = (id: number) =>
     `xa:store:${getStoreSlug()}:xa:fronted:admin:chat-pending:${auth.profile?.id}:${id}`
@@ -518,10 +521,6 @@ export function ChatPage() {
       sessionStorage.removeItem(pendingKey(id))
     } catch {}
   }
-  useEffect(() => {
-    const id = Number(params.get("session_id"))
-    if (Number.isSafeInteger(id) && id > 0) setSessionId(id)
-  }, [params])
   async function load(older = false) {
     const id = active.current
     if (!id) return
@@ -619,11 +618,7 @@ export function ChatPage() {
     }
     ++generation.current
     browsing.current = false
-    setHistoryBrowsing(false)
-    setMessages([])
-    setSessionInfo(null)
-    setReceivers([])
-    setTarget("")
+    // 恢复待核对消息与旧消息分页标记；这几项依赖外部存储和上一轮的读取结果，只能在切会话时同步复位。
     let recovered = sessionId
       ? pendingBySession.current.get(sessionId) || null
       : null
@@ -645,16 +640,15 @@ export function ChatPage() {
       }
     }
     setPending(recovered)
-    setFile(null)
-    setDraft(
-      sessionId ? drafts.current.get(sessionId) || recovered?.content || "" : ""
-    )
     setHasOlder(false)
     setNextBefore(null)
     if (sessionId) void load()
+    const version = generation.current
     return () => {
-      ++generation.current
+      if (version === generation.current) generation.current += 1
     }
+    // 读取函数 load 是每帧重建的普通函数，不能放进依赖；清理里用本轮捕获的 version 判断，不会重复读取。
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- load/pendingKey 是每帧重建的普通函数，放进依赖会让切会话重复读取
   }, [sessionId, auth.revision])
   useRealtime(
     "admin",

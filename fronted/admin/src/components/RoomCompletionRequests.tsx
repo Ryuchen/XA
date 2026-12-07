@@ -31,7 +31,9 @@ export default function RoomCompletionRequests({ onReviewed }: { onReviewed: () 
   const formId = useId()
   const list = useList("room-completion-requests")
   useLiveReload(list.reload)
-  useEffect(() => { if (selected) titleRef.current?.focus() }, [selected?.id])
+  // 只认选中行的 id：同一行刷新出新对象时不再抢焦点，依赖也不会因为对象重建而反复触发。
+  const selectedId = selected?.id
+  useEffect(() => { if (selectedId) titleRef.current?.focus() }, [selectedId])
 
   function open(row: Row) {
     if (pending || busy || restored.error) return

@@ -1,5 +1,5 @@
 import { storeBrandLogo, useCurrentStore } from "@xa/shared"
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router"
 import {
   ArrowLeft,
@@ -149,10 +149,12 @@ export function LoginPage() {
     attempt = useRef(0),
     ownerRevision = useRef<number | null>(null)
   useEffect(() => {
+    // 清理时递增的 ref 与挂载时是同一个对象，先取出快照供清理函数使用
+    const attempts = attempt
     active.current = true
     return () => {
       active.current = false
-      attempt.current++
+      attempts.current++
       ownerRevision.current = null
     }
   }, [])
@@ -907,7 +909,8 @@ export function AuditionPage() {
     [notice, setNotice] = useState(""),
     [loading, setLoading] = useState(true),
     [busy, setBusy] = useState(false)
-  async function load() {
+  // guardView 是稳定引用，依赖里列上它不会导致重新加载
+  const load = useCallback(async () => {
     const currentView = guardView(),
       current = ++loadSequence.current
     const valid = () => currentView() && current === loadSequence.current
@@ -946,10 +949,13 @@ export function AuditionPage() {
     } finally {
       if (valid()) setLoading(false)
     }
-  }
+  }, [guardView, token, role])
+  // 初始加载与首包一致：token/role 变化后才由 effect 重新读取；effect 体内不直接
+  // setState，状态更新都在请求返回后的异步回调里完成。
   useEffect(() => {
-    void load()
-  }, [token, role])
+    const timer = window.setTimeout(() => void load(), 0)
+    return () => window.clearTimeout(timer)
+  }, [load])
   const current = rows.find((row) => row.link === info?.id)
   async function submit(event: FormEvent) {
     event.preventDefault()

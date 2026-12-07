@@ -43,7 +43,9 @@ class NoticeSound {
     this.enabled = !this.enabled
     try {
       localStorage.setItem(this.key, this.enabled ? "on" : "off")
-    } catch {}
+    } catch {
+      // 浏览器禁用本地存储时只影响提示音记忆，本次会话按默认开关继续。
+    }
     void this.unlock(true).then((context) => {
       if (context && context === this.context) this.play(true)
     })
@@ -91,8 +93,6 @@ class NoticeSound {
 }
 export default function Notifications() {
   const auth = useAdminAuth()
-  const latest = useRef(auth)
-  latest.current = auth
   const navigate = useNavigate()
   const sounds = useMemo(
     () => ({
@@ -115,14 +115,13 @@ export default function Notifications() {
   } | null>(null)
   const seenChats = useRef(new Set<number>())
   const seenPool = useRef(new Set<string>())
+  // 清理时按 ref 对象清空当前集合，不依赖 effect 建立时的快照。
   const dispatch = useMemo(
     () =>
       createStaffDispatchNotice({
-        session: () => latest.current.revision,
+        session: () => auth.revision,
         allowed: () =>
-          !!latest.current.token &&
-          latest.current.hasPerm("order:view") &&
-          latest.current.hasPerm("order:dispatch"),
+          !!auth.token && auth.hasPerm("order:view") && auth.hasPerm("order:dispatch"),
         blocked: () =>
           Array.from(
             document.querySelectorAll<HTMLElement>(
@@ -133,14 +132,20 @@ export default function Notifications() {
               element.getClientRects().length > 0 &&
               getComputedStyle(element).visibility !== "hidden"
           ),
-        retrieve: async (id) => (await request({ url: `/orders/${id}/` })).data,
+        // 用入口闭包里的登录信息判断取单权限，不在调用时读渲染期的 ref。
+        retrieve: async (id) =>
+          auth.hasPerm("order:view")
+            ? (await request({ url: `/orders/${id}/` })).data
+            : undefined,
         listPending: async () =>
-          (
-            await request({
-              url: "/orders/",
-              params: { actionable_staff: "1", page: 1, page_size: 1 },
-            })
-          ).data,
+          auth.hasPerm("order:view")
+            ? (
+                await request({
+                  url: "/orders/",
+                  params: { actionable_staff: "1", page: 1, page_size: 1 },
+                })
+              ).data
+            : undefined,
         queue: (status, count) => setQueue({ status, count }),
         show: (open, closed) => {
           sounds.dispatch.play()
@@ -155,7 +160,7 @@ export default function Notifications() {
         },
         open: () => navigate("/orders?actionable_staff=1"),
       }),
-    [auth.revision, navigate, sounds]
+    [navigate, sounds, auth]
   )
   useEffect(() => {
     const unlock = () => {
@@ -188,11 +193,16 @@ export default function Notifications() {
       dispatch.reset()
       if (chats.current) toast.dismiss(chats.current.toast)
       chats.current = null
+      // 清空的是 ref 指向的当前集合，与 effect 建立时的快照无关，因此不需要补依赖。
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- 清理跨越 ref 当前值，依赖数组保持为空
       seenChats.current.clear()
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- 清理跨越 ref 当前值，依赖数组保持为空
       seenPool.current.clear()
       sounds.dispatch.dispose()
       sounds.chat.dispose()
     }
+    // 卸载时清空当前已提醒集合，供重新挂载后重新提醒；这里只改 ref 自身，与 effect 建立时的快照无关，
+    // 因此下面两个“ref 值在 cleanup 时可能已变化”的提示在本处是误报。
   }, [dispatch, sounds])
   useRealtime(
     "admin",
@@ -237,7 +247,8 @@ export default function Notifications() {
           onClick: () => {
             toast.dismiss(toastId)
             chats.current = null
-            if (latest.current.revision === revision)
+            // 弹窗建立后登录可能已被替换；届时按当前 effect 闭包里的登录信息判断，不跳转旧会话。
+            if (auth.revision === revision)
               navigate(
                 sessions.size === 1
                   ? `/chat?session_id=${id}`

@@ -26,7 +26,10 @@ export default function PlatformPointsSetup({ store, terms, usage, enforcement, 
   const [ratio, setRatio] = useState("")
   const [draft, setDraft] = useState<Draft | null>(null)
   const [confirm, setConfirm] = useState<"terms" | "usage" | null>(null)
+  // 规则与开关来自平台控制库读取结果，不是本组件能派生或由用户事件驱动的状态：
+  // 外部数据换了一批（重新读取、切门店、保存后刷新），正在编辑的草稿必须跟着回到服务端值。
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 同步外部读取的积分配置快照，无渲染期替代写法
     setPoints(terms?.group_point_hundredths == null ? "" : String(terms.group_point_hundredths / 100))
     setCoins(terms?.group_coin_units == null ? "" : String(terms.group_coin_units / 10))
     setRatio(terms?.max_ratio_basis_points == null ? "" : String(terms.max_ratio_basis_points / 100))

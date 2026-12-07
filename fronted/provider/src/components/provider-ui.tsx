@@ -554,9 +554,11 @@ export function Pager({
   disabled?: boolean
 }) {
   const bounds = pageBounds(page, total, size)
+  // 总数变少时页号要回落。只在越界那一刻触发，回落后的 page 等于 bounds.last，不会自激。
+  const last = bounds.last
   useEffect(() => {
-    if (!disabled && page > bounds.last) change(bounds.last)
-  }, [page, total, size, change, disabled])
+    if (!disabled && page > last) change(last)
+  }, [page, last, change, disabled])
   return bounds.visible ? (
     <div className="flex items-center justify-between gap-2 text-sm">
       <Button
@@ -664,17 +666,18 @@ export function Confirm({
     </Dialog>
   )
 }
+// 外层的 PrivateMedia 按 src 重新挂载，地址变化时直接拿到新的恢复句柄，不必在 effect 里回写状态。
 export function PrivateImage({ src, alt }: { src: string; alt: string }) {
+  return <PrivateMedia key={src} src={src} alt={alt} />
+}
+function PrivateMedia({ src, alt }: { src: string; alt: string }) {
   const recovery = useRef(createPrivateMediaRecovery("provider", src))
   const [url, setUrl] = useState(src),
     [failed, setFailed] = useState(false)
   useEffect(() => {
-    recovery.current.dispose()
-    recovery.current = createPrivateMediaRecovery("provider", src)
-    setUrl(src)
-    setFailed(false)
-    return () => recovery.current.dispose()
-  }, [src])
+    const current = recovery.current
+    return () => current.dispose()
+  }, [])
   async function renew() {
     const result = await recovery.current.recover()
     if (result.stale) return

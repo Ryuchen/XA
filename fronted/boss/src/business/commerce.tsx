@@ -1,5 +1,5 @@
 import { coinText, coinUnit, useCurrentStore, useSession } from "@xa/shared"
-import { useEffect, useMemo, useState, type ReactNode } from "react"
+import { useMemo, useState, type ReactNode } from "react"
 import { Link, useNavigate } from "react-router"
 import { Heart, Gamepad2, Headphones, ChevronRight, AudioLines, ShieldCheck, SlidersHorizontal, Check, Gift, MapPin, Sparkles, BadgeCheck, Star, CalendarClock, RotateCcw, ArrowDownUp, ArrowRight, ChevronDown, ChevronUp, X, Ticket, PackageCheck, WalletCards, Clock3, MessageCircleMore, AlertCircle, CircleUserRound } from "lucide-react"
 import { toast } from "sonner"
@@ -416,8 +416,16 @@ export function CompanionsPage({ picker = false }: { picker?: boolean }) {
   const query = useQuery(),
     navigate = useNavigate(),
     serviceId = query.get("service_id"),
-    couponId = query.get("coupon_id"),
-    [selected, setSelected] = useState<number[]>(() =>
+    couponId = query.get("coupon_id")
+  const contextGender = query.get("provider_gender")
+  // 链接里的性别变化时直接重挂列表：初值随新的 gender 重新计算，等同原来在 effect 里同步回填。
+  return <CompanionsView key={contextGender || ""} {...{ store, query, navigate, serviceId, couponId, picker, contextGender }} />
+}
+function CompanionsView({ store, query, navigate, serviceId, couponId, picker, contextGender }: {
+  store: ReturnType<typeof useCurrentStore>; query: ReturnType<typeof useQuery>; navigate: ReturnType<typeof useNavigate>
+  serviceId: string | null; couponId: string | null; picker: boolean; contextGender: string | null
+}) {
+  const [selected, setSelected] = useState<number[]>(() =>
       providerIds(
         query.get("selected_provider_ids") ||
           query.get("provider_ids") ||
@@ -425,7 +433,7 @@ export function CompanionsPage({ picker = false }: { picker?: boolean }) {
       )
     ),
     [keyword, setKeyword] = useState(""),
-    [gender, setGender] = useState(query.get("provider_gender") === "ANY" ? "" : query.get("provider_gender") || ""),
+    [gender, setGender] = useState(contextGender === "ANY" ? "" : contextGender || ""),
     [activeVoiceId, setActiveVoiceId] = useState<number | null>(null),
     [category, setCategory] = useState(""),
     [voiceOnly, setVoiceOnly] = useState(false),
@@ -459,10 +467,6 @@ export function CompanionsPage({ picker = false }: { picker?: boolean }) {
     ])
     return { items: rows(items), categories: rows(categories), service, meta }
   }, [serviceId, picker, gender, category, JSON.stringify(scope)])
-  const contextGender = query.get("provider_gender")
-  useEffect(() => { setGender(contextGender === "ANY" ? "" : contextGender || "") }, [contextGender])
-  const [directoryMetadata, setDirectoryMetadata] = useState<{ categories: Row[]; meta: Row | null }>({ categories: [], meta: null })
-  useEffect(() => { if (load.data && !serviceId) setDirectoryMetadata({ categories: load.data.categories, meta: load.data.meta }) }, [load.data, serviceId])
   const limit = providerLimit(load.data?.service),
     visible = (load.data?.items || [])
       .filter(
@@ -521,6 +525,11 @@ export function CompanionsPage({ picker = false }: { picker?: boolean }) {
   }
   const loadedProviders = load.data?.items || []
   const invalidSelected = load.data ? selected.filter(id => !loadedProviders.some(item => item.id === id && item.can_order)) : []
+  // 目录元数据沿用最近一次“目录模式”读取结果，按 serviceId 标记快照，不再在 effect 里另存一份。
+  const [metadataSnapshot, setMetadataSnapshot] = useState<{ serviceId: string | null; categories: Row[]; meta: Row | null }>({ serviceId, categories: [], meta: null })
+  if (load.data && !serviceId && metadataSnapshot.serviceId !== serviceId)
+    setMetadataSnapshot({ serviceId, categories: load.data.categories, meta: load.data.meta })
+  const directoryMetadata = metadataSnapshot.serviceId === serviceId ? metadataSnapshot : { categories: [], meta: null }
   const meta = load.data?.meta || directoryMetadata.meta
   const Filter = picker ? Choice : DirectoryFilter
   const Results = picker ? State : DirectoryState

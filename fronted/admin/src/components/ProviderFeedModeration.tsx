@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { Link } from "react-router"
 import { ApiError, getStoreSlug } from "@xa/shared"
 import { errorMessage, requestId } from "@/api/request"
@@ -43,9 +43,11 @@ function FeedWorkspace() {
   const lookup = useRef<AbortController | null>(null)
   const pending = useRef<AbortController | null>(null)
   const pageBeforeId = useRef<number | undefined>(undefined)
-  const intent = useRef<Intent | null>(null)
+  const [intent, setIntent] = useState<Intent | null>(null)
+  // 原请求一旦按本条动作生成就不随 re-render 变化；重试沿用同一 client_request_id。
+  const submitted = intent?.action === action ? intent : null
 
-  async function load(beforeId?: number, selectId?: number) {
+  const load = useCallback(async (beforeId?: number, selectId?: number) => {
     pending.current?.abort()
     const controller = new AbortController()
     pending.current = controller
@@ -71,9 +73,11 @@ function FeedWorkspace() {
       }
       return false
     }
-  }
+  }, [queue])
 
   useEffect(() => {
+    // 切换队列或窗口重新获得焦点时向服务端读取审核队列，加载态属于外部读取的开始阶段，渲染期无法得知。
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- 外部系统同步：发起审核队列读取时进入加载态，无渲染期替代写法
     void load()
     function verifyAccess() {
       const controller = pending.current
@@ -94,7 +98,7 @@ function FeedWorkspace() {
       pending.current = null
       window.removeEventListener("focus", verifyAccess)
     }
-  }, [queue])
+  }, [load, queue])
 
   useEffect(() => () => lookup.current?.abort(), [])
 
@@ -229,15 +233,15 @@ function FeedWorkspace() {
       </details>
       {action && <MutationDialog title={action.label} description={`请核对记录 #${action.path.split("/")[1]} 后确认。`}
         onClose={() => setAction(undefined)} submitText={action.label}
-        disabled={action.needsReason && !reason.trim() && intent.current?.action !== action}
+        disabled={action.needsReason && !reason.trim() && !submitted}
         onSubmit={async () => {
-          if (intent.current?.action !== action) {
-            intent.current = { action, payload: {
+          const { payload } = submitted ?? {
+            action, payload: {
               ...action.fields, ...(action.needsReason ? { reason: reason.trim() } : {}),
               client_request_id: requestId("feed"),
-            } }
+            },
           }
-          const { payload } = intent.current
+          if (!submitted) setIntent({ action, payload })
           const scope = pending.current
           try {
             const result = await writeProviderFeed<FeedReceipt>(action.path, payload)
@@ -257,11 +261,11 @@ function FeedWorkspace() {
               setAction(undefined)
               return
             }
-            throw new Error(`${errorMessage(cause)}（请求编号 ${payload.client_request_id}）`)
+            throw new Error(`${errorMessage(cause)}（请求编号 ${payload.client_request_id}）`, { cause })
           }
         }}>
         {action.needsReason && <label className="text-sm">原因
-          <Input maxLength={300} value={reason} readOnly={intent.current?.action === action}
+          <Input maxLength={300} value={reason} readOnly={!!submitted}
             onChange={event => setReason(event.target.value)} />
         </label>}
       </MutationDialog>}

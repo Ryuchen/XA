@@ -11,7 +11,6 @@ import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
 import { Skeleton } from "../components/ui/skeleton"
 import {
-  beginStoreGuaranteeLoad,
   completeStoreGuaranteeLoad,
   emptyStoreGuaranteeState,
   failStoreGuaranteeLoad,
@@ -103,11 +102,16 @@ export function StoreGuaranteeCard() {
   const session = useSession("boss")
   const scope = storeGuaranteeScope(store, session.revision)
   const [attempt, setAttempt] = useState(0)
-  const [state, setState] = useState<StoreGuaranteeState>(() => emptyStoreGuaranteeState(scope))
+  // 当前作用域（门店/会话版本）已读到的结果；作用域或重试次数变了，旧结果不再沿用，
+  // 渲染期按空状态派生 loading，不再在 effect 里同步回写状态。
+  const [loaded, setLoaded] = useState<{ scope: string; attempt: number; state: StoreGuaranteeState }>(() => ({
+    scope,
+    attempt: 0,
+    state: emptyStoreGuaranteeState(scope),
+  }))
   useEffect(() => {
     const controller = new AbortController()
     const sessionRevision = session.revision
-    setState(previous => beginStoreGuaranteeLoad(previous, scope))
     const current = () => !controller.signal.aborted &&
       getStoreSlug() === store.slug &&
       getSession("boss").revision === sessionRevision
@@ -115,13 +119,13 @@ export function StoreGuaranteeCard() {
       (path, query, options) => guaranteeApi.get(path, query, options),
       { store, resolvedSlug: getStoreSlug(), signal: controller.signal },
     ).then(payload => {
-      if (current()) setState(previous => completeStoreGuaranteeLoad(previous, scope, payload))
+      if (current()) setLoaded(previous => ({ scope, attempt, state: completeStoreGuaranteeLoad(previous.state, scope, payload) }))
     }).catch(cause => {
-      if (current()) setState(previous => failStoreGuaranteeLoad(previous, scope, cause))
+      if (current()) setLoaded(previous => ({ scope, attempt, state: failStoreGuaranteeLoad(previous.state, scope, cause) }))
     })
     return () => controller.abort()
-  }, [scope, attempt])
-  const visible = state.scope === scope ? state : emptyStoreGuaranteeState(scope)
+  }, [scope, attempt, session.revision, store])
+  const visible = loaded.scope === scope && loaded.attempt === attempt ? loaded.state : emptyStoreGuaranteeState(scope)
   return (
     <StoreGuaranteeCardView
       state={visible}

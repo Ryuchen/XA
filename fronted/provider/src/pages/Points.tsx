@@ -1,6 +1,6 @@
 import { coinUnit, type CoinUnitsPerCoin } from "@xa/shared"
 import { getStoreSlug, createPaginationController } from "@xa/shared"
-import { useEffect, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import { useSearchParams } from "react-router"
 import { Coins, Gift, Package, RefreshCw, TicketCheck } from "lucide-react"
 import { useSession } from "@xa/shared"
@@ -184,8 +184,6 @@ export function PointsPage() {
     [code, setCode] = useState(""),
     [pointBefore, setPointBefore] = useState<number | null>(null),
     [claimBefore, setClaimBefore] = useState<number | null>(null),
-    [ledger, setLedger] = useState<PointRow[]>([]),
-    [claims, setClaims] = useState<Claim[]>([]),
     [editing, setEditing] = useState<Claim | null>(null),
     [draft, setDraft] = useState<Record<string, string>>({}),
     [original, setOriginal] = useState<Record<string, string>>({}),
@@ -224,39 +222,49 @@ export function PointsPage() {
     points.list = points.items
     return { points, binding, rewards, claimPage, focused, editingLatest }
   }, [pointBefore, claimBefore, focus])
-  useEffect(() => {
-    if (!data.data) return
-    setLedger(pointPages.merge("points", data.data.points.list, !!pointBefore))
-    setClaims(
-      claimPages.merge("claims", data.data.claimPage.items, !!claimBefore)
+  // 已加载过的更早分页（id 前缀已由控制器合并去重）。翻页时由渲染期补齐，不在 effect 里回写 state。
+  const [pointExtra, setPointExtra] = useState<PointRow[] | null>(null)
+  const [claimExtra, setClaimExtra] = useState<Claim[] | null>(null)
+  const ledger = [
+    ...new Map(
+      [...(data.data?.points.list || []), ...(pointExtra || [])].map((row) => [row.id, row])
+    ).values(),
+  ]
+  const claims = [
+    ...new Map(
+      [...(data.data?.claimPage.items || []), ...(claimExtra || [])].map((row) => [row.id, row])
+    ).values(),
+  ]
+  const sameDetails = (a: Record<string, string>, b: Record<string, string>) =>
+    [...new Set([...Object.keys(a), ...Object.keys(b)])].every(
+      (key) => a[key] === b[key]
     )
-    const latest = data.data.editingLatest
-    if (editing && latest?.id === editing.id) {
-      setEditing(latest)
-      const same = (a: Record<string, string>, b: Record<string, string>) =>
-        [...new Set([...Object.keys(a), ...Object.keys(b)])].every(
-          (key) => a[key] === b[key]
-        )
-      if (latest.status !== "PENDING" && !latest.tag_editable) {
-        setConflict(true)
-        setEditNotice("权益状态已变化，草稿尚未保存，可复制后联系客服。")
-      } else if (!same(original, latest.details)) {
-        if (same(draft, latest.details)) {
-          setOriginal({ ...latest.details })
-          setConflict(false)
-          setEditNotice("当前资料已保存。")
-        } else if (same(draft, original)) {
-          setDraft({ ...latest.details })
-          setOriginal({ ...latest.details })
-          setConflict(false)
-        } else {
-          setConflict(true)
-          setEditNotice("资料已在其他位置更新，草稿已保留，请核对最新资料。")
-        }
-      }
-    }
-  }, [data.data])
+  // 最近一次读回的权益。冲突提示在渲染期和服务端最新资料比对，不在 effect 里回写 state。
+  const [loadedClaim, setLoadedClaim] = useState<Claim | null>(null)
+  // 手动"读取最新"的结果优先，其次用列表顺带读回的最新资料。
+  const reloadedClaim = loadedClaim ?? data.data?.editingLatest ?? null
+  const conflictState =
+    !editing || !reloadedClaim || reloadedClaim.id !== editing.id
+      ? { conflict, editNotice }
+      : reloadedClaim.status !== "PENDING" && !reloadedClaim.tag_editable
+        ? {
+            conflict: true,
+            editNotice: "权益状态已变化，草稿尚未保存，可复制后联系客服。",
+          }
+        : !sameDetails(original, reloadedClaim.details)
+          ? sameDetails(draft, reloadedClaim.details)
+            ? { conflict: false, editNotice: "当前资料已保存。" }
+            : sameDetails(draft, original)
+              ? { conflict: false, editNotice }
+              : {
+                  conflict: true,
+                  editNotice: "资料已在其他位置更新，草稿已保留，请核对最新资料。",
+                }
+          : { conflict, editNotice }
   async function refreshAll() {
+    // 回到最新数据时连同已加载的更早分页一起丢掉，列表以服务端最新为准。
+    setPointExtra(null)
+    setClaimExtra(null)
     if (pointBefore || claimBefore) {
       setPointBefore(null)
       setClaimBefore(null)
@@ -363,11 +371,12 @@ export function PointsPage() {
     setBusy(true)
     try {
       const latest = await api<Claim>(`/club/claims/${editing.id}/`)
-      setEditing(latest)
       if (latest.status !== "PENDING" && !latest.tag_editable) {
         setConflict(true)
         setEditNotice("权益状态已变化，草稿尚未保存，可复制后联系客服。")
       } else {
+        // 基准资料与最新一致，后续按渲染期比对即可判出"当前资料已保存"。
+        setLoadedClaim(latest)
         setOriginal({ ...latest.details })
         setConflict(false)
         setEditNotice("已读取最新资料，当前草稿保留，请核对后保存。")
@@ -613,7 +622,10 @@ export function PointsPage() {
                 <Button
                   variant="outline"
                   disabled={data.loading}
-                  onClick={() => setClaimBefore(data.data!.claimPage.next)}
+                  onClick={() => {
+                    setClaimExtra(claims)
+                    setClaimBefore(data.data!.claimPage.next)
+                  }}
                 >
                   加载更多权益
                 </Button>
@@ -651,7 +663,10 @@ export function PointsPage() {
                 <Button
                   variant="outline"
                   disabled={data.loading}
-                  onClick={() => setPointBefore(data.data!.points.next)}
+                  onClick={() => {
+                    setPointExtra(ledger)
+                    setPointBefore(data.data!.points.next)
+                  }}
                 >
                   加载更多流水
                 </Button>
@@ -748,11 +763,12 @@ export function PointsPage() {
         onConfirm={() => void save()}
         busy={busy}
         disabled={
-          conflict || (editing?.status !== "PENDING" && !editing?.tag_editable)
+          conflictState.conflict ||
+          (editing?.status !== "PENDING" && !editing?.tag_editable)
         }
         label="保存资料"
       >
-        <Notice error={conflict}>{editNotice}</Notice>
+        <Notice error={conflictState.conflict}>{conflictState.editNotice}</Notice>
         {editing &&
           [
             ...(fields[editing.kind_snapshot] || []),

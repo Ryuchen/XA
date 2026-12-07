@@ -101,13 +101,8 @@ export interface TableSelectionControl {
 
 export function useTableSelection(keys: TableRowKey[], control: TableSelectionControl = {}) {
   const [internalKeys, setInternalKeys] = React.useState<TableRowKey[]>([])
-  const selectedKeys = control.selectedKeys ?? internalKeys
-  const keySignature = keys.map(String).join("|")
-  React.useEffect(() => {
-    if (control.selectedKeys === undefined) {
-      setInternalKeys(current => current.filter(key => keys.includes(key)))
-    }
-  }, [keySignature])
+  // 勾选状态直接按当前行派生：已不在列表里的行自动不再勾选，不必再在 effect 里回写。
+  const selectedKeys = control.selectedKeys ?? internalKeys.filter(key => keys.includes(key))
   const update = control.onChange ?? setInternalKeys
   const allSelected = keys.length > 0 && keys.every(key => selectedKeys.includes(key))
   const someSelected = !allSelected && keys.some(key => selectedKeys.includes(key))

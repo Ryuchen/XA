@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -62,10 +62,13 @@ export default function OrderConfig({
 function GrabWindowConfig() {
   const auth = useAdminAuth()
   const result = useLoad(async () => (await request({ url: "/config/grab-window/" })).data)
-  const [seconds, setSeconds] = useState("")
   const [confirm, setConfirm] = useState(false)
   const [blocked, setBlocked] = useState("")
-  useEffect(() => { if (result.data) { setSeconds(result.data.window_seconds == null ? "" : String(result.data.window_seconds)); setBlocked("") } }, [result.data])
+// 草稿跟着读取到的窗口值走：值没变保留用户输入，重新读取后回落到服务端值。
+  const [secondsDraft, setSecondsDraft] = useState<{ value: unknown; text: string } | null>(null)
+  const secondsValue = result.data ? (result.data.window_seconds == null ? "" : String(result.data.window_seconds)) : null
+  const seconds = secondsDraft && secondsDraft.value === secondsValue ? secondsDraft.text : secondsValue ?? ""
+  const setSeconds = (text: string) => setSecondsDraft({ value: secondsValue, text })
   const valid = /^[1-9]\d*$/.test(seconds) && Number(seconds) <= 86400
   const locked = result.loading || !!result.error || !!blocked || !auth.hasPerm("dictionary:edit")
   return <div className="space-y-4">
@@ -85,12 +88,13 @@ function GrabWindowConfig() {
 function CapacityConfig() {
   const auth = useAdminAuth()
   const result = useLoad(async () => (await request({ url: "/config/provider-capacity/" })).data)
-  const [limit, setLimit] = useState("")
   const [confirm, setConfirm] = useState(false)
   const [blocked, setBlocked] = useState("")
-  useEffect(() => {
-    if (result.data) { setLimit(String(result.data.max_concurrent_orders)); setBlocked("") }
-  }, [result.data])
+// 草稿跟着读取到的上限值走：值没变保留用户输入，重新读取后回落到服务端值。
+  const [limitDraft, setLimitDraft] = useState<{ value: unknown; text: string } | null>(null)
+  const limitValue = result.data ? String(result.data.max_concurrent_orders) : null
+  const limit = limitDraft && limitDraft.value === limitValue ? limitDraft.text : limitValue ?? ""
+  const setLimit = (text: string) => setLimitDraft({ value: limitValue, text })
   const valid = /^[1-9]\d*$/.test(limit) && Number(limit) <= 2147483647
   const locked = result.loading || !!result.error || !!blocked || !auth.hasPerm("dictionary:edit")
   return <div className="space-y-4">
@@ -123,16 +127,14 @@ function TimeoutConfig() {
   const result = useLoad(
     async () => (await request({ url: "/config/order-timeout/" })).data
   )
-  const [minutes, setMinutes] = useState(30)
   const [confirm, setConfirm] = useState(false)
   const [blocked, setBlocked] = useState("")
   const history = useList("config/order-timeout/history")
-  useEffect(() => {
-    if (result.data) {
-      setMinutes(result.data.minutes)
-      setBlocked("")
-    }
-  }, [result.data])
+  // 草稿跟着读取到的时限走：值没变保留用户输入，重新读取后回落到服务端值。
+  const [minutesDraft, setMinutesDraft] = useState<{ value: unknown; text: number } | null>(null)
+  const minutesValue = result.data ? result.data.minutes : null
+  const minutes = minutesDraft && minutesDraft.value === minutesValue ? minutesDraft.text : minutesValue ?? 30
+  const setMinutes = (text: number) => setMinutesDraft({ value: minutesValue, text })
   if (!result.data)
     return (
       <div className="space-y-4">
@@ -267,24 +269,22 @@ function TrafficConfig() {
   const result = useLoad(
     async () => (await request({ url: "/order-traffic/" })).data
   )
-  const [form, setForm] = useState<Row | null>(null)
-  const [mode, setMode] = useState("peak")
+  const [formDraft, setForm] = useState<{ version: unknown; form: Row } | null>(null)
+  const [modeDraft, setMode] = useState<{ version: unknown; mode: string } | null>(null)
   const [confirm, setConfirm] = useState(false)
   const [blocked, setBlocked] = useState("")
-  useEffect(() => {
-    if (result.data) {
-      setForm(structuredClone(result.data))
-      setBlocked("")
-      if (modes[result.data.mode]) setMode(result.data.mode)
-    }
-  }, [result.data])
+  // 草稿跟着读取到的配置版本走：版本没变保留用户改动，重新读取后自动回落到服务端值。
+  const formVersion = result.data ? JSON.stringify(result.data) : null
+  const form = formDraft && formDraft.version === formVersion ? formDraft.form : result.data ? structuredClone(result.data) : null
+  const mode = (modeDraft && modeDraft.version === formVersion ? modeDraft.mode : null) ?? (result.data && modes[result.data.mode] ? result.data.mode : "peak")
   const editable =
     auth.hasPerm("order:traffic") &&
     !result.loading &&
     !result.error &&
     !blocked
   function change(key: string, value: any) {
-    setForm((old) => (old ? { ...old, [key]: value } : old))
+    if (!form) return
+    setForm({ version: formVersion, form: { ...form, [key]: value } })
   }
   let error = ""
   if (form) {
@@ -380,7 +380,7 @@ function TrafficConfig() {
                 key={key}
                 size="sm"
                 variant={mode === key ? "secondary" : "ghost"}
-                onClick={() => setMode(key)}
+                onClick={() => setMode({ version: formVersion, mode: key })}
               >
                 {String(label)}
               </Button>

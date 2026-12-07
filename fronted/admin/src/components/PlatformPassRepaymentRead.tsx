@@ -27,24 +27,33 @@ export function PlatformPassRepaymentRead({ slug }: { slug: string }) {
     session.profile.grants.some(grant => grant.role === "FINANCE" && (grant.scope_slug === "*" || grant.scope_slug === slug))
   const [revision, setRevision] = useState(0)
   const selection = `${session?.profile.id || ""}:${slug}`
-  const [snapshot, setData] = useState<{ selection: string; value: Reconciliation } | null>(null)
-  const data = snapshot?.selection === selection ? snapshot.value : null
-  const [error, setError] = useState("")
+  // 每次重新核对都换一个读取 key；key 与快照不一致时，下面的渲染期比对会自然回落为 null。
+  const readKey = `${selection}:${revision}`
+  const [readKeyState, setReadKeyState] = useState(readKey)
+  const [readState, setReadState] = useState<{ key: string; error: string }>({ key: "", error: "" })
+  const [snapshot, setData] = useState<{ readKey: string; value: Reconciliation } | null>(null)
+  const data = snapshot?.readKey === readKey ? snapshot.value : null
+  // 读取中：读取结果还没回到当前 key 上，且没停在失败状态。
+  const loading = readKeyState !== readKey || (readState.key !== readKey && data === null)
+  const error = readState.key === readKey ? readState.error : ""
   const [actionNotice, setActionNotice] = useState("")
-  const [loading, setLoading] = useState(true)
   const [recovering, setRecovering] = useState(false)
   const recoveryLock = useRef(false)
 
   useEffect(() => {
     if (!allowed) return
     let current = true
-    setData(previous => previous?.selection === selection ? previous : null); setError(""); setLoading(true)
+    // 读取结果回来前先不标失败；成功或失败各回写一次，渲染期按 key 比对。
     platformRequest<Reconciliation>(`pass-refund-repayments/${encodeURIComponent(slug)}/reconciliation`)
-      .then(value => { if (current) setData({ selection, value }) })
-      .catch(cause => { if (current) setError(cause instanceof Error ? cause.message : "补款核对失败") })
-      .finally(() => { if (current) setLoading(false) })
+      .then(value => { if (current) setData({ readKey, value }) })
+      .catch(cause => {
+        if (!current) return
+        setReadState({ key: readKey, error: cause instanceof Error ? cause.message : "补款核对失败" })
+        setReadKeyState(readKey)
+      })
+      .finally(() => { if (current) setReadKeyState(readKey) })
     return () => { current = false }
-  }, [allowed, slug, selection, revision])
+  }, [allowed, slug, readKey])
 
   const clearMatchingPending = (kind: "claim" | "operation", id: string) => {
       try {

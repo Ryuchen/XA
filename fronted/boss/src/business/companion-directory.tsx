@@ -47,14 +47,14 @@ export function DirectoryCard({ item, to, activeVoiceId, onVoiceChange }: { item
   const [expanded, setExpanded] = useState(false)
   const [playing, setPlaying] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [closedFor, setClosedFor] = useState<number | null>(null)
   const [error, setError] = useState("")
   useEffect(() => {
     const element = audio.current
     return () => element?.pause()
   }, [item.voice_card_url])
-  useEffect(() => {
-    if (activeVoiceId !== item.id) { audio.current?.pause(); setExpanded(false) }
-  }, [activeVoiceId, item.id])
+  // 别的卡片开始播放时本卡收起语音面板：按"在哪张卡上关过"记状态，渲染期派生，不在 effect 里回写。
+  const shownExpanded = expanded && closedFor !== (activeVoiceId ?? -1)
   async function playVoice() {
     const element = audio.current
     if (!element || loading) return
@@ -82,11 +82,11 @@ export function DirectoryCard({ item, to, activeVoiceId, onVoiceChange }: { item
         <span><strong><ProviderName value={item.nickname} /></strong><Badge variant="outline" className={item.can_order ? "boss-available" : "boss-directory-unavailable"}>{item.can_order ? "可约" : "暂不可约"}</Badge></span>
         <small>{[item.level_name, item.gender === "MALE" ? "男陪" : item.gender === "FEMALE" ? "女陪" : ""].filter(Boolean).join(" · ") || "服务资料待完善"}</small>
       </Link>
-      {item.voice_card_url ? <Button type="button" variant={playing ? "default" : "outline"} size="icon" className="boss-directory-voice" disabled={loading} aria-busy={loading} aria-label={`${playing ? "暂停" : "播放"}${name}的语音介绍`} onClick={() => void playVoice()}>{loading ? <LoaderCircle className="size-4 animate-spin" /> : playing ? <span className="boss-voice-wave" aria-hidden="true">{[6, 12, 20, 9, 15, 6].map((height, index) => <i key={index} style={{ height, animationDelay: `${index * 80}ms` }} />)}</span> : <Play className="size-4" />}</Button> : <span className="boss-directory-no-voice" aria-label="暂无语音介绍"><CircleOff className="size-4" /></span>}
+      {item.voice_card_url ? <Button type="button" variant={playing ? "default" : "outline"} size="icon" className="boss-directory-voice" disabled={loading} aria-busy={loading} aria-label={`${playing ? "暂停" : "播放"}${name}的语音介绍`} onClick={() => { setClosedFor(null); void playVoice() }}>{loading ? <LoaderCircle className="size-4 animate-spin" /> : playing ? <span className="boss-voice-wave" aria-hidden="true">{[6, 12, 20, 9, 15, 6].map((height, index) => <i key={index} style={{ height, animationDelay: `${index * 80}ms` }} />)}</span> : <Play className="size-4" />}</Button> : <span className="boss-directory-no-voice" aria-label="暂无语音介绍"><CircleOff className="size-4" /></span>}
     </div>
-    {item.voice_card_url && <audio ref={audio} preload="none" src={item.voice_card_url} className="sr-only" onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => { setPlaying(false); setExpanded(false); if (activeVoiceId === item.id) onVoiceChange(null) }} onError={() => { setLoading(false); setPlaying(false); setError("语音暂时无法播放，请稍后重试。") }} />}
-    {expanded && <div className={"boss-directory-voice-status" + (error ? " has-error" : "")} role={error ? "alert" : "status"}>
-      <AudioLines className="size-4" /><span>{error || (loading ? "正在加载语音…" : playing ? "正在播放语音介绍" : "语音已暂停")}</span><Button type="button" variant="ghost" className="h-11 px-2 text-xs" onClick={closeVoice}>关闭</Button>
+    {item.voice_card_url && <audio ref={audio} preload="none" src={item.voice_card_url} className="sr-only" onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => { setPlaying(false); setExpanded(false); setClosedFor(-1); if (activeVoiceId === item.id) onVoiceChange(null) }} onError={() => { setLoading(false); setPlaying(false); setError("语音暂时无法播放，请稍后重试。") }} />}
+    {shownExpanded && <div className={"boss-directory-voice-status" + (error ? " has-error" : "")} role={error ? "alert" : "status"}>
+      <AudioLines className="size-4" /><span>{error || (loading ? "正在加载语音…" : playing ? "正在播放语音介绍" : "语音已暂停")}</span><Button type="button" variant="ghost" className="h-11 px-2 text-xs" onClick={() => { setClosedFor(activeVoiceId ?? -1); closeVoice() }}>关闭</Button>
     </div>}
     {rows(item.display_tags).length > 0 && <div className="boss-companion-tags boss-directory-tags">{rows(item.display_tags).slice(0, 3).map((tag, index) => <Badge variant="secondary" className={index === 0 ? "is-primary" : undefined} key={tag.id || tag.key || tag.title}>{tag.title}</Badge>)}</div>}
     <div className="boss-companion-facts">

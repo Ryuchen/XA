@@ -171,7 +171,7 @@ function ModuleCenter({
     h5BrandingPayload(result.branding)
     return result
   }, [store.slug, platform, supported])
-  const [branding, setBranding] = useState<H5Branding>({
+  const initialBranding = (): H5Branding => ({
     ...DEFAULT_H5_BRANDING,
     display_name: store.name,
   })
@@ -182,7 +182,8 @@ function ModuleCenter({
   const [busy, setBusy] = useState(false)
   const [uncertain, setUncertain] = useState(!!saved.current)
   const [review, setReview] = useState(false)
-  const [dirty, setDirty] = useState(false)
+  // 草稿由渲染期派生：未手动编辑时跟随最新读取的品牌设置，编辑后以本地草稿为准
+  const [draft, setDraft] = useState<{ source: H5Branding | null; branding: H5Branding } | null>(null)
   const locked = useRef(false)
   const intent = useRef(saved.current?.id || randomUuid())
   const alive = useRef(true)
@@ -192,9 +193,14 @@ function ModuleCenter({
       alive.current = false
     }
   }, [])
-  useEffect(() => {
-    if (load.data && !dirty) setBranding(load.data.branding)
-  }, [load.data, dirty])
+  const branding = draft && draft.source === load.data?.branding
+    ? draft.branding
+    : load.data?.branding ?? initialBranding()
+  const setBranding = (update: (old: H5Branding) => H5Branding) => setDraft((old) => {
+    const source = load.data?.branding ?? null
+    const base = old && old.source === source ? old.branding : source ?? initialBranding()
+    return { source, branding: update(base) }
+  })
   const contract = load.data
   const h5 = contract?.h5
   const contractReadState = contract ? undefined : load.loading ? "loading" : load.error ? "error" : "unread"
@@ -213,7 +219,6 @@ function ModuleCenter({
     !load.error
   const change = <K extends keyof H5Branding>(key: K, value: H5Branding[K]) => {
     setBranding((old) => ({ ...old, [key]: value }))
-    setDirty(true)
     setReview(false)
     setSuccess("")
   }
@@ -266,7 +271,7 @@ function ModuleCenter({
       clearSaasPending(pendingKey)
       intent.current = randomUuid()
       setReview(false)
-      setDirty(false)
+      setDraft(null)
       setSuccess(
         operation === "branding"
           ? "品牌配置已保存，以发布结果为准。"
@@ -304,7 +309,7 @@ function ModuleCenter({
       intent.current = randomUuid()
       if (receipt.status === "APPLIED") {
         setSuccess("已核对到本次操作成功回执。")
-        setDirty(false)
+        setDraft(null)
         setError("")
       } else
         setError(receipt.message || "已确认本次操作未执行，可调整后重新提交")

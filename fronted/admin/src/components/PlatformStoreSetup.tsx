@@ -14,19 +14,32 @@ type WithdrawalRules = { min_amount: number; balance_threshold: number | null; t
 type DepositTargets = { cash_target: number; earnings_target: number; version: number; deposit_percent: number; coin_units_per_coin?: CoinUnitsPerCoin }
 type Setup = { capability: string; store: { currency_name: string }; evidence: Evidence[]; capacity: { max_concurrent_orders: number; version: number } | null; grab_window: { window_seconds: number | null; version: number } | null; points_terms: PointsTerms | null; points_usage: PointsUsage | null; points_usage_enforcement_available: boolean; clocks?: { aftersale_hours: number; income_freeze_hours: number; version: number } | null; deposit?: { targets: DepositTargets; percent_fingerprint: string; percent_state: "VALID" | "MISSING" | "INVALID" } | null; withdrawal?: { rules: WithdrawalRules; fingerprint: string }; monthly_cutover?: { configured: boolean; activated_at: string | null; available: boolean } }
 
+type Field = "limit" | "grab_seconds" | "aftersale" | "freeze" | "cash" | "earnings" | "percent" | "withdraw_min" | "withdraw_threshold" | "withdraw_rate"
+// 服务端配置 → 各输入框草稿，等同于原来在 effect 里逐项回填的字符串。
+function formValues(data: Setup | null): Record<Field, string> {
+  const depositTargets = data?.deposit?.targets
+  const depositUnits = depositTargets?.coin_units_per_coin ?? COIN_UNIT
+  const rules = data?.withdrawal?.rules
+  const units = rules?.coin_units_per_coin ?? COIN_UNIT
+  return {
+    limit: data?.capacity ? String(data.capacity.max_concurrent_orders) : "",
+    grab_seconds: data?.grab_window?.window_seconds == null ? "" : String(data.grab_window.window_seconds),
+    aftersale: data?.clocks ? String(data.clocks.aftersale_hours) : "",
+    freeze: data?.clocks ? String(data.clocks.income_freeze_hours) : "",
+    cash: depositTargets ? formatRmb(depositTargets.cash_target, depositUnits) : "",
+    earnings: depositTargets ? formatRmb(depositTargets.earnings_target, depositUnits) : "",
+    percent: data?.deposit ? String(data.deposit.targets.deposit_percent) : "",
+    withdraw_min: rules ? String(amountToCoinNumber(rules.min_amount, units)) : "",
+    withdraw_threshold: rules?.balance_threshold == null ? "" : String(amountToCoinNumber(rules.balance_threshold, units)),
+    withdraw_rate: rules ? String(rules.tax_rate) : "",
+  }
+}
+
 export function PlatformStoreSetup({ store, canEditClocks, canEditDeposit, canEditWithdraw, onClose }: { store: { id: number; name: string }; canEditClocks: boolean; canEditDeposit: boolean; canEditWithdraw: boolean; onClose: () => void }) {
   const [data, setData] = useState<Setup | null>(null)
   const settings = useRef<HTMLDivElement>(null)
-  const [limit, setLimit] = useState("")
-  const [grabSeconds, setGrabSeconds] = useState("")
-  const [aftersale, setAftersale] = useState("")
-  const [freeze, setFreeze] = useState("")
-  const [cash, setCash] = useState("")
-  const [earnings, setEarnings] = useState("")
-  const [percent, setPercent] = useState("")
-  const [withdrawMin, setWithdrawMin] = useState("")
-  const [withdrawThreshold, setWithdrawThreshold] = useState("")
-  const [withdrawRate, setWithdrawRate] = useState("")
+  // 各项配置的编辑草稿与读取到的版本绑定：版本一变就回落到服务端值，等同原来在 effect 里回填。
+  const [draft, setDraft] = useState<{ source: unknown; values: Record<Field, string> } | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
   const [blocked, setBlocked] = useState(false)
@@ -40,29 +53,28 @@ export function PlatformStoreSetup({ store, canEditClocks, canEditDeposit, canEd
   const [revision, setRevision] = useState(0)
   useEffect(() => {
     let active = true
-    setLoading(true); setError("")
-    platformRequest<Setup>(`store-management/${store.id}/setup`).then(result => {
-      if (!active) return
-      setData(result)
-      setLimit(result.capacity ? String(result.capacity.max_concurrent_orders) : "")
-      setGrabSeconds(result.grab_window?.window_seconds == null ? "" : String(result.grab_window.window_seconds))
-      setAftersale(result.clocks ? String(result.clocks.aftersale_hours) : "")
-      setFreeze(result.clocks ? String(result.clocks.income_freeze_hours) : "")
-      const depositTargets = result.deposit?.targets
-      const depositUnits = depositTargets?.coin_units_per_coin ?? COIN_UNIT
-      setCash(depositTargets ? formatRmb(depositTargets.cash_target, depositUnits) : "")
-      setEarnings(depositTargets ? formatRmb(depositTargets.earnings_target, depositUnits) : "")
-      setPercent(result.deposit ? String(result.deposit.targets.deposit_percent) : "")
-      const rules = result.withdrawal?.rules
-      const units = rules?.coin_units_per_coin ?? COIN_UNIT
-      setWithdrawMin(rules ? String(amountToCoinNumber(rules.min_amount, units)) : "")
-      setWithdrawThreshold(rules?.balance_threshold == null ? "" : String(amountToCoinNumber(rules.balance_threshold, units)))
-      setWithdrawRate(rules ? String(rules.tax_rate) : "")
-      setBlocked(false)
-    }).catch(cause => { if (active) { setData(null); setError(cause instanceof Error ? cause.message : "门店配置读取失败") } })
-      .finally(() => { if (active) setLoading(false) })
+    function load() {
+      setLoading(true); setError("")
+      platformRequest<Setup>(`store-management/${store.id}/setup`).then(result => {
+        if (!active) return
+        setData(result)
+      }).catch(cause => { if (active) { setData(null); setError(cause instanceof Error ? cause.message : "门店配置读取失败") } })
+        .finally(() => { if (active) setLoading(false) })
+    }
+    load()
     return () => { active = false }
   }, [store.id, revision])
+  const saved = draft && data && draft.source === data ? draft.values : formValues(data)
+  // 重新读取后旧草稿自动失效，blocked 随之解除（只清提示，不派生业务状态）。
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- 读取到新配置时清掉上一次的锁定提示
+  useEffect(() => { if (data) setBlocked(false) }, [data])
+  const setField = (key: Field) => (value: string) => setDraft({ source: data, values: { ...saved, [key]: value } })
+  const limit = saved.limit, grabSeconds = saved.grab_seconds, aftersale = saved.aftersale, freeze = saved.freeze,
+    cash = saved.cash, earnings = saved.earnings, percent = saved.percent,
+    withdrawMin = saved.withdraw_min, withdrawThreshold = saved.withdraw_threshold, withdrawRate = saved.withdraw_rate
+  const setLimit = setField("limit"), setGrabSeconds = setField("grab_seconds"), setAftersale = setField("aftersale"), setFreeze = setField("freeze"),
+    setCash = setField("cash"), setEarnings = setField("earnings"), setPercent = setField("percent"),
+    setWithdrawMin = setField("withdraw_min"), setWithdrawThreshold = setField("withdraw_threshold"), setWithdrawRate = setField("withdraw_rate")
   const validLimit = /^[1-9]\d*$/.test(limit) && Number(limit) <= 2147483647
   const capacity = data?.capacity
   const grabWindow = data?.grab_window

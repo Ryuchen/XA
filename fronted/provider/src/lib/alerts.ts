@@ -9,6 +9,8 @@ import {
 export function useOrderAlerts() {
   const session = useSession("provider"),
     storeSlug = getStoreSlug()
+  // 声音开关只在创建控制器时读取一次（控制器按门店/会话重建时重读），
+  // 开关状态由控制器自身持有，避免 effect 依赖它导致反复重建
   const [enabled, setEnabled] = useState(() => {
     try {
       return localStorage.getItem("xa_fronted_provider_sound") !== "off"
@@ -97,6 +99,13 @@ export function useOrderAlerts() {
       active.dispose()
       if (controller.current === active) controller.current = null
     }
-  }, [storeSlug, session.revision])
-  return { enabled, toggle: () => controller.current?.toggle() }
+  }, [enabled, session.revision, storeSlug])
+  return {
+    enabled,
+    toggle: () => {
+      const next = controller.current?.toggle()
+      if (next !== undefined) setEnabled(next)
+      return next
+    },
+  }
 }

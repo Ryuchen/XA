@@ -34,11 +34,15 @@ export function PassPurchaseHistory({ recent, units, disabled, refresh, onRefund
   const page = useLoad(() => all
     ? api<Page>(passPath + "purchases/" + (cursor ? `?before_id=${cursor}` : ""))
     : Promise.resolve(null), [all, cursor])
+  // page 是 useLoad 每轮新建的对象，放进依赖会每次都重跑；这里只取稳定的 reload。
+  const reloadPage = page.reload
+  // 依赖只放 refresh：它只在外部刷新（充值/退款等）后才变，reload 稳定，因此不会自激循环。
   const lastRefresh = useRef(refresh)
   useEffect(() => {
-    if (all && lastRefresh.current !== refresh) void page.reload().catch(() => {})
+    const changed = lastRefresh.current !== refresh
     lastRefresh.current = refresh
-  }, [all, refresh, page.reload])
+    if (all && changed) void reloadPage().catch(() => {})
+  }, [all, refresh, reloadPage])
   const rows = all ? page.data?.items : recent
   const next = page.data?.next_before_id
 

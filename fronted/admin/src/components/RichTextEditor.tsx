@@ -44,6 +44,7 @@ export default function RichTextEditor({
   const alive = useRef(true)
   const currentOnChange = useRef(onChange)
   currentOnChange.current = onChange
+
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
@@ -89,12 +90,14 @@ export default function RichTextEditor({
   useEffect(() => {
     editor?.setEditable(!disabled && !uploading)
   }, [editor, disabled, uploading])
+  // 只在卸载时回报一次"已停止上传"：该回调不参与上传流程，不因每次渲染变新而依赖它。
   useEffect(() => {
     alive.current = true
     return () => {
       alive.current = false
       onUploading?.(false)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 卸载清理只取首帧的 onUploading，加依赖会在上传中重渲染时误报停止
   }, [])
   const tools = [
     {

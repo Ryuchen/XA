@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { toast } from "sonner"
 import { request } from "@/api/request"
 import { Feedback, MutationDialog, RefreshButton, useLoad } from "@/components/business"
@@ -12,18 +12,23 @@ const fields = [["issuance_enabled", "积分发放"], ["redemption_enabled", "�
 type Field = typeof fields[number][0]
 type Draft = Record<Field, boolean>
 
+const toDraft = (data: { [field in Field]: boolean }): Draft => ({ issuance_enabled: data.issuance_enabled, redemption_enabled: data.redemption_enabled,
+  shop_enabled: data.shop_enabled, lottery_enabled: data.lottery_enabled })
+
 export default function PointsUsageConfig() {
   const auth = useAdminAuth()
   const result = useLoad(async () => (await request({ url: "/config/points-usage/" })).data)
-  const [draft, setDraft] = useState<Draft | null>(null)
+  // 草稿跟着读取到的配置版本走：版本没变就保留用户改过的开关，换了版本自动回落到服务端值。
+  const [edit, setEdit] = useState<{ version: number; draft: Draft } | null>(null)
   const [blocked, setBlocked] = useState("")
   const [confirm, setConfirm] = useState(false)
-  useEffect(() => {
-    if (!result.data?.enforcement_available) return
-    setDraft({ issuance_enabled: result.data.issuance_enabled, redemption_enabled: result.data.redemption_enabled, shop_enabled: result.data.shop_enabled,
-      lottery_enabled: result.data.lottery_enabled })
-    setBlocked("")
-  }, [result.data])
+  const loaded = result.data?.enforcement_available ? result.data : null
+  const activeEdit = loaded && edit && edit.version === loaded.version ? edit : null
+  const draft = loaded ? (activeEdit ? activeEdit.draft : toDraft(loaded)) : null
+  const updateDraft = (change: (current: Draft) => Draft) => {
+    if (!loaded) return
+    setEdit({ version: loaded.version, draft: change(activeEdit ? activeEdit.draft : toDraft(loaded)) })
+  }
   if (result.data && !result.data.enforcement_available && !result.error) return null
   const locked = result.loading || !result.data || !draft || !!result.error || !!blocked || !auth.hasPerm("dictionary:edit")
   const changed = draft && fields.some(([field]) => draft[field] !== result.data?.[field])
@@ -39,7 +44,7 @@ export default function PointsUsageConfig() {
         {fields.map(([field, label]) => <div className="flex items-center justify-between" key={field}>
           <span id={`points-switch-${field}`}>{label}</span>
           {draft && result.data ? <Switch aria-labelledby={`points-switch-${field}`} checked={draft[field]} disabled={locked || (field === "issuance_enabled" && !auth.hasPerm("engagement:edit"))}
-            onCheckedChange={value => setDraft(current => current ? { ...current, [field]: value } : current)} /> : <span className="text-sm text-muted-foreground" aria-label={`${label}未读取`}>—</span>}
+            onCheckedChange={value => updateDraft(current => ({ ...current, [field]: value }))} /> : <span className="text-sm text-muted-foreground" aria-label={`${label}未读取`}>—</span>}
         </div>)}
         <div className="flex gap-2"><RefreshButton loading={result.loading} reload={result.reload} />
           {auth.hasPerm("dictionary:edit") && <Button size="sm" disabled={locked || !changed} onClick={() => setConfirm(true)}>保存开关</Button>}

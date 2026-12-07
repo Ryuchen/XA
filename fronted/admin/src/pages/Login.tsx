@@ -46,9 +46,11 @@ export default function LoginPage({
   const attempt = useRef(0)
   useEffect(() => {
     alive.current = true
+    // 卸载时让本页面发起、尚未返回的登录请求全部失效；ref 复制到局部变量，清理函数读到的是同一个对象。
+    const generation = attempt
     return () => {
       alive.current = false
-      ++attempt.current
+      ++generation.current
     }
   }, [])
   const isCurrent = (owner: { revision: number; attempt: number }) =>

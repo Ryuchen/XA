@@ -6,7 +6,7 @@ import {
   mutateAndReload,
   uploadProviderReportImages,
 } from "@xa/shared"
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { Link, useSearchParams } from "react-router"
 import { Check, CheckCircle2, ChevronDown, FileCheck2, ImagePlus, Plus, Undo2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -79,24 +79,42 @@ export function ReportsPage() {
     focus = focusInfo.orderId,
     reportFocus = focusInfo.reportId,
     [page, setPage] = useState(1),
-    [rows, setRows] = useState<Report[]>([]),
-    [busy, setBusy] = useState(false),
-    [notice, setNotice] = useState(""),
+    [noticeState, setNoticeState] = useState<{ key: string; text: string }>({ key: "", text: "" }),
     [chooser, setChooser] = useState(false),
     [choicePage, setChoicePage] = useState(1),
     [search, setSearch] = useState(""),
     [query, setQuery] = useState(""),
-    [selected, setSelected] = useState<Choice | null>(null),
-    [submitTarget, setSubmitTarget] = useState<Report | null>(null),
-    [withdrawTarget, setWithdrawTarget] = useState<Report | null>(null),
-    [deleteTarget, setDeleteTarget] = useState<{
-      report: Report
-      image: number
-    } | null>(null)
+    [selected, setSelected] = useState<Choice | null>(null)
+  // 列表直接按读取结果派生（只补展示用的 order_no）。
+  const focusKey = `${focus}|${reportFocus}`
+  // 订单或报单定位切换后页码回到第 1 页：记住已落位的那一页，切走后的首次渲染按第 1 页读。
+  const [pageFocusKey, setPageFocusKey] = useState(focusKey)
+  const activePage = pageFocusKey === focusKey ? page : 1
   const data = useLoad(
-    () => loadProviderReportPage<Report>(page, focusInfo),
-    [page, focus, reportFocus]
+    () => loadProviderReportPage<Report>(activePage, focusInfo),
+    [activePage, focus, reportFocus]
   )
+  // 弹窗与忙碌状态绑定发起时的定位：订单或报单切换后旧弹窗自然关闭，忙碌标记也不再生效。
+  const [submitState, setSubmitState] = useState<{ key: string; report: Report } | null>(null)
+  const [withdrawState, setWithdrawState] = useState<{ key: string; report: Report } | null>(null)
+  const [deleteState, setDeleteState] = useState<{ key: string; report: Report; image: number } | null>(null)
+  const [busyKey, setBusyKey] = useState("")
+  const submitTarget = submitState?.key === focusKey ? submitState.report : null
+  const withdrawTarget = withdrawState?.key === focusKey ? withdrawState.report : null
+  const deleteTarget = deleteState?.key === focusKey ? deleteState : null
+  const busy = busyKey === focusKey
+  const setSubmitTarget = (report: Report | null) => setSubmitState(report && { key: focusKey, report })
+  const setWithdrawTarget = (report: Report | null) => setWithdrawState(report && { key: focusKey, report })
+  const setDeleteTarget = (target: { report: Report; image: number } | null) => setDeleteState(target && { key: focusKey, ...target })
+  const setBusy = (value: boolean) => setBusyKey(value ? focusKey : "")
+
+  // 提示跟随定位：订单或报单切换后不再显示上一处的操作结果。
+  const notice = noticeState.key === focusKey ? noticeState.text : ""
+  const setNotice = (text: string) => setNoticeState({ key: focusKey, text })
+  const rows = (data.data?.list || []).map(row => ({
+    ...row,
+    order_no: row.order_entity_no || row.order_no,
+  }))
   const choices = useLoad(
     () =>
       chooser
@@ -119,20 +137,6 @@ export function ReportsPage() {
         : Promise.resolve(null),
     [focus]
   )
-  useEffect(() => {
-    setRows((data.data?.list || []).map(row => ({
-      ...row,
-      order_no: row.order_entity_no || row.order_no,
-    })))
-  }, [data.data])
-  useEffect(() => {
-    setPage(1)
-    setBusy(false)
-    setNotice("")
-    setSubmitTarget(null)
-    setWithdrawTarget(null)
-    setDeleteTarget(null)
-  }, [focus, reportFocus])
   useRefresh(async () => {
     if (!busy) await data.reload()
   }, ["report_status_update", "order_status_update"])
@@ -568,9 +572,9 @@ export function ReportsPage() {
           </Panel>
         )}
         <Pager
-          page={page}
+          page={activePage}
           total={data.data?.total || 0}
-          change={setPage}
+          change={next => { setPageFocusKey(focusKey); setPage(next) }}
           disabled={data.loading}
         />
       </SnapshotGate>

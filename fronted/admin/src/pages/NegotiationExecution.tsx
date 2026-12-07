@@ -39,8 +39,11 @@ export function NegotiationExecutionEntry({ ticket, open }: { ticket: Row; open:
   const [state, setState] = useState<"loading" | "ready" | "hidden" | "error">("loading")
   const [proposal, setProposal] = useState<Row | null>(null)
   const pending = readIntent(storageKey(ticket.id))
+  // 挂起标记只用于 404 时决定隐藏还是正常展示，取首次渲染的快照避免重复请求
+  const [pendingAtLoad] = useState(() => pending)
   useEffect(() => {
     let active = true
+    const intent = pendingAtLoad
     request<Row>({ url: path(ticket.id), silent: true }).then(result => {
       if (!active) return
       setProposal(result.data.proposal ? { ...result.data.proposal,
@@ -51,12 +54,12 @@ export function NegotiationExecutionEntry({ ticket, open }: { ticket: Row; open:
       setState("ready")
     }).catch((error: any) => {
       if (active) {
-        if (error.status === 404 && pending) { setProposal(null); setState("ready") }
+        if (error.status === 404 && intent) { setProposal(null); setState("ready") }
         else setState(error.status === 404 ? "hidden" : "error")
       }
     })
     return () => { active = false }
-  }, [ticket.id])
+  }, [pendingAtLoad, ticket.id])
   if (state === "error") return <p role="alert" className="text-xs text-destructive">协商处理暂时无法核对，请稍后重试。</p>
   if (state !== "ready" || (!pending && (ticket.status !== "OPEN" || proposal?.status !== "ACCEPTED"))) return null
   return <Button size="sm" variant="outline" onClick={() => open(proposal)}>

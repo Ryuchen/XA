@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react"
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { ArrowRight, CheckCircle2, Eye, EyeOff, LoaderCircle, LockKeyhole, MessageCircle, Moon, QrCode, ShieldCheck, Smartphone, Sun } from "@/components/ui/icons"
 import { getSession, isAdminEntry, isWechatBrowser, persistSession, storeBrandLogo, useCurrentStore, useH5Auth } from "@xa/shared"
 import { Button } from "@/components/ui/button"
@@ -46,12 +46,14 @@ export default function LoginPage({ dark, onThemeChange }: { dark: boolean; onTh
     alive.current = true
     return () => { alive.current = false; attempt.current += 1 }
   }, [])
+  // 冷却只跟短信挑战绑定（动态口令挑战不设冷却），切换挑战时重新倒计时
+  const smsChallenge = challenge?.smsChallenge
   useEffect(() => {
-    if (!challenge) return
-    setCooldown(60)
+    if (!smsChallenge) return
     const timer = window.setInterval(() => setCooldown(value => Math.max(0, value - 1)), 1000)
     return () => window.clearInterval(timer)
-  }, [challenge?.smsChallenge])
+  }, [smsChallenge])
+  const startCooldown = useCallback(() => setCooldown(60), [])
 
   function finish(result: LoginResult) {
     if (!result.token || !result.refresh || !result.profile) {
@@ -104,9 +106,12 @@ export default function LoginPage({ dark, onThemeChange }: { dark: boolean; onTh
       if (result.bindToken && result.token) {
         setVerifiedLogin(result)
         setBindToken(result.bindToken)
+        setCooldown(0)
         setChallenge(null)
         setSmsCode("")
       } else if (result.requiresSms || result.requiresOTP) {
+        if (result.requiresSms && result.smsChallenge) startCooldown()
+        else setCooldown(0)
         setChallenge(result)
         setSmsCode("")
       } else finish(result)
@@ -129,6 +134,7 @@ export default function LoginPage({ dark, onThemeChange }: { dark: boolean; onTh
         method: "POST", public: true,
         data: { username: username.trim(), password, identityKind: challenge.identity_kind || identityKind || undefined, smsChallenge: challenge.smsChallenge, resend: true },
       })
+      startCooldown()
       setChallenge(response.data)
       setSmsCode("")
     } catch (cause) {
@@ -145,7 +151,7 @@ export default function LoginPage({ dark, onThemeChange }: { dark: boolean; onTh
       const response = await adminClient.requestEnvelope<LoginResult>("/admin/auth/password-login", {
         method: "POST", public: true, data: { username: username.trim(), password, identityKind: challenge?.identity_kind || identityKind || undefined, verificationMethod: "sms" },
       })
-      if (alive.current) { setChallenge(response.data); setSmsCode("") }
+      if (alive.current) { setCooldown(0); setChallenge(response.data); setSmsCode("") }
     } catch (cause) { if (alive.current) setError(errorMessage(cause)) }
     finally { if (alive.current) setBusy(false) }
   }

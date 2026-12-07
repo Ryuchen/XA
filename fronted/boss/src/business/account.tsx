@@ -101,14 +101,18 @@ export function LoginPage() {
   const verifyPhone = query.get("verify_phone") === "1",
     [agreed, setAgreed] = useState(false),
     [agreementError, setAgreementError] = useState(false),
+    // 登录回调在 useH5Auth 内部完成、早于 wechat 声明，所以错误先落到本地状态，
+    // 渠道自身的 error 仍优先展示。
+    [authError, setAuthError] = useState(""),
     ownerRef = useRef<string | number | null>(null)
   const wechat = useH5Auth("boss", (result) => {
+    setAuthError("")
     if (verifyPhone && ownerRef.current && String(result.userInfo?.id) !== String(ownerRef.current)) {
-      wechat.setError("本次授权账号与当前账号不一致，请使用当前账号对应的微信重新验证")
+      setAuthError("本次授权账号与当前账号不一致，请使用当前账号对应的微信重新验证")
       return
     }
     if (!result.token || !result.userInfo) {
-      wechat.setError("登录结果尚未完整返回，请重新核对")
+      setAuthError("登录结果尚未完整返回，请重新核对")
       return
     }
     persistSession("boss", result)
@@ -125,9 +129,11 @@ export function LoginPage() {
       )
     }
   })
+  // 依赖按地址栏查询串比较（URLSearchParams 每次渲染都是新对象，不能直接入依赖）
+  const queryKey = query.toString()
   useEffect(() => {
     if (session?.token && !verifyPhone) {
-      const next = query.get("next") || "/home"
+      const next = new URLSearchParams(queryKey).get("next") || "/home"
       navigate(
         next.startsWith("/") &&
           !next.startsWith("//") &&
@@ -137,7 +143,7 @@ export function LoginPage() {
         { replace: true }
       )
     }
-  }, [session?.token, verifyPhone, navigate])
+  }, [session?.token, verifyPhone, navigate, queryKey])
   const pending = Boolean(wechat.flow)
   return (
     <div className="boss-login-layout">
@@ -152,7 +158,7 @@ export function LoginPage() {
       </section>
       <Panel title={verifyPhone ? "微信授权验证" : "微信快捷登录"} className="boss-login-authorization">
         <div className="boss-form">
-          {wechat.error && <div className="boss-feedback error" role="alert">{wechat.error}</div>}
+          {(wechat.error || authError) && <div className="boss-feedback error" role="alert">{wechat.error || authError}</div>}
           {!pending && <span className="boss-login-primary-icon"><MessageCircle size={24} /></span>}
           {pending && <p role="status" className="boss-login-status">请在微信授权页确认登录 · 授权链接约 5 分钟有效</p>}
           {wechat.flow && <Button asChild variant="outline"><a href={wechat.flow.authorization_url} target="_blank" rel="noopener noreferrer"><MessageCircle size={18} />继续微信授权</a></Button>}
@@ -248,9 +254,10 @@ export function HomePage() {
   const session = useSession("boss"),
     navigate = useNavigate(),
     [keyword, setKeyword] = useState(""),
-    [entryItems, setEntryItems] = useState<Row[]>([]),
     [entryPage, setEntryPage] = useState<number | null>(null),
-    entryKey = useRef("")
+    // 入场弹窗的内容与"是否关闭过"都由首页数据派生：关闭后记下当前内容键，
+    // 内容有了新版本（或换了门店/账号）自然重新提示，不再用 effect 回写状态。
+    [entryDismissed, setEntryDismissed] = useState("")
   const load = useLoad(async () => {
     const results = await Promise.allSettled([
       api.get<any>("/orders/gameplays/"),
@@ -294,40 +301,16 @@ export function HomePage() {
       privateError: !!session?.token && results[3]?.status === "rejected",
     }
   }, [session?.revision])
-  useEffect(() => {
-    if (!load.data || load.data.contentError || load.data.activitiesError) return
-    // Use each kind's first published item in the server's order. Text-only content is eligible.
-    const items = [
-      load.data.activities[0],
-      load.data.content.find(item => item.kind === "ORDER_RULES"),
-      load.data.content.find(item => item.kind === "RIGHTS"),
-    ].filter(Boolean) as Row[]
-    setEntryItems(items)
-    const key = items.length
-      ? `xa:store:${getStoreSlug()}:xa:entry-posters:` +
-        items.map((item) => `${item.id}:${item.updated_at}`).join("|")
-      : ""
-    if (key === entryKey.current) return
-    entryKey.current = key
-    if (!key) {
-      setEntryPage(null)
-      return
-    }
-    try {
-      setEntryPage(localStorage.getItem(key) ? null : 0)
-    } catch {
-      setEntryPage(0)
-    }
-  }, [load.data])
   function closeEntry() {
-    if (entryKey.current) {
+    if (entryKey) {
       try {
         // Remember only an explicit close, not showing or changing a poster.
-        localStorage.setItem(entryKey.current, "true")
+        localStorage.setItem(entryKey, "true")
       } catch {
         toast.error("已关闭本次入场内容，浏览器未能保存关闭记忆")
       }
     }
+    setEntryDismissed(entryKey)
     setEntryPage(null)
   }
   async function banner(item: Row) {
@@ -377,7 +360,27 @@ export function HomePage() {
     }
   }
   const data = load.data,
-    entryOpen = entryPage != null && entryItems.length > 0,
+    // Use each kind's first published item in the server's order. Text-only content is eligible.
+    entryItems = !data || data.contentError || data.activitiesError
+      ? []
+      : ([
+          data.activities[0],
+          data.content.find(item => item.kind === "ORDER_RULES"),
+          data.content.find(item => item.kind === "RIGHTS"),
+        ].filter(Boolean) as Row[]),
+    entryKey = entryItems.length
+      ? `xa:store:${getStoreSlug()}:xa:entry-posters:` +
+        entryItems.map((item) => `${item.id}:${item.updated_at}`).join("|")
+      : "",
+    entryShown = (() => {
+      if (!entryPage || !entryKey || entryKey === entryDismissed) return false
+      try {
+        return !localStorage.getItem(entryKey)
+      } catch {
+        return true
+      }
+    })(),
+    entryOpen = entryShown && entryItems.length > 0,
     entryActivity = entryItems.find(item => item.kind === "HOT"),
     entryOrderRules = entryItems.find(item => item.kind === "ORDER_RULES"),
     entryRights = entryItems.find(item => item.kind === "RIGHTS"),
@@ -525,42 +528,42 @@ export function ProfilePage() {
       false
     ),
     { busy, run } = useAction()
-  const [nickname, setNickname] = useState(""),
-    [profiles, setProfiles] = useState<Row[]>([]),
-    [dirty, setDirty] = useState(false),
-    [avatarBusy, setAvatarBusy] = useState(false),
-    [selected, setSelected] = useState(0)
-  useEffect(() => {
-    if (load.data && !dirty) {
-      const loaded = load.data
-      setNickname(loaded.me.nickname)
-      const items = loaded.categories.map((item) => ({
-        game_category: item.id,
-        name: item.name,
-        region: "",
-        nickname: "",
-        uid: "",
-        is_default: false,
-        ...rows(loaded.me.game_profiles).find(
-          (row) => row.game_category === item.id
-        ),
-      }))
-      setProfiles(items)
-      setSelected(
-        Math.max(
-          0,
-          items.findIndex((item) => item.is_default)
-        )
-      )
+  // 编辑草稿以本次读取到的资料为源：没有改动（或读取结果刷新）时直接用服务端数据，
+  // 有改动时用草稿，避免用 effect 回写状态。
+  const [editSource, setEditSource] = useState<{ data: unknown; nickname: string; profiles: Row[]; selected: number } | null>(null)
+  const [dirty, setDirty] = useState(false),
+    [avatarBusy, setAvatarBusy] = useState(false)
+  const loaded = load.data
+  const source = (() => {
+    if (!loaded) return { nickname: "", profiles: [] as Row[], selected: 0 }
+    const items = loaded.categories.map((item) => ({
+      game_category: item.id,
+      name: item.name,
+      region: "",
+      nickname: "",
+      uid: "",
+      is_default: false,
+      ...rows(loaded.me.game_profiles).find(
+        (row) => row.game_category === item.id
+      ),
+    }))
+    return {
+      nickname: loaded.me.nickname as string,
+      profiles: items,
+      selected: Math.max(0, items.findIndex((item) => item.is_default)),
     }
-  }, [load.data, dirty])
-  function edit(index: number, key: string, value: any) {
+  })()
+  const editing = dirty && editSource?.data === loaded ? editSource : null
+  const nickname = editing?.nickname ?? source.nickname
+  const profiles = editing?.profiles ?? source.profiles
+  const selected = editing?.selected ?? source.selected
+  // 所有编辑入口都先落一份当前草稿，再改动对应字段
+  function change(next: { nickname?: string; profiles?: Row[]; selected?: number }) {
     setDirty(true)
-    setProfiles((items) =>
-      items.map((item, offset) =>
-        offset === index ? { ...item, [key]: value } : item
-      )
-    )
+    setEditSource({ data: loaded, nickname, profiles, selected, ...next })
+  }
+  function edit(index: number, key: string, value: any) {
+    change({ profiles: profiles.map((item, offset) => offset === index ? { ...item, [key]: value } : item) })
   }
   async function save() {
     const profile = await api.patch<any>("/users/me/", {
@@ -629,10 +632,7 @@ export function ProfilePage() {
             <Field disabled={busy}
               label="昵称"
               value={nickname}
-              onChange={(value) => {
-                setNickname(value)
-                setDirty(true)
-              }}
+              onChange={(value) => change({ nickname: value })}
               maxLength={50}
               required
             />
@@ -643,10 +643,7 @@ export function ProfilePage() {
             <Choice disabled={busy || !profiles.length}
               label="默认游戏"
               value={selected}
-              onChange={(value) => {
-                setSelected(Number(value))
-                setDirty(true)
-              }}
+              onChange={(value) => change({ selected: Number(value) })}
               options={profiles.map((item, index) => ({
                 value: index,
                 label: item.name,
@@ -727,6 +724,8 @@ export function WalletPage() {
         ),
       [filter, page]
     )
+  // 数据读取完成后再把当前筛选按钮滚到可见位置
+  const walletLoaded = !!load.data
   useEffect(() => {
     const nav = filterNav.current
     const selected = nav?.querySelector<HTMLElement>('[aria-pressed="true"]')
@@ -734,7 +733,7 @@ export function WalletPage() {
     const left = selected.getBoundingClientRect().left - nav.getBoundingClientRect().left + nav.scrollLeft
     if (left < nav.scrollLeft) nav.scrollLeft = left
     else if (left + selected.offsetWidth > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = left + selected.offsetWidth - nav.clientWidth
-  }, [filter, !!load.data])
+  }, [filter, walletLoaded])
   const labels: Row = {
     TOPUP: "充值入账",
     PAY: "订单支付",

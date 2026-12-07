@@ -48,25 +48,30 @@ type SupportContact = {
 }
 
 function SupportContactDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  const [attempt, setAttempt] = useState(0)
-  const [state, setState] = useState<{ loading: boolean; error: string; data: SupportContact | null }>({ loading: false, error: "", data: null })
-  useEffect(() => {
-    if (!open) return
-    let active = true
-    setState({ loading: true, error: "", data: null })
-    api.get<SupportContact>("/support/public-contact/", { public: true }).then(data => {
-      if (active) setState({ loading: false, error: "", data })
-    }).catch((cause: any) => {
-      if (active) setState({ loading: false, error: cause?.message || "客服信息读取失败，请重试", data: null })
-    })
-    return () => { active = false }
-  }, [open, attempt])
   return <Dialog open={open} onOpenChange={onOpenChange}>
     <DialogContent className="max-h-[85dvh] overflow-y-auto rounded-[12px] sm:max-w-md">
       <DialogHeader>
         <DialogTitle>门店客服</DialogTitle>
         <DialogDescription>客服信息由当前门店提供，请核对账号与入驻问题。</DialogDescription>
       </DialogHeader>
+      {/* 每次打开都重挂读取区，重新读取客服信息。 */}
+      <SupportContactBody key={open ? "open" : "closed"} />
+    </DialogContent>
+  </Dialog>
+}
+function SupportContactBody() {
+  const [state, setState] = useState<{ loading: boolean; error: string; data: SupportContact | null }>({ loading: true, error: "", data: null })
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    let active = true
+    api.get<SupportContact>("/support/public-contact/", { public: true }).then(data => {
+      if (active) setState({ loading: false, error: "", data })
+    }).catch((cause: any) => {
+      if (active) setState({ loading: false, error: cause?.message || "客服信息读取失败，请重试", data: null })
+    })
+    return () => { active = false }
+  }, [attempt])
+  return <>
       {state.loading ? <p role="status" className="py-8 text-center text-sm text-muted-foreground">正在读取门店客服…</p>
         : state.error ? <div className="grid gap-3 text-center"><p role="alert" className="text-sm text-destructive">{state.error}</p><Button type="button" variant="outline" className="h-11 rounded-[8px]" onClick={() => setAttempt(value => value + 1)}>重新读取</Button></div>
         : state.data ? <div className="grid gap-4 text-center">
@@ -75,8 +80,7 @@ function SupportContactDialog({ open, onOpenChange }: { open: boolean; onOpenCha
           {state.data.wecom_service_url && /^https:\/\//.test(state.data.wecom_service_url) && <Button asChild className="h-11 w-full rounded-[8px]"><a href={state.data.wecom_service_url} target="_blank" rel="noopener noreferrer">打开企业微信客服</a></Button>}
         </div>
         : <p className="py-8 text-center text-sm text-muted-foreground">门店客服资料暂未配置。</p>}
-    </DialogContent>
-  </Dialog>
+  </>
 }
 
 export default function LoginPage() {
@@ -89,25 +93,26 @@ export default function LoginPage() {
   const [password, setPassword] = useState("")
   const [challenge, setChallenge] = useState<LoginData | null>(null)
   const [smsCode, setSmsCode] = useState("")
-  const [cooldown, setCooldown] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [agreed, setAgreed] = useState(false)
   const [privacyOpen, setPrivacyOpen] = useState(false)
   const [supportOpen, setSupportOpen] = useState(false)
-
-  useEffect(() => {
-    if (session.token && !verifyPhone) {
-      const next = query.get("next") || "/home"
-      navigate(next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/login") ? next : "/home", { replace: true })
-    }
-  }, [session.token, verifyPhone, navigate])
+  // 按验证请求绑定倒计时：换一次验证请求就按新 key 重开一轮，等于原来在 effect 里重置为 60 秒。
+  const [cooldownState, setCooldownState] = useState<{ key: string; seconds: number }>({ key: "", seconds: 0 })
+  const challengeKey = challenge ? challenge.smsChallenge || challenge.otpChallenge || "" : ""
+  const cooldown = cooldownState.key === challengeKey ? cooldownState.seconds : 60
+  // 已登录就直接进入目标页；token 出现时只剩一次导航，故放在渲染期而不是 effect 里。
+  const next = query.get("next") || "/home"
+  const nextPath = next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/login") ? next : "/home"
+  const alreadySignedIn = !!session.token && !verifyPhone
+  if (alreadySignedIn) navigate(nextPath, { replace: true })
   useEffect(() => {
     if (!challenge) return
-    setCooldown(60)
-    const timer = window.setInterval(() => setCooldown(value => Math.max(0, value - 1)), 1000)
+    if (cooldown <= 0) return
+    const timer = window.setInterval(() => setCooldownState(state => ({ ...state, seconds: Math.max(0, state.seconds - 1) })), 1000)
     return () => window.clearInterval(timer)
-  }, [challenge?.smsChallenge])
+  }, [challenge, cooldown])
 
   function finish(data: LoginData) {
     if (data.userInfo?.role !== "customer") {
@@ -139,6 +144,7 @@ export default function LoginPage() {
       if (getSession("boss").revision !== revision) throw new Error("登录状态已变化，请重新登录")
       if (result.requiresSms || result.requiresOTP) {
         setChallenge(result)
+        setCooldownState({ key: result.smsChallenge || result.otpChallenge || "", seconds: 60 })
         setSmsCode("")
       } else finish(result)
     } catch (cause: any) {
@@ -158,6 +164,7 @@ export default function LoginPage() {
         smsChallenge: challenge.smsChallenge, resend: true,
       }, { public: true })
       setChallenge(result)
+      setCooldownState({ key: result.smsChallenge || result.otpChallenge || "", seconds: 60 })
       setSmsCode("")
     } catch (cause: any) {
       setError(cause.message || "验证码发送失败，请重试")
@@ -173,7 +180,7 @@ export default function LoginPage() {
       const result = await api.post<LoginData>("/users/password-login/", {
         audience: "boss", username: username.trim(), password, verificationMethod: "sms",
       }, { public: true })
-      setChallenge(result); setSmsCode("")
+      setChallenge(result); setCooldownState({ key: result.smsChallenge || result.otpChallenge || "", seconds: 60 }); setSmsCode("")
     } catch (cause: any) { setError(cause.message || "验证码发送失败，请重试") }
     finally { setBusy(false) }
   }
