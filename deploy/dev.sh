@@ -21,7 +21,8 @@ fi
 daemon="$(docker context inspect "$context" --format '{{.Endpoints.docker.Host}}')"
 [[ "$daemon" == unix://* ]] || { echo 'XA 本机环境只接受本机 Unix Docker socket。' >&2; exit 1; }
 owners="$(docker --context "$context" ps -a --filter label=com.docker.compose.project=xa-docker-local \
-  --format '{{.Label "com.docker.compose.project.working_dir"}}' | sort -u)"
+  --format '{{.Label "com.docker.compose.project.working_dir"}}' | grep -v '^[[:space:]]*$' | sort -u || true)"
+# 早期容器没记录 working_dir，只会输出空行；只拿真有值的目录来判断归属。
 [[ -z "$owners" || "$owners" == "$local_dir" ]] || {
   echo '当前 Docker context 的 XA 项目属于另一工作目录。' >&2
   exit 1
@@ -118,7 +119,7 @@ test_backend() {
 
 test_suite() {
   if [[ $# -gt 1 ]]; then
-    echo '用法为 deploy/dev.sh Test [quick|integration]' >&2
+    echo '用法为 deploy/dev.sh Test [quick|funds|integration]' >&2
     return 2
   fi
   case "${1:-quick}" in
@@ -133,6 +134,11 @@ test_suite() {
         wallet.tests.WithdrawApplyTest.test_apply_success_freezes_balance \
         chat.test_account_workflow.AccountSupportChatTest.test_new_boss_can_chat_and_staff_can_find_current_identity
       ;;
+    funds)
+      test_backend TestMulti \
+        orders.tests.test_staff_audition_mysql.StaffAuditionMySQLTest.test_double_authorization_and_payment_across_wallet_cutover \
+        orders.tests.test_precise_discount_store_funding.PreciseDiscountStoreFundingTests.test_mixed_addon_partial_refund_preserves_needed_main_funding
+      ;;
     integration)
       verify
       test_backend TestMulti \
@@ -143,7 +149,7 @@ test_suite() {
       test_frontend
       ;;
     *)
-      echo '用法为 deploy/dev.sh Test [quick|integration]' >&2
+      echo '用法为 deploy/dev.sh Test [quick|funds|integration]' >&2
       return 2
       ;;
   esac
@@ -177,7 +183,7 @@ case "$action" in
   TestFrontend) test_frontend ;;
   TestSQLite|TestMigrations|TestMySQL|TestMulti) test_backend "$action" "$@" ;;
   *)
-    echo '用法为 deploy/dev.sh Up|Status|Down|Logs|RestartBackend|Reload|Verify [--hmr]|Open|Manage|Sms|Test [quick|integration]|TestFrontend|TestSQLite|TestMigrations|TestMySQL|TestMulti' >&2
+    echo '用法为 deploy/dev.sh Up|Status|Down|Logs|RestartBackend|Reload|Verify [--hmr]|Open|Manage|Sms|Test [quick|funds|integration]|TestFrontend|TestSQLite|TestMigrations|TestMySQL|TestMulti' >&2
     exit 2
     ;;
 esac
