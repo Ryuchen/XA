@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone as datetime_timezone
 from django.db import transaction
 
 from common.api_envelope import error_response
+from common.errors import DomainError
 from .closure_clock import CLOCK_SOURCE, ControlClockEvidence, read_control_clock
 from .models import PlatformAuditEvent, Store, StoreClosureEvent, StoreClosureNotice
 from .platform_permissions import platform_may
@@ -19,11 +20,9 @@ NOTICE_DAYS = 30
 _REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}')
 
 
-class ClosureError(ValueError):
-    def __init__(self, message, status=400, code='CLOSURE_VALIDATION_ERROR'):
-        super().__init__(message)
-        self.status = status
-        self.code = code
+class ClosureError(DomainError, ValueError):
+    status = 400
+    code = 'CLOSURE_VALIDATION_ERROR'
 
 
 class ClosureClockUnavailable(ClosureError):

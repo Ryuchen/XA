@@ -8,6 +8,7 @@ from stores.db import transaction
 
 from wallet.models import SystemConfig
 from wallet.settlement_clocks import CONFIG_KEY, DEFAULT_RULES, MAX_HOURS, current_rules, parse_rules
+from common.errors import DomainError
 from .permissions import IsConsoleUser, get_account_permissions
 
 
@@ -17,10 +18,8 @@ class ClockInput(serializers.Serializer):
     expected_version = serializers.IntegerField(min_value=0)
 
 
-class ClockConfigError(ValueError):
-    def __init__(self, message, status=409):
-        super().__init__(message)
-        self.status = status
+class ClockConfigError(DomainError, ValueError):
+    status = 409
 
 
 def save_clocks(value, audit=None):

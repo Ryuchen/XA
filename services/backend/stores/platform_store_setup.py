@@ -35,6 +35,7 @@ from wallet.withdraw_rules import (WithdrawConfigChanged, lock_withdraw_rules,
 from wallet.settlement_clocks import current_rules as current_clock_rules
 
 from common.api_envelope import error_response
+from common.errors import DomainError
 from .platform_gate import PlatformAdminGateMixin
 from .models import PlatformAuditEvent, Store
 from .platform_accounts import AccountChangeError, _locked_actor
@@ -46,10 +47,9 @@ _VIEW_PERMISSIONS = {'dictionary:view', 'dictionary:edit', 'order:view', 'deposi
                      'service:view', 'service:edit'}
 
 
-class SetupError(ValueError):
-    def __init__(self, message, status=409, code='SETUP_UNAVAILABLE'):
-        super().__init__(message)
-        self.status, self.code = status, code
+class SetupError(DomainError, ValueError):
+    status = 409
+    code = 'SETUP_UNAVAILABLE'
 
 
 def _membership_setup_snapshot(*, amount_units=None):

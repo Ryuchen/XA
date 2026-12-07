@@ -23,6 +23,7 @@ from orders.pool_visibility import pending_deadline_expired
 from wallet.settlement_display import order_settlement_status, prepare_order_settlement_display
 
 from common.api_envelope import NoStoreCacheMixin
+from common.errors import DomainError
 from .context import store_context
 from .display import provider_display_name
 from .dynamic_database import discover_store_connection
@@ -39,10 +40,8 @@ MAX_PAGE_SIZE = 100
 MAX_OFFSET = 100000
 
 
-class OrderQueryError(ValueError):
-    def __init__(self, message, status=400):
-        super().__init__(message)
-        self.status = status
+class OrderQueryError(DomainError, ValueError):
+    status = 400
 
 
 class StoreLookupError(LookupError):

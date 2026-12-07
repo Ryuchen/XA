@@ -8,6 +8,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from wallet.services import WalletAddressingError, get_wallet
+from common.errors import DomainError
 from .catalog import visible_service_q
 from .models import (Order, OrderParticipationSegment, OrderProvider,
                      ServiceAddonConfiguration, ServiceAddonPriceOption)
@@ -76,10 +77,8 @@ def _configurations(order):
         .exclude(addon__service_category__is_gift=True))
 
 
-class AddonSelectionError(Exception):
-    def __init__(self, message, status=409):
-        super().__init__(message)
-        self.status = status
+class AddonSelectionError(DomainError):
+    status = 409
 
 
 def quote_coin_units(order, *, lock=False):

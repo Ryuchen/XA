@@ -11,14 +11,13 @@ from wallet.models import SystemConfig
 from wallet.money import (COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit,
                           convert_coin_units, submitted_coin_units)
 from common.canonical_json import digest
+from common.errors import DomainError
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
 
-class DepositConfigError(ValueError):
-    def __init__(self, message, status=409):
-        super().__init__(message)
-        self.status = status
+class DepositConfigError(DomainError, ValueError):
+    status = 409
 
 
 def deposit_percent_snapshot(row):

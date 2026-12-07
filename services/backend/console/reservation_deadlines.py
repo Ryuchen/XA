@@ -9,14 +9,13 @@ from stores.db import transaction
 
 from orders.reservation_deadlines import CONFIG_KEY, MAX_MINUTES, current_rules, parse_rules, valid_window, WINDOW_DEFAULTS, CONFIG_FIELDS
 from wallet.models import SystemConfig
+from common.errors import DomainError
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
 
-class ReservationDeadlineConfigError(ValueError):
-    def __init__(self, message, status=409):
-        super().__init__(message)
-        self.status = status
+class ReservationDeadlineConfigError(DomainError, ValueError):
+    status = 409
 
 
 def save_deadlines(confirmation_minutes, payment_minutes, version, audit, **window):

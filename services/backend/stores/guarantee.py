@@ -11,6 +11,7 @@ from datetime import datetime, timezone as datetime_timezone
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
+from common.errors import DomainError
 from .models import (
     PlatformAuditEvent, Store, StoreGuaranteeContract, StoreGuaranteeEvent,
     StoreLicenseContract,
@@ -31,11 +32,9 @@ PUBLIC_LABELS = {
 }
 
 
-class GuaranteeError(ValueError):
-    def __init__(self, message, status=400, code='GUARANTEE_VALIDATION_ERROR'):
-        super().__init__(message)
-        self.status = status
-        self.code = code
+class GuaranteeError(DomainError, ValueError):
+    status = 400
+    code = 'GUARANTEE_VALIDATION_ERROR'
 
 
 def _identifier(value, label, maximum):

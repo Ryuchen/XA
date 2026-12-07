@@ -50,7 +50,7 @@ def start_state(request, origin):
         raise PlatformAuthError('平台微信登录不接受门店路由参数')
     callback = urlsplit(h5_login.callback_url(request, 'admin'))
     if not _management_url(callback.geturl()) or not _management_url(_request_origin(request)):
-        raise PlatformAuthError('平台微信 H5 授权尚未配置', 'WECHAT_H5_NOT_CONFIGURED', 503)
+        raise PlatformAuthError('平台微信 H5 授权尚未配置', status=503, code='WECHAT_H5_NOT_CONFIGURED')
     return {'callback_origin': _origin(callback.scheme, callback.netloc), 'appid': settings.WECHAT_H5_APPID}
 
 
@@ -78,7 +78,7 @@ def _poll_hash(request):
 
     _check_request(request)
     if not settings.PLATFORM_IDENTITY_ENABLED or not h5_login.configured():
-        raise PlatformAuthError('平台微信登录暂不可用', 'WECHAT_H5_NOT_CONFIGURED', 503)
+        raise PlatformAuthError('平台微信登录暂不可用', status=503, code='WECHAT_H5_NOT_CONFIGURED')
     origin = request.headers.get('Origin') or _request_origin(request)
     return browser_hash(request, request.query_params.get('poll_token', ''), origin)
 

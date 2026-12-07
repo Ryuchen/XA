@@ -5,7 +5,7 @@ from django.db import DatabaseError, InterfaceError
 from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
-from common.api_envelope import error_response, json_response
+from common.api_envelope import error_from, json_response
 from .closure import (
     ClosureError, confirm_expiry, event_summary, initiate_closure,
     public_announcement, read_platform_closure,
@@ -44,7 +44,7 @@ class PlatformStoreClosureView(PlatformClosureBase):
             store = self.authorized_store(request, pk, 'closure:view')
             return json_response({'code': 0, 'data': read_platform_closure(store)})
         except ClosureError as error:
-            return error_response(error)
+            return error_from(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 
@@ -71,7 +71,7 @@ class PlatformStoreClosureView(PlatformClosureBase):
                 },
             }, 201 if outcome == 'CREATED' else 200)
         except ClosureError as error:
-            return error_response(error)
+            return error_from(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 
@@ -95,7 +95,7 @@ class PlatformStoreClosureExpiryView(PlatformClosureBase):
                 },
             }, 201 if outcome == 'CREATED' else 200)
         except ClosureError as error:
-            return error_response(error)
+            return error_from(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 

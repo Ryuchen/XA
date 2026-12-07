@@ -118,7 +118,7 @@ class PlatformLicensePointsReviewView(_PlatformLicenseBase):
                             'original_actor_id': str(review.platform_actor_id),
                             'awarded_points_hundredths': review.awarded_points,
                             'reviewed_at': review.reviewed_at.isoformat()})
-                response = paginator.get_paginatedjson_response(data)
+                response = paginator.get_paginated_response(data)
             response['Cache-Control'] = 'no-store'
             return response
         except DatabaseError:

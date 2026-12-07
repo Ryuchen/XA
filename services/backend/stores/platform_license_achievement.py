@@ -63,7 +63,7 @@ class PlatformAchievementReviewView(_PlatformLicenseBase):
                                 if audits == [(review.platform_actor_id, detail)] else 'REVIEW')
                         item.update(review=detail, audit_status=audit_status)
                     data.append(item)
-                response = paginator.get_paginatedjson_response(data)
+                response = paginator.get_paginated_response(data)
             response['Cache-Control'] = 'no-store'
             return response
         except DatabaseError:

@@ -70,7 +70,7 @@ class PlatformLicenseRefundVipReviewView(_PlatformLicenseBase):
                             vip_applied=review.vip_applied, vip_recalculation_pending=review.vip_recalculation_pending,
                             reviewed_at=review.reviewed_at.isoformat())
                     data.append(item)
-                response = paginator.get_paginatedjson_response(data)
+                response = paginator.get_paginated_response(data)
             response['Cache-Control'] = 'no-store'
             return response
         except DatabaseError:

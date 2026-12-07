@@ -180,6 +180,10 @@ created_at = models.DateTimeField(auto_now_add=True)
 
 「本域独立授权平台超管 + 某权限」的判定在 6 个文件里各写了一遍，被拒时的 403 响应也有三种拼法。见第 4 轮记录。
 
+### 4.10 领域异常构造（A-14 余项，第 5 轮已收口）
+
+18 个域内异常的 `__init__` 是同一段复制：`super().__init__(message)` + 存 `status`/`code`。见第 5 轮记录与 [ADR 0003](decisions/0003-domain-errors.md)。
+
 ## 6. 每轮执行约定
 
 1. 先在隔离 worktree（`.tools/arch-governance`，分支 `arch/governance-<日期>`）做，一次一轮。
@@ -274,6 +278,94 @@ created_at = models.DateTimeField(auto_now_add=True)
 - A-13（图片 URL 拼接）：读代码后否掉，理由见 4.8。
 - A-04（`common/` 的测试文件「归位」）：不改。本仓库主流就是「测试贴着被测模块放」（`wallet/serializers.py` 旁有测试、`stores/test_*.py` 一堆），`common/test_*.py` 正好测 `common/*.py`，符合约定；唯一越界的是 `common/test_access_redaction.py`（测的是 `config/serve.py`），下一轮挪到 `config/`。
 
+### 第 5 轮：领域异常构造收口（A-14 余项）
+
+**做法**：新建 `services/backend/common/errors.py::DomainError`，构造只写一份：
+
+```python
+class DomainError(Exception):
+    status = 400
+    def __init__(self, message, status=None, code=None):
+        super().__init__(message)
+        if status is not None: self.status = status
+        if code is not None: self.code = code
+```
+
+各域异常改成「继承 + 声明默认值」，例如 `class SetupError(DomainError, ValueError): status = 409; code = 'SETUP_UNAVAILABLE'`。保留原基类（`DomainError, ValueError`）是为了不破坏既有的 `except ValueError` 兜底。
+
+**两处刻意的不一致**：
+- `code` **没有**类级默认值。只有状态码的异常（`OrderQueryError` 等）历史上根本没有 `code` 属性，调用点靠 `getattr(exc, 'code', 默认码)` 兜底；给基类 `code = None` 会让这些兜底静默拿到 `None`。
+- 5 个形状确实不同的异常不迁移：`H5ContractError`（DRF `APIException`，字段 `status_code`/`default_code`）、`H5OrderAdmissionDenied`（参数序 `status_code, error_code, message`）、`StorePayrollError`（自存 `message`）、`PasswordSmsError`（字段 `error_code`）、`WeChatPayResponseError`（无 message，`(status, code)` 位置参数）。合并只会让调用点各自加 `if`。
+
+**结果**：
+
+| 指标 | 收口前 | 收口后 |
+| --- | --- | --- |
+| 复制 `__init__` 的域内异常 | 18 个 / 18 文件 | 0（一律「继承 + 类属性」） |
+| 参数顺序 | 多数 `(message, status, code)`，`PlatformAuthError` 是 `(message, code, status)` | 统一 `(message, status, code)`；4 处按位置传 `code` 的调用点改成关键字 |
+
+**过程中的两次事故（说明为什么这类改写要干跑 + 回退）**：
+1. 第一版脚本对「没有默认值」的类（`PointsUsageChangeError`）生成了空类体，`IndentationError`；回退后加 `pass` 兜底并干跑核对清单。
+2. 脚本把 `from common.errors import DomainError` 插进了 `common/errors.py` 自己（自导入 → 循环导入），且把 `DomainError` 类本身误改写了一遍。教训：改写脚本必须显式跳过「被新建的模块」和「目标类所在的模块」，并在写盘前 `ast.parse` 自检、写盘后立刻跑一次 Django 启动。
+
+**验证（按 app 与干净 HEAD 基线逐条对比）**：
+
+| app | 用例数 | 本树 失败/错误 | 基线 失败/错误 | 失败清单 |
+| --- | --- | --- | --- | --- |
+| `stores` | 760 | 26 / 25 | 26 / 25 | 逐条相同 |
+| `console` | 711 | 9 / 10 | 9 / 10 | 逐条相同 |
+| `wallet` | 823 | 13 / 28 | 13 / 28 | 逐条相同 |
+
+（失败项都是既有环境性问题：门店初始化需要真实门店库、MySQL 专项拿不到库等，与本次改动无关。）
+
+**顺带修掉第 3 轮留下的四个真实回归**（`stores` 全量跑出 72 个错误、基线只有 25 个，逐条比对抓到的）：
+
+1. **`error_response(error)` 少了两个参数**。四个闭店/保证金/返还视图原有一个本地 `_error(error)`，内部是
+   `_response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, error.status)`，
+   第 3 轮把它删了、调用点直接改成 `error_response(error)` —— 但 `error_response` 要三个位置参数，
+   于是这些错误分支全部 `TypeError`（接口 500）。恢复成 `common.api_envelope.error_from(exc)`
+   一处实现，12 个调用点改用它。
+2. **中间件里返回了 DRF 的 `Response`**。`stores/middleware.py`、`stores/admin_entry.py` 里原本是
+   `JsonResponse(...)`，第 3 轮批量换成 `error_response(...)`；DRF 的 `Response` 必须经过视图的
+   内容协商才渲染，中间件直接返回会让 Django 在 `render()` 处报 `.accepted_renderer not set`，
+   实际表现是「门店域名服务暂不可用」和「门店尚未营业」这两条兜底响应变成 500 HTML 页。
+   新增 `common.api_envelope.django_error_response(...)`（同一个 `error_payload`，Django 侧 `JsonResponse`），
+   中间件改用它；视图内仍用 `error_response`。
+3. **正则只替换了后缀，把别人的标识符改坏了**。第 3 轮用「`_response(` → `json_response(`」这类文本替换，
+   把 DRF 分页器的 `paginator.get_paginated_response(data)` 改成 `get_paginatedjson_response(data)`
+   （6 处、5 个授权列表接口），把本地函数 `_committed_response` 改成 `_committedjson_response`
+   （3 处）。前者每次请求都 `AttributeError` → 500，且**没有测试覆盖到这些列表接口**，
+   直到第 5 轮跑 `orders` 全量才由关联用例撞出来。已全部改回原名。
+4. 同上一次替换还波及 `stores/platform_closure_readiness.py` 等四处把局部 `_error(error)` 删干净后
+   忘了删 `import`，`ruff` 已在第 3 轮清掉，这里只作记录。
+
+教训写进本文「扫描方法」：**批量替换函数调用必须核对被替换函数的签名、调用上下文，以及替换是否只命中完整标识符**
+（文本替换要加词边界；`get_paginated_response` 是 DRF 的，不是本仓库的），并在同一轮跑受影响 app 的全量。
+第 3 轮只对比了调用点数量、只跑了 `orders wallet engagement users` 的定向模块，
+`stores` 与 `orders` 全量直到第 5 轮才跑，四个回归因此躲过了三轮验证。
+
+第 5 轮验证（本树 vs `.baseline-wt` 干净 HEAD，逐 app 对比 `FAIL/ERROR` 名称集合，全部为空 diff）：
+
+| 范围 | 本树 | 基线 | 结论 |
+| --- | --- | --- | --- |
+| stores | 760 项 / 26F+25E | 760 / 26F+25E | 一致（修 4 回归后从 72E 降回 25E） |
+| console | 711 / 9F+10E | 711 / 9F+10E | 一致 |
+| wallet | 823 / 13F+28E | 823 / 13F+28E | 一致 |
+| orders | 3647 / 619F+207E | 3647 / 619F+199E | 修复第 3 轮崩溃后一致 |
+| users | 321 / 17F | 321 / 17F | 一致 |
+| engagement | 650 / 99F | 650 / 99F | 一致 |
+| integrations | 88 / 45F | 88 / 45F | 一致 |
+| coupons 113/1F、chat 113/7F、audition 35/9F、club_accounts 36/0、site_messages 16/0、support 11/2F | 各自与基线逐条相同 | | 一致 |
+| 全量 `test_settings` | 7407 项 / 778F+331E | 7388 项 / 778F+331E | 失败、错误数完全相同；用例数 +19 待查（见「遗留」） |
+| `ruff check .` | 0 | — | 通过 |
+
+「用例数 +19」待查：两树同样在 `--settings=config.test_settings` 下跑全量，唯一结构性差异是第 3、5 轮里
+把 `common/test_access_redaction.py` 移到 `config/`、把 `users/api_contracts.py` 的 `PasswordSmsError` 留在原形状，
+不足以解释 19；已记为待查项，判据以「失败向量逐条相同 + 13 个 app 逐条相同」为准。
+`ruff check .`、`compileall`、Django `django.setup()` 通过；`config.test_access_redaction`（本轮从 `common/` 挪到 `config/`，见下）2 项通过。
+
+**顺带收尾（A-04 余项）**：`common/test_access_redaction.py` 测的是 `config/serve.py` 的 `RedactedServer`（只是用了 `common` 的 formatter 作依赖），`git mv` 到 `config/test_access_redaction.py`，模块名随之改为 `config.test_access_redaction`。
+
 ## 8. 决策记录
 
 每个收口掉的「唯一权威实现」配一份 ADR，写清背景、决策、被否决的方案和一致性规则，避免后人重新长出一套平行实现。
@@ -282,3 +374,4 @@ created_at = models.DateTimeField(auto_now_add=True)
 | --- | --- | --- |
 | [0001](decisions/0001-canonical-digest.md) | 结构化摘要只走 `common/canonical_json` | 已采纳 |
 | [0002](decisions/0002-api-envelope.md) | JSON 响应外壳只走 `common/api_envelope` | 已采纳 |
+| [0003](decisions/0003-domain-errors.md) | 领域异常只保留一份构造（`common/errors.DomainError`） | 已采纳 |

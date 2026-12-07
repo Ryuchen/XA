@@ -11,6 +11,7 @@
 - 敏感接口一律 `Cache-Control: no-store` + `Pragma: no-cache`，由
   `json_response()` 统一设置，不要在视图里各写一遍。
 """
+from django.http import JsonResponse
 from rest_framework.response import Response
 
 #: 错误体固定键。新增字段走 `error_payload(..., **extra)`，不要另起外壳。
@@ -35,6 +36,29 @@ def json_response(payload, status=200):
     response['Cache-Control'] = 'no-store'
     response['Pragma'] = 'no-cache'
     return response
+
+
+def django_error_response(status, error_code, message, **extra):
+    """中间件和纯 Django 视图用的错误响应。
+
+    DRF 的 `Response` 必须经过视图的内容协商才会渲染；中间件里直接返回它，
+    Django 会在 `render()` 时报 `.accepted_renderer not set`（站点 500）。
+    这类位置要用 Django 自己的 `JsonResponse`，错误体仍走 `error_payload`。
+    """
+    return JsonResponse(error_payload(status, error_code, message, **extra), status=status)
+
+
+def error_from(exc):
+    """把带 `status` / `code` 的领域异常转成统一错误响应。
+
+    闭店、返还、保证金这几类视图原来是各写一份 `_error(error)`：
+
+        return _response({'code': error.status, 'errorCode': error.code, 'msg': str(error)}, error.status)
+
+    四处完全一样，收成这一个。要求的异常属性：`status`（HTTP 状态码）、`code`
+    （业务码）——`common.errors.DomainError` 的子类天然满足。
+    """
+    return error_response(exc.status, exc.code, str(exc))
 
 
 def fail(message, status=400, *, code):

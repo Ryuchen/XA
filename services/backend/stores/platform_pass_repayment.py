@@ -22,6 +22,7 @@ from users.models import (PassReceiptUsageState, PassRefundRepaymentAction, Pass
                           PassRefundRepaymentReceipt, ProviderPassRefund)
 from wallet.book_write_gate import admit_wallet_write
 from common.api_envelope import error_response
+from common.errors import DomainError
 from .hosts import is_admin_host
 from .models import (PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation,
                      PlatformPointsFundingOperation, Store)
@@ -31,10 +32,9 @@ from .platform_permissions import platform_may
 ACTION = 'pass_refund_repayment:register'
 
 
-class RepaymentError(Exception):
-    def __init__(self, message, status=400, code='REPAYMENT_INVALID'):
-        super().__init__(message)
-        self.status, self.code = status, code
+class RepaymentError(DomainError):
+    status = 400
+    code = 'REPAYMENT_INVALID'
 
 
 def _sha(value):

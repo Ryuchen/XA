@@ -9,15 +9,14 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework_simplejwt.exceptions import TokenError
 
+from common.errors import DomainError
 from .models import PlatformAccount, PlatformAuditEvent, PlatformRoleGrant, Store
 from .platform_auth import account_for_token
 from .platform_permissions import platform_may
 
 
-class AccountChangeError(ValueError):
-    def __init__(self, message, status=400):
-        super().__init__(message)
-        self.status = status
+class AccountChangeError(DomainError, ValueError):
+    status = 400
 
 
 def _text(data, name, limit, *, required=False):

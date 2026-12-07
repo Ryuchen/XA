@@ -9,7 +9,7 @@ from django.utils.dateparse import parse_datetime
 from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
-from common.api_envelope import error_response, json_response
+from common.api_envelope import error_from, json_response
 from .context import current_store
 from .guarantee import (
     GuaranteeError, configure_contract, event_summary, public_status,
@@ -57,7 +57,7 @@ class PlatformStoreGuaranteeView(PlatformGuaranteeBase):
             store = self.authorized_store(request, pk, 'guarantee:view')
             return json_response({'code': 0, 'data': read_platform_summary(store)})
         except GuaranteeError as error:
-            return error_response(error)
+            return error_from(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 
@@ -78,7 +78,7 @@ class PlatformStoreGuaranteeView(PlatformGuaranteeBase):
             )
             return json_response({'code': 0, 'msg': '保证金合同应收已登记', 'data': data})
         except GuaranteeError as error:
-            return error_response(error)
+            return error_from(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 
@@ -111,7 +111,7 @@ class PlatformStoreGuaranteeEventView(PlatformGuaranteeBase):
                 'data': {**event_summary(event), 'replayed': not created},
             }, 201 if created else 200)
         except GuaranteeError as error:
-            return error_response(error)
+            return error_from(error)
         except (DatabaseError, InterfaceError):
             return _unavailable()
 

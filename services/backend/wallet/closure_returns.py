@@ -29,6 +29,7 @@ from stores.db import transaction
 from stores.models import Store
 from stores.platform_permissions import platform_may
 
+from common.errors import DomainError
 from .book_snapshot import read_wallet_book
 from .book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from .closure_return_sources import CASH_LOT_KINDS, verified_source_balances
@@ -54,10 +55,9 @@ ROW_FIELDS = (
 )
 
 
-class ClosureReturnError(ValueError):
-    def __init__(self, message, status=400, code='CLOSURE_RETURN_INVALID'):
-        super().__init__(message)
-        self.status, self.code = status, code
+class ClosureReturnError(DomainError, ValueError):
+    status = 400
+    code = 'CLOSURE_RETURN_INVALID'
 
 
 def _request_id(value):

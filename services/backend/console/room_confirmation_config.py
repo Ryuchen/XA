@@ -9,14 +9,13 @@ from stores.db import transaction
 
 from orders.room_confirmation_config import CONFIG_KEY, MAX_MINUTES, current_rules, parse_rules
 from wallet.models import SystemConfig
+from common.errors import DomainError
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
 
-class RoomConfirmationConfigError(ValueError):
-    def __init__(self, message, status=409):
-        super().__init__(message)
-        self.status = status
+class RoomConfirmationConfigError(DomainError, ValueError):
+    status = 409
 
 
 def save_room_confirmation(minutes, version, audit):

@@ -9,14 +9,13 @@ from stores.db import transaction
 
 from engagement.points_usage import FIELDS, current_usage, enabled, lock_usage
 from common.api_envelope import error_response
+from common.errors import DomainError
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
 
-class PointsUsageChangeError(Exception):
-    def __init__(self, message, status, code):
-        super().__init__(message)
-        self.status, self.code = status, code
+class PointsUsageChangeError(DomainError):
+    pass
 
 
 def save_points_usage(data, *, may_edit_issuance, audit):

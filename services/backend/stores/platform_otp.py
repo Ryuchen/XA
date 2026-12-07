@@ -40,7 +40,7 @@ def enroll(token, data):
         now = timezone.now()
         attempts = PlatformOtpEnrollment.objects.filter(account=account, created_at__gte=now-timedelta(minutes=5)).aggregate(total=Sum('attempts'))['total'] or 0
         if attempts >= 20 and data.get('cancel') is not True:
-            raise PlatformAuthError('验证尝试过多，请稍后重试', 'PLATFORM_RATE_LIMITED', 429)
+            raise PlatformAuthError('验证尝试过多，请稍后重试', status=429, code='PLATFORM_RATE_LIMITED')
         raw = data.get('otpChallenge')
         if data.get('cancel') is True and not raw:
             raise PlatformAuthError('绑定请求无效，请重新开始')

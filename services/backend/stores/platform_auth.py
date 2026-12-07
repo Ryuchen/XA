@@ -18,16 +18,16 @@ from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
 from club_accounts.otp import decrypt_secret, matching_counter, recovery_hash
 from users.sms_transport import send_verification_code
+from common.errors import DomainError
 from .models import (PlatformAccount, PlatformAuditEvent, PlatformLoginChallenge, PlatformOtpCredential,
                      PlatformRoleGrant, PlatformWechatIdentity)
 
 TOKEN_KIND = 'platform_account'
 
 
-class PlatformAuthError(ValueError):
-    def __init__(self, message, code='PLATFORM_LOGIN_INVALID', status=400):
-        super().__init__(message)
-        self.code, self.status = code, status
+class PlatformAuthError(DomainError, ValueError):
+    status = 400
+    code = 'PLATFORM_LOGIN_INVALID'
 
 
 class PlatformAuthenticationUnavailable(APIException):
@@ -67,15 +67,15 @@ def start_challenge(account, *, use_sms=False):
         now = timezone.now()
         attempts = PlatformLoginChallenge.objects.filter(account=account, created_at__gte=now - timedelta(minutes=5)).aggregate(total=Sum('attempts'))['total'] or 0
         if attempts >= 20:
-            raise PlatformAuthError('验证尝试过多，请稍后重试', 'PLATFORM_RATE_LIMITED', 429)
+            raise PlatformAuthError('验证尝试过多，请稍后重试', status=429, code='PLATFORM_RATE_LIMITED')
         credential = PlatformOtpCredential.objects.select_for_update().filter(account=account).first()
         method = 'OTP' if credential and not use_sms else 'SMS'
         if method == 'SMS':
             phone = account.phone or ''
             if not phone.isascii() or not phone.isdigit() or not 5 <= len(phone) <= 20:
-                raise PlatformAuthError('平台账号未设置可用手机号', 'PHONE_REQUIRED')
+                raise PlatformAuthError('平台账号未设置可用手机号', code='PHONE_REQUIRED')
             if PlatformLoginChallenge.objects.filter(account=account, method='SMS', created_at__gt=now-timedelta(seconds=60)).exists():
-                raise PlatformAuthError('验证码发送过于频繁，请稍后重试', 'SMS_RATE_LIMITED', 429)
+                raise PlatformAuthError('验证码发送过于频繁，请稍后重试', status=429, code='SMS_RATE_LIMITED')
         else:
             phone = ''
         # Switching methods or requesting a new code invalidates earlier

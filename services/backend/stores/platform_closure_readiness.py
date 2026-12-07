@@ -13,7 +13,7 @@ from wallet.closure_card_readiness import read_closure_store_card_facts
 from wallet.closure_settlement_readiness import build_closure_funds_readiness
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 
-from common.api_envelope import error_response, json_response
+from common.api_envelope import error_from, json_response
 from .closure import ClosureError, read_platform_closure
 from .context import store_context
 from .platform_closure import PlatformClosureBase
@@ -233,7 +233,7 @@ class PlatformStoreClosureReadinessView(PlatformClosureBase):
                 data['store_cards'] = {**card_facts, 'facts_sha256': _digest(card_facts)}
             return json_response({'code': 0, 'data': data})
         except ClosureError as error:
-            return error_response(error)
+            return error_from(error)
         except (ConnectionDoesNotExist, DatabaseError, InterfaceError):
             return json_response({
                 'code': 503, 'errorCode': 'CLOSURE_READINESS_UNAVAILABLE',

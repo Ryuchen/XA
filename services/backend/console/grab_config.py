@@ -10,14 +10,14 @@ from stores.db import transaction
 from orders.grab_config import CONFIG_KEY, MAX_WINDOW_SECONDS, current_rules, parse_rules
 from wallet.models import SystemConfig
 from common.api_envelope import error_response
+from common.errors import DomainError
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
 
-class GrabConfigError(ValueError):
-    def __init__(self, message, status=409, code='CONFIG_CHANGED'):
-        super().__init__(message)
-        self.status, self.code = status, code
+class GrabConfigError(DomainError, ValueError):
+    status = 409
+    code = 'CONFIG_CHANGED'
 
 
 def save_grab_window(seconds, version, audit):

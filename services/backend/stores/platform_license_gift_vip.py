@@ -57,7 +57,7 @@ class PlatformGiftVipReviewView(_PlatformLicenseBase):
                             'audit_status': 'PENDING' if not audits else
                                 'RECORDED' if len(audits) == 1 and audits[0] == _detail(review) else 'REVIEW'})
                     data.append(item)
-                response = paginator.get_paginatedjson_response(data)
+                response = paginator.get_paginated_response(data)
             response['Cache-Control'] = 'no-store'
             return response
         except DatabaseError:

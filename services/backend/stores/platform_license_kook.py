@@ -80,7 +80,7 @@ class PlatformKookLicenseReviewView(_PlatformLicenseBase):
                                 if matches == [(review.platform_actor_id, detail)] else 'REVIEW')
                         item.update(review=detail, reviewed_at=review.reviewed_at.isoformat(), audit_status=audit_status)
                     data.append(item)
-                response = paginator.get_paginatedjson_response(data)
+                response = paginator.get_paginated_response(data)
             response['Cache-Control'] = 'no-store'
             return response
         except DatabaseError:
@@ -160,7 +160,7 @@ class PlatformKookManualReviewView(_PlatformLicenseBase):
                 rows = KookManualOnlineReview.objects.filter(status='PENDING_REVIEW') if kind == 'PENDING' else KookManualOnlineReview.objects.exclude(status='PENDING_REVIEW')
                 paginator = ConsolePagination()
                 page = paginator.paginate_queryset(rows.order_by('created_at', 'pk'), request, view=self)
-                response = paginator.get_paginatedjson_response([{'id': row.pk, 'account_id': row.account_id,
+                response = paginator.get_paginated_response([{'id': row.pk, 'account_id': row.account_id,
                     'business_cycle': row.business_cycle, 'source_id': row.source_id,
                     'started_at': row.started_at, 'ended_at': row.ended_at, 'online_seconds': row.online_seconds,
                     'status': row.status, 'reason': row.reason, 'created_at': row.created_at,
