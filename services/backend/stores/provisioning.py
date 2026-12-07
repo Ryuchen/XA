@@ -187,8 +187,24 @@ def adapt_initial_branding(store):
     derived from a store's name. Subsequent provisioning/upgrades preserve any
     names or text edited by its administrator.
     """
-    if store.database_alias == 'default' or store.initialized_at is not None:
+    if store.initialized_at is not None:
         return
+    pending = unadapted_branding_rows(store)
+    with store_context(store), transaction.atomic():
+        for model, updates in pending:
+            for pk, fields in updates.items():
+                model.objects.filter(pk=pk).update(**fields)
+
+
+def unadapted_branding_rows(store):
+    """Return the pending branding edits without writing anything.
+
+    The legacy combined layout keeps every store in the directory database, so
+    a row that still says the seed store's name may belong to another store;
+    those are reported but not rewritten.
+    """
+    if store.database_alias == 'default':
+        return []
     from console.dictionary_models import BusinessDictionaryItem
     from console.payroll_models import SalaryPlan
     from engagement.models import (BroadcastRule, ClubContent, LotteryCampaign,
@@ -201,8 +217,10 @@ def adapt_initial_branding(store):
         (BroadcastRule, ('template',)),
         (RewardItem, ('name', 'description')),
     )
-    with store_context(store), transaction.atomic():
+    rows = []
+    with store_context(store):
         for model, fields in display_fields:
+            pending = {}
             for item in model.objects.all().iterator():
                 updates = {}
                 for field_name in fields:
@@ -213,7 +231,10 @@ def adapt_initial_branding(store):
                     max_length = model._meta.get_field(field_name).max_length
                     updates[field_name] = replacement[:max_length] if max_length else replacement
                 if updates:
-                    model.objects.filter(pk=item.pk).update(**updates)
+                    pending[item.pk] = updates
+            if pending:
+                rows.append((model, pending))
+    return rows
 
 
 def _usable_claimed_admin(username):

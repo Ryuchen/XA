@@ -238,6 +238,56 @@ class StoreInitialBrandingTests(TestCase):
             position.refresh_from_db()
             self.assertEqual(position.name, '门店自行维护的声浪称呼')
 
+    def test_completed_store_reports_seed_rows_without_rewriting_them(self):
+        from console.dictionary_models import BusinessDictionaryItem
+        from console.test_operating_workflow import seed_payroll_fixture
+        from stores.provisioning import unadapted_branding_rows
+        seed_payroll_fixture()
+        branch = store_b()
+        original = BusinessDictionaryItem.objects.get(code='EXAMINER_SHENGLANG')
+        with store_context(branch):
+            seed_payroll_fixture()
+            position = BusinessDictionaryItem.objects.get(code='EXAMINER_SHENGLANG')
+            self.assertIn('声浪', position.name)
+        pending = unadapted_branding_rows(branch)
+        self.assertEqual([model for model, _fields in pending if model is BusinessDictionaryItem],
+                         [BusinessDictionaryItem])
+        with store_context(branch):
+            position.refresh_from_db()
+            self.assertIn('声浪', position.name)
+        adapt_initial_branding(branch)
+        with store_context(branch):
+            position.refresh_from_db()
+            self.assertIn('声浪', position.name)
+        original.refresh_from_db()
+        self.assertIn('声浪', original.name)
+
+    @override_settings(STORE_DATABASE_ALIASES=('store_b',))
+    def test_command_on_completed_store_keeps_prefixes_and_reports_seed_rows(self):
+        from console.dictionary_models import BusinessDictionaryItem
+        from console.test_operating_workflow import seed_payroll_fixture
+        seed_payroll_fixture()
+        branch = store_b()
+        branch.entity_prefix, branch.provider_name_prefix = 'NA', 'NA'
+        branch.save()
+        with store_context(branch):
+            seed_payroll_fixture()
+            position = BusinessDictionaryItem.objects.get(code='EXAMINER_SHENGLANG')
+            self.assertIn('声浪', position.name)
+        output = StringIO()
+        # 不带 --create-database 时，命令只重新核对已初始化门店：不重建数据库，
+        # 不静默改写显示文案，也不重置编号前缀。
+        call_command('provision_store', slug=branch.slug, name=branch.name, database='store_b',
+                     stdout=output)
+        branch.refresh_from_db()
+        self.assertEqual(branch.name, '第二门店')
+        self.assertEqual((branch.entity_prefix, branch.provider_name_prefix), ('NA', 'NA'))
+        self.assertIn('已初始化', output.getvalue())
+        self.assertIn('显示文案仍取自初始门店', output.getvalue())
+        with store_context(branch):
+            position.refresh_from_db()
+            self.assertIn('声浪', position.name)
+
 
 class StoreMaintenanceCommandTests(TestCase):
     databases = {'default', 'store_b'}

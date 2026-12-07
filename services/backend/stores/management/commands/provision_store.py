@@ -3,8 +3,26 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import IntegrityError, transaction
 
 from stores.models import Store
-from stores.provisioning import create_database, initialize_store
+from stores.provisioning import create_database, initialize_store, unadapted_branding_rows
 from stores.serializers import configured_database_aliases
+
+
+def _report_pending_branding(style, stdout, store, pending):
+    """Report seed-branding rows this command will not rewrite, store by store."""
+    if not pending:
+        return
+    if store.database_alias == 'default':
+        stdout.write(style.WARNING(
+            f'门店 {store.name}（{store.slug}）与其他门店共用目录库，以下显示文案仍取自初始门店，'
+            '本命令不改写，请由门店管理员在后台按本店名称维护：'))
+    else:
+        stdout.write(style.WARNING(
+            f'门店 {store.name}（{store.slug}）的显示文案仍取自初始门店，须在开业前按本店名称维护：'))
+    for model, updates in pending:
+        label = model._meta.verbose_name
+        example = next(iter(updates.values()))
+        field, value = next(iter(example.items()))
+        stdout.write(f'  {label}：{len(updates)} 项，例如 {field}「{value}」')
 
 
 class Command(BaseCommand):
@@ -22,6 +40,10 @@ class Command(BaseCommand):
         parser.add_argument('--password-env')
         parser.add_argument('--admin-phone')
         parser.add_argument('--admin-nickname')
+        # 编号前缀与陪玩展示简称必须在开业前明确（PRD S03/S04）；省略时保持原值，
+        # 由 Store.full_clean() 按模型校验器判定格式与唯一性。
+        parser.add_argument('--entity-prefix')
+        parser.add_argument('--provider-name-prefix')
 
     def handle(self, *args, **options):
         slug, alias = options['slug'], options['database']
@@ -56,17 +78,37 @@ class Command(BaseCommand):
                 for field in ('boss_url', 'provider_url', 'admin_url'):
                     if options.get(field) is not None:
                         setattr(store, field, options[field])
+                if options.get('entity_prefix') is not None:
+                    store.entity_prefix = options['entity_prefix'].strip().upper()
+                if options.get('provider_name_prefix') is not None:
+                    store.provider_name_prefix = options['provider_name_prefix'].strip()
                 store.full_clean()
                 store.save()
                 if options['create_database'] and store.initialized_at is None and admin_username:
                     from stores.provision_claim import reserve_claim
                     reserve_claim(store, admin_username=admin_username)
+                if store.initialized_at is not None and admin_username:
+                    # An already initialized store is only rechecked here (the
+                    # command never rewrites an existing store's admin); keep the
+                    # recorded intent equal to the account that already exists so
+                    # a later resume never finds a blank claim. A different name
+                    # is rejected by reserve_admin_intent itself.
+                    from stores.provision_claim import reserve_admin_intent
+                    reserve_admin_intent(store, admin_username)
         except ValueError as exc:
             raise CommandError(str(exc)) from exc
         except (ValidationError, IntegrityError) as exc:
             raise CommandError('门店名称、标识或入口配置无效/已使用') from exc
         if options['create_database']:
             create_database(alias, admin_username=admin_username)
+        if store.initialized_at is not None:
+            # 已初始化门店只核对身份与入口，不重复跑库内初始化（provisioning.initialize_store
+            # 在已初始化分支同样提前返回）。
+            self.stdout.write(self.style.SUCCESS(
+                f'门店 {store.name}（{store.slug}）已初始化，本次核对编号前缀 {store.entity_prefix or "未设置"}'
+                f'、陪玩展示简称 {store.provider_name_prefix or "未设置"}，当前状态为 {store.get_status_display()}。'))
+            _report_pending_branding(self.style, self.stdout, store, unadapted_branding_rows(store))
+            return
         try:
             initialize_store(store, stdout=self.stdout, admin_username=admin_username,
                              password_env=options.get('password_env'), admin_phone=phone or None,
