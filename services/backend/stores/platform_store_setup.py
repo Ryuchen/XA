@@ -6,7 +6,7 @@ import json
 from uuid import uuid4
 
 from django.conf import settings
-from django.db import DatabaseError, IntegrityError, transaction as directory_transaction
+from django.db import DatabaseError, IntegrityError, InterfaceError, transaction as directory_transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework.response import Response
@@ -288,7 +288,7 @@ class PlatformOpeningReadinessView(PlatformSetupBase):
             return response
         except SetupError as exc:
             return Response({'code': exc.status, 'errorCode': exc.code, 'msg': str(exc)}, status=exc.status)
-        except DatabaseError:
+        except (DatabaseError, InterfaceError):
             return Response({'code': 503, 'msg': '开业配置暂不可核对，请稍后重试'}, status=503)
 
     def post(self, request, pk):
@@ -345,7 +345,7 @@ class PlatformOpeningReadinessView(PlatformSetupBase):
         except (SetupError, AccountChangeError) as exc:
             return Response({'code': exc.status, 'errorCode': getattr(exc, 'code', 'SETUP_UNAVAILABLE'),
                              'msg': str(exc)}, status=exc.status)
-        except DatabaseError:
+        except (DatabaseError, InterfaceError):
             return Response({'code': 503, 'msg': '开业配置暂不可核对，请稍后重试'}, status=503)
 
 

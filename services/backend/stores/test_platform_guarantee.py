@@ -2,6 +2,7 @@
 import hashlib
 from unittest.mock import patch
 
+from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import DatabaseError
 from django.test import TestCase, override_settings
@@ -30,9 +31,14 @@ from .tests_hosts import xinan_store
     },
 )
 class StoreGuaranteeTests(TestCase):
-    databases = {'default', 'store_b'}
+    databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
 
     def setUp(self):
+        if getattr(settings, 'ISOLATED_CONTROL_PLANE', False) and 'store_a' in self.databases:
+            Store.objects.update_or_create(slug='shenglang', defaults={
+                'name': '声浪电竞', 'database_alias': 'store_a', 'status': Store.Status.ACTIVE,
+                'initialized_at': timezone.now(),
+            })
         self.first = resolve_store()
         self.second = xinan_store()
         self.super = self.platform_actor('guarantee-super', 'SUPER_ADMIN', '*', '13800007001')
@@ -350,3 +356,31 @@ class StoreGuaranteeTests(TestCase):
         self.assertEqual(valid.status_code, 201, valid.content)
         self.assertEqual(valid.data['data']['channel_status'], 'NOT_REQUESTED')
         self.assertIn('未发起或确认任何支付渠道结果', valid.data['msg'])
+
+    def test_refund_replay_and_identical_receipt_keys_are_scoped_to_each_store(self):
+        for store in (self.first, self.second):
+            self.assertEqual(self.configure(store, 10000).status_code, 200)
+            self.assertEqual(self.record(store, amount_fen=10000).status_code, 201)
+
+        reply_ids = []
+        refund = self.payload(
+            amount=4000, direction='REFUND', business_key='REF-2026-0001',
+            client_request_id='shared-refund-0001', evidence_ref='offline:2026/11/refund-0001',
+            evidence_sha256=hashlib.sha256(b'offline-refund-0001').hexdigest(),
+        )
+        for store, other, other_net in (
+            (self.first, self.second, 10000), (self.second, self.first, 6000),
+        ):
+            recorded = self.record(store, refund)
+            self.assertEqual(recorded.status_code, 201, recorded.content)
+            replay = self.record(store, refund)
+            self.assertEqual(replay.status_code, 200, replay.content)
+            reply_ids.append(recorded.data['data']['id'])
+            self.assertEqual(replay.data['data']['id'], reply_ids[-1])
+            self.assertTrue(replay.data['data']['replayed'])
+            self.assertEqual(self.public(store).data['data']['net_received_fen'], 6000)
+            self.assertEqual(self.public(other).data['data']['net_received_fen'], other_net)
+            self.assertEqual(StoreGuaranteeEvent.objects.filter(store=store, direction='REFUND').count(), 1)
+
+        self.assertNotEqual(*reply_ids)
+        self.assertEqual(PlatformAuditEvent.objects.filter(action='guarantee.offline_event_recorded').count(), 4)

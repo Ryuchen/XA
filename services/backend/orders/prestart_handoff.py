@@ -261,6 +261,8 @@ def reassign(order_id, data, *, operator, operator_user=None):
     from .financial_lock import lock_order_money
     from .services import ensure_provider_dispatch_locks, lock_provider_dispatch, refresh_escort_status
     from .team_rules import required_team_size
+    from .transfer_penalties import current_staff
+    from wallet.book_write_gate import admit_wallet_write
 
     commands, reason = _commands(data)
     request_id = data.get('client_request_id')
@@ -271,8 +273,17 @@ def reassign(order_id, data, *, operator, operator_user=None):
         provider_account_id__isnull=False).values_list('provider_account_id', flat=True))
     from .transfer_lifecycle import capture as capture_transfer_lifecycle, lock as lock_transfer_lifecycle
     lifecycle = capture_transfer_lifecycle(commands)
-    ensure_provider_dispatch_locks(participant_ids)
+    book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+    if book_enabled:
+        # Commit dispatch mutex initialization before taking order and provider locks.
+        with transaction.atomic():
+            admit_wallet_write()
+            current_staff(operator)
+            ensure_provider_dispatch_locks(participant_ids)
+    else:
+        ensure_provider_dispatch_locks(participant_ids)
     with transaction.atomic(), ExitStack() as scopes:
+        admit_wallet_write()
         lock_transfer_lifecycle(lifecycle)
         lifecycle_cycles = ({account.pk: account.business_cycle for account in lifecycle[0]}
                             if lifecycle is not None else None)
@@ -280,6 +291,8 @@ def reassign(order_id, data, *, operator, operator_user=None):
         from .precise_prestart_handoff import replay as replay_precise
         recovered = replay_precise(order, data, commands, reason, operator)
         if recovered:
+            if book_enabled:
+                current_staff(operator)
             order._precise_handoff_receipt = recovered
             return order, []
         if order.status != Order.Status.GRABBED or order.in_service_at or order.payment_status != Order.PaymentStatus.PAID:
@@ -483,6 +496,8 @@ def reassign(order_id, data, *, operator, operator_user=None):
         seat_events = record_locked(order, commands)
         from wallet.refund_recovery_order import sample_unstarted_clock
         handoff_clock = sample_unstarted_clock(order, account_ids=[old for old, _ in commands])
+        if book_enabled:
+            operator = current_staff(operator)
         now = handoff_clock.at if handoff_clock is not None else timezone.now()
         changes = []
         notice_handoffs = []
@@ -602,6 +617,8 @@ def reassign(order_id, data, *, operator, operator_user=None):
                 operator_account=operator).order_by('-pk').first()
             record_all(order, status_log, notice_handoffs)
         refresh_escort_status(account_ids=all_ids)
+        if book_enabled:
+            current_staff(operator)
         from .notifier import notify_order_update
         transaction.on_commit(lambda: notify_order_update(order))
         return order, changes

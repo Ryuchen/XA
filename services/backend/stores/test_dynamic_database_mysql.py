@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.core.management.base import CommandError
-from django.db import connection, connections
+from django.db import DatabaseError, connection, connections
 from django.test import TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
@@ -17,7 +17,7 @@ from club_accounts.models import ClubAccount
 from wallet.test_deposit_lifecycle_mysql import require_isolated
 from . import dynamic_database
 from .context import resolve_store, store_context
-from .models import PlatformAccount, PlatformAuditEvent, PlatformRoleGrant, Store
+from .models import PlatformAccount, PlatformAuditEvent, PlatformRoleGrant, Store, StoreProvisioningClaim
 from .platform_auth import issue_tokens
 
 
@@ -62,24 +62,60 @@ class DynamicStoreMySQLTests(TransactionTestCase):
         self.assertEqual(store.status, Store.Status.PROVISIONING)
         self.assertIsNone(store.initialized_at)
         from .provisioning import initialize_store
+        from wallet.models import Wallet
+
         errors = []
+
         def inspect_initialize(*args, **kwargs):
             try:
                 return initialize_store(*args, **kwargs)
             except Exception:
                 errors.append(traceback.format_exc())
                 raise
+
+        resume_url = f'/api/admin/platform/store-management/{store.pk}/initialize'
+        admin_details = {key: body[key] for key in ('admin_username', 'admin_password',
+                                                     'admin_phone', 'admin_nickname')}
+        original_save = Store.save
+
+        def interrupt_completion(target, *args, **kwargs):
+            if target.pk == store.pk and target.status == Store.Status.CONFIGURING:
+                raise DatabaseError('test interruption saving directory completion')
+            return original_save(target, *args, **kwargs)
+
+        with patch.object(Store, 'save', new=interrupt_completion):
+            interrupted = self.client.post(resume_url, admin_details, format='json')
+        self.assertEqual(interrupted.status_code, 500, interrupted.content)
+        self.assertEqual(interrupted.data['errorCode'], 'STORE_INITIALIZATION_FAILED')
+        store.refresh_from_db()
+        self.assertEqual(store.status, Store.Status.PROVISIONING)
+        self.assertIsNone(store.initialized_at)
+        claim = StoreProvisioningClaim.objects.get(store=store)
+
+        def identities():
+            with store_context(store):
+                account = ClubAccount.objects.get(username=body['admin_username'], account_type='STAFF')
+                self.assertTrue(account.check_password(password))
+                self.assertEqual(account.phone, body['admin_phone'])
+                self.assertEqual(ClubAccount.objects.count(), 1)
+                wallets = list(Wallet.objects.order_by('pk').values_list('pk', 'account_id'))
+                self.assertIn(account.pk, {account_id for _, account_id in wallets})
+                return account.pk, account.password, wallets
+
+        committed = identities()
+        for change in ({'admin_phone': '13800004444'},
+                       {'admin_password': 'Synthetic-Replacement-Password-2240!'}):
+            refused = self.client.post(resume_url, {**admin_details, **change}, format='json')
+            self.assertEqual(refused.status_code, 409, refused.content)
+            self.assertEqual(refused.data['errorCode'], 'STORE_INITIALIZATION_REQUIRES_REVIEW')
+            self.assertEqual(identities(), committed)
         with patch('stores.provisioning.initialize_store', side_effect=inspect_initialize):
-            result = self.client.post(f'/api/admin/platform/store-management/{store.pk}/initialize', {
-                'admin_username': body['admin_username'], 'admin_password': password,
-                'admin_phone': body['admin_phone'], 'admin_nickname': body['admin_nickname'],
-            }, format='json')
+            result = self.client.post(resume_url, admin_details, format='json')
         self.assertEqual(result.status_code, 200, (result.content, errors))
         store.refresh_from_db()
         self.assertEqual(store.status, Store.Status.CONFIGURING)
-        with store_context(store):
-            self.assertTrue(ClubAccount.objects.filter(username=body['admin_username'], account_type='STAFF').exists())
-            self.assertFalse(ClubAccount.objects.filter(account_type__in=['BOSS', 'PROVIDER']).exists())
+        self.assertEqual(StoreProvisioningClaim.objects.get(store=store).token, claim.token)
+        self.assertEqual(identities(), committed)
         self.assertNotIn(password, json.dumps(list(PlatformAuditEvent.objects.filter(account=self.actor).values('detail')), ensure_ascii=False))
 
         # Simulate a different worker: discard only this test connection and its

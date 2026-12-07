@@ -96,3 +96,39 @@ class ContentOperationsLicenseTest(TestCase):
         self.license.save(update_fields=['ends_at'])
         self.assertEqual(staff.patch(url, {'title': '到期'}, format='json').status_code, 403)
         self.assertEqual(staff.get(url).data['data']['title'], '缓存')
+
+    def test_expired_banner_edit_recovers_after_online_renewal_only_for_that_store(self):
+        from stores.license_codes import issue
+
+        staff, boss = self.clients(self.second, 'xa.esports.club')
+        neighbor, _ = self.clients(self.first, 'sl.esports.club')
+        change_feature(self.platform_token, tier='BASIC', feature='CONTENT_OPERATIONS', mode='FULL')
+        for store, title in ((self.first, '邻店旧内容'), (self.second, '本店旧内容')):
+            with store_context(store):
+                Banner.objects.create(id=809321, title=title, image='banners/existing.png')
+        with store_context(self.second):
+            self.owner.is_phone_verified = True
+            self.owner.save(update_fields=['is_phone_verified'])
+            owner_token, _ = issue_account_tokens(self.owner, auth_method='password_sms')
+        now = timezone.now()
+        self.license.starts_at = now - timedelta(days=30)
+        self.license.activated_at = now - timedelta(days=29)
+        self.license.ends_at = now - timedelta(days=8)
+        self.license.save(update_fields=['starts_at', 'activated_at', 'ends_at'])
+        path = '/api/admin/banners/809321/'
+        refused = staff.patch(path, {'title': '续期后更新'}, format='json')
+        self.assertEqual(refused.status_code, 403, refused.content)
+        self.assertEqual(staff.get(path).data['data']['title'], '本店旧内容')
+        self.assertIn(809321, [row['id'] for row in boss.get('/api/banners/').data['data']])
+
+        _, code = issue(self.platform_token, store_slug=self.second.slug, tier='BASIC',
+                        kind='RENEW', starts_at=now, amount_due_fen=0, backdate_reason='隔离验证')
+        owner = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + owner_token)
+        activated = owner.post('/api/admin/license/activate', {'license_code': code}, format='json')
+        self.assertEqual(activated.status_code, 200, activated.content)
+        accepted = staff.patch(path, {'title': '续期后更新'}, format='json')
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+        self.assertEqual(neighbor.patch(path, {'title': '不能更新'}, format='json').status_code, 403)
+        for store, expected in ((self.first, '邻店旧内容'), (self.second, '续期后更新')):
+            with store_context(store):
+                self.assertEqual(Banner.objects.get(pk=809321).title, expected)

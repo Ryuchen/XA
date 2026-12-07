@@ -31,3 +31,22 @@ class HourlyCompletionPricingTest(SimpleTestCase):
             with self.subTest(bought=bought, actual=actual, threshold=threshold):
                 with self.assertRaises(ValidationError):
                     billable(bought, actual, threshold_seconds=threshold)
+
+    def test_only_selected_seat_is_repriced_at_original_commission(self):
+        from orders.early_completion_hours import HourlySeatAmounts, hourly_seat_amounts
+        from orders.settlement import SettlementError
+
+        original = {1: (1_000, 7), 2: (1_000, 20)}
+        purchased = 3600
+        actual = 35 * 60
+        billable = reservation_pricing.early_completion_seconds(purchased, actual)
+        updated_first = hourly_seat_amounts(original[1][0], purchased_seconds=purchased,
+                                          billable_seconds=billable, commission_rate=original[1][1])
+        unchanged_second = hourly_seat_amounts(original[2][0], purchased_seconds=purchased,
+                                              billable_seconds=purchased, commission_rate=original[2][1])
+        self.assertEqual(updated_first, HourlySeatAmounts(500, 465, 35))
+        self.assertEqual(unchanged_second, HourlySeatAmounts(0, 800, 200))
+        self.assertEqual(sum(sum((row.refund_amount, row.provider_income, row.shop_income))
+                             for row in (updated_first, unchanged_second)), 2_000)
+        with self.assertRaises(SettlementError):
+            hourly_seat_amounts(1_000, purchased_seconds=purchased, billable_seconds=1_801, commission_rate=7)

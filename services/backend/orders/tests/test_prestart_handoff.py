@@ -91,7 +91,7 @@ class PrestartHandoffTest(APITransactionTestCase):
     def test_precise_reassignment_can_return_to_original_provider_without_rewriting_the_original_split(self):
         self.exercise_precise_prestart_handoff(return_initial=True)
 
-    def exercise_precise_prestart_handoff(self, *, return_initial=False):
+    def exercise_precise_prestart_handoff(self, *, return_initial=False, check_book_pause=None):
         from console.roi_period import service_payment_cost
         from django.conf import settings
         from engagement.default_funding_refunds import verified_sources
@@ -114,7 +114,15 @@ class PrestartHandoffTest(APITransactionTestCase):
         Wallet.objects.filter(pk__in=[wallet.pk for wallet in [*wallets, shop]]).update(coin_units_per_coin=100)
         self.service.price, self.service.commission_rate, self.service.commission_override = 150, 7, True
         self.service.save(update_fields=['price', 'commission_rate', 'commission_override'])
-        self.ok(self.recharge())
+        if check_book_pause:
+            self.login(self.admin)
+            self.ok(self.client.post('/api/admin/wallets/recharge/', {
+                'account_id': self.accounts[self.boss.pk].pk, 'amount': 200000, 'gift_amount': 10000,
+                'coin_units_per_coin': 100, 'trade_no': 'prestart-handoff-recharge',
+                'proof_image': flow.screenshot(), 'client_request_id': 'prestart-handoff-recharge',
+            }, format='multipart'))
+        else:
+            self.ok(self.recharge())
         Wallet.objects.filter(account=self.accounts[self.boss.pk]).update(
             coin_units_per_coin=100, balance=210000, total_recharge=200000, total_gift=10000,
         )
@@ -137,6 +145,8 @@ class PrestartHandoffTest(APITransactionTestCase):
             'old_provider_id': self.accounts[self.provider.pk].pk, 'new_provider_id': self.accounts[replacement.pk].pk,
             'split_type': 'PERCENT', 'split_value': 0, 'penalty_amount': 0,
         }]}
+        if check_book_pause:
+            check_book_pause(order, first_path, first_payload)
         result = self.ok(self.client.post(first_path, first_payload, format='json'))
         first_receipt = result['prestart_handoff_receipt']
         self.assertEqual((first_receipt['provider_income'], first_receipt['shop_income']), (1215, 285))
@@ -156,6 +166,8 @@ class PrestartHandoffTest(APITransactionTestCase):
                 **first_payload['transfers'][0], 'old_provider_id': self.accounts[replacement.pk].pk,
                 'new_provider_id': self.accounts[self.provider.pk].pk,
             }]}
+            if check_book_pause:
+                check_book_pause(order, first_path, back, original=(first_payload, first_receipt))
             second = self.ok(self.client.post(first_path, back, format='json'))['prestart_handoff_receipt']
             self.assertEqual((second['provider_income'], second['shop_income']), (1125, 375))
             denied = self.client.post(first_path, {**first_payload, 'client_request_id': 'precise-prestart-third'}, format='json')

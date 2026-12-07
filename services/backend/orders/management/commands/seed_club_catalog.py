@@ -89,7 +89,7 @@ class Command(BaseCommand):
             if row['purchase_mode'] == 'DIRECT' and not row['is_gift'] and (not row['platform'] or not row['security_level']):
                 raise CommandError('直接下单项缺少平台或适用难度：' + row['name'])
         existing = ServiceItem.objects.filter(catalog_key__in=keys).count()
-        self.stdout.write(f"核对 {len(rows)} 项价目；已存在 {existing} 项；上架 {sum(r['is_active'] for r in rows)} 项；说明 {len(book['articles'])} 篇。")
+        self.stdout.write(f"核对 {len(rows)} 项价目；已存在 {existing} 项；来源标为上架 {sum(r['is_active'] for r in rows)} 项；说明 {len(book['articles'])} 篇。")
         if not options['apply']:
             self.stdout.write('仅检查；使用 --apply 写入当前本地测试库。')
             return
@@ -128,10 +128,9 @@ class Command(BaseCommand):
                 defaults.update(gameplay=plays.get(row['group']), game_category=games[row['game']], service_category=gifts if row['is_gift'] else category, sort_order=order)
                 if row['cover'] in media:
                     defaults['cover_url'] = media[row['cover']]
-                # The reference can seed a new service, but a repeated local
-                # import must not erase the store's own price or gameplay rules.
+                # The source supplies initial values only for fields the store owns.
                 update_defaults = {key: value for key, value in defaults.items() if key not in
-                                   ('price', 'rules', 'fulfillment_provider_count', 'billing_provider_count')}
+                                   ('price', 'rules', 'fulfillment_provider_count', 'billing_provider_count', 'is_active')}
                 item, was_created = ServiceItem.objects.update_or_create(catalog_key=row['catalog_key'],
                     defaults=update_defaults, create_defaults=defaults)
                 item.full_clean()

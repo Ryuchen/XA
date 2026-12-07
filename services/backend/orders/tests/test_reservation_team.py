@@ -1,13 +1,15 @@
 from datetime import timedelta
 from io import BytesIO
 from tempfile import TemporaryDirectory
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connection
 from django.test import override_settings
 from django.utils import timezone
 from PIL import Image
-from rest_framework.test import APIClient
+from rest_framework.test import APIClient, APITransactionTestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
@@ -25,6 +27,9 @@ from wallet.models import Transaction, Wallet
 class TeamReservationDomainTest(ReservationApiTestBase):
     def setUp(self):
         super().setUp()
+        self.setup_team()
+
+    def setup_team(self):
         from console.room_confirmation_config import save_room_confirmation
         save_room_confirmation(60, 0, lambda *_: None)
         prepare_reservation_payment(self.boss_account)
@@ -203,6 +208,194 @@ class TeamReservationDomainTest(ReservationApiTestBase):
         booking.refresh_from_db()
         self.assertEqual(booking.status, 'CONVERTED')
 
+    def paid_started_hourly_team(self):
+        from orders.tests.test_release_flow import screenshot
+
+        booking = self.create_team()
+        decide(booking.pk, self.members[0], accept=True)
+        decide(booking.pk, self.members[1], accept=True)
+        boss = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(self.boss_account)[0])
+        result = boss.post(f'/api/orders/reservations/{booking.pk}/convert/', {
+            'expected_amount': 40000, 'client_request_id': 'team-seat-basis',
+        }, format='json')
+        self.assertEqual(result.data['code'], 0, result.data)
+        order = Order.objects.get(pk=result.data['data']['order']['id'])
+        with TemporaryDirectory(prefix='xa-team-preview-') as folder, override_settings(MEDIA_ROOT=folder):
+            for member in self.members[:2]:
+                client = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(member)[0])
+                started = client.post(f'/api/orders/orders/{order.pk}/start/',
+                                      {'entry_image': screenshot()}, format='multipart')
+                self.assertEqual(started.data['code'], 0, started.data)
+        order.refresh_from_db()
+        booking.refresh_from_db()
+        return order, booking
+
+    def test_paid_hourly_team_seat_reads_recorded_share_without_moving_funds(self):
+        from django.core.exceptions import ValidationError as ModelValidationError
+        from django.db import IntegrityError
+        from rest_framework.exceptions import PermissionDenied
+        from orders.early_completion_hours import preview_dual_hourly_seat, read_dual_hourly_seat_basis
+        from orders.models import DualHourlyAgreement, DualHourlyConfirmation
+        from orders.settlement import SettlementError
+        from stores.context import store_context
+
+        order, booking = self.paid_started_hourly_team()
+        payment = order.transactions.get(tx_type=Transaction.TxType.PAY)
+        for number, member in enumerate(self.members[:2], 1):
+            row = order.providers.get(provider_account=member)
+            terms = read_dual_hourly_seat_basis(order, number)
+            self.assertEqual((terms.provider_account_id, terms.payment_id, terms.original_amount, terms.paid_amount,
+                              terms.commission_rate, terms.coin_units_per_coin),
+                             (member.pk, payment.pk, 20000, 20000, row.commission_rate, 10))
+        at = order.in_service_at + timedelta(minutes=65)
+        with patch('orders.early_completion_hours.now', return_value=at):
+            buyer = preview_dual_hourly_seat(order.pk, 1, actor=self.boss_account, actual_seconds=3900)
+            target = preview_dual_hourly_seat(order.pk, 1, actor=self.members[0], actual_seconds=3900)
+            self.assertEqual(buyer, target)
+            self.assertEqual((buyer.refund_amount, buyer.provider_income + buyer.shop_income), (5_000, 15_000))
+            for outsider in self.members[1:]:
+                with self.assertRaises(PermissionDenied):
+                    preview_dual_hourly_seat(order.pk, 1, actor=outsider, actual_seconds=3900)
+            with store_context(None), self.assertRaises(PermissionDenied):
+                preview_dual_hourly_seat(order.pk, 1, actor=self.members[0], actual_seconds=3900)
+        from orders.early_completion_hours import EarlyCompletionConflict, confirm_dual_hourly_seat
+
+        booking.refresh_from_db()
+        with patch('orders.early_completion_hours.now', return_value=at):
+            first = confirm_dual_hourly_seat(order.pk, 1, actor=self.boss_account, actual_seconds=3900)
+            replay = confirm_dual_hourly_seat(order.pk, 1, actor=self.boss_account, actual_seconds=3900)
+            self.assertEqual(first.pk, replay.pk)
+            with self.assertRaises(PermissionDenied):
+                confirm_dual_hourly_seat(order.pk, 1, actor=self.members[1], actual_seconds=3900)
+            with self.assertRaises(EarlyCompletionConflict):
+                confirm_dual_hourly_seat(order.pk, 1, actor=self.members[0], actual_seconds=3899)
+            agreement = DualHourlyAgreement.objects.get(order=order, seat=booking.seats.get(number=1))
+            self.assertEqual(agreement.confirmations.count(), 1)
+            second = confirm_dual_hourly_seat(order.pk, 1, actor=self.members[0], actual_seconds=3900)
+        self.assertEqual((first.agreement_id, second.agreement_id), (agreement.pk, agreement.pk))
+        self.assertEqual((agreement.payment_id, agreement.actual_seconds, agreement.original_paid),
+                         (payment.pk, 3900, 20000))
+        for actor, cycle in ((self.members[1], self.members[1].business_cycle),
+                             (self.members[0], self.members[0].business_cycle + 1)):
+            with self.assertRaises(ModelValidationError):
+                DualHourlyConfirmation(agreement=agreement, party='PROVIDER', actor=actor,
+                                       business_cycle=cycle).clean()
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            DualHourlyConfirmation.objects.create(agreement=agreement, party='BOSS', actor=self.boss_account,
+                                                  business_cycle=self.boss_account.business_cycle)
+        self.assertEqual(list(agreement.confirmations.order_by('party').values_list('party', 'actor_id')),
+                         [('BOSS', self.boss_account.pk), ('PROVIDER', self.members[0].pk)])
+        self.assertFalse(order.dual_hourly_agreements.filter(seat=booking.seats.get(number=2)).exists())
+        from engagement.models import DefaultPaymentSource
+        from orders.early_completion_hours import plan_dual_hourly_seat_principal, prepare_dual_hourly_seat_refund
+
+        source = DefaultPaymentSource.objects.get(snapshot__order=order)
+        plan = plan_dual_hourly_seat_principal(order.pk, 1)
+        self.assertEqual((plan.payment_id, plan.source_id, plan.lot_id, plan.seat_number,
+                          plan.refund_amount, plan.coin_units_per_coin),
+                         (payment.pk, source.pk, source.allocation.lot_id, 1, 5_000, 10))
+        ready = prepare_dual_hourly_seat_refund(order.pk, 1)
+        replayed = prepare_dual_hourly_seat_refund(order.pk, 1)
+        self.assertEqual((ready.pk, ready.ready_source_id, ready.ready_amount, ready.coin_units_per_coin),
+                         (agreement.pk, source.pk, 5_000, 10))
+        self.assertEqual(ready.ready_at, replayed.ready_at)
+        with transaction.atomic():
+            DualHourlyAgreement.objects.filter(pk=ready.pk).update(ready_amount=4_999)
+            with self.assertRaisesRegex(SettlementError, '准备记录与目前凭证不一致'):
+                prepare_dual_hourly_seat_refund(order.pk, 1)
+            transaction.set_rollback(True)
+        with self.assertRaisesRegex(SettlementError, '双方确认'):
+            prepare_dual_hourly_seat_refund(order.pk, 2)
+        with transaction.atomic():
+            DefaultPaymentSource.objects.filter(pk=source.pk).update(refunded_amount=1)
+            with self.assertRaisesRegex(SettlementError, '付款来源不完整'):
+                plan_dual_hourly_seat_principal(order.pk, 1)
+            transaction.set_rollback(True)
+        source.refresh_from_db()
+        self.assertEqual(source.refunded_amount, 0)
+        row = order.providers.get(provider_account=self.members[0])
+        order.providers.filter(pk=row.pk).update(settlement_base=19999)
+        with self.assertRaisesRegex(SettlementError, '付款份额待核对'):
+            read_dual_hourly_seat_basis(order, 2)
+        with self.assertRaisesRegex(SettlementError, '付款份额待核对'):
+            preview_dual_hourly_seat(order.pk, 2, actor=self.boss_account, actual_seconds=3900)
+        order.refresh_from_db()
+        self.assertEqual(order.status, Order.Status.IN_SERVICE)
+        self.assertFalse(order.refund_records.exists())
+        self.assertEqual(list(order.transactions.values_list('tx_type', 'amount')), [('PAY', -40000)])
+        self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 60000)
+
+    @override_settings(REQUIRE_ORDER_EVIDENCE_IMAGES=True, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL')
+    def test_unaffected_seat_can_submit_completion_after_other_seat_is_prepared(self):
+        from orders.early_completion_hours import confirm_dual_hourly_seat, prepare_dual_hourly_seat_refund
+        from orders.early_completion_returns import has_posted_return
+        from orders.tests.test_release_flow import screenshot
+        from wallet.models import ProviderReport
+
+        order, _ = self.paid_started_hourly_team()
+        affected, unaffected = self.members[:2]
+        original_other = order.providers.get(provider_account=unaffected)
+        with patch('orders.early_completion_hours.now', return_value=order.in_service_at + timedelta(minutes=65)):
+            for party in (self.boss_account, affected):
+                confirm_dual_hourly_seat(order.pk, 1, actor=party, actual_seconds=3900)
+        ready = prepare_dual_hourly_seat_refund(order.pk, 1)
+        self.assertFalse(has_posted_return(order))
+        with TemporaryDirectory(prefix='xa-team-unaffected-') as folder, override_settings(MEDIA_ROOT=folder):
+            client = APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(unaffected)[0])
+            result = client.post(f'/api/orders/orders/{order.pk}/complete/',
+                                 {'completion_image': screenshot()}, format='multipart')
+            self.assertEqual(result.data['code'], 0, result.data)
+        order.refresh_from_db()
+        ready.refresh_from_db()
+        report = ProviderReport.objects.get(order=order, provider_account=unaffected)
+        affected_report = ProviderReport.objects.get(order=order, provider_account=affected)
+        self.assertTrue(report.completion_image)
+        self.assertFalse(affected_report.completion_image)
+        self.assertEqual((report.amount, report.commission_rate, report.status),
+                         (original_other.settlement_base, original_other.commission_rate, 'DRAFT'))
+        self.assertEqual((order.status, order.payment_status, order.settled_at, ready.ready_amount),
+                         (Order.Status.IN_SERVICE, Order.PaymentStatus.PAID, None, 5000))
+        self.assertFalse(has_posted_return(order))
+        self.assertFalse(order.refund_records.exists())
+        self.assertEqual(list(order.transactions.values_list('tx_type', 'amount')), [('PAY', -40000)])
+
+    def test_dual_hourly_seat_settlement_plan_balances_one_return_and_both_seats(self):
+        from orders.early_completion_hours import (
+            confirm_dual_hourly_seat, plan_dual_hourly_seat_settlement, prepare_dual_hourly_seat_refund,
+        )
+        from orders.settlement import SettlementError
+
+        self.team_service.commission_rate = 20
+        self.team_service.save(update_fields=['commission_rate'])
+        order, _ = self.paid_started_hourly_team()
+        affected, other = self.members[:2]
+        with patch('orders.early_completion_hours.now', return_value=order.in_service_at + timedelta(minutes=65)):
+            for party in (self.boss_account, affected):
+                confirm_dual_hourly_seat(order.pk, 1, actor=party, actual_seconds=3900)
+        with self.assertRaisesRegex(SettlementError, '退款准备凭证'):
+            plan_dual_hourly_seat_settlement(order.pk, 1)
+        prepare_dual_hourly_seat_refund(order.pk, 1)
+        self.team_service.commission_rate = 50
+        self.team_service.save(update_fields=['commission_rate'])
+
+        plan = plan_dual_hourly_seat_settlement(order.pk, 1)
+        self.assertEqual((plan.principal.refund_amount, plan.principal.coin_units_per_coin), (5_000, 10))
+        self.assertEqual((plan.affected_provider_account_id, plan.affected_provider_income, plan.affected_shop_income),
+                         (affected.pk, 12_000, 3_000))
+        self.assertEqual((plan.other_provider_account_id, plan.other_provider_income, plan.other_shop_income),
+                         (other.pk, 16_000, 4_000))
+        self.assertEqual(plan.original_payment_amount,
+                         plan.principal.refund_amount + plan.affected_provider_income
+                         + plan.other_provider_income + plan.shop_income)
+        with transaction.atomic():
+            Order.objects.filter(pk=order.pk).update(shop_income=7_999)
+            with self.assertRaisesRegex(SettlementError, '与原付款不符'):
+                plan_dual_hourly_seat_settlement(order.pk, 1)
+            transaction.set_rollback(True)
+        self.assertFalse(order.refund_records.exists())
+        self.assertEqual(list(order.transactions.values_list('tx_type', 'amount')), [('PAY', -40_000)])
+        self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 60_000)
+
     def test_paid_team_reservation_creates_room_in_same_transaction(self):
         from orders.models import OrderRoom
         self.team_service.room_enabled = True
@@ -369,3 +562,59 @@ class TeamReservationDomainTest(ReservationApiTestBase):
         self.assertNotEqual(client.post(path + 'convert/', payload, format='json').data['code'], 0)
         self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 67000)
         self.assertEqual(Transaction.objects.filter(order=booking.order, tx_type='PAY').count(), 1)
+
+
+@skipUnless(connection.vendor == 'mysql', 'Requires isolated MySQL row locks')
+@override_settings(LEGACY_FORCE_AUTH_COMPAT=False, PROVIDER_WECHAT_GATE_ENABLED=False)
+class TeamHourlyReadinessRaceTest(APITransactionTestCase):
+    setup_team = TeamReservationDomainTest.setup_team
+    create_team = TeamReservationDomainTest.create_team
+    paid_started_hourly_team = TeamReservationDomainTest.paid_started_hourly_team
+
+    def test_two_transactions_reuse_one_seat_preparation_without_posting_funds(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        from django.db import connections
+        from common.mysql_test_support import require_disposable_mysql
+        from orders.early_completion_hours import confirm_dual_hourly_seat, prepare_dual_hourly_seat_refund
+        from orders.models import DualHourlyAgreement
+        from stores.context import resolve_store, store_context
+
+        require_disposable_mysql(connection)
+        store = resolve_store()
+        self.enterContext(store_context(store))
+        ReservationApiTestBase.setUp(self)
+        self.setup_team()
+        order, _ = self.paid_started_hourly_team()
+        payment = order.transactions.get(tx_type='PAY')
+        with patch('orders.early_completion_hours.now', return_value=order.in_service_at + timedelta(minutes=65)):
+            for party in (self.boss_account, self.members[0]):
+                confirm_dual_hourly_seat(order.pk, 1, actor=party, actual_seconds=3900)
+
+        gate = Barrier(2, timeout=10)
+
+        def prepare():
+            conn = connections[store.database_alias]
+            try:
+                require_disposable_mysql(conn)
+                with conn.cursor() as cursor:
+                    cursor.execute('SELECT CONNECTION_ID()')
+                    session_id = cursor.fetchone()[0]
+                gate.wait()
+                with store_context(store):
+                    result = prepare_dual_hourly_seat_refund(order.pk, 1)
+                    return session_id, (result.pk, result.ready_at, result.ready_source_id, result.ready_amount)
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = [future.result(timeout=20) for future in (pool.submit(prepare), pool.submit(prepare))]
+        self.assertNotEqual(first[0], second[0])
+        self.assertEqual(first[1], second[1])
+        self.assertEqual(first[1][3], 5000)
+        self.assertEqual(DualHourlyAgreement.objects.filter(order=order, ready_at__isnull=False).count(), 1)
+        self.assertFalse(order.refund_records.exists())
+        self.assertEqual(list(order.transactions.values_list('pk', 'tx_type', 'amount')),
+                         [(payment.pk, 'PAY', -40000)])
+        self.assertEqual(Wallet.objects.get(account=self.boss_account).balance, 60000)

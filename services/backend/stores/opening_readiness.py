@@ -20,7 +20,7 @@ from support.assignment import selectable_cards
 from wallet.models import SystemConfig
 
 from .business_certificates import certificate_evidence
-from .hosts import DEFAULT_HOST_BINDINGS
+from .hosts import DEFAULT_HOST_BINDINGS, is_admin_host
 from .license_status import status_for_store
 from .media import verified_background_path
 from .opening_materials import order_notice_evidence, store_logo_present
@@ -144,6 +144,10 @@ def opening_readiness(store, permissions, *, license_status=None):
     from .models import StoreDomain
     domains = {host for host, slug in bindings.items() if slug == store.slug}
     domains.update(StoreDomain.objects.filter(store=store, active=True).values_list('hostname', flat=True))
+    # Match the serving router: a deployment binding overrides a directory
+    # claim, and the platform host is never a store entrance.
+    domains = {host for host in domains
+               if not is_admin_host(host) and bindings.get(host, store.slug) == store.slug}
     allowed_hosts = settings.ALLOWED_HOSTS or (['.localhost', '127.0.0.1', '[::1]'] if settings.DEBUG else [])
     usable_domains = sorted(host for host in domains if validate_host(host.lower(), allowed_hosts))
     add('store_domain', bool(usable_domains),

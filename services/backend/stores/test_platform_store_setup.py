@@ -414,6 +414,7 @@ class PlatformSetupTests(TransactionTestCase):
             self.assertEqual(current_rules()['version'], 0)
         self.assertTrue(PlatformAuditEvent.objects.filter(action='setup.points_terms_uncertain').exists())
 
+    @override_settings(STORE_FIRST_OPEN_ENABLED=True)
     def test_capacity_write_and_confirmation_reuse_store_rules_and_identify_platform_actor(self):
         with store_context(self.original):
             self.assertFalse(SystemConfig.objects.filter(key=CONFIG_KEY).exists())
@@ -444,8 +445,33 @@ class PlatformSetupTests(TransactionTestCase):
             confirmation = AdminAuditLog.objects.get(resource='store-setup-confirmation', object_id='capacity')
             self.assertEqual(confirmation.request_body['actor_kind'], 'platform')
             self.assertIsNone(confirmation.operator_account_id)
+        from stores.models import StoreRoutingRevision
+
+        def capacity_check(result):
+            return next(row['status'] for row in result['checks'] if row['key'] == 'capacity')
+
+        readiness_url = self.url + '/readiness'
+        before = self.client.get(readiness_url)
+        self.assertEqual(before.status_code, 200, before.content)
+        self.assertEqual(capacity_check(before.data['data']), 'READY')
         self.assertEqual(self.client.put(self.url + '/capacity', {'max_concurrent_orders': 5, 'version': 1}, format='json').status_code, 200)
         self.assertEqual(self.client.post(self.url + '/confirm/capacity', {'fingerprint': snapshot['fingerprint']}, format='json').status_code, 409)
+        blocked = self.client.post(readiness_url, {'confirm': True}, format='json')
+        self.assertEqual((blocked.status_code, blocked.data['errorCode']), (409, 'STORE_OPENING_BLOCKED'))
+        self.assertEqual(capacity_check(blocked.data['data']), 'BLOCKED')
+        self.branch.refresh_from_db()
+        self.assertEqual(self.branch.status, Store.Status.CONFIGURING)
+        self.assertFalse(StoreRoutingRevision.objects.filter(store=self.branch).exists())
+        self.assertFalse(PlatformAuditEvent.objects.filter(action='store.first_opened',
+                         target_store_slug=self.branch.slug).exists())
+
+        updated = {row['key']: row for row in self.client.get(self.url).data['data']['evidence']}
+        current_fingerprint = updated['capacity']['snapshot']['fingerprint']
+        self.assertNotEqual(current_fingerprint, snapshot['fingerprint'])
+        reconfirmed = self.client.post(self.url + '/confirm/capacity',
+                                      {'fingerprint': current_fingerprint}, format='json')
+        self.assertEqual(reconfirmed.status_code, 200, reconfirmed.content)
+        self.assertEqual(capacity_check(self.client.get(readiness_url).data['data']), 'READY')
 
     @override_settings(VIP_MONTHLY_DECISIONS_ENABLED=True)
     def test_monthly_cutover_is_store_local_one_time_and_audited(self):

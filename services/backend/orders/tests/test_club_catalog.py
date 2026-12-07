@@ -42,6 +42,29 @@ class ClubCatalogTest(APITestCase):
         self.assertEqual(counts,[Order.objects.count(), Wallet.objects.count(), Transaction.objects.count()])
         self.assertEqual(Announcement.objects.count(),4)
 
+    def test_reimport_keeps_a_store_delisted_service_unavailable(self):
+        service = self.find('常规物资单')
+        another = self.find('常规物资单', platform='MOBILE')
+        service.is_active = False
+        service.save(update_fields=['is_active'])
+
+        call_command('seed_club_catalog', apply=True, stdout=io.StringIO())
+
+        service.refresh_from_db()
+        self.assertFalse(service.is_active)
+        rows = self.client.get('/api/orders/services/').data['data']
+        visible_ids = {row['id'] for row in rows}
+        self.assertNotIn(service.id, visible_ids)
+        self.assertIn(another.id, visible_ids)
+        payload = {'service_id': service.id, 'game_rounds': 1,
+                   'game_region': '国服', 'game_nickname': '测试'}
+        for path in ('/api/orders/quote/', '/api/orders/create/'):
+            response = self.client.post(path, payload, format='json')
+            self.assertEqual(response.data['code'], 400, response.data)
+            self.assertIn('服务不存在或不可用', response.data['msg'])
+        self.assertFalse(Order.objects.exists())
+        self.assertFalse(Transaction.objects.exists())
+
     def test_current_tables_match_24_regular_and_20_bank_tiers(self):
         regular = ServiceItem.objects.filter(name__startswith='常规物资单 ·',is_active=True)
         bank = ServiceItem.objects.filter(name__startswith='物资银行单 ·',is_active=True)

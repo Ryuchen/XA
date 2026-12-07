@@ -102,3 +102,56 @@ class LicenseAccountAdmissionTests(TestCase):
         with store_context(self.second):
             with self.assertRaisesMessage(LicenseAdmissionError, '逐个核验'):
                 ClubAccount.objects.bulk_create([ClubAccount(username='bulk', account_type='BOSS', account_no='bulk')])
+
+    @override_settings(ALLOWED_HOSTS=['*'], LEGACY_FORCE_AUTH_COMPAT=False)
+    def test_expired_store_keeps_existing_read_and_online_renewal_restores_only_its_registration(self):
+        from unittest.mock import patch
+        from rest_framework.test import APIClient
+
+        with store_context(self.second):
+            existing = ClubAccount.objects.create_account(username='expiry-existing', account_type='BOSS')
+            access, _ = issue_account_tokens(existing)
+            self.owner.is_phone_verified = True
+            self.owner.save(update_fields=['is_phone_verified'])
+            owner_token, _ = issue_account_tokens(self.owner, auth_method='password_sms')
+        now = timezone.now()
+        self.license.starts_at = now - timedelta(days=30)
+        self.license.activated_at = now - timedelta(days=29)
+        self.license.ends_at = now - timedelta(days=8)
+        self.license.save(update_fields=['starts_at', 'activated_at', 'ends_at'])
+        existing_client = APIClient(HTTP_HOST='xa.esports.club', HTTP_AUTHORIZATION='Bearer ' + access)
+        anonymous = APIClient(HTTP_HOST='xa.esports.club')
+        neighbor = APIClient(HTTP_HOST='sl.esports.club')
+        registration = '/api/users/boss-registration/'
+        self.assertEqual(existing_client.get('/api/users/me/').status_code, 200)
+
+        def verified_payload(client):
+            with patch('users.boss_registration.send_verification_code') as send:
+                challenge = client.post(registration + 'sms/', {'phone': '13900008123'}, format='json')
+            self.assertEqual(challenge.status_code, 200, challenge.content)
+            return {'smsChallenge': challenge.data['data']['smsChallenge'],
+                    'smsCode': send.call_args.args[1], 'username': 'expiry-registration',
+                    'password': 'Synthetic-Password-2200'}
+
+        payload = verified_payload(anonymous)
+        refused = anonymous.post(registration, payload, format='json')
+        self.assertEqual(refused.status_code, 403, refused.content)
+        with store_context(self.second):
+            self.assertFalse(ClubAccount.objects.filter(username=payload['username']).exists())
+
+        _, renewal_code = issue(self.platform_token, store_slug=self.second.slug, tier='BASIC',
+                                kind='RENEW', starts_at=now, amount_due_fen=0,
+                                backdate_reason='隔离测试')
+        owner = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + owner_token)
+        activated = owner.post('/api/admin/license/activate', {'license_code': renewal_code}, format='json')
+        self.assertEqual(activated.status_code, 200, activated.content)
+        created = anonymous.post(registration, payload, format='json')
+        self.assertIn(created.status_code, (200, 201), created.content)
+        self.assertEqual(created.data['code'], 0, created.content)
+        self.assertEqual(existing_client.get('/api/users/me/').status_code, 200)
+        refused_neighbor = neighbor.post(registration, verified_payload(neighbor), format='json')
+        self.assertEqual(refused_neighbor.status_code, 403, refused_neighbor.content)
+        with store_context(self.first):
+            self.assertFalse(ClubAccount.objects.filter(username=payload['username']).exists())
+        with store_context(self.second):
+            self.assertEqual(ClubAccount.objects.filter(username=payload['username']).count(), 1)

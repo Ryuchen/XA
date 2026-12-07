@@ -1355,6 +1355,108 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
                 self.assertEqual(Wallet.objects.values_list('balance', 'coin_units_per_coin').get(account=buyers[store.slug]), ending)
                 self.assertEqual(PointFundingLot.objects.values_list('remaining', 'coin_units_per_coin').get(account=buyers[store.slug]), ending)
 
+    def test_staff_paid_prestart_reassignment_respects_store_pause_and_keeps_original_receipt(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from django.db import close_old_connections, connections
+        from rest_framework.test import APIClient
+
+        from orders.tests.test_prestart_handoff import PrestartHandoffTest
+        from site_messages.models import PrestartHandoffNotice
+        from stores.models import StoreDomain
+        from wallet.models import WalletBookWriteGate
+        from wallet.precision_upgrade import convert_live_wallets, pause_wallet_writes, resume_wallet_writes
+
+        self.enterContext(override_settings(WALLET_BOOK_WRITE_GATE_ENABLED=True, WALLET_HUNDREDTHS_API_ENABLED=True,
+            PRESTART_HANDOFF_ENABLED=True, PRESTART_HANDOFF_NOTICE_RECOVERY_ENABLED=True,
+            PROVIDER_LIFECYCLE_INTEGRATION_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False,
+            ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True, REQUIRE_RECHARGE_PROOF=True,
+            LICENSE_ACCOUNT_ADMISSION_ENABLED=False, LICENSE_BENEFIT_ENFORCEMENT=False,
+            BOSS_FUNDING_SELECTION_ENABLED=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False,
+            CELERY_TASK_ALWAYS_EAGER=False, STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory()),
+            ALLOWED_HOSTS=['sl.esports.club', 'xa.esports.club']))
+        for store, host in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), strict=True):
+            StoreDomain.objects.update_or_create(hostname=host, defaults={'store': store, 'active': True})
+        for store, host in zip(self.stores, ('sl.esports.club', 'xa.esports.club'), strict=True):
+            with self.subTest(store=store.slug), store_context(store):
+                WalletBookWriteGate.objects.get_or_create(pk=1)
+                self.assertTrue(pause_wallet_writes('prestart-handoff-prepare'))
+                self.assertTrue(convert_live_wallets(pause_request_id='prestart-handoff-prepare')['changed'])
+                self.assertTrue(resume_wallet_writes('prestart-handoff-prepare', expected_coin_units=100))
+                fixture = PrestartHandoffTest(
+                    methodName='test_precise_reassignment_can_return_to_original_provider_without_rewriting_the_original_split')
+                self.addCleanup(fixture.doCleanups)
+                fixture.client = APIClient(HTTP_HOST=host)
+                fixture.setUp()
+
+                def observe(execute, sql, params, many, context):
+                    self.assertNotIn(sql.lstrip().split(maxsplit=1)[0].upper(), ('INSERT', 'UPDATE', 'DELETE', 'REPLACE'))
+                    self.assertFalse(sql.rstrip().upper().endswith('FOR UPDATE'))
+                    return execute(sql, params, many, context)
+
+                def denied_after_revocation(path, payload, target, action):
+                    role = fixture.admin.admin_membership.roles.get()
+                    permissions = role.permissions
+
+                    def revoke():
+                        close_old_connections()
+                        try:
+                            with store_context(store):
+                                type(role).objects.filter(pk=role.pk).update(
+                                    permissions=[permission for permission in permissions if permission != 'order:dispatch'])
+                        finally:
+                            close_old_connections()
+
+                    with ThreadPoolExecutor(max_workers=1) as worker:
+                        def act_then_revoke(*args, **kwargs):
+                            result = action(*args, **kwargs)
+                            worker.submit(revoke).result(timeout=10)
+                            return result
+
+                        try:
+                            with patch(target, side_effect=act_then_revoke):
+                                denied = fixture.client.post(path, payload, format='json')
+                            self.assertEqual(denied.status_code, 403, denied.data)
+                        finally:
+                            type(role).objects.filter(pk=role.pk).update(permissions=permissions)
+
+                def check_pause(order, path, pending, *, original=None):
+                    other = next(item for item in self.stores if item.slug != store.slug)
+                    state = (order.prestart_handoffs.count(), order.transactions.count(), order.precise_settlement.shares.count(),
+                             PrestartHandoffNotice.objects.filter(status_log__order=order).count())
+                    pause_id = pending['client_request_id']
+                    self.assertTrue(pause_wallet_writes(pause_id))
+                    try:
+                        with store_context(other):
+                            self.assertFalse(WalletBookWriteGate.objects.filter(pk=1, paused=True).exists())
+                        with connections[store.database_alias].execute_wrapper(observe):
+                            denied = fixture.client.post(path, pending, format='json')
+                            self.assertEqual((denied.status_code, denied.data.get('errorCode')),
+                                             (503, 'WALLET_BOOK_WRITE_PAUSED'), denied.data)
+                            if original:
+                                payload, receipt = original
+                                replay = fixture.ok(fixture.client.post(path, payload, format='json'))
+                                self.assertEqual(replay['prestart_handoff_receipt'], receipt)
+                                conflict = fixture.client.post(path, {**payload, 'reason': '变更原改派原因'}, format='json')
+                                self.assertEqual((conflict.status_code, conflict.data.get('errorCode')),
+                                                 (409, 'PRESTART_HANDOFF_REQUEST_CONFLICT'), conflict.data)
+                        if original and store == self.stores[0]:
+                            from orders.precise_prestart_handoff import replay
+                            denied_after_revocation(path, payload, 'orders.precise_prestart_handoff.replay', replay)
+                        self.assertEqual((order.prestart_handoffs.count(), order.transactions.count(),
+                                          order.precise_settlement.shares.count(),
+                                          PrestartHandoffNotice.objects.filter(status_log__order=order).count()), state)
+                    finally:
+                        self.assertTrue(resume_wallet_writes(pause_id, expected_coin_units=100))
+                    if not original and store == self.stores[0]:
+                        from orders.financial_lock import lock_order_money
+                        denied_after_revocation(path, pending, 'orders.financial_lock.lock_order_money', lock_order_money)
+                        self.assertFalse(order.prestart_handoffs.exists())
+
+                fixture.exercise_precise_prestart_handoff(return_initial=True, check_book_pause=check_pause)
+
     def test_staff_prestart_refund_respects_store_pause_and_keeps_original_receipt(self):
         from concurrent.futures import ThreadPoolExecutor
         from tempfile import TemporaryDirectory

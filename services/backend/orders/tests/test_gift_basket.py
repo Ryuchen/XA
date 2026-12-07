@@ -55,6 +55,33 @@ class GiftBasketTests(APITestCase):
         self.assertEqual(naming.expires_at, expiry + timedelta(days=7))
         self.assertEqual(Broadcast.objects.filter(kind='GIFT').count(), 4)
 
+    def test_commission_threshold_is_per_gift_not_per_basket(self):
+        category = self.one.service_category
+        under = make_service(name='19.90 元', price=1990, service_category=category)
+        exact = make_service(name='20.00 元', price=2000, service_category=category)
+        payload = self.payload('basket-commission-boundary')
+        payload['items'] = [{'gift_service_id': item.pk, 'quantity': 1} for item in (under, exact)]
+        payload['expected_amount'] = 3990
+        result = self.send(payload)
+        self.assertEqual(result.data['code'], 0, result.data)
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.balance, 96010)
+        for service, rate, income, retained in ((under, 0, 1990, 0), (exact, 20, 1600, 400)):
+            order = Order.objects.get(customer_account=self.account, service=service)
+            self.assertEqual((order.amount, order.commission_rate, order.provider_income, order.shop_income),
+                             (service.price, rate, income, retained))
+            entries = [
+                (-service.price, 'GIFT', self.account.pk),
+                (income, 'GIFT', self.recipient.pk),
+                (-income, 'EARNINGS_FREEZE', self.recipient.pk),
+            ]
+            if retained:
+                entries.append((retained, 'SHOP_INCOME', None))
+            self.assertCountEqual(
+                Transaction.objects.filter(order=order).values_list('amount', 'tx_type', 'wallet__account_id'),
+                entries,
+            )
+
     def test_second_line_rejection_rolls_back_every_line_and_outbox(self):
         self.one.gift_naming_days = 0
         self.one.save()

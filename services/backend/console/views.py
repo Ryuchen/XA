@@ -1848,22 +1848,41 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         original_transfer = replay_ordinary(order, request) or replay_penalty(order, request)
         if original_transfer is not None:
             return original_transfer
-        if isinstance(original_id, str) and original_id and order.prestart_handoffs.filter(client_request_id=original_id).exists():
+        book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
+
+        def replay_handoff():
+            if (not isinstance(original_id, str) or not original_id
+                    or not order.prestart_handoffs.filter(client_request_id=original_id).exists()):
+                return None
             from orders.prestart_handoff import _commands
             from orders.precise_prestart_handoff import replay
+            from wallet.book_snapshot import read_wallet_book
             try:
                 commands, reason = _commands(request.data)
-                with transaction.atomic():
-                    order = Order.objects.select_for_update().get(pk=order.pk)
-                    original = replay(order, request.data, commands, reason, request.account)
+                with (read_wallet_book() if book_enabled else transaction.atomic()):
+                    orders = Order.objects.all() if book_enabled else Order.objects.select_for_update()
+                    original_order = orders.get(pk=order.pk)
+                    staff = current_transfer_staff(request.account) if book_enabled else request.account
+                    original = replay(original_order, request.data, commands, reason, staff)
                     if original is None:
                         raise HandoffReceiptReview('原改派回执待核对')
-                    data = {**self.get_serializer(order).data, 'prestart_handoff_receipt': original}
+                    data = {**self.get_serializer(original_order).data, 'prestart_handoff_receipt': original}
+                if book_enabled:
+                    current_transfer_staff(request.account)
             except HandoffRequestConflict as exc:
                 return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_REQUEST_CONFLICT', 'msg': str(exc)}, status=409)
             except IllegalTransitionError as exc:
                 return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_RECEIPT_REVIEW', 'msg': str(exc)}, status=409)
+            except (DatabaseError, ValueError, WalletAddressingError):
+                if not book_enabled:
+                    raise
+                return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE',
+                                 'msg': '钱包账本暂不可核对，请稍后重试'}, status=503)
             return Response({'code': 0, 'data': data, 'msg': '原改派已核对'})
+
+        original_handoff = replay_handoff()
+        if original_handoff is not None:
+            return original_handoff
         if requested_handoff and order.status != Order.Status.GRABBED:
             return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_STATE_CHANGED',
                              'msg': '订单当前已不可开工前改派，请重新读取'}, status=409)
@@ -1876,6 +1895,11 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             from orders.prestart_handoff import reassign
             try:
                 order, changes = reassign(order.pk, request.data, operator=request.account, operator_user=request.legacy_user)
+            except WalletBookWritePaused:
+                original_handoff = replay_handoff()
+                if original_handoff is not None:
+                    return original_handoff
+                raise
             except HandoffRequestConflict as exc:
                 return Response({'code': 409, 'errorCode': 'PRESTART_HANDOFF_REQUEST_CONFLICT', 'msg': str(exc)}, status=409)
             except HandoffReceiptReview as exc:

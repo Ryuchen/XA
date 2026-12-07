@@ -126,14 +126,18 @@ class SetupStageTests(TestCase):
 
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 'License控制库故障边界/多店隔离/平台财务提现/门店上下文路由属正式契约深水区（18-盘点 License控制库/多店隔离/平台财务待联调）；最终联调启用')
+    @override_settings(PLATFORM_IDENTITY_ENABLED=True, STORE_FIRST_OPEN_ENABLED=True)
     def test_setup_owner_can_configure_catalog_and_timeout_only_in_own_store(self):
         from orders.models import GameCategory, OrderTimeoutConfig, ServiceCategory, ServiceItem
+        from orders.reservation_deadlines import WINDOW_DEFAULTS
+
         client, response = self.login('setup-owner')
         self.assertEqual(response.status_code, 200, response.data)
         timeout = client.put('/api/admin/config/order-timeout/', {'minutes': 45, 'revision': 0}, format='json')
         self.assertEqual(timeout.status_code, 200, timeout.data)
         for path, values in (
-            ('reservation-deadlines', {'confirmation_minutes': 30, 'payment_minutes': 60, 'version': 0}),
+            ('reservation-deadlines', {'confirmation_minutes': 30, 'payment_minutes': 60, 'version': 0,
+                                       **WINDOW_DEFAULTS}),
             ('room-confirmation', {'minutes': 30, 'version': 0}),
         ):
             result = client.put('/api/admin/config/' + path + '/', values, format='json')
@@ -160,6 +164,28 @@ class SetupStageTests(TestCase):
             self.assertFalse(ServiceItem.objects.filter(name='初始化套餐').exists())
         self.assertEqual(client.get('/api/admin/orders/').status_code, 403)
         self.assertEqual(client.post('/api/admin/service-items/1/unlisted-action/', {}, format='json').status_code, 403)
+        from stores.models import PlatformAccount, PlatformRoleGrant
+        from stores.platform_auth import issue_tokens
+
+        reviewer = PlatformAccount.objects.create(username='setup-reviewer', phone='13800001881',
+                                                  is_phone_verified=True)
+        PlatformRoleGrant.objects.create(account=reviewer, role='SUPER_ADMIN', scope_slug='*')
+        token, _ = issue_tokens(reviewer, 'SMS', reviewer.phone)
+        platform = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + token)
+        readiness_url = f'/api/admin/platform/store-management/{self.branch.pk}/setup/readiness'
+        readiness = platform.get(readiness_url)
+        self.assertEqual(readiness.status_code, 200, readiness.content)
+        checks = {row['key']: row for row in readiness.data['data']['checks']}
+        self.assertEqual((checks['order_timeout']['status'], checks['services']['status']), ('READY', 'READY'))
+        self.assertIn('初始化套餐', [item['name'] for item in checks['service_configuration']['details']])
+        self.assertFalse(readiness.data['data']['can_open'])
+
+        public = APIClient(HTTP_HOST='xa.esports.club')
+        service_id = service.data['data']['id']
+        for path in ('/api/orders/services/', f'/api/orders/services/{service_id}/'):
+            denied = public.get(path)
+            self.assertEqual(denied.status_code, 403, denied.content)
+            self.assertNotContains(denied, '初始化套餐', status_code=403)
         self.branch.refresh_from_db()
         self.assertEqual(self.branch.status, Store.Status.CONFIGURING)
 
@@ -201,3 +227,29 @@ class SetupStageTests(TestCase):
         response = client.post('/api/admin/auth/password-login', {**credentials,
             'smsChallenge': sms.data['data']['smsChallenge'], 'smsCode': sender.call_args.args[1]}, format='json')
         self.assertEqual(response.status_code, 200, response.data)
+
+    def test_setup_owner_role_revocation_blocks_current_session_and_config_writes(self):
+        from orders.capacity import current_capacity_rules
+
+        client, login = self.login('setup-owner')
+        self.assertEqual(login.status_code, 200, login.data)
+        refresh = login.data['data']['refresh']
+        url = '/api/admin/config/provider-capacity/'
+        saved = client.put(url, {'max_concurrent_orders': 4, 'version': 0}, format='json')
+        self.assertEqual(saved.status_code, 200, saved.content)
+
+        with store_context(self.branch):
+            membership = self.owner.admin_membership
+            role = membership.roles.get(code='super_admin')
+            membership.roles.remove(role)
+            own_before = current_capacity_rules()
+
+        self.assertEqual(client.get('/api/admin/dictionaries/').status_code, 401)
+        self.assertEqual(client.post('/api/admin/auth/refresh', {'refresh': refresh},
+                                     format='json').status_code, 401)
+        rejected = client.put(url, {'max_concurrent_orders': 8, 'version': 1}, format='json')
+        self.assertEqual(rejected.status_code, 401, rejected.content)
+        with store_context(self.branch):
+            self.assertEqual(current_capacity_rules(), own_before)
+        with store_context(self.original):
+            self.assertEqual(current_capacity_rules()['version'], 0)

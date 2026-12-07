@@ -91,3 +91,39 @@ class OperatingLicenseTests(TestCase):
                 self.assertEqual(client.get(self.roi).status_code, 403)
                 self.assertEqual(client.post(self.cost, {}, format='json').status_code, 403)
             self.assertEqual(other.get(self.cost).status_code, 503)
+
+    def test_scheduled_downgrade_removes_roi_but_keeps_basic_cost_records(self):
+        from stores.license_codes import issue
+
+        staff = self.client_for(self.second, 'xa.esports.club', ['cost:view', 'cost:edit', 'roi:view'])
+        with store_context(self.second):
+            category = BusinessDictionaryItem.objects.create(type='COST_CATEGORY', code='DOWNGRADE',
+                                                             name='隔离成本')
+            self.owner.is_phone_verified = True
+            self.owner.save(update_fields=['is_phone_verified'])
+            owner_token, _ = issue_account_tokens(self.owner, auth_method='password_sms')
+        owner = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + owner_token)
+
+        def activate(tier, starts_at=None):
+            _, code = issue(self.platform_token, store_slug=self.second.slug, tier=tier, kind='CHANGE',
+                            starts_at=starts_at, amount_due_fen=0)
+            response = owner.post('/api/admin/license/activate', {'license_code': code}, format='json')
+            self.assertEqual(response.status_code, 200, response.content)
+
+        activate('ULTRA')
+        created = staff.post(self.cost, {'day': '2026-10-15', 'category': category.pk,
+                             'amount_fen': 1234, 'client_request_id': 'downgrade-cost'}, format='json')
+        self.assertEqual(created.status_code, 201, created.content)
+        pk = created.data['data']['id']
+        effective_at = timezone.now() + timedelta(minutes=10)
+        activate('PRO', starts_at=effective_at)
+        self.assertEqual(staff.get(self.roi).status_code, 200)
+
+        with patch('django.utils.timezone.now', return_value=effective_at):
+            self.assertEqual(staff.get(self.roi).status_code, 403)
+            detail = staff.get(f'{self.cost}{pk}/')
+            self.assertEqual(detail.status_code, 200, detail.content)
+            updated = staff.patch(f'{self.cost}{pk}/', {'amount_fen': 2345, 'revision': 1}, format='json')
+            self.assertEqual(updated.status_code, 200, updated.content)
+        with store_context(self.second):
+            self.assertEqual(OperatingCost.objects.get(pk=pk).amount_fen, 2345)

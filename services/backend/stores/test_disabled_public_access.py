@@ -232,3 +232,34 @@ class DisabledPublicAccessTests(TestCase):
 
         self.assertEqual(self.public.get(CURRENT_URL + '?store=xinan').status_code, 200)
         self.assertEqual(self.public.get(CLOSURE_URL, HTTP_X_STORE_SLUG='xinan').status_code, 200)
+
+    def test_only_fresh_reenable_resumes_store_access_without_touching_neighbor(self):
+        before = self.boss.get('/api/users/me/')
+        self.assertEqual(before.status_code, 200, before.content)
+        neighbor_time = self.first.updated_at
+        self.disable_second_store()
+        self.assertEqual(self.boss.get('/api/users/me/').status_code, 403)
+        old_revision = StoreRoutingRevision.objects.get(store=self.second).version
+
+        url = f'/api/admin/platform/store-management/{self.second.pk}'
+        current_stamp = self.second.updated_at.isoformat()
+        stale = self.platform.patch(url, {
+            'status': 'ACTIVE', 'expected_updated_at': '2000-01-01T00:00:00+00:00',
+        }, format='json')
+        self.assertEqual(stale.status_code, 409, stale.content)
+        self.assertEqual(StoreRoutingRevision.objects.get(store=self.second).version, old_revision)
+        self.assertEqual(self.boss.get('/api/users/me/').status_code, 403)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            reopened = self.platform.patch(url, {
+                'status': 'ACTIVE', 'expected_updated_at': current_stamp,
+            }, format='json')
+        self.assertEqual(reopened.status_code, 200, reopened.content)
+        revision = StoreRoutingRevision.objects.get(store=self.second).version
+        self.assertGreater(revision, old_revision)
+        signed = StoreRoutingSnapshot.objects.using('store_b').get(pk=1).payload
+        self.assertEqual((signed['revision'], signed['store']['status']), (revision, 'ACTIVE'))
+        self.assertEqual(self.boss.get('/api/users/me/').status_code, 200)
+        self.assertEqual(self.public.get(CLOSURE_URL).data['data']['status'], 'NOT_STARTED')
+        self.first.refresh_from_db()
+        self.assertEqual((self.first.status, self.first.updated_at), (Store.Status.ACTIVE, neighbor_time))

@@ -57,6 +57,78 @@ class StoreRoutingSnapshotTests(TransactionTestCase):
             self.assertIsNotNone(resolved)
             self.assertEqual((resolved.pk, resolved.database_alias), (store.pk, 'store_a'))
 
+    @override_settings(ISOLATED_CONTROL_PLANE=True, ALLOWED_HOSTS=['recover-route.test'],
+                       STORE_DATABASE_ALIASES=('store_a', 'store_b'))
+    def test_live_request_rebuilds_missing_signed_route_for_registered_store(self):
+        from club_accounts.models import StoreRoutingSnapshot
+        from stores.models import StoreDomain
+        from stores.routing_snapshot import lookup_domain
+
+        host = 'recover-route.test'
+        store = Store.objects.create(
+            slug='recover-route', name='恢复验证门店', database_alias='store_b',
+            status=Store.Status.ACTIVE, initialized_at=timezone.now(),
+        )
+        StoreDomain.objects.create(store=store, hostname=host, active=True)
+        client = APIClient(HTTP_HOST=host)
+        with TemporaryDirectory() as directory, override_settings(STORE_DOMAIN_INDEX_DIR=directory):
+            initial = client.get('/api/stores/current/')
+            self.assertEqual(initial.status_code, 200, initial.content)
+            signed = StoreRoutingSnapshot.objects.using('store_b').get(pk=1)
+            signed.delete(using='store_b')
+            self.assertIsNone(lookup_domain(host))
+
+            recovered = client.get('/api/stores/current/')
+            self.assertEqual(recovered.status_code, 200, recovered.content)
+            self.assertEqual(recovered['X-Store-Slug'], store.slug)
+            self.assertEqual(recovered.data['data']['status'], Store.Status.ACTIVE)
+            verified = lookup_domain(host)
+            self.assertIsNotNone(verified)
+            self.assertEqual((verified.pk, verified.slug, verified.database_alias),
+                             (store.pk, store.slug, 'store_b'))
+            self.assertFalse(StoreRoutingSnapshot.objects.using('store_a').exists())
+
+    @override_settings(ISOLATED_CONTROL_PLANE=True, PLATFORM_IDENTITY_ENABLED=True,
+                       ALLOWED_HOSTS=['admin.esports.club', 'old-route.test', 'xa.esports.club'],
+                       STORE_DATABASE_ALIASES=('store_a', 'store_b'))
+    def test_revoked_custom_domain_stays_closed_with_old_store_signature(self):
+        from club_accounts.models import StoreRoutingSnapshot
+        from stores.models import PlatformRoleGrant
+        from stores.routing_snapshot import lookup_domain
+
+        store, neighbor = [
+            Store.objects.update_or_create(slug=slug, defaults={
+                'name': slug, 'database_alias': alias,
+                'status': Store.Status.ACTIVE, 'initialized_at': timezone.now(),
+            })[0] for slug, alias in (('shenglang', 'store_a'), ('xinan', 'store_b'))
+        ]
+        actor = PlatformAccount.objects.create(username='route-super', phone='13800001881',
+                                               is_phone_verified=True)
+        PlatformRoleGrant.objects.create(account=actor, role='SUPER_ADMIN', scope_slug='*')
+        token, _ = issue_tokens(actor, 'SMS', actor.phone)
+        admin_client = APIClient(HTTP_HOST='admin.esports.club', HTTP_AUTHORIZATION='Bearer ' + token)
+        host = 'old-route.test'
+        public = APIClient(HTTP_HOST=host)
+        url = f'/api/admin/platform/store-management/{store.pk}/domains'
+        with TemporaryDirectory() as directory, override_settings(STORE_DOMAIN_INDEX_DIR=directory):
+            bound = admin_client.put(url, {'hostname': host, 'active': True, 'revision': 0}, format='json')
+            self.assertEqual(bound.status_code, 200, bound.content)
+            self.assertEqual(public.get('/api/stores/current/')['X-Store-Slug'], store.slug)
+            saved = StoreRoutingSnapshot.objects.using('store_a').values('payload', 'signature').get(pk=1)
+            revoked = admin_client.put(url, {'hostname': host, 'active': False, 'revision': 1}, format='json')
+            self.assertEqual(revoked.status_code, 200, revoked.content)
+            StoreRoutingSnapshot.objects.using('store_a').filter(pk=1).update(**saved)
+            self.assertIsNone(lookup_domain(host))
+            self.assertEqual(public.get('/api/stores/current/').status_code, 404)
+            attempted_transfer = admin_client.put(
+                f'/api/admin/platform/store-management/{neighbor.pk}/domains',
+                {'hostname': host, 'active': True, 'revision': 2}, format='json',
+            )
+            self.assertEqual(attempted_transfer.status_code, 409, attempted_transfer.content)
+            neighbor_public = APIClient(HTTP_HOST='xa.esports.club').get('/api/stores/current/')
+            self.assertEqual(neighbor_public.status_code, 200, neighbor_public.content)
+            self.assertEqual(neighbor_public['X-Store-Slug'], neighbor.slug)
+
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 'License控制库故障边界/多店隔离/平台财务提现/门店上下文路由属正式契约深水区（18-盘点 License控制库/多店隔离/平台财务待联调）；最终联调启用')
     def test_signed_route_is_store_and_database_bound_and_cannot_undo_disable(self):
