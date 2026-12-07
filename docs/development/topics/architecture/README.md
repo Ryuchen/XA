@@ -382,6 +382,29 @@ class DomainError(Exception):
 
 验证：`stores` 838 项（含 common、config）26F+25E，与基线逐条相同；`ruff` 全绿。
 
+### 第 7 轮：`fail` 归一 + 防回归基线
+
+**一处语义两个帮手**：`common/api_envelope.error_response(status, code, msg)` 和 `fail(msg, status, code=)`
+产出同一个错误体，但 `fail` 不设 no-store（业务视图里 219 处），等于漏了「错误响应不回缓存」。
+现在 `fail` 只做参数顺序转换、委托给 `error_response`，实现只有一份，缓存头一并修好；补一条
+「两者同构」的契约测试。
+
+**1700 处旧错误体不硬改，改成只减不增**：视图里手写的 `Response({'code': N, 'msg': ...})` 统计到
+**1728 处 / 122 个文件**。它们缺 `errorCode`，但前端只在需要分支的接口读 `errorCode`（108 处引用），
+一次性替换等于给 1728 个接口临时编业务码，风险高于收益。改成棘轮基线：
+
+- `services/backend/config/architecture_baseline.json`：每个文件记一个处数；
+- `services/backend/config/test_architecture_baseline.py`：新增一处即失败，改提示语不影响；
+  同时守住两条零容忍规则——视图里不得再出现 Django `JsonResponse`（`common/` 与微信 MP 协议除外），
+  不得再出现纯转发的 `_response(payload)` / `_error(status, msg)`；
+- CI 在 `ruff check` 之后单独跑这一步（不连数据库、约 9 秒）。
+
+**新增接口的规矩**：需要前端按业务码分支的用 `error_response`/`fail`（带 `errorCode`）；
+纯展示用途、无分支需求的沿用旧体，但**不许再加新的**。收紧基线时手工把 JSON 里的数字改小。
+
+验证：`fail` 改造后 `stores` 760 项 26F+25E、`wallet` 823 项 13F+28E、`orders` 3647 项 619F+199E，
+三项均与基线逐条相同；守卫 3 项通过；`ruff` 全绿。
+
 「用例数 +19」待查：两树同样在 `--settings=config.test_settings` 下跑全量，唯一结构性差异是第 3、5 轮里
 把 `common/test_access_redaction.py` 移到 `config/`、把 `users/api_contracts.py` 的 `PasswordSmsError` 留在原形状，
 不足以解释 19；已记为待查项，判据以「失败向量逐条相同 + 13 个 app 逐条相同」为准。

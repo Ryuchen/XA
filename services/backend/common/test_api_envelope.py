@@ -38,6 +38,14 @@ class ErrorPayloadTests(SimpleTestCase):
             {'code': 400, 'errorCode': 'PLATFORM_LOGIN_INVALID', 'msg': '缺少参数'},
         )
 
+    def test_fail_is_the_same_response_as_error_response(self):
+        response = fail('暂不可用', 503, code='UNAVAILABLE')
+        self.assertEqual(response['Cache-Control'], 'no-store')
+        self.assertEqual(response['Pragma'], 'no-cache')
+        self.assertEqual(
+            response.data, error_response(503, 'UNAVAILABLE', '暂不可用').data,
+        )
+
     def test_fail_requires_business_code(self):
         with self.assertRaises(TypeError):
             fail('缺少参数')  # noqa: PLW0108 - 故意漏传 code

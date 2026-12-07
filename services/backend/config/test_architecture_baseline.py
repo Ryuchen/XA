@@ -1,0 +1,118 @@
+"""架构基线守卫：历史遗留写法只许减少，不许新增。
+
+第 6 轮把中间件与路由兜底的错误体统一到 `common.api_envelope`。视图里还有 1700 多处
+手写的 `Response({'code': N, 'msg': ...})`——它们缺 `errorCode`、也不带 no-store。
+一次性机械替换等于给 1700 个接口临时编业务码，收益低于风险；正确做法是让它只减不增：
+基线按文件记下处数，新增一处即失败，改提示语不影响（提示语是文案，不是结构）。
+
+收紧基线时手工把 `architecture_baseline.json` 里的数字改小或删掉整行，不要整体重写。
+新增接口请直接用 `common.api_envelope.error_response(...)` / `fail(...)`。
+"""
+import ast
+import json
+import unittest
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+BASELINE = Path(__file__).resolve().parent / 'architecture_baseline.json'
+SKIP_PARTS = ('__pycache__', 'migrations', 'tests', 'static', 'media')
+
+
+def _iter_modules():
+    for path in sorted(BASE_DIR.rglob('*.py')):
+        rel = path.relative_to(BASE_DIR)
+        if any(part in SKIP_PARTS for part in rel.parts):
+            continue
+        if path.name.startswith('test_'):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding='utf-8'))
+        except SyntaxError:  # 非本应用管辖的文件不动它
+            continue
+        yield rel, tree
+
+
+def _legacy_error_bodies(tree):
+    total = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, 'attr', '')
+        if name not in ('Response', 'JsonResponse') or not node.args:
+            continue
+        payload = node.args[0]
+        if not isinstance(payload, ast.Dict):
+            continue
+        keys = [k.value if isinstance(k, ast.Constant) else None for k in payload.keys]
+        if 'code' not in keys or 'msg' not in keys:
+            continue
+        code = payload.values[keys.index('code')]
+        if isinstance(code, ast.Constant) and isinstance(code.value, int) and 100 <= code.value < 600:
+            total += 1
+    return total
+
+
+class LegacyErrorBodyBaselineTest(unittest.TestCase):
+    """新增 `{'code': N, 'msg': ...}` 会失败，删掉旧的会让基线变松（可手工收紧）。"""
+
+    def test_no_new_legacy_error_bodies(self):
+        baseline = json.loads(BASELINE.read_text(encoding='utf-8'))['legacy_error_bodies']
+        grown = {}
+        for rel, tree in _iter_modules():
+            count = _legacy_error_bodies(tree)
+            allowed = baseline.get(str(rel), 0)
+            if count > allowed:
+                grown[str(rel)] = {'baseline': allowed, 'now': count}
+        self.assertEqual(
+            grown, {},
+            '这些文件新写入了旧式错误体，请改用 common.api_envelope.error_response/fail，'
+            '并同步把 architecture_baseline.json 里的数字收紧。',
+        )
+
+    #: 微信 MP 服务器消息协议不是本仓库 API 外壳，保留 `{'code': 'FAIL', 'message': ...}`。
+    JSONRESPONSE_ALLOWED = {'wallet/wechat_recharge_views.py'}
+
+    def test_never_uses_django_jsonresponse_outside_common(self):
+        offenders = []
+        for rel, tree in _iter_modules():
+            if rel.parts and rel.parts[0] == 'common':
+                continue
+            if str(rel) in self.JSONRESPONSE_ALLOWED:
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else getattr(func, 'attr', '')
+                if name == 'JsonResponse':
+                    offenders.append(f'{rel}:{node.lineno}')
+        self.assertEqual(
+            offenders, [],
+            '中间件/纯 Django 视图请用 common.api_envelope.django_error_response；'
+            'DRF 视图请用 error_response/fail（JsonResponse 只有 common/health 例外）。',
+        )
+
+    def test_generic_envelope_helpers_are_gone(self):
+        """第 3 轮删掉的 `_response(payload)` / `_error(status, msg)` 是纯外壳转发，不得再出现。
+
+        仍保留的三处不是重复实现，而是「外壳 + 额外行为」，删掉会把行为散到调用方：
+        `stores/platform_store_payroll.py::_response(data)` 加 no-store、
+        `wallet/store_card_admin.py::_response(request, data)` 打业务审计标记、
+        `users/provider_registration.py::_error(message, status, fields)` 带字段级错误。
+        """
+        offenders = []
+        for rel, tree in _iter_modules():
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.FunctionDef) or node.name not in ('_response', '_error'):
+                    continue
+                body = [n for n in node.body if not isinstance(n, (ast.Expr,))]  # 去掉 docstring
+                is_pure = (
+                    len(body) == 1
+                    and isinstance(body[0], ast.Return)
+                    and isinstance(body[0].value, ast.Call)
+                    and len(body[0].value.args) <= 1
+                )
+                if is_pure:
+                    offenders.append(f'{rel}:{node.lineno}')
+        self.assertEqual(offenders, [], '纯外壳转发请直接用 common.api_envelope，不要再包一层。')

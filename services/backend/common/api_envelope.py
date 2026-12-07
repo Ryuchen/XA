@@ -65,8 +65,13 @@ def error_from(exc):
 
 
 def fail(message, status=400, *, code):
-    """业务失败响应。`code` 必须显式给出，避免抄错到别的模块的默认业务码。"""
-    return Response(error_payload(status, code, message), status=status)
+    """业务失败响应，等同 `error_response(status, code, message)`。
+
+    保留这个名字是因为视图里「先写提示语、再写状态码」读起来更顺；两种写法产出
+    完全相同的错误体与缓存头（`error_response` 是唯一实现，这里只转参数顺序）。
+    `code` 必须显式给出，避免抄错到别的模块的默认业务码。
+    """
+    return error_response(status, code, message)
 
 class NoStoreCacheMixin:
     """敏感视图统一不回缓存。
