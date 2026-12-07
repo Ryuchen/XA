@@ -490,4 +490,5 @@ class DomainError(Exception):
 | `dd3988d3` | 领域异常统一 `DomainError` + 修掉 4 个真实回归 |
 | `f7941761` | 中间件/路由兜底错误体统一走 `api_envelope` |
 | `7f5732c8` | `fail` 归一 + 旧错误体只减不增基线守卫 |
+| `ae9e346f` | 开关写法收口（`common/booleans` + `common/params`）+ 薪酬闸门三层兜底合并 |
 | `cc3f4e96` | 记账本节的盘点与待确认项 |
