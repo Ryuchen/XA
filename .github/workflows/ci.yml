@@ -46,6 +46,10 @@ jobs:
       # 后端静态检查：规则集见 services/backend/ruff.toml（未使用导入/变量、重复定义、
       # 未定义名、取反比较、无意义表达式等零误报的规则）。
       - run: ruff check .
+      # 模块依赖守卫：跨 app 依赖边只许减少，不许新增（基线见 scripts/backend-layering-baseline.json）。
+      - name: Module layering guard
+        run: python3 scripts/check_backend_layering.py
+        working-directory: .
       - run: python manage.py check
       - run: python manage.py test --settings=config.test_settings --noinput
       - run: python manage.py test support orders.tests.test_release_flow orders.tests.test_release_websocket console.test_bootstrap --settings=config.migration_test_settings --noinput

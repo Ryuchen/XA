@@ -6,6 +6,7 @@
 
 | 领域 | 范围 | 文档数 |
 | --- | --- | --- |
+| [architecture](architecture/) | 架构治理：跨 app 依赖地图、canonical 实现收口、模块拆分与防回归守卫 | 1 |
 | [account-auth](account-auth/) | 账号认证与生命周期：登录/OTP/短信、微信绑定与头像、退店、注销、私有文件周期 | 7 |
 | [config-init](config-init/) | 配置与当前读：系统字典、配置锁后核对、通行证/提现/积分抵扣配置读取 | 12 |
 | [deposit](deposit/) | 押金：押金缴纳、退押金、收益解冻与补差核对 | 7 |
@@ -26,6 +27,10 @@
 | [store-init](store-init/) | 建店与初始化：开业前逐项核对、新店初始化、开店配置与事务审计 | 29 |
 
 ## 全部专题
+
+### architecture
+
+- [架构治理：地图、偏离清单与执行记录](architecture/README.md)
 
 ### account-auth
 
