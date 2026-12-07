@@ -203,7 +203,7 @@ export function PlatformWithdrawals({ revision, financeScopes }: { revision: num
     }
     finally { setBusy(false) }
   }
-  return <section className="mt-6 space-y-3" aria-labelledby="platform-withdraw-title">
+  return <section className="saas-section space-y-4" aria-labelledby="platform-withdraw-title">
     <h2 id="platform-withdraw-title" className="text-lg font-semibold">平台提现审核</h2>
     <p className="text-sm text-muted-foreground">门店初审后由平台财务终审；实际线下打款后登记凭据，冻结资金才正式记账。</p>
     {import.meta.env.DEV && <p className="text-xs text-muted-foreground">开发环境中的记录包含隔离验收数据。</p>}

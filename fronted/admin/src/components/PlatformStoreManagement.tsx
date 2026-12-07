@@ -73,7 +73,7 @@ export function PlatformStoreManagement({ revision, profile, canSetup, canEditCl
       setError(cause instanceof Error ? cause.message : "操作结果未确认，请刷新后核对")
     } finally { setBusy(false) }
   }
-  return <section className="mt-6 space-y-4 rounded-lg border p-4">
+  return <section className="saas-section space-y-4">
     <div className="flex items-center justify-between gap-4"><div><h2 className="text-lg font-semibold">门店管理</h2><p className="text-sm text-muted-foreground">每家门店使用独立业务库；新店初始化后进入待配置。</p></div><Button disabled={loading || !data || !!error || !!editor} onClick={() => start("create")}>新增门店</Button></div>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {loading && <p className="text-sm text-muted-foreground">正在读取门店…</p>}

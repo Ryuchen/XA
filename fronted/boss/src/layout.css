@@ -1,45 +1,212 @@
-:root { --radius: 8px; }
-.boss-app { font-size: 16px; line-height: 1.65; }
-.boss-app[data-h5-density="compact"] .boss-order-card { padding: 12px; }
-.boss-app .boss-custom-support { max-width: 112px; min-height: 44px; overflow-wrap: anywhere; white-space: normal; line-height: 1.4; }
-@media (max-width: 640px) { .boss-app:has(.boss-custom-support) .boss-header-brand { min-width: 0; flex-shrink: 1; } }
-.boss-app .boss-workspace { margin-left: 0; min-width: 0; }
-.boss-app .boss-topbar { height: 64px; padding: 0; background: color-mix(in oklab, var(--background) 90%, transparent); backdrop-filter: blur(20px); }
-.boss-header-inner { display: flex; align-items: center; gap: 12px; width: 100%; height: 100%; max-width: 1120px; margin-inline: auto; padding-inline: 24px; }
-.boss-header-brand { display: flex; flex-shrink: 0; align-items: center; gap: 8px; border-radius: 8px; }
-.boss-header-brand > img { width: 32px; height: 32px; }
-.boss-header-brand > span { display: block; min-width: 0; }
-.boss-header-brand strong { display: block; max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; line-height: 20px; }
-.boss-header-brand small { display: block; font-size: 12px; line-height: 16px; color: var(--muted-foreground); }
-.boss-header-nav { display: flex; align-items: center; gap: 4px; }
-.boss-header-nav > a { display: flex; flex-shrink: 0; align-items: center; gap: 8px; height: 44px; padding-inline: 12px; border-radius: 8px; color: var(--muted-foreground); font-size: 14px; white-space: nowrap; }
-.boss-header-nav > a:hover { background: var(--accent); color: var(--accent-foreground); }
-.boss-header-nav > a.active { background: color-mix(in oklab, var(--primary) 10%, transparent); color: var(--boss-link); font-weight: 500; }
-.boss-store-name { max-width: 112px; }
-.boss-app .boss-topbar-actions { margin-left: auto; gap: 4px; flex-shrink: 0; }
-.boss-header-account { display: none; width: 36px; height: 36px; place-items: center; border: 1px solid var(--border); border-radius: 50%; background: color-mix(in oklab, var(--primary) 10%, transparent); color: var(--boss-link); font-size: 14px; font-weight: 600; }
-.dark :is([data-slot="dropdown-menu-content"], [data-slot="dialog-content"], [data-slot="alert-dialog-content"]) .text-primary { color: var(--sidebar-primary); }
-.boss-app .boss-content { width: 100%; max-width: 1120px; padding: 16px 24px 48px; }
-.boss-app .boss-content[data-page="login"] { padding: 0; }
-.boss-app .boss-bottom-nav { display: none; }
-@media (min-width: 640px) { .boss-header-account { display: grid; } }
-@media (min-width: 768px) { .boss-header-inner { gap: 20px; } }
+:root {
+  --radius: 8px;
+}
+.boss-app {
+  font-size: 16px;
+  line-height: 1.65;
+}
+.boss-app[data-h5-density="compact"] .boss-order-card {
+  padding: 12px;
+}
+.boss-app .boss-custom-support {
+  max-width: 112px;
+  min-height: 44px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.4;
+}
+@media (max-width: 640px) {
+  .boss-app:has(.boss-custom-support) .boss-header-brand {
+    min-width: 0;
+    flex-shrink: 1;
+  }
+}
+.boss-app .boss-workspace {
+  margin-left: 0;
+  min-width: 0;
+}
+.boss-app .boss-topbar {
+  height: 64px;
+  padding: 0;
+  background: color-mix(in oklab, var(--background) 90%, transparent);
+  backdrop-filter: blur(20px);
+}
+.boss-header-inner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  height: 100%;
+  max-width: 1120px;
+  margin-inline: auto;
+  padding-inline: 24px;
+}
+.boss-header-brand {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  border-radius: 8px;
+}
+.boss-header-brand > img {
+  width: 32px;
+  height: 32px;
+}
+.boss-header-brand > span {
+  display: block;
+  min-width: 0;
+}
+.boss-header-brand strong {
+  display: block;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+.boss-header-brand small {
+  display: block;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted-foreground);
+}
+.boss-header-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.boss-header-nav > a {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding-inline: 12px;
+  border-radius: 8px;
+  color: var(--muted-foreground);
+  font-size: 14px;
+  white-space: nowrap;
+}
+.boss-header-nav > a:hover {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+.boss-header-nav > a.active {
+  background: color-mix(in oklab, var(--primary) 10%, transparent);
+  color: var(--boss-link);
+  font-weight: 500;
+}
+.boss-store-name {
+  max-width: 112px;
+}
+.boss-app .boss-topbar-actions {
+  margin-left: auto;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.boss-header-account {
+  display: none;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--primary) 10%, transparent);
+  color: var(--boss-link);
+  font-size: 14px;
+  font-weight: 600;
+}
+.dark
+  :is(
+    [data-slot="dropdown-menu-content"],
+    [data-slot="dialog-content"],
+    [data-slot="alert-dialog-content"]
+  )
+  .text-primary {
+  color: var(--sidebar-primary);
+}
+.boss-app .boss-content {
+  width: 100%;
+  max-width: 1120px;
+  padding: 16px 24px 48px;
+}
+.boss-app .boss-content[data-page="login"] {
+  padding: 0;
+}
+.boss-app .boss-bottom-nav {
+  display: none;
+}
+@media (min-width: 640px) {
+  .boss-header-account {
+    display: grid;
+  }
+}
+@media (min-width: 768px) {
+  .boss-header-inner {
+    gap: 20px;
+  }
+}
 @media (min-width: 768px) and (max-width: 1023px) {
-  .boss-header-inner { gap: 12px; }
-  .boss-header-brand strong, .boss-store-name { max-width: 64px; }
-  .boss-header-nav > a { gap: 6px; padding-inline: 6px; }
+  .boss-header-inner {
+    gap: 12px;
+  }
+  .boss-header-brand strong,
+  .boss-store-name {
+    max-width: 64px;
+  }
+  .boss-header-nav > a {
+    gap: 6px;
+    padding-inline: 6px;
+  }
 }
 @media (max-width: 767px) {
-  .boss-header-inner { padding-inline: 12px; }
-  .boss-header-brand strong, .boss-store-name { max-width: 64px; }
-  .boss-header-nav { display: none; }
-  .boss-app .boss-content { padding: 8px 16px calc(128px + env(safe-area-inset-bottom)); }
-  .boss-app .boss-content:is([data-page="service"], [data-page="checkout"]) { padding-bottom: calc(200px + env(safe-area-inset-bottom)); }
-  .boss-app .boss-content[data-page="login"] { padding: 0; }
-  .boss-app .boss-bottom-nav { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); inset-inline: 12px; bottom: calc(12px + env(safe-area-inset-bottom)); padding: 4px 8px; border: 1px solid var(--border); border-radius: 12px; background: color-mix(in oklab, var(--background) 75%, transparent); backdrop-filter: blur(20px); box-shadow: 0 10px 15px -3px rgb(0 0 0 / 10%), 0 4px 6px -4px rgb(0 0 0 / 10%); }
-  .boss-app .boss-bottom-nav > a { min-height: 48px; gap: 4px; border-radius: 6px; font-size: 12px; }
+  .boss-header-inner {
+    padding-inline: 12px;
+  }
+  .boss-header-brand strong,
+  .boss-store-name {
+    max-width: 64px;
+  }
+  .boss-header-nav {
+    display: none;
+  }
+  .boss-app .boss-content {
+    padding: 8px 16px calc(128px + env(safe-area-inset-bottom));
+  }
+  .boss-app .boss-content:is([data-page="service"], [data-page="checkout"]) {
+    padding-bottom: calc(200px + env(safe-area-inset-bottom));
+  }
+  .boss-app .boss-content[data-page="login"] {
+    padding: 0;
+  }
+  .boss-app .boss-bottom-nav {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    inset-inline: 12px;
+    bottom: calc(12px + env(safe-area-inset-bottom));
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: color-mix(in oklab, var(--background) 75%, transparent);
+    backdrop-filter: blur(20px);
+    box-shadow:
+      0 10px 15px -3px rgb(0 0 0 / 10%),
+      0 4px 6px -4px rgb(0 0 0 / 10%);
+  }
+  .boss-app .boss-bottom-nav > a {
+    min-height: 48px;
+    gap: 4px;
+    border-radius: 6px;
+    font-size: 12px;
+  }
 }
-@media (max-width: 359px) { .boss-header-brand > span { display: none; } }
+@media (max-width: 359px) {
+  .boss-header-brand > span {
+    display: none;
+  }
+}
 
 .boss-auth-required {
   display: grid;
@@ -100,5 +267,21 @@
     min-height: 320px;
     margin: 16px auto;
     padding: 32px 20px;
+  }
+}
+.boss-app .boss-page-title p {
+  font-size: 14px;
+  line-height: 24px;
+}
+:root:has(.boss-app) [role="alert"] > :last-child {
+  margin-bottom: 0;
+}
+:root:has(.boss-app) [role="alert"] > svg {
+  flex-shrink: 0;
+}
+@media (max-width: 767px) {
+  .boss-app .boss-page-title p {
+    font-size: 12px;
+    line-height: 20px;
   }
 }

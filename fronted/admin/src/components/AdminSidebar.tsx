@@ -50,9 +50,11 @@ interface AdminSidebarProps {
   domains: NavigationDomain[]
   activeDomainId?: string
   currentPath: string
-  store: StoreInfo
+  store?: StoreInfo
   brandName: string
   platformAdmin: boolean
+  workspace?: "store" | "platform"
+  className?: string
   canDispatch: boolean
   onQuickDispatch: () => void
   expanded: boolean
@@ -68,6 +70,8 @@ export function AdminSidebar({
   store,
   brandName,
   platformAdmin,
+  workspace = "store",
+  className = "",
   canDispatch,
   onQuickDispatch,
   expanded,
@@ -97,13 +101,25 @@ export function AdminSidebar({
     !expanded && flyout && browsedDomain?.path === currentPath
   const panelVisible = expanded || flyoutVisible
   const searchResults = searchNavigation(domains, search)
-  const showDispatchCommand = canDispatch && search.trim().split(/\s+/).every(term => "快捷派单 客服手动派单 创建订单".includes(term))
+  const showDispatchCommand =
+    canDispatch &&
+    search
+      .trim()
+      .split(/\s+/)
+      .every((term) => "快捷派单 客服手动派单 创建订单".includes(term))
   const resultCount = searchResults.length + Number(showDispatchCommand)
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
-        if (event.isComposing || (!searchOpen && document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]'))) return
+        if (
+          event.isComposing ||
+          (!searchOpen &&
+            document.querySelector(
+              '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]'
+            ))
+        )
+          return
         event.preventDefault()
         setFlyout(false)
         setSearchOpen(true)
@@ -189,8 +205,8 @@ export function AdminSidebar({
   return (
     <aside
       ref={sidebarRef}
-      className="admin-sidebar"
-      aria-label="后台业务导航"
+      className={`admin-sidebar ${className}`}
+      aria-label={workspace === "platform" ? "平台业务导航" : "后台业务导航"}
       data-admin-sidebar
       data-sidebar-expanded={expanded}
       data-sidebar-locked={locked}
@@ -201,7 +217,9 @@ export function AdminSidebar({
         <div className="admin-rail-brand" data-admin-brand title={brandName}>
           <StoreLogo
             store={
-              platformAdmin ? { name: brandName, slug: "platform" } : store
+              workspace === "platform" || platformAdmin
+                ? { name: brandName, slug: "platform" }
+                : store || { name: brandName, slug: "admin" }
             }
             className="size-9"
           />
@@ -235,7 +253,9 @@ export function AdminSidebar({
               }}
             >
               <div className="admin-search-heading">
-                <strong><label htmlFor="admin-function-search">搜索功能与操作</label></strong>
+                <strong>
+                  <label htmlFor="admin-function-search">搜索功能与操作</label>
+                </strong>
                 <kbd>Ctrl / ⌘ K</kbd>
                 <Button
                   type="button"
@@ -258,7 +278,10 @@ export function AdminSidebar({
                   onChange={(event) => setSearch(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.nativeEvent.isComposing) return
-                    const firstResult = resultsRef.current?.querySelector<HTMLElement>("button, a")
+                    const firstResult =
+                      resultsRef.current?.querySelector<HTMLElement>(
+                        "button, a"
+                      )
                     if (event.key === "ArrowDown") {
                       event.preventDefault()
                       firstResult?.focus()
@@ -295,22 +318,34 @@ export function AdminSidebar({
                 data-admin-sidebar-search-results
                 ref={resultsRef}
                 onKeyDown={(event) => {
-                  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return
-                  const current = (event.target as HTMLElement).closest("a, button")
+                  if (event.key !== "ArrowUp" && event.key !== "ArrowDown")
+                    return
+                  const current = (event.target as HTMLElement).closest(
+                    "a, button"
+                  )
                   if (!current) return
                   event.preventDefault()
-                  const next = event.key === "ArrowDown" ? current.nextElementSibling : current.previousElementSibling
+                  const next =
+                    event.key === "ArrowDown"
+                      ? current.nextElementSibling
+                      : current.previousElementSibling
                   if (next instanceof HTMLElement) next.focus()
-                  else if (event.key === "ArrowUp") searchInputRef.current?.focus()
+                  else if (event.key === "ArrowUp")
+                    searchInputRef.current?.focus()
                 }}
               >
-                {showDispatchCommand && <button type="button" onClick={() => {
-                  selectPage("orders")
-                  onQuickDispatch()
-                }}>
-                  <span>快捷派单</span>
-                  <small>操作 · 打开派单表单</small>
-                </button>}
+                {showDispatchCommand && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      selectPage("orders")
+                      onQuickDispatch()
+                    }}
+                  >
+                    <span>快捷派单</span>
+                    <small>操作 · 打开派单表单</small>
+                  </button>
+                )}
                 {searchResults.map((feature) => (
                   <NavLink
                     key={feature.path}
@@ -327,7 +362,11 @@ export function AdminSidebar({
                   <p>没有找到可访问的功能，请尝试其他关键词。</p>
                 )}
               </nav>
-              {resultCount > 0 && <small className="admin-search-summary">↑ ↓ 选择　Enter 打开　Esc 关闭</small>}
+              {resultCount > 0 && (
+                <small className="admin-search-summary">
+                  ↑ ↓ 选择　Enter 打开　Esc 关闭
+                </small>
+              )}
             </PopoverContent>
           </Popover>
         </div>
@@ -425,7 +464,7 @@ export function AdminSidebar({
             )}
           </Button>
         </div>
-        {platformAdmin && (
+        {platformAdmin && workspace === "store" && (
           <div className="admin-panel-store">
             <span>当前管理门店</span>
             <AdminStoreSwitcher expanded />
@@ -474,7 +513,9 @@ export function AdminSidebar({
                       <button
                         type="button"
                         className="admin-group-toggle"
-                        data-current-group={center.features.some(feature => `/${feature.path}` === currentPath)}
+                        data-current-group={center.features.some(
+                          (feature) => `/${feature.path}` === currentPath
+                        )}
                         aria-expanded={!closed}
                         aria-controls={`admin-group-${center.id}`}
                         onClick={() =>

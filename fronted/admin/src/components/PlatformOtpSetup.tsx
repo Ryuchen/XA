@@ -40,7 +40,7 @@ export function PlatformOtpSetup() {
     } catch (cause) { setError(cause instanceof Error ? cause.message : "取消绑定失败") }
     finally { setBusy(false) }
   }
-  return <section className="mt-6 max-w-xl space-y-3 rounded-lg border p-4" aria-label="平台验证器设置">
+  return <section className="saas-section max-w-3xl space-y-4" aria-label="平台验证器设置">
     <h2 className="font-semibold">手机验证器</h2>
     <div className="flex items-center gap-2 text-sm"><Status value={bound} label={bound == null ? undefined : bound ? "已绑定" : "未绑定"} readState={bound === null ? reading ? "loading" : error ? "error" : "unread" : undefined} />
       {bound !== null && <span>{bound ? "下次密码登录默认使用动态验证码。" : "绑定后密码登录默认使用动态验证码，也可切换短信。"}</span>}</div>

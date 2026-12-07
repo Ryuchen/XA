@@ -71,15 +71,20 @@ export async function renderProject(project,options={}){
   const glyphCache=options.force?{}:await readJSON(glyphFile,{}),glyphs={},missing=[];
   const needed=new Set(pages.flatMap(p=>p.elements.flatMap(e=>e.type==='text'?[e.id]:e.type==='art'?e.ids:[])));
   for(const request of plan.requests.filter(r=>needed.has(r.id))){
+    if(request.font!=='MiSans')throw new Error('旧版 layout.json 需要重新生成，保证所有文字使用 MiSans。');
     const key=hash(JSON.stringify([request.text,request.font,request.style]));
     request.cacheKey=key;
     if(!glyphCache[key])missing.push({...request,id:key});
   }
   if(missing.length){
-    if(process.platform!=='win32')throw new Error('当前转曲器使用 Windows System.Drawing；此环境需要替换字体轮廓工具或沿用已有转曲 SVG。');
+    if(!['darwin','win32'].includes(process.platform))throw new Error('当前转曲支持 macOS CoreText 和 Windows System.Drawing。');
     const input=path.join(cacheDir,'new-text.json'),output=path.join(cacheDir,'new-outlines.json');
     await fs.writeFile(input,JSON.stringify(missing));
+    if(process.platform==='darwin'){
+      execFileSync('swift',[path.join(here,'outline-text.swift'),input,output],{stdio:'inherit'});
+    }else{
     console.log(execFileSync('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(here,'outline-text.ps1'),'-InputFile',input,'-OutputFile',output],{encoding:'utf8'}).trim());
+    }
     Object.assign(glyphCache,await readJSON(output));
     await fs.writeFile(glyphFile,JSON.stringify(glyphCache));
   }

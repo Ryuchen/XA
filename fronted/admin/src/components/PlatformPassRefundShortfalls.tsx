@@ -56,7 +56,7 @@ export function PlatformPassRefundShortfalls({ revision }: { revision: number })
     return () => { current = false }
   }, [selected, page, revision, detailReadVersion])
 
-  return <section className="mt-6 space-y-3" aria-labelledby="pass-shortfalls-title">
+  return <section className="saas-section space-y-4" aria-labelledby="pass-shortfalls-title">
     <h2 id="pass-shortfalls-title" className="text-lg font-semibold">通行证退款待补资金</h2>
     <p className="text-sm text-muted-foreground">按门店显示退款时登记的店币缺口；积分返还单独核对。登记缺口不会随补款核销改变。</p>
     {import.meta.env.DEV && <p className="text-xs text-muted-foreground">开发环境中的记录包含隔离验收数据。</p>}

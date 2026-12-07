@@ -46,7 +46,7 @@ export function makeLayout(content,options={}){
     if(!Number.isFinite(content.guarantee.lootThreshold[t.mode]))throw new Error('缺少该模式保障门槛');
   }
 const ink='#213F53', secondary='#567486', gold='#A96620', teal='#187C78', white='#FFFDF7';
-const CN='Microsoft YaHei UI', NUM='Bahnschrift', ART='Noto Sans SC Black';
+const CN='MiSans', NUM='MiSans', ART='MiSans';
 const requests=[], ids=new Map();
 function fontRequest(text,font=CN,style=1){
   const key=JSON.stringify([String(text),font,style]);

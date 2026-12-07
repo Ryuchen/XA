@@ -224,3 +224,9 @@ esports-club-posters/
 ## 第三方资源署名
 
 手绘风格库来自 yang0 的 [handraw-style](https://github.com/yang0/handraw-style)（MIT 附加署名要求）。本技能只引用其风格与色彩编号体系，不复制其图库；使用时保留作者名与原仓库地址。
+
+## 字体
+
+标题、正文、价格统一使用官方 MiSans。AI 只出无字底图，交付文字以真实字体排版，不用生成模型模仿字形。
+
+macOS 转曲用 CoreText，读取用户字体目录中的官方 Regular/Bold；Windows 需先安装官方 MiSans。旧项目先重建 layout.json，不能直接沿用旧字体转曲缓存。

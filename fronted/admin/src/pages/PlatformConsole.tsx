@@ -1,23 +1,35 @@
-import { PlatformReadStatus, PlatformStoreStatus } from "@/components/PlatformStoreStatus"
-import { DataValue, DataRegion } from "@/components/page-data-state"
-import { useEffect, useMemo, useState } from "react"
-import { NavLink, Navigate, Route, Routes } from "react-router"
 import {
-  Building2,
+  PlatformReadStatus,
+  PlatformStoreStatus,
+} from "@/components/PlatformStoreStatus"
+import { DataValue, DataRegion } from "@/components/page-data-state"
+import { useEffect, useLayoutEffect, useMemo, useState } from "react"
+import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router"
+import {
+  ChevronDown,
+  ChevronRight,
+  CircleHelp,
   ClipboardList,
   Headphones,
-  LayoutDashboard,
   LogOut,
   Moon,
-  Package,
+  RefreshCw,
   ShieldCheck,
-  ScrollText,
   Sun,
   Users,
-  WalletCards,
 } from "lucide-react"
 import { formatDateTime, useResource, syncThemeColor } from "@xa/shared"
 import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { AdminSidebar } from "@/components/AdminSidebar"
+import type { NavigationDomain } from "@/lib/navigation"
 import {
   clearPlatformSession,
   PLATFORM_AUTHORIZATION_DENIED_EVENT,
@@ -69,8 +81,15 @@ export default function PlatformConsole() {
   )
   useEffect(() => {
     const refreshIdentity = () => setRevision((value) => value + 1)
-    globalThis.addEventListener(PLATFORM_AUTHORIZATION_DENIED_EVENT, refreshIdentity)
-    return () => globalThis.removeEventListener(PLATFORM_AUTHORIZATION_DENIED_EVENT, refreshIdentity)
+    globalThis.addEventListener(
+      PLATFORM_AUTHORIZATION_DENIED_EVENT,
+      refreshIdentity
+    )
+    return () =>
+      globalThis.removeEventListener(
+        PLATFORM_AUTHORIZATION_DENIED_EVENT,
+        refreshIdentity
+      )
   }, [])
   const [dark, setDark] = useState(() =>
     document.documentElement.classList.contains("dark")
@@ -83,8 +102,11 @@ export default function PlatformConsole() {
   const profile =
     !identity.error && !identity.loading ? identity.data : undefined
   const stores = useMemo(
-    () => !directory.error && !directory.loading ? directory.data?.results || [] : [],
-    [directory.data, directory.error, directory.loading],
+    () =>
+      !directory.error && !directory.loading
+        ? directory.data?.results || []
+        : [],
+    [directory.data, directory.error, directory.loading]
   )
   const superAdmin =
     profile?.grants.some(
@@ -93,64 +115,193 @@ export default function PlatformConsole() {
   const finance =
     superAdmin ||
     profile?.grants.some((grant) => grant.role === "FINANCE") === true
-  const financeScopes = profile?.grants.filter(grant => grant.role === "FINANCE").map(grant => grant.scope_slug) ?? []
-  const storeAccess = finance || profile?.grants.some(grant => grant.role === "SUPER_ADMIN") === true
+  const financeScopes =
+    profile?.grants
+      .filter((grant) => grant.role === "FINANCE")
+      .map((grant) => grant.scope_slug) ?? []
+  const storeAccess =
+    finance ||
+    profile?.grants.some((grant) => grant.role === "SUPER_ADMIN") === true
   const orderRole = profile ? hasPlatformOrderRole(profile) : false
   const orders = profile ? hasPlatformOrderReadAccess(profile) : false
+  const location = useLocation()
+  const navigate = useNavigate()
   const navigation = [
     {
-      to: "/platform/overview",
-      label: "平台总览",
-      icon: LayoutDashboard,
+      path: "platform/overview",
+      title: "平台总览",
       visible: true,
+      keywords: ["工作台", "汇总", "俱乐部"],
     },
     {
-      to: "/platform/clubs",
-      label: "入驻俱乐部",
-      icon: Building2,
+      path: "platform/clubs",
+      title: "入驻俱乐部",
       visible: storeAccess,
+      keywords: ["门店", "保证金", "闭店"],
     },
     {
-      to: "/platform/orders",
-      label: "统一订单",
-      icon: ClipboardList,
+      path: "platform/orders",
+      title: "统一订单",
       visible: orders,
+      keywords: ["订单", "支付", "履约"],
     },
     {
-      to: "/platform/modules",
-      label: "模块与购买",
-      icon: Package,
+      path: "platform/modules",
+      title: "模块与购买",
       visible: superAdmin,
+      keywords: ["模块", "授权", "H5"],
     },
     {
-      to: "/platform/compliance",
-      label: "内容合规",
-      icon: ScrollText,
+      path: "platform/compliance",
+      title: "内容合规",
       visible: superAdmin,
+      keywords: ["合规", "规则", "内容"],
     },
     {
-      to: "/platform/finance",
-      label: "平台财务",
-      icon: WalletCards,
+      path: "platform/finance",
+      title: "平台财务",
       visible: finance,
+      keywords: ["提现", "退款", "资金"],
     },
     {
-      to: "/platform/accounts",
-      label: "平台账号",
-      icon: Users,
+      path: "platform/accounts",
+      title: "平台账号",
       visible: superAdmin,
+      keywords: ["人员", "账号", "授权"],
     },
     {
-      to: "/platform/security",
-      label: "账号安全",
-      icon: ShieldCheck,
+      path: "platform/security",
+      title: "账号安全",
       visible: true,
+      keywords: ["验证器", "动态验证码", "安全"],
     },
   ].filter((item) => item.visible)
+  const features = (paths: string[]) =>
+    navigation.filter((item) => paths.includes(item.path))
+  const domains = (
+    [
+      {
+        id: "overview",
+        title: "平台工作台",
+        centers: [
+          {
+            id: "platform-overview",
+            title: "数据概览",
+            icon: "Odometer",
+            features: features(["platform/overview"]),
+          },
+        ],
+      },
+      {
+        id: "platform-stores",
+        title: "俱乐部运营",
+        centers: [
+          {
+            id: "platform-store-business",
+            title: "俱乐部与订单",
+            icon: "Shop",
+            features: features(["platform/clubs", "platform/orders"]),
+          },
+          {
+            id: "platform-store-product",
+            title: "产品与合规",
+            icon: "Goods",
+            features: features(["platform/modules", "platform/compliance"]),
+          },
+        ],
+      },
+      {
+        id: "finance",
+        title: "平台财务",
+        centers: [
+          {
+            id: "platform-finance",
+            title: "财务处理",
+            icon: "Wallet",
+            features: features(["platform/finance"]),
+          },
+        ],
+      },
+      {
+        id: "system",
+        title: "平台设置",
+        centers: [
+          {
+            id: "platform-system",
+            title: "账号与安全",
+            icon: "Setting",
+            features: features(["platform/accounts", "platform/security"]),
+          },
+        ],
+      },
+    ] satisfies NavigationDomain[]
+  )
+    .map((domain) => ({
+      ...domain,
+      centers: domain.centers
+        .map((center) => ({
+          ...center,
+          features: center.features.filter((feature) => feature.visible),
+        }))
+        .filter((center) => center.features.length),
+    }))
+    .filter((domain) => domain.centers.length)
+  const activeDomain = domains.find((domain) =>
+    domain.centers.some((center) =>
+      center.features.some(
+        (feature) => `/${feature.path}` === location.pathname
+      )
+    )
+  )
+  const currentFeature = activeDomain?.centers
+    .flatMap((center) => center.features)
+    .find((feature) => `/${feature.path}` === location.pathname)
+  const [sidebarLocked, setSidebarLocked] = useState(() => {
+    try {
+      return (
+        localStorage.getItem("xa:fronted:platform:sidebar:locked") === "true"
+      )
+    } catch {
+      return false
+    }
+  })
+  const [sidebarExpanded, setSidebarExpanded] = useState(() => {
+    if (sidebarLocked) return true
+    try {
+      return (
+        sessionStorage.getItem("xa:fronted:platform:sidebar:expanded") ===
+        "true"
+      )
+    } catch {
+      return false
+    }
+  })
+  const changeSidebarExpanded = (expanded: boolean) => {
+    setSidebarExpanded(expanded)
+    try {
+      sessionStorage.setItem(
+        "xa:fronted:platform:sidebar:expanded",
+        String(expanded)
+      )
+    } catch {}
+  }
+  const toggleSidebarLock = () => {
+    const locked = !sidebarLocked
+    setSidebarLocked(locked)
+    try {
+      if (locked)
+        localStorage.setItem("xa:fronted:platform:sidebar:locked", "true")
+      else localStorage.removeItem("xa:fronted:platform:sidebar:locked")
+    } catch {}
+    if (locked) changeSidebarExpanded(true)
+  }
+  useLayoutEffect(() => {
+    window.scrollTo({ top: 0, left: 0, behavior: "instant" })
+  }, [location.pathname])
   function logout() {
     clearPlatformSession()
-    location.hash = "/login"
-    location.reload()
+    window.location.hash = "/login"
+    window.location.reload()
   }
   const forbidden = (
     <section className="saas-section">
@@ -161,209 +312,331 @@ export default function PlatformConsole() {
     </section>
   )
   return (
-    <div className="platform-shell">
-      <aside className="platform-sidebar">
-        <div className="flex items-center gap-3 px-2">
-          <Building2 className="size-7 text-primary" />
-          <div>
-            <p className="font-semibold">电竞俱乐部 SaaS</p>
-            <p className="mt-1 text-xs text-muted-foreground">平台运营中心</p>
-          </div>
-        </div>
-        <nav aria-label="平台主导航">
-          {navigation.map((item) => (
-            <NavLink key={item.to} to={item.to}>
-              <item.icon className="size-4" />
-              {item.label}
-            </NavLink>
-          ))}
-        </nav>
-        <div className="mt-auto space-y-3 border-t pt-4">
-          <p className="px-2 text-xs text-muted-foreground">
-            独立平台身份
-            <br />
-            业务归属各俱乐部
-          </p>
-          <Button variant="outline" className="w-full" onClick={logout}>
-            <LogOut className="size-4" />
-            退出登录
-          </Button>
-        </div>
-      </aside>
-      <main id="main-content" tabIndex={-1} className="platform-main">
-        <header className="platform-topbar">
-          <div>
-            <p className="font-semibold">
-              {profile?.nickname || profile?.username || "平台管理"}
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {superAdmin
-                ? "平台超级管理员 · 获授权俱乐部"
-                : finance
-                  ? "平台财务 · 按财务授权范围"
-                  : "平台人员 · 按独立授权范围"}
-            </p>
+    <div
+      className={`admin-application platform-shell ${sidebarExpanded ? "platform-shell-expanded" : "platform-shell-collapsed"}`}
+    >
+      <AdminSidebar
+        className="platform-sidebar"
+        workspace="platform"
+        domains={domains}
+        activeDomainId={activeDomain?.id}
+        currentPath={location.pathname}
+        brandName="电竞管理系统"
+        platformAdmin
+        canDispatch={false}
+        onQuickDispatch={() => {}}
+        expanded={sidebarExpanded}
+        onExpandedChange={changeSidebarExpanded}
+        locked={sidebarLocked}
+        onToggleLock={toggleSidebarLock}
+      />
+      <div className="platform-workspace">
+        <header className="admin-topbar platform-topbar">
+          <div className="platform-breadcrumb" aria-label="当前位置">
+            <span>平台运营中心</span>
+            {activeDomain && (
+              <>
+                <ChevronRight aria-hidden="true" />
+                <span>{activeDomain.title}</span>
+              </>
+            )}
+            <ChevronRight aria-hidden="true" />
+            <strong>{currentFeature?.title || "平台管理"}</strong>
           </div>
           <div className="flex items-center gap-2">
             <Button
               variant="ghost"
               size="icon"
-              aria-label={dark ? "切换浅色" : "切换深色"}
+              className="account-login-theme-toggle"
+              aria-label={dark ? "切换为浅色模式" : "切换为深色模式"}
               onClick={() => setDark((value) => !value)}
             >
-              {dark ? <Sun size={18} /> : <Moon size={18} />}
+              {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
             </Button>
             <Button
-              variant="outline"
+              variant="ghost"
               disabled={identity.loading || directory.loading}
               onClick={() => setRevision((value) => value + 1)}
             >
-              刷新平台
+              <RefreshCw
+                className={
+                  identity.loading || directory.loading
+                    ? "size-4 animate-spin"
+                    : "size-4"
+                }
+              />
+              刷新
             </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="ghost"
+                  className="platform-account-trigger"
+                  aria-label="打开平台账号菜单"
+                >
+                  <span className="platform-account-avatar">
+                    {(profile?.nickname || profile?.username || "管").slice(
+                      0,
+                      1
+                    )}
+                  </span>
+                  <span className="platform-account-name">
+                    {profile?.nickname || profile?.username || "平台管理"}
+                  </span>
+                  <ChevronDown className="size-3.5 shrink-0" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-64">
+                <DropdownMenuLabel className="leading-5">
+                  <span className="block text-sm font-medium text-foreground">
+                    {profile?.nickname || profile?.username || "平台管理"}
+                  </span>
+                  <span className="mt-1 block truncate">
+                    {profile?.username || "当前平台账号"}
+                  </span>
+                  <span className="mt-1 block truncate">
+                    {superAdmin
+                      ? "平台超级管理员"
+                      : finance
+                        ? "平台财务"
+                        : "平台人员"}
+                  </span>
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel className="flex items-start gap-2 leading-5 whitespace-normal">
+                  <CircleHelp className="mt-1 size-4 shrink-0" />
+                  独立平台授权；业务数据仍归属各俱乐部。
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() => navigate("/platform/security")}
+                >
+                  <ShieldCheck className="size-4" />
+                  账号安全
+                </DropdownMenuItem>
+                <DropdownMenuItem variant="destructive" onSelect={logout}>
+                  <LogOut className="size-4" />
+                  退出登录
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
         </header>
-        <Feedback
-          message={identity.error?.message || directory.error?.message}
-          retry={() => setRevision((value) => value + 1)}
-        />
-        {identity.loading ? (
-          <p role="status" className="p-6 text-sm text-muted-foreground">
-            正在核验平台身份与授权…
-          </p>
-        ) : (
-          profile && (
-            <Routes>
-              <Route
-                path="/platform/overview"
-                element={
-                  <PlatformOverview
-                    superAdmin={superAdmin}
-                    stores={stores}
-                    revision={revision} storesLoading={directory.loading} storesKnown={!!directory.data && !directory.loading && !directory.error} storesError={directory.error?.message} storesRetry={directory.reload}
-                  />
-                }
-              />
-              <Route
-                path="/platform/clubs"
-                element={
-                  storeAccess ? (
-                    <div className="space-y-6">
-                      <PageHeader title="入驻俱乐部" description="按平台授权维护门店资料，或核对各店保证金合同、线下收退和闭店公示。" />
-                      {profile.capabilities?.includes("STORE_MANAGEMENT_V1") ? (
-                        superAdmin ? <PlatformStoreManagement
-                          revision={revision}
-                          profile={profile}
-                          canSetup={profile.capabilities.includes("PLATFORM_SETUP_V1")}
-                          canEditClocks={profile.capabilities.includes("PLATFORM_CLOCKS_V1")}
-                          canEditDeposit={profile.capabilities.includes("PLATFORM_DEPOSIT_V1")}
-                          canEditWithdraw={profile.capabilities.includes("PLATFORM_WITHDRAW_V1")}
-                          onChanged={() => setRevision((value) => value + 1)}
-                        /> : directory.loading && !directory.data ? <p role="status" className="text-sm text-muted-foreground">正在读取授权门店…</p> : <PlatformGuaranteeClosureDirectory key={revision} stores={stores} profile={profile} revision={revision} />
-                      ) : (
-                        <p className="saas-note">俱乐部入驻管理暂未开放，请联系平台。</p>
-                      )}
-                    </div>
-                  ) : forbidden
-                }
-              />
-              <Route
-                path="/platform/orders"
-                element={
-                  orderRole ? (
-                    <PlatformOrders
-                      profile={profile}
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="admin-content platform-content"
+        >
+          <Feedback
+            message={identity.error?.message || directory.error?.message}
+            retry={() => setRevision((value) => value + 1)}
+          />
+          {identity.loading ? (
+            <p role="status" className="p-6 text-sm text-muted-foreground">
+              正在核验平台身份与授权…
+            </p>
+          ) : (
+            profile && (
+              <Routes>
+                <Route
+                  path="/platform/overview"
+                  element={
+                    <PlatformOverview
+                      superAdmin={superAdmin}
                       stores={stores}
+                      revision={revision}
                       storesLoading={directory.loading}
+                      storesKnown={
+                        !!directory.data &&
+                        !directory.loading &&
+                        !directory.error
+                      }
                       storesError={directory.error?.message}
                       storesRetry={directory.reload}
                     />
-                  ) : (
-                    forbidden
-                  )
-                }
-              />
-              <Route
-                path="/platform/modules"
-                element={
-                  superAdmin ? (
-                    <PlatformModulesPage profile={profile} stores={stores} />
-                  ) : (
-                    forbidden
-                  )
-                }
-              />
-              <Route
-                path="/platform/compliance"
-                element={
-                  superAdmin ? (
-                    <div className="space-y-6">
-                      <PageHeader title="内容合规" description="维护平台合规规则版本，按门店核对内容校验留痕；门店正文不进入平台回执。" />
-                      <PlatformCompliance stores={stores} />
-                    </div>
-                  ) : (
-                    forbidden
-                  )
-                }
-              />
-              <Route
-                path="/platform/finance"
-                element={
-                  finance ? (
-                    <div className="space-y-6">
-                      <PageHeader title="平台财务" description="按授权俱乐部核对退款资金缺口与提现申请，分别追踪到账凭证和处理结果。" />
-                      <PlatformPassRefundShortfalls revision={revision} />
-                      <PlatformWithdrawals
-                        revision={revision}
-                        financeScopes={financeScopes}
+                  }
+                />
+                <Route
+                  path="/platform/clubs"
+                  element={
+                    storeAccess ? (
+                      <div className="space-y-6">
+                        <PageHeader
+                          title="入驻俱乐部"
+                          description="按平台授权维护门店资料，或核对各店保证金合同、线下收退和闭店公示。"
+                        />
+                        {profile.capabilities?.includes(
+                          "STORE_MANAGEMENT_V1"
+                        ) ? (
+                          superAdmin ? (
+                            <PlatformStoreManagement
+                              revision={revision}
+                              profile={profile}
+                              canSetup={profile.capabilities.includes(
+                                "PLATFORM_SETUP_V1"
+                              )}
+                              canEditClocks={profile.capabilities.includes(
+                                "PLATFORM_CLOCKS_V1"
+                              )}
+                              canEditDeposit={profile.capabilities.includes(
+                                "PLATFORM_DEPOSIT_V1"
+                              )}
+                              canEditWithdraw={profile.capabilities.includes(
+                                "PLATFORM_WITHDRAW_V1"
+                              )}
+                              onChanged={() =>
+                                setRevision((value) => value + 1)
+                              }
+                            />
+                          ) : directory.loading && !directory.data ? (
+                            <p
+                              role="status"
+                              className="text-sm text-muted-foreground"
+                            >
+                              正在读取授权门店…
+                            </p>
+                          ) : (
+                            <PlatformGuaranteeClosureDirectory
+                              key={revision}
+                              stores={stores}
+                              profile={profile}
+                              revision={revision}
+                            />
+                          )
+                        ) : (
+                          <p className="saas-note">
+                            俱乐部入驻管理暂未开放，请联系平台。
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      forbidden
+                    )
+                  }
+                />
+                <Route
+                  path="/platform/orders"
+                  element={
+                    orderRole ? (
+                      <PlatformOrders
+                        profile={profile}
+                        stores={stores}
+                        storesLoading={directory.loading}
+                        storesError={directory.error?.message}
+                        storesRetry={directory.reload}
                       />
-                      <PlatformWeChatRechargeRefunds revision={revision} stores={stores.filter(
-                        store => financeScopes.includes("*") || financeScopes.includes(store.slug)
-                      )} />
-                      {!!financeScopes.length && <PlatformAftersaleAdjustments revision={revision}
-                        stores={stores.filter(store => financeScopes.includes("*") || financeScopes.includes(store.slug))} />}
-                    </div>
-                  ) : (
-                    forbidden
-                  )
-                }
-              />
-              <Route
-                path="/platform/accounts"
-                element={
-                  superAdmin ? (
+                    ) : (
+                      forbidden
+                    )
+                  }
+                />
+                <Route
+                  path="/platform/modules"
+                  element={
+                    superAdmin ? (
+                      <PlatformModulesPage profile={profile} stores={stores} />
+                    ) : (
+                      forbidden
+                    )
+                  }
+                />
+                <Route
+                  path="/platform/compliance"
+                  element={
+                    superAdmin ? (
+                      <div className="space-y-6">
+                        <PageHeader
+                          title="内容合规"
+                          description="维护平台合规规则版本，按门店核对内容校验留痕；门店正文不进入平台回执。"
+                        />
+                        <PlatformCompliance stores={stores} />
+                      </div>
+                    ) : (
+                      forbidden
+                    )
+                  }
+                />
+                <Route
+                  path="/platform/finance"
+                  element={
+                    finance ? (
+                      <div className="space-y-6">
+                        <PageHeader
+                          title="平台财务"
+                          description="按授权俱乐部核对退款资金缺口与提现申请，分别追踪到账凭证和处理结果。"
+                        />
+                        <PlatformPassRefundShortfalls revision={revision} />
+                        <PlatformWithdrawals
+                          revision={revision}
+                          financeScopes={financeScopes}
+                        />
+                        <PlatformWeChatRechargeRefunds revision={revision} stores={stores.filter(
+                          store => financeScopes.includes("*") || financeScopes.includes(store.slug)
+                        )} />
+                        {!!financeScopes.length && (
+                          <PlatformAftersaleAdjustments
+                            revision={revision}
+                            stores={stores.filter(
+                              (store) =>
+                                financeScopes.includes("*") ||
+                                financeScopes.includes(store.slug)
+                            )}
+                          />
+                        )}
+                      </div>
+                    ) : (
+                      forbidden
+                    )
+                  }
+                />
+                <Route
+                  path="/platform/accounts"
+                  element={
+                    superAdmin ? (
+                      <div className="space-y-6">
+                        <PageHeader
+                          title="平台账号与授权"
+                          description="维护平台人员账号与俱乐部授权范围，平台权限独立于店内后台角色。"
+                        />
+                        <PlatformAccounts stores={stores} />
+                      </div>
+                    ) : (
+                      forbidden
+                    )
+                  }
+                />
+                <Route
+                  path="/platform/security"
+                  element={
                     <div className="space-y-6">
-                      <PageHeader title="平台账号与授权" description="维护平台人员账号与俱乐部授权范围，平台权限独立于店内后台角色。" />
-                      <PlatformAccounts stores={stores} />
+                      <PageHeader
+                        title="账号安全"
+                        description="绑定和维护当前平台账号的动态验证码，保护跨俱乐部管理操作。"
+                      />
+                      <PlatformOtpSetup />
                     </div>
-                  ) : (
-                    forbidden
-                  )
-                }
-              />
-              <Route
-                path="/platform/security"
-                element={
-                  <div className="space-y-6">
-                    <PageHeader title="账号安全" description="绑定和维护当前平台账号的动态验证码，保护跨俱乐部管理操作。" />
-                    <PlatformOtpSetup />
-                  </div>
-                }
-              />
-              <Route
-                path="*"
-                element={<Navigate to="/platform/overview" replace />}
-              />
-            </Routes>
-          )
-        )}
-      </main>
+                  }
+                />
+                <Route
+                  path="*"
+                  element={<Navigate to="/platform/overview" replace />}
+                />
+              </Routes>
+            )
+          )}
+        </main>
+      </div>
     </div>
   )
 }
 function PlatformOverview({
   superAdmin,
   stores,
-  revision, storesLoading, storesKnown, storesError, storesRetry,
+  revision,
+  storesLoading,
+  storesKnown,
+  storesError,
+  storesRetry,
 }: {
   superAdmin: boolean
   stores: PlatformStore[]
@@ -382,10 +655,15 @@ function PlatformOverview({
   )
   const aggregate = summary.data
   const totals = aggregate?.partial_totals
-  const hasReadStores = !!aggregate?.stores.some(row => row.status === "OK" && !!row.counts)
+  const hasReadStores = !!aggregate?.stores.some(
+    (row) => row.status === "OK" && !!row.counts
+  )
   return (
     <div className="space-y-6">
-      <PageHeader title="平台总览" description="查看授权俱乐部的业务规模和读取状态；部分来源不可用时，仅汇总已读取的数据。" />
+      <PageHeader
+        title="平台总览"
+        description="查看授权俱乐部的业务规模和读取状态；部分来源不可用时，仅汇总已读取的数据。"
+      />
       <div className="xa-role-scope">
         <strong>平台人员</strong>
         <span>独立平台授权 · 俱乐部内管理员身份不授予跨店权限</span>
@@ -411,46 +689,114 @@ function PlatformOverview({
                 : "尚未读取到俱乐部数据，暂时无法汇总。"}
             </p>
           )}
-          <dl className="saas-definition">
-            {([
-              ["订单", totals?.orders, ClipboardList],
-              ["老板", totals?.bosses, Users],
-              ["陪玩", totals?.providers, Headphones],
-            ] as const).map(([name, value, Icon]) => (
-              <div key={name}>
-                <dt className="flex items-center gap-2"><Icon size={16} strokeWidth={1.75} aria-hidden="true" />{name}</dt>
-                <dd className="text-2xl font-semibold tabular-nums"><DataValue known={!!aggregate && (aggregate.complete || hasReadStores) && value != null} loading={summary.loading}>{value}</DataValue></dd>
+          <dl className="saas-definition platform-metrics">
+            {(
+              [
+                [
+                  "订单",
+                  "已读取俱乐部的订单数量",
+                  totals?.orders,
+                  ClipboardList,
+                ],
+                ["老板", "已读取俱乐部的老板账号", totals?.bosses, Users],
+                [
+                  "陪玩",
+                  "已读取俱乐部的陪玩账号",
+                  totals?.providers,
+                  Headphones,
+                ],
+              ] as const
+            ).map(([name, note, value, Icon]) => (
+              <div key={name} className="platform-metric">
+                <dt>
+                  <span className="platform-metric-icon">
+                    <Icon size={18} strokeWidth={1.75} aria-hidden="true" />
+                  </span>
+                  <span>
+                    {name}
+                    <span className="platform-metric-note">{note}</span>
+                  </span>
+                </dt>
+                <dd>
+                  <DataValue
+                    known={
+                      !!aggregate &&
+                      (aggregate.complete || hasReadStores) &&
+                      value != null
+                    }
+                    loading={summary.loading}
+                  >
+                    {value}
+                  </DataValue>
+                </dd>
               </div>
             ))}
           </dl>
-          <table className="saas-table">
-            <thead>
-              <tr>
-                {["俱乐部", "读取状态", "订单", "老板", "陪玩", "读取时间"].map(
-                  (title) => (
+          <div
+            className="platform-table-scroll"
+            tabIndex={0}
+            role="region"
+            aria-label="俱乐部业务汇总表，可横向滚动"
+          >
+            <table className="saas-table">
+              <caption className="sr-only">
+                各俱乐部订单、老板和陪玩数量及读取状态
+              </caption>
+              <thead>
+                <tr>
+                  {[
+                    "俱乐部",
+                    "读取状态",
+                    "订单",
+                    "老板",
+                    "陪玩",
+                    "读取时间",
+                  ].map((title) => (
                     <th key={title} scope="col">
                       {title}
                     </th>
-                  )
-                )}
-              </tr>
-            </thead>
-            <tbody>
-              {(aggregate?.stores || []).map((row) => (
-                <tr key={row.slug}>
-                  <td>{row.name}</td>
-                  <td>
-                    <PlatformReadStatus value={row.status} />
-                  </td>
-                  <td>{row.status === "OK" ? row.counts?.orders ?? "—" : "—"}</td>
-                  <td>{row.status === "OK" ? row.counts?.bosses ?? "—" : "—"}</td>
-                  <td>{row.status === "OK" ? row.counts?.providers ?? "—" : "—"}</td>
-                  <td>{formatDateTime(row.read_at)}</td>
+                  ))}
                 </tr>
-              ))}
-              {!aggregate?.stores.length && <tr><td colSpan={6}><DataRegion label="俱乐部业务汇总" loading={summary.loading} hasSnapshot={!!aggregate} error={summary.error?.message} retry={summary.reload}><span>暂无俱乐部数据</span></DataRegion></td></tr>}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {(aggregate?.stores || []).map((row) => (
+                  <tr key={row.slug}>
+                    <td>{row.name}</td>
+                    <td>
+                      <PlatformReadStatus value={row.status} />
+                    </td>
+                    <td>
+                      {row.status === "OK" ? (row.counts?.orders ?? "—") : "—"}
+                    </td>
+                    <td>
+                      {row.status === "OK" ? (row.counts?.bosses ?? "—") : "—"}
+                    </td>
+                    <td>
+                      {row.status === "OK"
+                        ? (row.counts?.providers ?? "—")
+                        : "—"}
+                    </td>
+                    <td>{formatDateTime(row.read_at)}</td>
+                  </tr>
+                ))}
+                {!aggregate?.stores.length && (
+                  <tr>
+                    <td colSpan={6}>
+                      <DataRegion
+                        label="俱乐部业务汇总"
+                        loading={summary.loading}
+                        hasSnapshot={!!aggregate}
+                        error={summary.error?.message}
+                        retry={summary.reload}
+                      >
+                        <span>暂无俱乐部数据</span>
+                      </DataRegion>
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
           <p className="saas-note">
             统计时间：{formatDateTime(aggregate?.generated_at)}
             。数量按俱乐部分列，浪花和星辉不作为同一种余额合并。
@@ -468,7 +814,17 @@ function PlatformOverview({
               </li>
             ))}
           </ul>
-          {!stores.length && <DataRegion label="授权俱乐部" loading={storesLoading} hasSnapshot={storesKnown} error={storesError} retry={storesRetry}><p className="saas-note">暂无可读取的俱乐部，请核对账号授权。</p></DataRegion>}
+          {!stores.length && (
+            <DataRegion
+              label="授权俱乐部"
+              loading={storesLoading}
+              hasSnapshot={storesKnown}
+              error={storesError}
+              retry={storesRetry}
+            >
+              <p className="saas-note">暂无可读取的俱乐部，请核对账号授权。</p>
+            </DataRegion>
+          )}
         </section>
       )}
     </div>

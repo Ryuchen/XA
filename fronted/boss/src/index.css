@@ -6,7 +6,7 @@
 @custom-variant dark (&:is(.dark *));
 
 .boss-provider-prefix {
-    font-family: ui-sans-serif, system-ui, sans-serif;
+    font-family: var(--app-font-sans);
     font-weight: 800;
     font-style: italic;
     letter-spacing: 0.03em;

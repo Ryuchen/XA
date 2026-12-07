@@ -10,7 +10,7 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react"
-import { Link } from "react-router"
+import { Link, useLocation } from "react-router"
 import {
   RefreshCw,
   ChevronLeft,
@@ -54,6 +54,26 @@ export const Panel = ({
     {children}
   </Card>
 )
+const pagePurposes: Record<string, string> = {
+  "/orders": "查看可接订单、本人履约时段和分配结果；提交报名不等于已经接单。",
+  "/applications": "查看本人报名、候选资格和分配结果，按原订单继续跟进。",
+  "/reservations": "核对老板预约、本人档期和确认结果，转成订单后再履约。",
+  "/reports": "核对订单凭证、审核结果与实际结算。",
+  "/wallet": "查看可用与冻结余额、收益流水和提现进度，金额以本店账目为准。",
+  "/withdraw-accounts": "维护本人收款账户，保存或解绑后仍需重新核对提现申请。",
+  "/pass": "查看当前通行证、有效期和接单权益，购买与退款结果分别核对。",
+  "/mine": "管理本人资料、技能、评价、积分和接单设置。",
+  "/profile": "维护真实头像、服务资料与可接单档期，保存后核对最新状态。",
+  "/skills": "选择可以提供的服务，接单仍以实际资格和档期为准。",
+  "/evaluations": "查看本人服务评分与评价内容，核对关联订单和公开状态。",
+  "/points": "查看积分余额、收支记录和可兑换权益，按当前规则提交申请。",
+  "/messages": "查看派单、履约、结算与系统通知，及时跟进未读事项。",
+  "/support": "查看本店客服资料和服务时间，选择可用的咨询方式。",
+  "/support-chat": "通过文字和图片核对订单或账号问题，保留原消息便于追查。",
+  "/auditions": "查看本人试音报名与审核进度，有效邀请可继续提交资料。",
+  "/audition": "核对本店试音活动、报名要求和本人提交结果。",
+}
+
 export function PageHeader({
   title,
   description,
@@ -67,19 +87,48 @@ export function PageHeader({
   children?: ReactNode
   compact?: boolean
 }) {
+  const location = useLocation()
+  const purpose =
+    description ||
+    pagePurposes[location.pathname] ||
+    (location.pathname.startsWith("/applications/")
+      ? "核对本订单的报名内容、候选结果和最新状态，不重复提交相同报名。"
+      : undefined)
   return (
-    <header data-compact={compact} className={cn("provider-page-header flex flex-col items-start gap-4 sm:flex-row sm:justify-between", compact && "flex-row items-center gap-3")}>
+    <header
+      data-compact={compact}
+      data-page-purpose={location.pathname}
+      className={cn(
+        "provider-page-header flex flex-col items-start gap-4 sm:flex-row sm:justify-between",
+        compact && "flex-row items-center gap-3"
+      )}
+    >
       <div className="min-w-0">
-        <h1 className={cn("text-[26px] leading-[1.3] font-semibold tracking-[-0.03em]", compact && "text-[22px]")}>
+        <h1
+          className={cn(
+            "text-[26px] leading-[1.3] font-semibold tracking-[-0.03em]",
+            compact && "text-[22px]"
+          )}
+        >
           {title}
         </h1>
-        {description && (
-          <p className={cn("mt-2 text-sm leading-6 text-muted-foreground", compact && "mt-1 text-xs leading-5")}>
-            {description}
+        {purpose && (
+          <p
+            className={cn(
+              "mt-2 text-sm leading-6 text-muted-foreground",
+              compact && "mt-1 text-xs leading-5"
+            )}
+          >
+            {purpose}
           </p>
         )}
       </div>
-      <div className={cn("flex w-full flex-wrap items-center justify-end gap-2 sm:ml-auto sm:w-auto sm:shrink-0", compact && "w-auto flex-nowrap")}>
+      <div
+        className={cn(
+          "flex w-full flex-wrap items-center justify-end gap-2 sm:ml-auto sm:w-auto sm:shrink-0",
+          compact && "w-auto flex-nowrap"
+        )}
+      >
         {back && (
           <Button variant="outline" asChild>
             <Link to={back}>
@@ -107,11 +156,14 @@ export function Notice({
       role={error ? "alert" : "status"}
       data-tone={error ? "error" : tone}
       className={cn(
-        "flex items-start gap-2 rounded-[8px] border px-3 py-2.5",
-        error ? "border-destructive/30 bg-destructive/5 text-sm text-destructive"
-          : tone === "success" ? "border-success/20 bg-success/5 text-base"
-          : tone === "warning" ? "border-warning/25 bg-warning/5 text-sm"
-          : "border-primary/20 bg-primary/5 text-sm"
+        "provider-notice flex items-start gap-2 rounded-[8px] border px-3 py-2.5",
+        error
+          ? "border-destructive/30 bg-destructive/5 text-sm text-destructive"
+          : tone === "success"
+            ? "border-success/20 bg-success/5 text-sm"
+            : tone === "warning"
+              ? "border-warning/25 bg-warning/5 text-sm"
+              : "border-primary/20 bg-primary/5 text-sm"
       )}
     >
       {error && <AlertCircle className="mt-0.5 size-4 shrink-0" />}
@@ -151,7 +203,8 @@ export function AvailabilityControl({
         />
         {busy ? "更新中…" : text}
       </span>
-      <Switch name={label}
+      <Switch
+        name={label}
         checked={status === "AVAILABLE"}
         disabled={disabled || busy || !known}
         onCheckedChange={(checked) =>
@@ -279,7 +332,15 @@ export function LoadState({
       </div>
     )
   if (!loading && !error && empty)
-    return emptyContent ?? <EmptyState title={emptyTitle} description={emptyDescription} action={emptyAction} />
+    return (
+      emptyContent ?? (
+        <EmptyState
+          title={emptyTitle}
+          description={emptyDescription}
+          action={emptyAction}
+        />
+      )
+    )
   return (
     <>
       {error && (
@@ -360,7 +421,11 @@ export function FilterBar<T extends string>({
     6: "md:grid-cols-6",
   }
   const mobileColumnClasses = {
-    2: "grid-cols-2", 3: "grid-cols-3", 4: "grid-cols-4", 5: "grid-cols-5", 6: "grid-cols-6",
+    2: "grid-cols-2",
+    3: "grid-cols-3",
+    4: "grid-cols-4",
+    5: "grid-cols-5",
+    6: "grid-cols-6",
   }
   return (
     <nav
@@ -388,7 +453,16 @@ export function FilterBar<T extends string>({
               value === item.value && "bg-background text-foreground shadow-sm"
             )}
           >
-            <span className="min-w-0 leading-5">{item.mobileLabel ? <><span className="sm:hidden">{item.mobileLabel}</span><span className="hidden sm:inline">{item.label}</span></> : item.label}</span>
+            <span className="min-w-0 leading-5">
+              {item.mobileLabel ? (
+                <>
+                  <span className="sm:hidden">{item.mobileLabel}</span>
+                  <span className="hidden sm:inline">{item.label}</span>
+                </>
+              ) : (
+                item.label
+              )}
+            </span>
             {item.count !== undefined && item.count > 0 && (
               <span className="min-w-5 rounded-md bg-primary/10 px-1.5 py-0.5 text-xs leading-4 text-primary">
                 {item.count}
@@ -549,7 +623,9 @@ export function Confirm({
       >
         <DialogHeader className="flex-row items-center gap-3">
           {icon && (
-            <div className={`grid size-11 shrink-0 place-items-center rounded-[8px] ${confirmVariant === "destructive" ? "bg-destructive/10 text-destructive" : "bg-primary/10 text-primary"}`}>
+            <div
+              className={`grid size-11 shrink-0 place-items-center rounded-[8px] ${confirmVariant === "destructive" ? "bg-destructive/10 text-destructive" : "bg-primary/10 text-primary"}`}
+            >
               {icon}
             </div>
           )}
@@ -560,11 +636,27 @@ export function Confirm({
         </DialogHeader>
         {children}
         <DialogFooter>
-          <Button className="h-10 rounded-[8px]" variant="outline" disabled={busy} onClick={onClose}>
+          <Button
+            className="h-10 rounded-[8px]"
+            variant="outline"
+            disabled={busy}
+            onClick={onClose}
+          >
             取消
           </Button>
-          <Button className="h-10 rounded-[8px]" variant={confirmVariant} disabled={busy || disabled} aria-busy={busy} onClick={onConfirm}>
-            {busy && <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />}
+          <Button
+            className="h-10 rounded-[8px]"
+            variant={confirmVariant}
+            disabled={busy || disabled}
+            aria-busy={busy}
+            onClick={onConfirm}
+          >
+            {busy && (
+              <LoaderCircle
+                className="size-4 animate-spin"
+                aria-hidden="true"
+              />
+            )}
             {busy ? "处理中…" : label}
           </Button>
         </DialogFooter>
@@ -624,23 +716,39 @@ export const Field = ({
   label: string
   children: ReactNode
 }) => {
-  const enhance = (nodes: ReactNode): ReactNode => Children.map(nodes, child => {
-    if (!isValidElement<{
-      name?: string
-      autoComplete?: string
-      type?: string
-      children?: ReactNode
-    }>(child)) return child
-    if (child.type === Fragment) return cloneElement(child, undefined, enhance(child.props.children))
-    if (typeof child.type === "string" && !["input", "textarea", "select"].includes(child.type)) {
-      return cloneElement(child, undefined, enhance(child.props.children))
-    }
-    const skipAutocomplete = child.type === Switch || child.type === UploadField || (child.type === "input" && ["file", "checkbox", "radio", "hidden", "button", "submit"].includes(child.props.type || ""))
-    return cloneElement(child, {
-      name: child.props.name ?? label,
-      ...(skipAutocomplete ? {} : { autoComplete: child.props.autoComplete ?? "off" }),
+  const enhance = (nodes: ReactNode): ReactNode =>
+    Children.map(nodes, (child) => {
+      if (
+        !isValidElement<{
+          name?: string
+          autoComplete?: string
+          type?: string
+          children?: ReactNode
+        }>(child)
+      )
+        return child
+      if (child.type === Fragment)
+        return cloneElement(child, undefined, enhance(child.props.children))
+      if (
+        typeof child.type === "string" &&
+        !["input", "textarea", "select"].includes(child.type)
+      ) {
+        return cloneElement(child, undefined, enhance(child.props.children))
+      }
+      const skipAutocomplete =
+        child.type === Switch ||
+        child.type === UploadField ||
+        (child.type === "input" &&
+          ["file", "checkbox", "radio", "hidden", "button", "submit"].includes(
+            child.props.type || ""
+          ))
+      return cloneElement(child, {
+        name: child.props.name ?? label,
+        ...(skipAutocomplete
+          ? {}
+          : { autoComplete: child.props.autoComplete ?? "off" }),
+      })
     })
-  })
   return (
     <label className="grid min-w-0 gap-2 text-sm font-medium">
       {label}
@@ -659,7 +767,8 @@ export function UploadField({
     <span
       className={cn(
         "relative flex min-h-20 w-full items-center gap-3 rounded-[8px] border border-dashed bg-muted/30 px-4 text-left text-sm font-normal focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/30",
-        !props.disabled && "transition-colors hover:border-primary/50 hover:bg-accent/20 active:bg-accent/30",
+        !props.disabled &&
+          "transition-colors hover:border-primary/50 hover:bg-accent/20 active:bg-accent/30",
         props.disabled && "opacity-50",
         className
       )}

@@ -116,7 +116,7 @@ export function PlatformAftersaleAdjustments({ stores, revision }: { stores: Pla
     void load.reload()
   }
 
-  return <section className="space-y-3" aria-label="售后收益调账审核">
+  return <section className="saas-section space-y-4" aria-label="售后收益调账审核">
     <h2 className="text-lg font-semibold">售后收益调账审核</h2>
     {intent.error && <p role="alert">{intent.error}</p>}
     {notice && <p role="status">{notice}</p>}

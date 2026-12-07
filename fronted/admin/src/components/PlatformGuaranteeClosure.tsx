@@ -83,7 +83,7 @@ export function PlatformGuaranteeClosureDirectory({ stores, profile, revision }:
     const access = platformGuaranteeClosureAccess(profile, store.slug)
     return access.guaranteeView || access.closureView
   })
-  return <section className="mt-6 space-y-4 rounded-lg border p-4" key={`${profile.id}:${revision}`}>
+  return <section className="saas-section space-y-4" key={`${profile.id}:${revision}`}>
     <div><h2 className="text-lg font-semibold">门店保证金与闭店</h2><p className="text-sm text-muted-foreground">按平台账号的门店 scope 核对保证金和闭店；财务角色不因此获得合同配置或闭店管理权限。</p></div>
     {allowed.length ? <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr className="border-b"><th className="p-2">门店</th><th>状态</th><th>店币</th><th className="text-right">操作</th></tr></thead><tbody>{allowed.map(store => <tr key={store.id} className="border-b last:border-0"><td className="p-2">{store.name}<p className="text-xs text-muted-foreground">{store.slug} · ID {store.id}</p></td><td><StoreStatusBadge value={store.status} /></td><td>{store.currency_name}</td><td className="text-right"><Button size="sm" variant="outline" onClick={() => setSelected(store)}>保证金与闭店</Button></td></tr>)}</tbody></table></div> : <p role="status" className="rounded-lg bg-muted/20 p-6 text-center text-sm text-muted-foreground">当前平台授权范围内没有可查看的门店。</p>}
     {selected && <PlatformGuaranteeClosure key={`${selected.id}:${revision}`} store={selected} profile={profile} revision={revision} onClose={() => setSelected(null)} />}

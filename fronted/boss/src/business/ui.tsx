@@ -13,7 +13,18 @@ import {
 import { Link, useSearchParams, useLocation } from "react-router"
 import DOMPurify from "dompurify"
 import { toast } from "sonner"
-import { AlertCircle, CircleHelp, ChevronRight, Headphones, ImageIcon, LoaderCircle, Search, X, ArrowLeft, type LucideIcon } from "lucide-react"
+import {
+  AlertCircle,
+  CircleHelp,
+  ChevronRight,
+  Headphones,
+  ImageIcon,
+  LoaderCircle,
+  Search,
+  X,
+  ArrowLeft,
+  type LucideIcon,
+} from "lucide-react"
 import {
   createApiClient,
   getSession,
@@ -44,7 +55,11 @@ import {
 
 const GuestDataContext = createContext(false)
 export function GuestDataBoundary({ children }: { children: ReactNode }) {
-  return <GuestDataContext.Provider value={true}>{children}</GuestDataContext.Provider>
+  return (
+    <GuestDataContext.Provider value={true}>
+      {children}
+    </GuestDataContext.Provider>
+  )
 }
 export function useGuestData() {
   return useContext(GuestDataContext)
@@ -53,7 +68,8 @@ export type Row = Record<string, any>
 export { requestId } from "@xa/shared"
 export const api = createApiClient("boss")
 export function money(value: unknown, units?: CoinUnitsPerCoin) {
-  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return "—"
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim()))
+    return "—"
   const amount = Number(value)
   return Number.isFinite(amount) ? formatMoney(amount, units) : "—"
 }
@@ -97,12 +113,12 @@ export const queryUrl = (path: string, query: Row) =>
   new URLSearchParams(
     Object.entries(query)
       .filter(([, value]) => value !== "" && value != null)
-      .map(([key, value]) => [key, String(value)]),
+      .map(([key, value]) => [key, String(value)])
   )
 export function useLoad<T = any>(
   loader: () => Promise<T>,
   deps: unknown[] = [],
-  live = true,
+  live = true
 ) {
   const guest = useGuestData()
   const [data, setData] = useState<T | null>(null),
@@ -112,13 +128,18 @@ export function useLoad<T = any>(
     generation = useRef(0),
     current = useRef(loader),
     scope = useRef([...deps])
-  const scopeChanged = scope.current.length !== deps.length || deps.some((value, index) => !Object.is(value, scope.current[index]))
+  const scopeChanged =
+    scope.current.length !== deps.length ||
+    deps.some((value, index) => !Object.is(value, scope.current[index]))
   current.current = guest ? () => Promise.resolve(null as T) : loader
   const reload = useCallback(() => setVersion((value) => value + 1), [])
   useEffect(() => {
     const seq = ++generation.current
     let active = true
-    if (scopeChanged) { scope.current = [...deps]; setData(null) }
+    if (scopeChanged) {
+      scope.current = [...deps]
+      setData(null)
+    }
     setLoading(true)
     setError("")
     const read = current.current
@@ -152,7 +173,13 @@ export function useLoad<T = any>(
       window.removeEventListener("focus", focus)
     }
   }, [reload, live])
-  return { data: scopeChanged ? null : data, setData, loading: scopeChanged || loading, error: scopeChanged ? "" : error, reload }
+  return {
+    data: scopeChanged ? null : data,
+    setData,
+    loading: scopeChanged || loading,
+    error: scopeChanged ? "" : error,
+    reload,
+  }
 }
 export function useExpiryReload(values: unknown[], reload: () => void) {
   const times = values
@@ -172,7 +199,7 @@ export function useExpiryReload(values: unknown[], reload: () => void) {
             timer = window.setTimeout(schedule, 30000)
           } else schedule()
         },
-        Math.min(86400000, Math.max(250, next - Date.now() + 250)),
+        Math.min(86400000, Math.max(250, next - Date.now() + 250))
       )
     }
     schedule()
@@ -191,12 +218,16 @@ export function useAction() {
     if (!getSession("boss").token) {
       const error = new Error("登录后才能继续此操作")
       setActionError(error.message)
-      window.dispatchEvent(new CustomEvent("boss:action-feedback", { detail: error.message }))
+      window.dispatchEvent(
+        new CustomEvent("boss:action-feedback", { detail: error.message })
+      )
       throw error
     }
     busyRef.current = true
     setActionError("")
-    window.dispatchEvent(new CustomEvent("boss:action-feedback", { detail: "" }))
+    window.dispatchEvent(
+      new CustomEvent("boss:action-feedback", { detail: "" })
+    )
     setBusy(true)
     try {
       const result = await action()
@@ -205,7 +236,11 @@ export function useAction() {
       return result
     } catch (error) {
       setActionError((error as any)?.message || "操作失败，请核对后重试")
-      window.dispatchEvent(new CustomEvent("boss:action-feedback", { detail: (error as any)?.message || "操作失败，请核对后重试" }))
+      window.dispatchEvent(
+        new CustomEvent("boss:action-feedback", {
+          detail: (error as any)?.message || "操作失败，请核对后重试",
+        })
+      )
       throw error
     } finally {
       busyRef.current = false
@@ -214,26 +249,192 @@ export function useAction() {
   }
   return { busy, run, error: actionError, clearError: () => setActionError("") }
 }
-export function State({ loading, error, empty, reload, children, data, compact = false, emptyAction, emptyTitle, emptyDescription, errorAction, headingLevel = 2 }: { loading?: boolean; error?: string; empty?: boolean; reload?: () => void; children: ReactNode; data?: unknown; compact?: boolean; emptyAction?: ReactNode; emptyTitle?: string; emptyDescription?: string; errorAction?: ReactNode; headingLevel?: 1 | 2 }) {
-  const location = useLocation(), page = location.pathname.split("/")[1] || "home", initial = !!loading && data == null, Heading = headingLevel === 1 ? "h1" : "h2", guest = useGuestData(), guestEmpty = guest && data == null
-  return <>
-    {error && <div role="alert" className={"boss-state-error" + (compact || data != null ? " compact" : "")}><AlertCircle size={compact ? 20 : 32} /><div><Heading>{pageLabel(page)}暂时没有加载成功</Heading><p>{error}</p></div>{reload && <Button variant={compact ? "outline" : "default"} onClick={reload}>重新加载</Button>}{errorAction}</div>}
-    {loading && (initial ? <PageSkeleton page={page} compact={compact} detail={!!new URLSearchParams(location.search).get("id")} kind={new URLSearchParams(location.search).get("kind") || ""} /> : <div role="status" className="boss-updating"><LoaderCircle size={16} className="animate-spin" />正在更新最新内容…</div>)}
-    {!loading && !error && (empty || guestEmpty) && <EmptySurface page={page} action={guestEmpty ? <Button asChild><Link to={"/login?next=" + encodeURIComponent(location.pathname + location.search)}>登录后查看</Link></Button> : emptyAction} title={guestEmpty ? "登录后查看具体数据" : emptyTitle} description={guestEmpty ? `${pageLabel(page)}中的账号数据与操作仅对登录老板开放，当前不展示任何个人账户信息。` : emptyDescription} />}
-    {!initial && (!error || data != null || compact) && ((!empty && !guestEmpty) || loading) && children}
-  </>
+export function State({
+  loading,
+  error,
+  empty,
+  reload,
+  children,
+  data,
+  compact = false,
+  emptyAction,
+  emptyTitle,
+  emptyDescription,
+  errorAction,
+  headingLevel = 2,
+}: {
+  loading?: boolean
+  error?: string
+  empty?: boolean
+  reload?: () => void
+  children: ReactNode
+  data?: unknown
+  compact?: boolean
+  emptyAction?: ReactNode
+  emptyTitle?: string
+  emptyDescription?: string
+  errorAction?: ReactNode
+  headingLevel?: 1 | 2
+}) {
+  const location = useLocation(),
+    page = location.pathname.split("/")[1] || "home",
+    initial = !!loading && data == null,
+    Heading = headingLevel === 1 ? "h1" : "h2",
+    guest = useGuestData(),
+    guestEmpty = guest && data == null
+  return (
+    <>
+      {error && (
+        <div
+          role="alert"
+          className={
+            "boss-state-error" + (compact || data != null ? " compact" : "")
+          }
+        >
+          <AlertCircle size={compact ? 20 : 32} />
+          <div>
+            <Heading>{pageLabel(page)}暂时没有加载成功</Heading>
+            <p>{error}</p>
+          </div>
+          {reload && (
+            <Button variant={compact ? "outline" : "default"} onClick={reload}>
+              重新加载
+            </Button>
+          )}
+          {errorAction}
+        </div>
+      )}
+      {loading &&
+        (initial ? (
+          <PageSkeleton
+            page={page}
+            compact={compact}
+            detail={!!new URLSearchParams(location.search).get("id")}
+            kind={new URLSearchParams(location.search).get("kind") || ""}
+          />
+        ) : (
+          <div role="status" className="boss-updating">
+            <LoaderCircle size={16} className="animate-spin" />
+            正在更新最新内容…
+          </div>
+        ))}
+      {!loading && !error && (empty || guestEmpty) && (
+        <EmptySurface
+          page={page}
+          action={
+            guestEmpty ? (
+              <Button asChild>
+                <Link
+                  to={
+                    "/login?next=" +
+                    encodeURIComponent(location.pathname + location.search)
+                  }
+                >
+                  登录后查看
+                </Link>
+              </Button>
+            ) : (
+              emptyAction
+            )
+          }
+          title={guestEmpty ? "登录后查看具体数据" : emptyTitle}
+          description={
+            guestEmpty
+              ? `${pageLabel(page)}中的账号数据与操作仅对登录老板开放，当前不展示任何个人账户信息。`
+              : emptyDescription
+          }
+        />
+      )}
+      {!initial &&
+        (!error || data != null || compact) &&
+        ((!empty && !guestEmpty) || loading) &&
+        children}
+    </>
+  )
 }
 export function ActionFeedback() {
   const [error, setError] = useState("")
   const location = useLocation()
-  useEffect(() => { setError("") }, [location.key])
-  useEffect(() => { const update = (event: Event) => setError((event as CustomEvent<string>).detail || ""); window.addEventListener("boss:action-feedback", update); return () => window.removeEventListener("boss:action-feedback", update) }, [])
-  return error ? <div role="alert" className="boss-action-error"><AlertCircle size={20} aria-hidden="true" /><p>{error}</p><Button type="button" variant="ghost" size="icon-sm" className="size-8 shrink-0 rounded-[6px] text-inherit hover:bg-destructive/10 hover:text-destructive max-sm:size-10" aria-label="关闭操作提示" onClick={() => setError("")}><X size={16} /></Button></div> : null
+  useEffect(() => {
+    setError("")
+  }, [location.key])
+  useEffect(() => {
+    const update = (event: Event) =>
+      setError((event as CustomEvent<string>).detail || "")
+    window.addEventListener("boss:action-feedback", update)
+    return () => window.removeEventListener("boss:action-feedback", update)
+  }, [])
+  return error ? (
+    <div role="alert" className="boss-action-error">
+      <AlertCircle size={20} aria-hidden="true" />
+      <p>{error}</p>
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        className="size-8 shrink-0 rounded-[6px] text-inherit hover:bg-destructive/10 hover:text-destructive max-sm:size-10"
+        aria-label="关闭操作提示"
+        onClick={() => setError("")}
+      >
+        <X size={16} />
+      </Button>
+    </div>
+  ) : null
 }
 
 export function HeaderSupportButton() {
-  return <Button asChild variant="outline" size="icon" className="boss-header-support" aria-label="联系客服" title="联系客服"><Link to="/support"><Headphones size={20} /></Link></Button>
+  return (
+    <Button
+      asChild
+      variant="outline"
+      size="icon"
+      className="boss-header-support"
+      aria-label="联系客服"
+      title="联系客服"
+    >
+      <Link to="/support">
+        <Headphones size={20} />
+      </Link>
+    </Button>
+  )
 }
+const pagePurposes: Record<string, string> = {
+  "/home": "查找服务、挑选陪玩，并跟进当前订单与门店活动。",
+  "/catalog": "按游戏、分类和价格挑选服务，实际应付金额以下单核对结果为准。",
+  "/service": "查看服务内容、适用玩法与真实评价，再选择陪玩和预约时间。",
+  "/companions": "查看陪玩资料、声音和接单状态，选择适合本次服务的人员。",
+  "/companion-picker": "为当前服务核对接单资格与档期，也可以选择由平台安排。",
+  "/companion-detail": "查看陪玩真实资料、声音与接单信息，再选择需要的服务。",
+  "/orders": "查看接单、履约、评价与退款进度。",
+  "/order-detail": "核对服务进度、费用明细与当前可执行操作。",
+  "/checkout": "核对服务、游戏资料、优惠和实际应付金额后再提交。",
+  "/reservations": "查看服务时段与确认进度，预约确认不等于已经付款成单。",
+  "/reservation-detail": "核对预约时段、人员、报价和当前处理结果。",
+  "/reservation-create": "先选择服务时间，陪玩确认后再核对价格与订单。",
+  "/gifts": "挑选常规好礼、节日限定或专属冠名，并核对实际支付内容。",
+  "/wallet": "查看余额、冻结金额和逐笔资金流水，区分店币与人民币。",
+  "/mine": "管理当前门店账号、钱包、订单和会员权益。",
+  "/profile": "维护常用资料，下单时仍需核对本次服务内容。",
+  "/security": "核对登录身份与联系方式，敏感信息仅脱敏展示。",
+  "/membership": "查看当前会员等级、成长进度和已取得的权益。",
+  "/checkin": "查看签到、补签与全勤进度，奖励以实际发放记录为准。",
+  "/achievements": "查看成就目标、当前进度和已经取得的俱乐部印记。",
+  "/rankings": "按今日、本周和本月查看门店消费与陪玩接单榜单。",
+  "/coupons": "查看领取条件、适用范围和有效期，结算时核对最终报价。",
+  "/favorites": "管理收藏的服务，并从详情页选择陪玩或发起预约。",
+  "/points": "查看积分余额、收支明细和权益记录，按当前规则参与兑换。",
+  "/reward-claim": "核对权益来源、交付内容和当前处理进度。",
+  "/lottery": "查看奖池、参与条件与积分规则，再决定是否参与。",
+  "/messages": "查看订单、账户、服务和门店动态，分别处理未读通知。",
+  "/message-detail": "查看通知正文、关联业务和实际处理进度。",
+  "/announcements": "查看门店服务调整、活动安排和使用说明。",
+  "/announcement-detail": "查看公告正文、发布时间和当前门店的适用说明。",
+  "/club-content": "阅读门店活动、会员权益与业务规范。",
+  "/audition": "核对本人试音邀请、活动要求与提交结果。",
+  "/support": "通过平台会话或门店已配置的联系方式核对服务问题。",
+  "/chat": "使用文字和图片补充问题，保留会话记录便于后续核对。",
+}
+
 export function Title({
   title,
   description,
@@ -245,25 +446,94 @@ export function Title({
   action?: ReactNode
   support?: boolean
 }) {
+  const location = useLocation()
+  const purpose = description || pagePurposes[location.pathname]
   return (
-    <header className="boss-page-title">
+    <header className="boss-page-title" data-page-purpose={location.pathname}>
       <div>
         <h1>{title}</h1>
-        {description && <p>{description}</p>}
+        {purpose && <p>{purpose}</p>}
       </div>
-      {(action || support) && <div className="boss-page-title-action">{action}{support && <HeaderSupportButton />}</div>}
+      {(action || support) && (
+        <div className="boss-page-title-action">
+          {action}
+          {support && <HeaderSupportButton />}
+        </div>
+      )}
     </header>
   )
 }
-export function SearchField({ value, onChange, placeholder, label }: { value: string; onChange: (value: string) => void; placeholder: string; label: string }) {
-  return <div className="search-shell"><Search size={16} className="shrink-0 text-muted-foreground" /><input autoComplete="off" name={label} data-search-input aria-label={label} value={value} onChange={event => onChange(event.target.value)} placeholder={placeholder} maxLength={80} />{value && <button type="button" onClick={() => onChange("")} className="grid size-10 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-accent" aria-label={"清除" + label}><X size={16} /></button>}</div>
+export function SearchField({
+  value,
+  onChange,
+  placeholder,
+  label,
+}: {
+  value: string
+  onChange: (value: string) => void
+  placeholder: string
+  label: string
+}) {
+  return (
+    <div className="search-shell">
+      <Search size={16} className="shrink-0 text-muted-foreground" />
+      <input
+        autoComplete="off"
+        name={label}
+        data-search-input
+        aria-label={label}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder}
+        maxLength={80}
+      />
+      {value && (
+        <button
+          type="button"
+          onClick={() => onChange("")}
+          className="grid size-10 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-accent"
+          aria-label={"清除" + label}
+        >
+          <X size={16} />
+        </button>
+      )}
+    </div>
+  )
 }
-export function StatusBadge({ status, children }: { status: string; children: ReactNode }) {
-  const tone = ["PENDING", "UNPAID", "OPEN"].includes(status) ? "warning" : ["COMPLETED", "CONVERTED", "PAID", "CONFIRMED"].includes(status) ? "success" : ["CANCELLED", "REJECTED", "EXPIRED", "REFUNDED"].includes(status) ? "muted" : "primary"
-  return <span className={"boss-status-badge boss-status-" + tone}><span aria-hidden="true" />{children}</span>
+export function StatusBadge({
+  status,
+  children,
+}: {
+  status: string
+  children: ReactNode
+}) {
+  const tone = ["PENDING", "UNPAID", "OPEN"].includes(status)
+    ? "warning"
+    : ["COMPLETED", "CONVERTED", "PAID", "CONFIRMED"].includes(status)
+      ? "success"
+      : ["CANCELLED", "REJECTED", "EXPIRED", "REFUNDED"].includes(status)
+        ? "muted"
+        : "primary"
+  return (
+    <span className={"boss-status-badge boss-status-" + tone}>
+      <span aria-hidden="true" />
+      {children}
+    </span>
+  )
 }
-export function BackLink({ to, children }: { to: string; children: ReactNode }) {
-  return <Link to={to} className="boss-back-link"><ArrowLeft size={16} />{children}</Link>
+export function BackLink({
+  to,
+  children,
+}: {
+  to: string
+  children: ReactNode
+}) {
+  return (
+    <Link to={to} className="boss-back-link">
+      <ArrowLeft size={16} />
+      {children}
+    </Link>
+  )
 }
 export function Panel({
   title,
@@ -281,19 +551,115 @@ export function Panel({
   className?: string
 }) {
   return (
-    <section className={`boss-panel ${Icon ? "boss-detail-section" : ""} ${className}`}>
-      {title && (number ? <div className="boss-form-section-heading"><span>{number}</span>{Icon && <Icon size={16} />}<div><h2>{title}</h2>{note && <p>{note}</p>}</div></div> : <h2>{Icon && <Icon size={16} />}{title}</h2>)}
+    <section
+      className={`boss-panel ${Icon ? "boss-detail-section" : ""} ${className}`}
+    >
+      {title &&
+        (number ? (
+          <div className="boss-form-section-heading">
+            <span>{number}</span>
+            {Icon && <Icon size={16} />}
+            <div>
+              <h2>{title}</h2>
+              {note && <p>{note}</p>}
+            </div>
+          </div>
+        ) : (
+          <h2>
+            {Icon && <Icon size={16} />}
+            {title}
+          </h2>
+        ))}
       {children}
     </section>
   )
 }
-export function Explanation({ title, children, returnLabel = "我知道了", icon: Icon = CircleHelp }: { title: string; children: ReactNode; returnLabel?: string; icon?: LucideIcon }) {
+export function Explanation({
+  title,
+  children,
+  returnLabel = "我知道了",
+  icon: Icon = CircleHelp,
+}: {
+  title: string
+  children: ReactNode
+  returnLabel?: string
+  icon?: LucideIcon
+}) {
   const [open, setOpen] = useState(false)
-  return <><button type="button" className="boss-explanation-button" onClick={() => setOpen(true)}><Icon size={16} />{title}<ChevronRight size={16} /></button><Dialog open={open} onOpenChange={setOpen}><DialogContent className="boss-explanation-dialog" showCloseButton={false}><DialogHeader><span className="boss-explanation-icon"><Icon size={20} /></span><DialogTitle>{title}</DialogTitle><DialogDescription asChild><div>{children}</div></DialogDescription></DialogHeader><DialogFooter><Button className="w-full" onClick={() => setOpen(false)}>{returnLabel}</Button></DialogFooter></DialogContent></Dialog></>
+  return (
+    <>
+      <button
+        type="button"
+        className="boss-explanation-button"
+        onClick={() => setOpen(true)}
+      >
+        <Icon size={16} />
+        {title}
+        <ChevronRight size={16} />
+      </button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent
+          className="boss-explanation-dialog"
+          showCloseButton={false}
+        >
+          <DialogHeader>
+            <span className="boss-explanation-icon">
+              <Icon size={20} />
+            </span>
+            <DialogTitle>{title}</DialogTitle>
+            <DialogDescription asChild>
+              <div>{children}</div>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button className="w-full" onClick={() => setOpen(false)}>
+              {returnLabel}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  )
 }
-export function PendingFeature({ label, children }: { label: string; children: ReactNode }) {
+export function PendingFeature({
+  label,
+  children,
+}: {
+  label: string
+  children: ReactNode
+}) {
   const [open, setOpen] = useState(false)
-  return <><button type="button" className="boss-pending-feature" onClick={() => setOpen(true)} aria-label={`${label}，待开放，查看说明`}>{label}<span>待开放</span></button><Dialog open={open} onOpenChange={setOpen}><DialogContent className="boss-explanation-dialog"><DialogHeader><span className="boss-explanation-icon"><CircleHelp size={20} /></span><DialogTitle>{label} · 待开放</DialogTitle><DialogDescription asChild><div>{children}</div></DialogDescription></DialogHeader><DialogFooter><Button className="w-full" onClick={() => setOpen(false)}>返回</Button></DialogFooter></DialogContent></Dialog></>
+  return (
+    <>
+      <button
+        type="button"
+        className="boss-pending-feature"
+        onClick={() => setOpen(true)}
+        aria-label={`${label}，待开放，查看说明`}
+      >
+        {label}
+        <span>待开放</span>
+      </button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="boss-explanation-dialog">
+          <DialogHeader>
+            <span className="boss-explanation-icon">
+              <CircleHelp size={20} />
+            </span>
+            <DialogTitle>{label} · 待开放</DialogTitle>
+            <DialogDescription asChild>
+              <div>{children}</div>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button className="w-full" onClick={() => setOpen(false)}>
+              返回
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  )
 }
 export function LinkButton({
   to,
@@ -432,8 +798,16 @@ export function Image({
   src,
   alt,
   className = "",
-  width = className.includes("avatar") ? 48 : className.includes("code") ? 176 : 640,
-  height = className.includes("avatar") ? 48 : className.includes("code") ? 176 : 360,
+  width = className.includes("avatar")
+    ? 48
+    : className.includes("code")
+      ? 176
+      : 640,
+  height = className.includes("avatar")
+    ? 48
+    : className.includes("code")
+      ? 176
+      : 360,
 }: {
   src?: string
   alt: string
@@ -459,7 +833,8 @@ export function Image({
       role="img"
       aria-label={alt}
     >
-      <ImageIcon size={24} strokeWidth={1.25} aria-hidden="true" /><span className="sr-only">{failed ? "图片暂不可用" : "暂无图片"}</span>
+      <ImageIcon size={24} strokeWidth={1.25} aria-hidden="true" />
+      <span className="sr-only">{failed ? "图片暂不可用" : "暂无图片"}</span>
     </div>
   )
 }
@@ -468,7 +843,7 @@ export function Info({ entries }: { entries: [string, any][] }) {
     <dl className="boss-info">
       {entries
         .filter(
-          ([, value]) => value !== undefined && value !== null && value !== "",
+          ([, value]) => value !== undefined && value !== null && value !== ""
         )
         .map(([title, value]) => (
           <div key={title}>
@@ -490,7 +865,10 @@ export function useConfirm() {
   const [confirmation, setConfirmation] = useState<ConfirmValue | null>(null),
     { busy, run, error, clearError } = useAction()
   return {
-    confirm: (value: ConfirmValue) => { clearError(); setConfirmation(value) },
+    confirm: (value: ConfirmValue) => {
+      clearError()
+      setConfirmation(value)
+    },
     dialog: (
       <Dialog
         open={!!confirmation}
@@ -505,7 +883,12 @@ export function useConfirm() {
               <div>{confirmation?.description}</div>
             </DialogDescription>
           </DialogHeader>
-          {error && <div role="alert" className="boss-action-error"><AlertCircle size={20} /><p>{error}</p></div>}
+          {error && (
+            <div role="alert" className="boss-action-error">
+              <AlertCircle size={20} />
+              <p>{error}</p>
+            </div>
+          )}
           <DialogFooter>
             <Button
               variant="outline"
@@ -525,7 +908,14 @@ export function useConfirm() {
                     .catch(() => {})
               }}
             >
-              {busy && <LoaderCircle size={16} className="animate-spin" aria-hidden="true" />}{busy ? "正在提交…" : confirmation?.confirm || "确认提交"}
+              {busy && (
+                <LoaderCircle
+                  size={16}
+                  className="animate-spin"
+                  aria-hidden="true"
+                />
+              )}
+              {busy ? "正在提交…" : confirmation?.confirm || "确认提交"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -570,7 +960,11 @@ export function storeIntent(scope: string, value: Intent | null) {
   if (value) localStorage.setItem(key, JSON.stringify(value))
   else localStorage.removeItem(key)
 }
-export async function submitIntent(scope: string, intent: Intent, acceptsResult?: (result: Row) => boolean) {
+export async function submitIntent(
+  scope: string,
+  intent: Intent,
+  acceptsResult?: (result: Row) => boolean
+) {
   const first = !intent.attempted
   intent.attempted = true
   storeIntent(scope, intent)
@@ -579,7 +973,8 @@ export async function submitIntent(scope: string, intent: Intent, acceptsResult?
       ...intent.payload,
       client_request_id: intent.id,
     })
-    if (acceptsResult && !acceptsResult(result)) throw new Error("原付款回执待核对，请保留请求编号。")
+    if (acceptsResult && !acceptsResult(result))
+      throw new Error("原付款回执待核对，请保留请求编号。")
     storeIntent(scope, null)
     notifyChange()
     return result
@@ -613,7 +1008,7 @@ export async function submitIntent(scope: string, intent: Intent, acceptsResult?
     else if (
       definite ||
       ["REQUEST_ID_CONFLICT", "FUND_RESULT_UNAVAILABLE"].includes(
-        error.errorCode,
+        error.errorCode
       )
     )
       storeIntent(scope, { ...intent, blocked: true })
@@ -639,15 +1034,24 @@ export function Pending({
       intent?.payload.expected_service?.name ||
       intent?.payload.expected_terms?.name,
     amount = intent?.display?.amount ?? intent?.payload.expected_amount,
-    units = intent?.display?.amount == null ? intent?.payload.coin_units_per_coin : intent.display.coin_units_per_coin,
+    units =
+      intent?.display?.amount == null
+        ? intent?.payload.coin_units_per_coin
+        : intent.display.coin_units_per_coin,
     points = intent?.display?.point_cost ?? intent?.payload.expected_point_cost
   return intent ? (
     <div className="boss-feedback boss-pending-operation" role="alert">
       <strong>上次操作结果待核对</strong>
-      {intent.blocked && <p>原操作凭证暂不可读取，请先查看已有记录或联系客服核对。</p>}
+      {intent.blocked && (
+        <p>原操作凭证暂不可读取，请先查看已有记录或联系客服核对。</p>
+      )}
       {name && <p>原申请：{name}</p>}
       {intent.display?.details && <p>{intent.display.details}</p>}
-      {amount != null && <p>原应付：{money(amount, units)} {coinText(" 浪花")}</p>}
+      {amount != null && (
+        <p>
+          原应付：{money(amount, units)} {coinText(" 浪花")}
+        </p>
+      )}
       {points != null && <p>原申请消耗：{points} 积分</p>}
       <p>
         {usesPointsRecords
@@ -655,11 +1059,19 @@ export function Pending({
           : "请保留原请求，核对订单和钱包记录后再开始新的操作。"}
       </p>
       <div className="boss-actions">
-        <Button variant={resolve || intent.blocked ? "outline" : "default"} disabled={busy || !!intent.blocked} onClick={retry}>
+        <Button
+          variant={resolve || intent.blocked ? "outline" : "default"}
+          disabled={busy || !!intent.blocked}
+          onClick={retry}
+        >
           {busy ? "正在核对…" : "重试原请求"}
         </Button>
         {resolve && intent.id && (
-          <Button variant={intent.blocked ? "outline" : "default"} disabled={busy} onClick={resolve}>
+          <Button
+            variant={intent.blocked ? "outline" : "default"}
+            disabled={busy}
+            onClick={resolve}
+          >
             核对原请求
           </Button>
         )}

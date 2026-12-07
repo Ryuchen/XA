@@ -214,3 +214,22 @@
     border-right: 1px solid var(--border);
   }
 }
+
+.provider-page-header > div:first-child {
+  max-width: 72ch;
+}
+.provider-page-header p {
+  overflow-wrap: anywhere;
+}
+.provider-notice {
+  margin-block: 8px;
+}
+.provider-notice > div > :last-child {
+  margin-bottom: 0;
+}
+:root:has(.provider-app) [role="alert"] > svg {
+  flex-shrink: 0;
+}
+:root:has(.provider-app) [role="alert"] :is(p, dd):last-child {
+  margin-bottom: 0;
+}
