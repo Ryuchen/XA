@@ -10,10 +10,20 @@ const LOCAL_STORE_HOSTS: Record<string, string> = {
 const ADMIN_HOSTS = new Set(["admin.esports.club", "admin.xa.localhost"]);
 const storeBrandNames: Partial<Record<string, string>> = { shenglang: "声浪电竞", xinan: "兴安电竞" };
 const ADMIN_STORE_KEY = "xa:fronted:admin:active-store:v1";
+/** 去掉端口和结尾的点，返回小写主机名；未知门店判断一律基于这个值。 */
+function hostNameOnly(host: string): string {
+  return (host.split(":")[0] ?? "").toLowerCase().replace(/\.$/, "");
+}
+
+/** 只在表里确实登记过该主机时才返回门店标识，未登记一律 undefined。 */
+function lookupHost(table: Record<string, string>, hostname: string): string | undefined {
+  return Object.hasOwn(table, hostname) ? table[hostname] : undefined;
+}
+
 /** The platform console chooses its tenant only after account authentication. */
 export function isAdminEntry(): boolean {
   if (typeof location === "undefined") return false;
-  const hostname = (location.hostname || location.host || "").toLowerCase().split(":")[0].replace(/\.$/, "");
+  const hostname = hostNameOnly(location.hostname || location.host || "");
   const port = location.port || (location.host || "").split(":")[1] || "";
   return ADMIN_HOSTS.has(hostname) ||
     (["localhost", "127.0.0.1", "[::1]"].includes(hostname) && port === "14103");
@@ -33,9 +43,9 @@ function adminStoreSlug(): string {
   return "";
 }
 export function hostStoreSlug(host: string): string | undefined {
-  const hostname = host.toLowerCase().split(":")[0].replace(/\.$/, "");
-  if (Object.hasOwn(STORE_HOSTS, hostname)) return STORE_HOSTS[hostname];
-  if (Object.hasOwn(LOCAL_STORE_HOSTS, hostname)) return LOCAL_STORE_HOSTS[hostname];
+  const hostname = hostNameOnly(host);
+  const bound = lookupHost(STORE_HOSTS, hostname) ?? lookupHost(LOCAL_STORE_HOSTS, hostname);
+  if (bound !== undefined) return bound;
   // An unknown tenant domain must never fall back to the default business DB.
   if (hostname === "esports.club" || hostname.endsWith(".esports.club") ||
       hostname === "xa.localhost" || hostname.endsWith(".xa.localhost")) return "";

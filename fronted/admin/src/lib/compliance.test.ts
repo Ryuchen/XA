@@ -101,7 +101,7 @@ test("规则 JSON 保留字面匹配词并拒绝重复编号", () => {
   assert.throws(() => parseComplianceRules([rule, rule]), /重复/)
   assert.throws(() => parseComplianceRules([{ ...rule, code: "非法 编码" }]), /格式错误/)
   assert.deepEqual(parseComplianceRules([{ ...rule, code: " official_name " }]), [rule])
-  assert.deepEqual(parseComplianceRules([{ ...rule, terms: [" ＯＦＦＩＣＩＡＬ "] }])[0].terms, ["official"])
+  assert.deepEqual(parseComplianceRules([{ ...rule, terms: [" ＯＦＦＩＣＩＡＬ "] }])[0]?.terms, ["official"])
 })
 
 test("规则 JSON 拒绝未知字段、非法类别、超限词条和正则式任意配置", () => {
@@ -255,7 +255,7 @@ test("规则分页组件显示真实总数和页码，并按边界、加载和�
     const button = (html: string, label: string) => {
       const match = html.match(new RegExp(`<button([^>]*)>${label}</button>`))
       assert.ok(match, `missing ${label} button`)
-      return match[1]
+      return match[1] ?? ""
     }
     const disabledAttribute = /(?:^|\s)disabled(?:=|\s|$)/
     const middle = render(parseComplianceRuleDirectory(laterDirectoryPage(), directoryContext))
@@ -303,9 +303,11 @@ test("空草稿规则数和内置版本空创建时间可解析，数量漂移�
 
 test("回执列表验证门店归属、摘要并规范化操作者编号", () => {
   const parsed = parseComplianceReceiptPage({ count: 1, next: null, previous: null, results: [receipt] }, receiptContext)
-  assert.equal(parsed.results[0].storeId, 2)
-  assert.equal(parsed.results[0].actorId, "42")
-  assert.deepEqual(parsed.results[0].matchedRuleCodes, ["official_name"])
+  const [parsedReceipt] = parsed.results
+  assert.ok(parsedReceipt, "回执列表应包含刚提交的一条")
+  assert.equal(parsedReceipt.storeId, 2)
+  assert.equal(parsedReceipt.actorId, "42")
+  assert.deepEqual(parsedReceipt.matchedRuleCodes, ["official_name"])
   assert.throws(() => parseComplianceReceiptPage({
     count: 1, next: null, previous: null, results: [{ ...receipt, contentSha256: "" }],
   }, receiptContext), /结构待核对/)

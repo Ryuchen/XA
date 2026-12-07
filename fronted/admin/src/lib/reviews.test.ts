@@ -39,6 +39,7 @@ test("pre-service reassignment keeps its original request until participants and
     }
     await assert.rejects(reviewedFundRequest(path, intent, "capture"), /暂不可核对/)
     const pending = pendingReviews()[0]
+    assert.ok(pending, "应留下一条待核对记录")
     assert.deepEqual(pending.originalPayload, intent)
     assert.deepEqual(await reviewedFundRequest(path, pending.originalPayload!, "resume"), {id: 111, prestart_handoff_receipt: original})
     assert.deepEqual(pendingReviews(), [])
@@ -75,6 +76,7 @@ test("a transfer penalty preserves its request until the original seat and debit
     }
     await assert.rejects(reviewedFundRequest(path, intent, "capture"), /暂不可核对/)
     const pending = pendingReviews()[0]
+    assert.ok(pending, "应留下一条待核对记录")
     assert.deepEqual(pending.originalPayload, intent)
     assert.deepEqual(await reviewedFundRequest(path, pending.originalPayload!, "resume"), {id: 111, transfer_penalty_receipt: original})
     assert.deepEqual(pendingReviews(), [])
@@ -126,10 +128,14 @@ test("a percentage wallet transfer verifies the settlement and any linked penalt
     assert.deepEqual(pendingReviews(), [])
     await assert.rejects(reviewedFundRequest(path, combined, "capture"), /暂不可核对/)
     for (let attempt = 0; attempt < 2; attempt++) {
-      assert.deepEqual(pendingReviews()[0].originalPayload, combined)
-      await assert.rejects(reviewedFundRequest(path, pendingReviews()[0].originalPayload!, "resume"), /暂不可核对/)
+      const queued = pendingReviews()[0]
+      assert.ok(queued, "应留下一条待核对记录")
+      assert.deepEqual(queued.originalPayload, combined)
+      await assert.rejects(reviewedFundRequest(path, queued.originalPayload!, "resume"), /暂不可核对/)
     }
-    assert.deepEqual(await reviewedFundRequest(path, pendingReviews()[0].originalPayload!, "resume"), confirmed)
+    const resumed = pendingReviews()[0]
+    assert.ok(resumed, "应留下一条待核对记录")
+    assert.deepEqual(await reviewedFundRequest(path, resumed.originalPayload!, "resume"), confirmed)
     assert.deepEqual(pendingReviews(), [])
     assert.deepEqual(submitted, [intent, combined, combined, combined, combined])
   } finally {
@@ -294,6 +300,7 @@ test("pending precise adjustment resumes only its original request in the origin
   await assert.rejects(trackReview(path, description, id, async () => { throw new Error("断线") },
     { originalPayload: input, resume: false }), /断线/)
   const recorded = pendingReviews()[0]
+  assert.ok(recorded, "应留下一条待核对记录")
   assert.deepEqual(recorded.originalPayload, input)
 
   const mustNotSend = async () => { assert.fail("变化后的请求不应发送") }
@@ -310,6 +317,7 @@ test("pending precise adjustment resumes only its original request in the origin
 
   signIn("shenglang")
   const restored = pendingReviews()[0]
+  assert.ok(restored, "应恢复原审核记录")
   assert.deepEqual(restored, recorded)
   await assert.rejects(trackReview(path, description, id, async () => { throw Object.assign(new Error("待复核"), { status: 403 }) },
     { originalPayload: restored.originalPayload!, resume: true }), /待复核/)
@@ -347,6 +355,7 @@ test("a legacy adjustment keeps its original receipt unit after the wallet switc
     }
     await assert.rejects(reviewedFundRequest(path, original, "capture"), /暂不可核对/)
     const pending = pendingReviews()[0]
+    assert.ok(pending, "应留下一条待核对记录")
     assert.deepEqual(pending.originalPayload, original)
     assert.deepEqual(await reviewedFundRequest(path, pending.originalPayload!, "resume"), receipt)
     assert.deepEqual(submitted, [original, original])
@@ -417,6 +426,7 @@ test("staff checkout can refresh a refused quote and recover the original debit 
     assert.deepEqual(pendingReviews(), [])
     await assert.rejects(reviewedFundRequest(dispatchPath, precise, "capture"))
     const [pending] = pendingReviews()
+    assert.ok(pending, "应留下一条待核对记录")
     assert.deepEqual(pending.originalPayload, precise)
 
     await assert.rejects(reviewedFundRequest(dispatchPath, pending.originalPayload!, "resume"), /暂不可核对/)
@@ -449,6 +459,7 @@ test("staff can recover the original legacy reservation payment after reopening"
     }
     await assert.rejects(reviewedFundRequest(path, original, "capture"))
     const [pending] = pendingReviews()
+    assert.ok(pending, "应留下一条待核对记录")
     assert.deepEqual(pending.originalPayload, original)
     await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /暂不可核对/)
     assert.deepEqual(pendingReviews(), [pending])
@@ -482,6 +493,7 @@ test("a pending one-hundredth deposit refund requires the matching original rece
     }
     await assert.rejects(reviewedFundRequest(path, original, "capture"))
     const [pending] = pendingReviews()
+    assert.ok(pending, "应留下一条待核对记录")
     assert.deepEqual(pending.originalPayload, original)
     await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /暂不可核对/)
     assert.deepEqual(pendingReviews(), [pending])
@@ -514,6 +526,7 @@ test("a legacy deposit refund replays its unchanged body and validates the origi
     }
     await assert.rejects(reviewedFundRequest(path, original, "capture"))
     const [pending] = pendingReviews()
+    assert.ok(pending, "应留下一条待核对记录")
     assert.deepEqual(pending.originalPayload, original)
     await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /原回执待核/)
     await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /暂不可核对/)
@@ -545,6 +558,7 @@ test("earlier deposit reviews without a saved body block a new debit", async () 
     }
     await assert.rejects(reviewedFundRequest(path, old))
     const [pending] = pendingReviews()
+    assert.ok(pending, "应留下一条待核对记录")
     assert.equal(pending.originalPayload, undefined)
     await assert.rejects(reviewedFundRequest(path, fresh, "capture"), /一笔结果待核对/)
     assert.equal(count, 1)
@@ -572,6 +586,7 @@ test("deposit review keys follow the authenticated store and recover old explici
     globalThis.fetch = async () => { throw new TypeError("连接中断") }
     await assert.rejects(reviewedFundRequest(path, original, "capture"))
     const [saved] = pendingReviews()
+    assert.ok(saved, "应留下一条待核对记录")
     const storageKey = `xa:store:shenglang:xa:fronted:admin:review:${user.id}:shenglang:${path}`
     const beforeLoginKey = `xa:store::xa:fronted:admin:review:${user.id}:shenglang:${path}`
     assert.deepEqual(JSON.parse(localStorage.getItem(storageKey) ?? "null"), saved)
@@ -607,6 +622,7 @@ test("an old deposit save without a store blocks a new request without disclosin
   try {
     globalThis.fetch = async () => { count++; throw new Error("unexpected request") }
     const [saved] = pendingReviews()
+    assert.ok(saved, "应留下一条待核对记录")
     assert.equal(saved.key, path)
     assert.equal(saved.requestId, undefined)
     assert.equal(saved.originalPayload, undefined)
@@ -636,6 +652,7 @@ test("an unbound pending recharge still prevents a second submission", async () 
     startedAt: "2026-11-30T09:35:00.000Z", requestId: "original-recharge",
   }))
   const [old] = pendingReviews()
+  assert.ok(old, "应读出原审核记录")
   assert.equal(old.unattributed, true)
   const fetchBefore = globalThis.fetch
   let count = 0
@@ -698,6 +715,7 @@ test("precise escort disposal recovers only the original amount and operation", 
     assert.deepEqual(pendingReviews(), [])
     await assert.rejects(reviewedFundRequest(path, original, "capture"))
     const [pending] = pendingReviews()
+    assert.ok(pending, "应留下一条待核对记录")
     assert.deepEqual(pending.originalPayload, original)
     await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /暂不可核对/)
     assert.deepEqual(pendingReviews(), [pending])
@@ -731,6 +749,7 @@ for (const units of [10, 100] as const) test(`store top-up recovers the original
     }
     await assert.rejects(reviewedFundRequest(path, original, "capture"))
     const [pending] = pendingReviews()
+    assert.ok(pending, "应留下一条待核对记录")
     assert.deepEqual(pending.originalPayload, original)
     await assert.rejects(reviewedFundRequest(path, pending.originalPayload!, "resume"), /暂不可核对/)
     assert.deepEqual(pendingReviews(), [pending])

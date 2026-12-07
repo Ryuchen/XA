@@ -106,7 +106,7 @@ export function MessagesPage() {
         `/messages/?page=1&page_size=50${before ? `&before=${before}` : ""}`
       )
       if (before || !rows.length) return first
-      const oldest = rows[rows.length - 1].id
+      const oldest = rows[rows.length - 1]?.id
       const messages = [...first.messages]
       let next = first.next_before
       while (next && !messages.some((row) => row.id === oldest)) {

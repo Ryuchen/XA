@@ -137,9 +137,11 @@ test("请求恢复记录严格绑定门店、操作人和规范字段，存储�
 
 test("批次统计、筛选和分页严格解析，失败是 pending 子集且不能重复累加", () => {
   const parsed = parseManualPushCampaignPage(campaignPage(), pageContext("FAILED"))
-  assert.deepEqual([parsed.list[0].total, parsed.list[0].count, parsed.list[0].pending_count, parsed.list[0].failed_count, parsed.list[0].skipped_count], [5, 2, 2, 1, 1])
-  assert.equal(parsed.list[0].count + parsed.list[0].pending_count + parsed.list[0].skipped_count, 5)
-  assert.equal(parsed.list[0].failed_count <= parsed.list[0].pending_count, true)
+  const [campaignRow] = parsed.list
+  assert.ok(campaignRow, "批次列表应返回一条记录")
+  assert.deepEqual([campaignRow.total, campaignRow.count, campaignRow.pending_count, campaignRow.failed_count, campaignRow.skipped_count], [5, 2, 2, 1, 1])
+  assert.equal(campaignRow.count + campaignRow.pending_count + campaignRow.skipped_count, 5)
+  assert.equal(campaignRow.failed_count <= campaignRow.pending_count, true)
   for (const changed of [
     campaignPage({ list: [{ ...campaign(), total: 6 }] }),
     campaignPage({ list: [{ ...campaign(), failed_count: 3 }] }),
@@ -152,7 +154,7 @@ test("批次统计、筛选和分页严格解析，失败是 pending 子集且�
   ]) assert.throws(() => parseManualPushCampaignPage(changed, pageContext()), /群发/)
 
   const completed = campaign({ total: 3, count: 2, pending_count: 0, failed_count: 0, skipped_count: 1 })
-  assert.equal(parseManualPushCampaignPage(campaignPage({ list: [completed] }), pageContext("COMPLETED")).list[0].pending_count, 0)
+  assert.equal(parseManualPushCampaignPage(campaignPage({ list: [completed] }), pageContext("COMPLETED")).list[0]?.pending_count, 0)
   assert.throws(() => parseManualPushCampaignPage(campaignPage(), pageContext("COMPLETED")), /待处理/)
 })
 
@@ -173,8 +175,8 @@ test("逐人状态、全局批次统计、失败筛选和版本身份一致", ()
   const parsed = parseManualPushStatusPage(statusPage(), { campaignId: 77, page: 1, pageSize: 10, status: "" })
   assert.equal(parsed.campaign.total, 5)
   assert.equal(parsed.total, 5)
-  assert.equal(parsed.list[2].status, "PENDING")
-  assert.equal(parsed.list[2].last_error, "DatabaseError")
+  assert.equal(parsed.list[2]?.status, "PENDING")
+  assert.equal(parsed.list[2]?.last_error, "DatabaseError")
   const failed = parseManualPushStatusPage(statusPage("FAILED"), { campaignId: 77, page: 1, pageSize: 10, status: "FAILED" })
   assert.deepEqual(failed.list.map(row => row.id), [3])
   assert.equal(failed.campaign.pending_count, 2)

@@ -20,6 +20,9 @@
     "noEmit": true,
     "jsx": "react-jsx",
     "strict": true,
+    // 数组下标、Record 取值都可能是 undefined。不开这项时 any 之外的逃逸会一路漏到渲染里。
+    // 2026-12-07 打开前已把三端报错清零（588 条 lint 存量不受影响）。
+    "noUncheckedIndexedAccess": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "erasableSyntaxOnly": true,

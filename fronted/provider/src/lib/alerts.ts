@@ -46,10 +46,12 @@ export function useOrderAlerts() {
           if (!audio || !master) return
           const context = audio,
             start = context.currentTime
-          for (const [frequency, volume] of [
+          const tones: [number, number][] = [
             [880, 0.72],
             [1320, 0.28],
-          ]) {
+          ]
+          for (const [frequency, volume] of tones) {
+            if (frequency === undefined || volume === undefined) continue
             const tone = context.createOscillator(),
               gain = context.createGain()
             tone.frequency.value = frequency

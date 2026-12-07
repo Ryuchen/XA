@@ -77,8 +77,10 @@ test("安全订单投影和完整列表信封通过严格校验", () => {
     pageSize: PLATFORM_ORDER_PAGE_SIZE,
   })
   assert.equal(parsed.results.length, 1)
-  assert.equal(parsed.results[0].allowed_actions.length, 0)
-  assert.equal(orderIdentity(parsed.results[0]), "shenglang/12")
+  const [order] = parsed.results
+  assert.ok(order, "订单列表应返回一条记录")
+  assert.equal(order.allowed_actions.length, 0)
+  assert.equal(orderIdentity(order), "shenglang/12")
   assert.equal(parsed.total, 1)
   assert.equal(parsed.complete, true)
 })

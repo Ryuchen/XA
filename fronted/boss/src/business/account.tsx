@@ -222,7 +222,9 @@ function HomeCarousel({ announcements, activities, content }: { announcements: R
     return () => window.clearInterval(timer)
   }, [paused, slides.length])
   if (!slides.length) return null
-  const current = slides[index % slides.length], ActiveIcon = current.icon
+  // slides 非空已在上方判过，取到的就是当前要展示的那一条。
+  const current = slides[index % slides.length] ?? slides[0]!
+  const ActiveIcon = current.icon
   return <Link
     className="boss-home-announcement"
     data-slide={current.id}
@@ -400,7 +402,7 @@ export function HomePage() {
         {data && (load.error || data.contentError) && <section className="boss-home-refresh-error" role="alert"><AlertCircle size={20} /><div><h2>{load.error ? "首页暂时无法更新" : "入场说明暂时没有加载成功"}</h2><p>{load.error ? "当前显示上次读取的内容。" : "入场说明尚未读取完整。"}{load.error || data.contentError}</p></div><Button variant="outline" disabled={load.loading} onClick={load.reload}>重新读取</Button></section>}
         {!session?.token && <section className="boss-home-guest"><UserRound size={24} /><div><h2>登录，继续你的游戏生活</h2><p>查看钱包、服务进度与专属权益</p></div><Button asChild><Link to="/login">微信登录</Link></Button></section>}
         {session?.token && initial && <section className="boss-home-progress-skeleton" aria-busy="true" aria-label="正在加载服务进度"><Skeleton className="h-5 w-40" /><Skeleton className="h-4 w-52" /><div>{[1, 2, 3].map(key => <Skeleton className="h-14 w-full" key={key} />)}</div></section>}
-        {data?.stats && <section className="boss-service-progress"><div className="boss-service-progress-heading"><div><h2>你的服务有新进度</h2><p>接单与履约状态，随时掌握</p></div><Button asChild variant="ghost"><Link to="/orders">全部<ChevronRight size={14} /></Link></Button></div><div className="boss-stats">{[["pending", "待接单"], ["grabbed", "已接单"], ["in_service", "服务中"]].map(([key, title]) => <Link key={key} to={"/orders?status=" + (key === "in_service" ? "in_progress" : key)}><strong>{data.stats[key] || 0}</strong><span>{title}</span></Link>)}</div></section>}
+        {data?.stats && <section className="boss-service-progress"><div className="boss-service-progress-heading"><div><h2>你的服务有新进度</h2><p>接单与履约状态，随时掌握</p></div><Button asChild variant="ghost"><Link to="/orders">全部<ChevronRight size={14} /></Link></Button></div><div className="boss-stats">{[["pending", "待接单"], ["grabbed", "已接单"], ["in_service", "服务中"]].map(([key = "", title]) => <Link key={key} to={"/orders?status=" + (key === "in_service" ? "in_progress" : key)}><strong>{data.stats[key] || 0}</strong><span>{title}</span></Link>)}</div></section>}
         <section className="boss-home-shortcuts"><h2>快捷入口</h2><div className="boss-quick-grid">{[{ title: "每日签到", path: "checkin", icon: CalendarDays }, { title: "领券中心", path: "coupons", icon: Ticket }, { title: "门店榜单", path: "rankings", icon: Trophy }, { title: "心意礼物", path: "gifts", icon: Heart }].map(item => <Link key={item.path} to={"/" + item.path}><item.icon size={20} strokeWidth={1.8} />{item.title}</Link>)}</div></section>
         <section className="boss-home-gameplays" id="home-gameplays">{sectionHeading("今天，想怎么玩", "/catalog", "全部服务", "从轻松体验到默契陪伴")}
           {initial ? <div className="boss-home-gameplay-loading" aria-busy="true" aria-label="正在加载玩法"><Skeleton className="h-40 w-full rounded-lg" /><Skeleton className="h-40 w-full rounded-lg" /></div> : data?.gameplaysError || (!data && load.error) ? moduleError("服务内容暂时没有加载成功", data?.gameplaysError || load.error) : filteredGameplays.length ? <div className="boss-home-gameplay-grid" role="region" tabIndex={0} aria-label="玩法列表，可左右滑动或使用方向键滚动">{filteredGameplays.slice(0, 4).map((item: Row) => <Link key={item.id} to={"/catalog?gameplay=" + item.id} className="boss-home-gameplay-card"><span className="boss-home-gameplay-art"><HomeGameplayIcon name={item.name} /></span><span className="boss-home-gameplay-copy"><strong>{item.name}</strong><small>{item.subtitle || item.description}</small><span>{item.starting_price != null ? <>{money(item.starting_price, item.coin_units_per_coin)}<small>{coinUnit()}{item.starting_price_unit ? " / " + item.starting_price_unit : ""}起</small></> : <>—<small>价格待公布</small></>}</span></span></Link>)}</div> : <div className="boss-home-module-empty"><Search size={24} /><h3>{keyword.trim() ? "没有找到相关玩法" : "玩法正在准备中"}</h3><p>{keyword.trim() ? "试试其他关键词，或查看全部服务。" : "暂未上架玩法，请稍后查看或联系客服。"}</p>{keyword.trim() && <Button variant="outline" onClick={() => setKeyword("")}>清空搜索</Button>}</div>}
@@ -498,7 +500,7 @@ export function MinePage() {
             <Panel className="boss-mine-orders">
               <div className="boss-section-heading"><div><h2>我的订单</h2><p>服务进度一目了然</p></div><Link to="/orders">全部订单<ChevronRight size={16} /></Link></div>
               <div className="boss-stats">
-                {[["pending", "待接单"], ["grabbed", "已接单"], ["in_service", "服务中"]].map(([key, label]) => <Link key={key} to={"/orders?status=" + (key === "in_service" ? "in_progress" : key)}><strong>{guest ? "—" : data.stats[key] || 0}</strong><span>{label}</span></Link>)}
+                {[["pending", "待接单"], ["grabbed", "已接单"], ["in_service", "服务中"]].map(([key = "", label]) => <Link key={key} to={"/orders?status=" + (key === "in_service" ? "in_progress" : key)}><strong>{guest ? "—" : data.stats[key] || 0}</strong><span>{label}</span></Link>)}
               </div>
             </Panel>
             <section className="boss-mine-shortcuts" aria-labelledby="mine-shortcuts-title"><div><h2 id="mine-shortcuts-title">常用功能</h2><span>优惠与成长记录</span></div><div className="boss-quick-grid">{quickLinks.map(item => <Link key={item.path} to={"/" + item.path}><span><item.icon size={20} /></span>{item.title}</Link>)}</div></section>

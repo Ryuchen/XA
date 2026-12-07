@@ -301,11 +301,14 @@ export function parseH5VersionList(value: unknown, expected: { latestRevision: n
       !integer(value.total) || value.total !== value.list.length) invalid("H5 历史版本目录待核对")
   const list = value.list.map(parseVersionSummary)
   const versions = new Set<number>()
-  list.forEach((item, index) => {
+  // 与上一条比较版本高低，不再按下标回看。
+  let previousVersion: number | undefined
+  for (const item of list) {
     if (versions.has(item.version) || item.version > expected.latestRevision ||
-        (index > 0 && list[index - 1].version <= item.version)) invalid("H5 历史版本顺序或归属待核对")
+        (previousVersion !== undefined && previousVersion <= item.version)) invalid("H5 历史版本顺序或归属待核对")
     versions.add(item.version)
-  })
+    previousVersion = item.version
+  }
   return { list, total: value.total }
 }
 

@@ -130,7 +130,7 @@ export function UsersPage() {
                 {[
                   ["boss_no", "账户编号"],
                   ["nickname", "昵称"],
-                ].map(([key, label]) => (
+                ].map(([key = "", label = ""]) => (
                   <Field
                     key={key}
                     field={{ key, label }}
@@ -372,7 +372,7 @@ function UserEditor({
           ["nickname", "昵称"],
           ["real_name", "姓名"],
           ["phone", "手机号"],
-        ].map(([key, label]) => (
+        ].map(([key = "", label = ""]) => (
           <Field
             key={key}
             field={{ key, label }}
@@ -1791,7 +1791,7 @@ function EscortEditor({
               ["avatar", "形象头像"],
               ["intro_video", "介绍视频"],
               ["cheat_proof", "防作弊凭证"],
-            ].map(([key, label]) => (
+            ].map(([key = "", label]) => (
               <div key={key} className="space-y-2">
                 <Label htmlFor={`escort-file-${key}`}>{label}</Label>
                 <Input
@@ -1799,11 +1799,8 @@ function EscortEditor({
                   type="file"
                   accept={key === "intro_video" ? "video/*" : "image/*"}
                   onChange={(event) => {
-                    if (event.target.files?.[0])
-                      setFiles((old) => ({
-                        ...old,
-                        [key]: event.target.files![0],
-                      }))
+                    const picked = event.target.files?.[0]
+                    if (picked) setFiles((old) => ({ ...old, [key]: picked }))
                   }}
                 />
               </div>

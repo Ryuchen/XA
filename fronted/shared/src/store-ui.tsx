@@ -60,7 +60,7 @@ function applyStoreFavicon(store: Pick<StoreInfo, "slug" | "logo_url">) {
     link.rel = "icon";
     document.head.appendChild(link);
   }
-  link.type = href.split("?")[0].endsWith(".svg") ? "image/svg+xml" : "image/png";
+  link.type = (href.split("?")[0] ?? "").endsWith(".svg") ? "image/svg+xml" : "image/png";
   link.href = href;
 }
 export function useCurrentStore(): StoreInfo {

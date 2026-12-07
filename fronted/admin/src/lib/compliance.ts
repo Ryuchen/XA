@@ -316,13 +316,17 @@ export function parseComplianceRuleDirectory(value: unknown, context: Compliance
   if (context.page > totalPages || versions.length !== expectedLength || value.count < versions.length) {
     throw new Error("合规规则目录的总数或页长度待核对")
   }
-  for (let index = 0; index < versions.length; index += 1) {
-    if (versions[index].version > value.latestVersion ||
-        (index > 0 && versions[index - 1].version <= versions[index].version)) {
+  // 逐条和上一条比，顺序不对就报错；不再靠下标回看前一条。
+  let previousVersion: number | undefined
+  for (const item of versions) {
+    if (item.version > value.latestVersion || (previousVersion !== undefined && previousVersion <= item.version)) {
       throw new Error("合规规则目录的版本顺序或最新版本待核对")
     }
+    previousVersion = item.version
   }
-  if (context.page === 1 && versions.length && versions[0].version !== value.latestVersion) {
+  const firstVersion = versions[0]
+  const lastVersion = versions[versions.length - 1]
+  if (context.page === 1 && firstVersion && firstVersion.version !== value.latestVersion) {
     throw new Error("合规规则目录的最新版本与首页不一致")
   }
   if (current) {
@@ -330,8 +334,8 @@ export function parseComplianceRuleDirectory(value: unknown, context: Compliance
       throw new Error("合规规则目录：当前生效规则不是有效版本")
     }
     const listed = versions.find(item => item.version === current.version)
-    if (!listed && versions.length && current.version <= versions[0].version &&
-        current.version >= versions[versions.length - 1].version) {
+    if (!listed && firstVersion && lastVersion && current.version <= firstVersion.version &&
+        current.version >= lastVersion.version) {
       throw new Error("合规规则目录：当前生效规则未出现在所在页")
     }
     if (listed && (listed.status !== current.status || listed.rulesSha256 !== current.rulesSha256 ||

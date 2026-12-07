@@ -62,7 +62,7 @@ test("401 只刷新一次本店会话并重试原下载地址", async () => {
   let refreshes = 0
   globalThis.fetch = (async (url, init) => {
     calls.push(String(url))
-    authorizations.push((init!.headers as Record<string, string>).Authorization)
+    authorizations.push((init?.headers as Record<string, string>).Authorization ?? "")
     return calls.length === 1 ? json({ code: 401, msg: "expired" }, 401) : csv()
   }) as typeof fetch
   const result = await requestOrderExport({ order_no_exact: "XA-1" }, session({ refresh: async () => { refreshes++; return "renewed" } }))

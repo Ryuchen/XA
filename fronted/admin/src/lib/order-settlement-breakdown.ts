@@ -340,7 +340,8 @@ export function normalizeSettlementBreakdown(payload: unknown, expectedOrderId?:
   })
   readLines(data.main_segments, "main")
   readLines(data.addon_earnings, "addon")
-  if (malformed.length) return stopped("unsupported", malformed[0].message, orderId)
+  const firstMalformed = malformed[0]
+  if (firstMalformed) return stopped("unsupported", firstMalformed.message, orderId)
 
   const serverUnknowns = dedupeUnknowns([
     ...orderUnknowns,

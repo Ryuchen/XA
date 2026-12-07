@@ -112,7 +112,9 @@ test("陪玩确认分辨只扣钱包和由押金补足的方案", async () => {
   const executed = { ...reviewed, refund_executed: true,
     participants: [{ ...share, wallet_or_deposit_deduction_raw: 196, wallet_deduction_raw: 71, deposit_deduction_raw: 125 }] }
   assert.deepEqual(providerScope.proposalScope(executed, "provider", 7), rows)
-  executed.participants[0].deposit_deduction_raw = 124
+  const executedShare = executed.participants[0]
+  assert.ok(executedShare)
+  executedShare.deposit_deduction_raw = 124
   assert.throws(() => providerScope.proposalScope(executed, "provider", 7), /押金补足暂无法核对/)
 })
 
@@ -124,8 +126,11 @@ test("跨付款待结按精确金额核对，改绑付款后保留原决定待�
   const reviewed = proposal({ coin_units_per_coin: 100, amount_raw: 1500, provider_burden_raw: 1500, participants: [share] })
   const rows = providerScope.proposalScope(reviewed, "provider", 7)
   const scopeKey = providerScope.proposalScopeKey(rows, providerScope.ownAddonRefundDeductions(reviewed, "provider", 7))
-  const changed = clientWith(() => ({ ...reviewed, participants: [{ ...share, addon_deductions: [share.addon_deductions[0],
-    { ...share.addon_deductions[1], payment_id: 13 }] }] }))
+  // 这条用例只改第二笔加购的付款单号，原名目必然存在。
+  const [firstDeduction, secondDeduction] = share.addon_deductions
+  assert.ok(firstDeduction && secondDeduction)
+  const changed = clientWith(() => ({ ...reviewed, participants: [{ ...share,
+    addon_deductions: [firstDeduction, { ...secondDeduction, payment_id: 13 }] }] }))
   await assert.rejects(providerScope.recordAddonRefundDecision({ client: changed.client, storage: memoryStorage(),
     key: "decision", orderId: 5, accountId: 7, role: "provider", scopeKey,
     decision: { paymentId: 11, proposalId: 21, accepted: true } }), /待结承担已变化/)
@@ -389,7 +394,7 @@ for (const [name, scope] of implementations) {
       scopeKey: scope.proposalScopeKey(rows) })
     assert.equal(fake.posts.length, 1)
     assert.equal(rows.length, 2)
-    assert.deepEqual(fake.posts[0].payload, { accepted: true })
+    assert.deepEqual(fake.posts[0]?.payload, { accepted: true })
   })
 
   test(`${name}: 损坏或重复的方案列表不能进入选择`, async () => {
@@ -567,7 +572,7 @@ for (const [name, scope] of implementations) {
     await scope.recordAddonRefundDecision({ client: fake.client, storage, key: "decision", orderId: 5,
       accountId: 7, role: "provider", decision: { paymentId: 11, proposalId: 21, accepted: true }, scopeKey })
     assert.equal(fake.posts.length, 1)
-    assert.deepEqual(fake.posts[0].payload, { accepted: true })
+    assert.deepEqual(fake.posts[0]?.payload, { accepted: true })
     assert.equal(scope.readPendingAddonRefundDecision(storage, "decision"), null)
   })
 }

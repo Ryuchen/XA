@@ -40,8 +40,8 @@ export function adminRealtimeTypes(pathname: string, search = ""): readonly stri
   if (page === "club-operations")
     return operationEvents[new URLSearchParams(search).get("tab") || "claims"] || []
   const operation = operationPages.find(operation => operation.path === page)
-  if (operation) return operationEvents[operation.section] || []
-  return pageEvents[page] || []
+  if (operation) return operationEvents[operation.section] ?? []
+  return pageEvents[page ?? ""] || []
 }
 
 export function isAdminRealtimeInvalidation(type: string, types: readonly string[]) {

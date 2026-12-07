@@ -321,7 +321,8 @@ export function CheckoutPage() {
       !Number(form.coupon) &&
       current.coupons.length
     ) {
-      setForm((value) => ({ ...value, coupon: current.coupons[0].id }))
+      const firstCoupon = current.coupons[0]
+      setForm((value) => ({ ...value, coupon: firstCoupon ? firstCoupon.id : "" }))
     }
   }, [load.data])
   useEffect(() => {
@@ -743,10 +744,12 @@ export function CheckoutPage() {
                   {[
                     ["recent", "最近一起玩过"],
                     ["recommended", "平台推荐"],
-                  ].map(([key, title]) => (
+                  ].map(([key = "", title]) => {
+                    const candidates = rows(shortcuts.data?.[key])
+                    return (
                     <div key={key}>
                       <h3>{title}</h3>
-                      {rows(shortcuts.data?.[key])
+                      {candidates
                         .slice(0, 4)
                         .map((provider) => (
                           <div className="boss-list-row" key={provider.id}>
@@ -783,7 +786,7 @@ export function CheckoutPage() {
                             </Button>
                           </div>
                         ))}
-                      {!rows(shortcuts.data?.[key]).length && (
+                      {!candidates.length && (
                         <p className="boss-muted">
                           {key === "recent"
                             ? "暂无符合当前服务的最近陪玩"
@@ -791,7 +794,8 @@ export function CheckoutPage() {
                         </p>
                       )}
                     </div>
-                  ))}
+                    )
+                  })}
                 </State>
               </Panel>
               <Panel title="游戏资料">

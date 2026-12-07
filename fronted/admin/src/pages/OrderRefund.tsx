@@ -548,17 +548,20 @@ export default function RefundDialog({
                       ["refund_amount", "本次退款"],
                       ["remaining_after_refund", "退款后剩余"],
                     ]
-                ).map(([key, label]) => (
+                ).map(([key = "", label = ""]) => {
+                  const amount = quote[key]
+                  return (
                   <div key={key}>
                     <p className="text-xs text-muted-foreground">{label}</p>
                     <p className="mt-1 font-semibold tabular-nums">
-                      {quote[key] == null
+                      {amount == null
                         ? "待核对"
-                        : `${amountToXaCoin(quote[key], key === "platform_available"
+                        : `${amountToXaCoin(amount, key === "platform_available"
                             ? quote.platform_coin_units_per_coin : quote.coin_units_per_coin)} ${coinUnit()}`}
                     </p>
                   </div>
-                ))}
+                  )
+                })}
               </div>
               {subsidy && (
                 <DataTable

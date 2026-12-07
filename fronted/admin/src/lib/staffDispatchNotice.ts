@@ -217,8 +217,9 @@ export function createStaffDispatchNotice(deps: Dependencies) {
         page.staff_queue_needs_review
       deps.queue(needsReview ? "review" : "ready", page.total)
       queueReady = true
+      const firstPending = page.list[0]
       const resolved =
-        !page.list.length || (await receive(page.list[0], true, forceNotice))
+        !firstPending || (await receive(firstPending, true, forceNotice))
       if (
         generation !== currentGeneration ||
         session !== deps.session() ||

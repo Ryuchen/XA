@@ -288,8 +288,8 @@ function GiftCheckout({ cycle, receiptOrder }: { cycle?: number; receiptOrder: s
           },
           payload: sourcePath ? {
             published_version: Number(publishedVersion),
-            gift_service_id: selected[0].id,
-            quantity: selected[0].quantity,
+            gift_service_id: selected[0]?.id,
+            quantity: selected[0]?.quantity,
             expected_amount: debit,
             coin_units_per_coin: units,
             naming_title: naming.trim(),

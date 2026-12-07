@@ -139,7 +139,7 @@ test("平台角色和门店 scope 分别控制查看、合同配置、收退登�
 test("保证金摘要验证门店、合同版本、净额守恒和逐笔事件合计", () => {
   const summary = guaranteeSummary()
   assert.equal(summary.contract?.net_received_fen, 5000)
-  assert.equal(summary.events[0].channel_status, "NOT_REQUESTED")
+  assert.equal(summary.events[0]?.channel_status, "NOT_REQUESTED")
   assert.equal(summary.public_status.amount_remaining_fen, 5000)
   for (const value of [
     { contract: contract({ store_slug: "xinan" }), events: [event(), refund()], public_status: publicStatus() },
@@ -171,7 +171,7 @@ test("补偿事件必须指向先存在的原事件，方向相反且金额相�
     contract: contract({ amount_received_fen: 5000, amount_refunded_fen: 5000, net_received_fen: 0, amount_remaining_fen: 10000, status: "UNPAID" }),
     events: [original, compensation], public_status: publicStatus({ status: "NOT_COVERED", net_received_fen: 0, amount_remaining_fen: 10000 }),
   }, { storeSlug: "shenglang" })
-  assert.equal(summary.events[1].compensates_event_id, original.id)
+  assert.equal(summary.events[1]?.compensates_event_id, original.id)
   assert.throws(() => parseGuaranteeSummary({
     contract: contract({ amount_received_fen: 5000, amount_refunded_fen: 5000, net_received_fen: 0, amount_remaining_fen: 10000, status: "UNPAID" }),
     events: [original, { ...compensation, direction: "RECEIPT" }], public_status: publicStatus({ status: "NOT_COVERED", net_received_fen: 0, amount_remaining_fen: 10000 }),

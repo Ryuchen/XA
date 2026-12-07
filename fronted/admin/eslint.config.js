@@ -1,25 +1,3 @@
-import js from '@eslint/js'
-import globals from 'globals'
-import reactHooks from 'eslint-plugin-react-hooks'
-import reactRefresh from 'eslint-plugin-react-refresh'
-import tseslint from 'typescript-eslint'
-import { defineConfig, globalIgnores } from 'eslint/config'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      js.configs.recommended,
-      tseslint.configs.recommended,
-      reactHooks.configs.flat.recommended,
-      reactRefresh.configs.vite,
-    ],
-    languageOptions: {
-      globals: globals.browser,
-    },
-    rules: {
-      'react-refresh/only-export-components': 'off',
-    },
-  },
-])
+// 规则集在 ../shared/eslint.config.base.js，三端共用同一份，改规则只改那一处。
+// CI 门槛在 ../eslint-baseline.mjs（冻结存量、拦住新增）。
+export { default } from '../shared/eslint.config.base.js'

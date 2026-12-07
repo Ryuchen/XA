@@ -167,10 +167,12 @@ test("分页清单保留五态、账号周期和 summary.complete，null 金额�
   ], false), { page: 1, pageSize: 20 })
   assert.deepEqual(result.list.map(item => item.status), ["READY_TO_PREPARE", "REVIEW_REQUIRED", "FROZEN", "PAID", "RELEASED"])
   assert.equal(result.summary.complete, false)
-  assert.equal(result.list[1].wallet_units, null)
-  assert.equal(result.list[1].refund_fen, null)
+  const [firstRow, secondRow] = result.list
+  assert.ok(firstRow && secondRow, "清单应返回两条记录")
+  assert.equal(secondRow.wallet_units, null)
+  assert.equal(secondRow.refund_fen, null)
   assert.equal(result.summary.totals, null)
-  assert.equal(result.list[0].version, 0)
+  assert.equal(firstRow.version, 0)
   for (const value of [review.wallet_units, review.principal_units, review.gift_units, review.compensation_units, review.frozen_units, review.refund_fen, review.paid_fen]) {
     assert.equal(closureReturnUnits(value), "待核")
     assert.notEqual(closureReturnUnits(value), "0")
@@ -513,10 +515,12 @@ test("PAID／FROZEN 保留后来新增钱包余额和待核原因，部分汇总
   })
   const result = parseClosureReturnList(list([paidWithNewBalance, frozenWithNewBalance], false))
   assert.equal(result.summary.complete, false)
-  assert.equal(result.list[0].wallet_units, 8800)
-  assert.equal(result.list[1].wallet_units, 6600)
-  assert.deepEqual(result.list[0].blocking_reasons, ["NEW_AVAILABLE_BALANCE"])
-  assert.deepEqual(result.list[1].blocking_reasons, ["NEW_AVAILABLE_BALANCE"])
+  const [paidRow, frozenRow] = result.list
+  assert.ok(paidRow && frozenRow, "清单应返回两条记录")
+  assert.equal(paidRow.wallet_units, 8800)
+  assert.equal(frozenRow.wallet_units, 6600)
+  assert.deepEqual(paidRow.blocking_reasons, ["NEW_AVAILABLE_BALANCE"])
+  assert.deepEqual(frozenRow.blocking_reasons, ["NEW_AVAILABLE_BALANCE"])
   assert.equal(paid.wallet_units, 0)
   assert.deepEqual(closureReturnAllowedActions(paidWithNewBalance, true, true), [])
   assert.deepEqual(closureReturnAllowedActions(frozenWithNewBalance, true, true), [])
@@ -557,7 +561,7 @@ test("旧 RELEASED 详情不被最新 READY 或新 FROZEN 覆盖，新一轮准�
   assert.equal(history.row.status, "RELEASED")
   assert.equal(history.row.case_id, releasedHistory.case_id)
   assert.equal(history.row.wallet_units, 12500)
-  assert.equal(history.events[0].kind, "RELEASED")
+  assert.equal(history.events[0]?.kind, "RELEASED")
   assert.deepEqual(closureReturnAllowedActions(history.row, true), [])
   assert.deepEqual(closureReturnAllowedActions(nextReceipt.row, true), ["record-payment", "release"])
 })
@@ -642,6 +646,7 @@ const reviewedPaidHistoryApiResponse = {
 test("真实新本金 100 的无案 READY 原始清单可准备新案，旧案实付不混入当前行", () => {
   const parsed = parseClosureReturnList(reviewedCurrentReadyApiResponse, { page: 1, pageSize: 20 })
   const current = parsed.list[0]
+  assert.ok(current, "清单应返回一条记录")
   assert.equal(current.case_id, null)
   assert.equal(current.status, "READY_TO_PREPARE")
   assert.equal(current.wallet_units, 100)
@@ -701,7 +706,7 @@ test("真实旧 PAID 详情保留 12500 历史实付和当前 100 新余额，�
   assert.equal(history.row.refund_fen, 12500)
   assert.equal(history.row.wallet_units, 100)
   assert.deepEqual(history.row.blocking_reasons, ["NEW_AVAILABLE_BALANCE"])
-  assert.equal(history.events[0].kind, "PAYMENT_RECORDED")
+  assert.equal(history.events[0]?.kind, "PAYMENT_RECORDED")
   assert.deepEqual(closureReturnAllowedActions(history.row, true), [])
   assert.equal(closureReturnStatusPresentation(history.row.status).readOnly, "只读，不可解除")
   assert.throws(() => createClosureReturnPrepareIntent(context, history.row, "prepare-from-paid-history"), /重新核对本金/)
@@ -718,6 +723,7 @@ test("真实旧 PAID 详情保留 12500 历史实付和当前 100 新余额，�
     businessCycle: 1,
   }), /详情/)
   const latest = parseClosureReturnList(reviewedCurrentReadyApiResponse, { page: 1, pageSize: 20 }).list[0]
+  assert.ok(latest, "清单应返回一条记录")
   assert.equal(latest.status, "READY_TO_PREPARE")
   assert.equal(latest.case_id, null)
   assert.equal(latest.paid_fen, 0)

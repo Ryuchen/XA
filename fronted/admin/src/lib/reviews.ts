@@ -187,7 +187,7 @@ export function reviewDescriptor(
   const config = path.match(/\/config\/([^/]+)\/?$/)
   if (config && method === "PUT")
     return {
-      description: `${({ commission: "默认抽成", withdraw: "提现规则", "deposit-rules": "押金规则", "provider-pass": "通行证", checkin: "签到规则", "order-timeout": "待接单时限", "payment-fee": "支付费率", "kook-dispatch": "群派单配置" } as Record<string, string>)[config[1]] || "后台配置"}保存`,
+      description: `${({ commission: "默认抽成", withdraw: "提现规则", "deposit-rules": "押金规则", "provider-pass": "通行证", checkin: "签到规则", "order-timeout": "待接单时限", "payment-fee": "支付费率", "kook-dispatch": "群派单配置" } as Record<string, string>)[config[1] ?? ""] || "后台配置"}保存`,
       path:
         (
           {
@@ -200,7 +200,7 @@ export function reviewDescriptor(
             "payment-fee": "/payment-fee",
             "kook-dispatch": "/kook-dispatch",
           } as Record<string, string>
-        )[config[1]] || "/dashboard",
+        )[config[1] ?? ""] || "/dashboard",
     }
   const lotteryConfiguration = path.match(/\/lotteries\/(\d+)\/configure\/$/)
   if (lotteryConfiguration)
@@ -241,8 +241,9 @@ export function reviewDescriptor(
     "dictionary-items": ["业务字典", "/dictionaries"],
   }
   const resource = path.match(/^\/admin\/([a-z-]+)\/(\d+\/)?$/)
-  if (resource && resources[resource[1]]) {
-    const [name, url] = resources[resource[1]]
+  const resourceEntry = resource?.[1] ? resources[resource[1]] : undefined
+  if (resource && resourceEntry) {
+    const [name, url] = resourceEntry
     return {
       description: `${name}${resource[2] ? ` #${resource[2].slice(0, -1)}` : ""} ${method === "DELETE" ? "删除" : method === "POST" ? "创建" : "保存"}`,
       path: url,

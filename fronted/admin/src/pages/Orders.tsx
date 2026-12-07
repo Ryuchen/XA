@@ -264,13 +264,13 @@ export default function OrdersPage() {
                 <div className="admin-filter-group">
                   <h3>精确查找</h3>
                   <div className="admin-filter-fields">
-                    {[["order_no", "订单号包含"], ["order_no_exact", "完整订单号"], ["customer_username", "老板账号"], ["customer_nickname", "老板昵称"], ["customer_phone", "老板手机号"], ["customer_account_id", "老板业务账号 ID"]].map(([key, label]) => <Field key={key} field={{ key: `order-filter-${key}`, label }} value={draft[key]} onChange={value => setDraft(old => ({ ...old, [key]: value }))} />)}
+                    {[["order_no", "订单号包含"], ["order_no_exact", "完整订单号"], ["customer_username", "老板账号"], ["customer_nickname", "老板昵称"], ["customer_phone", "老板手机号"], ["customer_account_id", "老板业务账号 ID"]].map(([key = "", label = ""]) => <Field key={key} field={{ key: `order-filter-${key}`, label }} value={draft[key]} onChange={value => setDraft(old => ({ ...old, [key]: value }))} />)}
                   </div>
                 </div>
                 <div className="admin-filter-group">
                   <h3>核对标记</h3>
                   <div className="admin-filter-fields">
-                    {[["overdue_pending", "已超时待接单"], ["legacy_team", "旧双陪履约待核对"], ["exclude_direct_test", "排除直接支付测试单"]].map(([key, label]) => <label key={key} className="flex min-h-10 items-center gap-2 text-sm"><input type="checkbox" className="size-4 accent-blue-600" checked={draft[key] === "1"} onChange={event => setDraft(old => ({ ...old, [key]: event.target.checked ? "1" : "" }))} />{label}</label>)}
+                    {[["overdue_pending", "已超时待接单"], ["legacy_team", "旧双陪履约待核对"], ["exclude_direct_test", "排除直接支付测试单"]].map(([key = "", label = ""]) => <label key={key} className="flex min-h-10 items-center gap-2 text-sm"><input type="checkbox" className="size-4 accent-blue-600" checked={draft[key] === "1"} onChange={event => setDraft(old => ({ ...old, [key]: event.target.checked ? "1" : "" }))} />{label}</label>)}
                   </div>
                 </div>
               </AdminFilters>
@@ -775,7 +775,7 @@ function OrderDetail({
                         ["inviter_commission", "推荐人收益"],
                         ["shop_income", row.is_gift_snapshot && row.precise_income && row.payment_status?.includes("REFUND")
                           ? "退款后店铺留存" : "店铺留存快照"],
-                      ].map(([key, label]) => {
+                      ].map(([key = "", label = ""]) => {
                         const precise = ["provider_income", "shop_income"].includes(key) ? row.precise_income : null
                         const amount = precise ? precise[key] : row[key]
                         return <div key={key}>

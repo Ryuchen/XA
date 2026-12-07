@@ -151,7 +151,9 @@ export function bossMessageDestination(message: BusinessRecord): string {
     messageDetail: "message-detail",
     settings: "profile",
   };
-  const page = aliases[match[1]] || match[1];
+  // 正则第 1 组按定义必然匹配；没拿到时按未知页面处理。
+  const rawPage = match[1] ?? "";
+  const page = aliases[rawPage] || rawPage;
   if (
     ![
       "home",

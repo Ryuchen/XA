@@ -43,7 +43,8 @@ function Pagination({ before, next, setBefore }: {
 // This claim only scopes browser storage. The server verifies the token on each request.
 export function accountCycle(token: string): number | undefined {
   try {
-    const payload = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")))
+    const encoded = token.split(".")[1] ?? ""
+    const payload = JSON.parse(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")))
     const cycle = payload.business_cycle
     return Number.isSafeInteger(cycle) && cycle > 0 ? cycle : undefined
   } catch {

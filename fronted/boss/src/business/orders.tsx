@@ -263,7 +263,7 @@ export function OrderPage() {
   function openOrderDialog(kind: "cancel" | "aftersale") {
     clearError()
     if (kind === "aftersale" && confirmedTerminationIds.length && aftersaleTargets.length)
-      setAftersaleProvider(String(aftersaleTargets[0].provider_account_id))
+      setAftersaleProvider(String(aftersaleTargets[0]?.provider_account_id))
     setOrderDialog(kind)
   }
   function cancel() {
@@ -557,7 +557,7 @@ export function OrderPage() {
                           ["skill_score", "技术表现"],
                           ["attitude_score", "服务态度"],
                           ["communication_score", "沟通体验"],
-                        ].map(([key, title]) => (
+                        ].map(([key = "", title = ""]) => (
                           <Choice
                             key={key}
                             label={title}
@@ -595,8 +595,8 @@ export function OrderPage() {
                               ["attitude_score", "态度"],
                               ["communication_score", "沟通"],
                             ]
-                              .filter(([key]) => item[key] != null)
-                              .map(([key, title]) => `${title} ${item[key]} 分`)
+                              .filter(([key]) => key != null && item[key] != null)
+                              .map(([key, title]) => `${title} ${item[key ?? ""] ?? ""} 分`)
                               .join(" · ")}
                           </p>
                           {item.reply_content && (

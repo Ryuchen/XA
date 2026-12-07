@@ -118,7 +118,7 @@ export default function DictionariesPage() {
       <ReadErrorNotice error={catalog.error} retry={catalog.reload} hasSnapshot={!!catalog.data} />
       {catalog.loading && !catalog.data && <div role="status" aria-label="正在读取业务配置入口" className="h-12 animate-pulse rounded-lg bg-muted motion-reduce:animate-none" />}
       {groups.map(({ title, entries }) => {
-        const Icon = groupIcons[title]
+        const Icon = groupIcons[title] ?? Package
         return <section key={title} aria-label={title} className="rounded-lg border bg-card px-4 py-3 text-card-foreground">
         <h2 className="flex items-center gap-2 border-b px-3 pb-3 pt-1 text-sm font-semibold"><Icon className="size-4 text-primary" aria-hidden="true" />{title}</h2>
         <ul className="mt-1 grid grid-cols-2 gap-x-4 xl:grid-cols-3">

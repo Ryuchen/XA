@@ -181,7 +181,7 @@ export function AdminSidebar({
         key={domain.id}
         type="button"
         variant="ghost"
-        data-admin-primary-nav={domain.centers[0].features[0].path}
+        data-admin-primary-nav={domain.centers[0]?.features[0]?.path ?? ""}
         data-admin-domain={domain.id}
         aria-label={domain.title}
         title={domain.title}

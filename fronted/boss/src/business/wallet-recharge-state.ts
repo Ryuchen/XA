@@ -21,11 +21,13 @@ export function encodeRechargeMarker(attempt: RechargeAttempt) {
 
 export function decodeRechargeMarker(value: string): RechargeAttempt {
   const match = /^(wx-[a-f0-9-]{36}):([1-9]\d{0,9}):([1-9a-z][0-9a-z]{0,10})?$/.exec(value)
+  const requestId = match?.[1]
+  const amountFen = match?.[2]
   const id = match?.[3] ? Number.parseInt(match[3], 36) : undefined
-  if (!match || !validFen(Number(match[2])) || (id !== undefined && !validId(id))) {
+  if (!requestId || !amountFen || !validFen(Number(amountFen)) || (id !== undefined && !validId(id))) {
     throw new Error("本机充值记录待核对，请联系充值客服")
   }
-  return { client_request_id: match[1], amount_fen: Number(match[2]), id }
+  return { client_request_id: requestId, amount_fen: Number(amountFen), id }
 }
 
 export function acceptRecharge(original: RechargeAttempt, reply: Pick<RechargeReply, "id" | "amount_fen">) {

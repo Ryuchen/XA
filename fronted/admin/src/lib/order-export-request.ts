@@ -24,7 +24,7 @@ export function orderExportQuery(filters: Record<string, unknown>): string {
 export function orderExportFilename(disposition: string | null): string {
   const match = disposition?.match(/^attachment;\s*filename="([A-Za-z0-9._-]+\.csv)"$/i)
   if (!match) throw new OrderExportError("导出文件信息无效，请核对后重试", 502)
-  return match[1]
+  return match[1] ?? ""
 }
 
 async function exportError(response: Response): Promise<OrderExportError> {

@@ -1124,7 +1124,7 @@ export function OrdersPage() {
             if (segments.length !== 1) throw new Error("转入记录已变化，请刷新订单。")
             const form = new FormData()
             form.append("entry_image", file!)
-            form.append("segment_id", String(segments[0].id))
+            form.append("segment_id", String(segments[0]?.id))
             form.append("client_request_id", action.requestId)
             await api(`/orders/orders/${order.id}/participation-start/`, {
               method: "POST", data: form,

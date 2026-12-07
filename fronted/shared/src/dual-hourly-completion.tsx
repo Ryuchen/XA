@@ -93,7 +93,7 @@ function verifiedState(value: SeatState, orderId: number, seat: Seat["number"]):
     const parts = value.segment_confirmations
     if (!Array.isArray(parts) || parts.length !== 2 ||
         parts.some(part => !positiveInteger(part?.segment_id) || !validConfirmation(part.confirmation)) ||
-        parts[0].segment_id === parts[1].segment_id ||
+        parts[0]?.segment_id === parts[1]?.segment_id ||
         value.actual_seconds !== (value.boss_confirmation?.actual_seconds ?? null)) return false
     const signatures = [value.boss_confirmation, ...parts.map(part => part.confirmation)].filter(part => part !== null)
     if (signatures.some(signature => !positiveInteger(signature.actual_seconds)) ||
@@ -164,7 +164,7 @@ function ScopedDualHourlyCompletion({
     const participants = order.participants || []
     if (reservation && (reservation.id !== reservationId || reservation.order !== order.id || reservation.status !== "CONVERTED" ||
         !Array.isArray(seats) || seats.length !== 2 || !seats.some(seat => seat.number === 1) ||
-        !seats.some(seat => seat.number === 2) || seats[0].account_id === seats[1].account_id ||
+        !seats.some(seat => seat.number === 2) || seats[0]?.account_id === seats[1]?.account_id ||
         seats.some(seat => !positiveInteger(seat.account_id) ||
           seat.status !== "CONFIRMED"))) {
       throw new Error("双陪席位待核对，请刷新订单。")
@@ -221,8 +221,9 @@ function ScopedDualHourlyCompletion({
   const otherStatus = order.status === "COMPLETED" ? "已完成服务" :
     otherProgress ? (otherProgress.submitted ? "已提交结单截图" : "服务中") : ""
   const pendingConfirmations = read.data?.pending.filter(item => item.path === path) || []
-  const confirmPending = pendingConfirmations.length === 1 && positiveInteger(pendingConfirmations[0].payload.actual_seconds) &&
-    Object.keys(pendingConfirmations[0].payload).length === 1 ? pendingConfirmations[0] : undefined
+  const solePending = pendingConfirmations[0]
+  const confirmPending = solePending && positiveInteger(solePending.payload.actual_seconds) &&
+    Object.keys(solePending.payload).length === 1 ? solePending : undefined
   const refundPending = state && read.data?.pending.find(item => item.path === path + "refund/" &&
     Object.keys(item.payload).length === 0)
   const shownDuration = state && transferred && role === "provider"

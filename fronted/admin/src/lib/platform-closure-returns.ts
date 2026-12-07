@@ -521,7 +521,9 @@ export async function recoverClosureReturnWrite(intent: ClosureReturnIntent, io:
   const matches = detail.events.filter(event => event.client_request_id === intent.client_request_id)
   if (matches.length > 1) return { status: "CONFLICT", message: "原请求号对应多个事件，必须人工核对。" }
   if (!matches.length) return unchangedByAnotherRequest(intent, detail.row) || { status: "NOT_FOUND" }
-  const comparison = compareEvent(intent, matches[0])
+  const matched = matches[0]
+  if (!matched) return { status: "NOT_FOUND" }
+  const comparison = compareEvent(intent, matched)
   if (comparison === "CONFLICT") return { status: "CONFLICT", message: "原请求号对应的事件内容不同，本次未覆盖或重发。" }
   if (comparison === "UNKNOWN") return { status: "NEEDS_AUDIT", message: "详情未提供可逐字段复核的原请求内容，不能仅凭请求号认定恢复成功。" }
   return { status: "FOUND", message: "已按原请求号及完整内容找到不可变事件，未重复发送写入。" }

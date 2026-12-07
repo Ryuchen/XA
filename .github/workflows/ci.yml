@@ -22,6 +22,10 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: npm --prefix fronted ci
       - run: pnpm run typecheck
+      # 冻结存量、拦住新增：每条 lint 规则的命中数不得超过 fronted/eslint-baseline.json。
+      # 存量还有 588 条没清完，所以不把规则开成 error，改由这个基线把关。
+      - name: Lint baseline (no new violations)
+        run: pnpm run lint:frontend
       - name: Client regression tests
         run: pnpm run test:frontend
       - run: python3 scripts/test-managed-compose.py

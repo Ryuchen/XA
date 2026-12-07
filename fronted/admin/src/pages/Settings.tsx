@@ -581,7 +581,7 @@ function RoleEditor({
                     <Checkbox
                       name={`permission-${code}`}
                       checked={form.permissions.includes(code)}
-                      onCheckedChange={(checked) => toggle([code], checked === true)}
+                      onCheckedChange={(checked) => toggle([code ?? ""], checked === true)}
                     />
                     <span>
                       {label}

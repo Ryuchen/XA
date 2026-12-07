@@ -149,7 +149,7 @@ test("严格解析 BLOCKED 契约并转换为 camelCase，保留八项金额和 
     paidFen: 12500,
   })
   assert.equal(result.funds.factsSha256, fundsSha)
-  assert.equal(result.obligations.metrics[0].code, "OPEN_ORDERS")
+  assert.equal(result.obligations.metrics[0]?.code, "OPEN_ORDERS")
   assert.equal(result.policy.feeRules, "PENDING")
   assert.equal(result.policy.finalWriteBarrier, "UNAVAILABLE")
   assert.equal(Object.hasOwn(result, "can_finalize"), false)
@@ -161,7 +161,7 @@ test("UNKNOWN 保持整体金额 null 和义务指标 null，不把未知补成�
   assert.equal(result.complete, false)
   assert.equal(result.status, "UNKNOWN")
   assert.equal(result.funds.totals, null)
-  assert.equal(result.obligations.metrics[0].count, null)
+  assert.equal(result.obligations.metrics[0]?.count, null)
   assert.equal(result.canFinalize, false)
   assert.ok(result.blockingReasons.includes("READ_INCOMPLETE"))
   assert.equal(formatClosureReadinessValue(null), "—")
@@ -237,7 +237,7 @@ test("统一 blocker 严格脱敏，拒绝额外原文、完整银行资料、UR
       blockers: [{ ...fundsBlocker, resource: "order-report" }],
     },
   })
-  assert.equal(parseClosureReadiness(hyphenatedResource).funds.blockers[0].resource, "order-report")
+  assert.equal(parseClosureReadiness(hyphenatedResource).funds.blockers[0]?.resource, "order-report")
   for (const blocker of [
     { ...fundsBlocker, detail: "老板内部备注" },
     { ...fundsBlocker, reference: "6222020200112233445" },

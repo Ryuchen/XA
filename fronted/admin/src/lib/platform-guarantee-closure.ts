@@ -256,9 +256,11 @@ export function parseGuaranteeSummary(value: unknown, expected: { storeSlug: str
   const ids = new Set<string>(), businessKeys = new Set<string>(), requestIds = new Set<string>()
   const events = value.events.map(parseEvent)
   let received = 0, refunded = 0
-  events.forEach((event, index) => {
+  let previousCreatedAt: number | undefined
+  for (const event of events) {
+    const createdAt = Date.parse(event.created_at)
     if (ids.has(event.id) || businessKeys.has(event.business_key) || requestIds.has(event.client_request_id) ||
-        (contract && event.contract_version > contract.version) || (index > 0 && Date.parse(events[index - 1].created_at) > Date.parse(event.created_at))) {
+        (contract && event.contract_version > contract.version) || (previousCreatedAt !== undefined && previousCreatedAt > createdAt)) {
       invalid("保证金事件重复、顺序或合同版本异常")
     }
     ids.add(event.id); businessKeys.add(event.business_key); requestIds.add(event.client_request_id)
@@ -269,7 +271,8 @@ export function parseGuaranteeSummary(value: unknown, expected: { storeSlug: str
       if (!original || original.direction === event.direction || original.amount_fen !== event.amount_fen ||
           Date.parse(original.created_at) > Date.parse(event.created_at)) invalid("补偿事件与原事件不匹配")
     }
-  })
+    previousCreatedAt = createdAt
+  }
   if (contract && (contract.amount_received_fen !== received || contract.amount_refunded_fen !== refunded)) invalid("合同汇总与原始收退事件不一致")
   return { contract, events, public_status: parsePublicStatus(value.public_status) }
 }

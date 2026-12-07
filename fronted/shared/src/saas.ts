@@ -102,12 +102,12 @@ export function h5OrderingBlocked(entitlement?: H5Entitlement): boolean {
 }
 /** Readable white foreground for a tenant-selected brand color. */
 export function h5Foreground(hex: string): "#FFFFFF" | "#020617" {
-  const rgb = [1, 3, 5]
-    .map((offset) => parseInt(hex.slice(offset, offset + 2), 16) / 255)
-    .map((value) =>
-      value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4,
-    );
-  return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2] > 0.179
+  // 三个通道按固定顺序算，逐项持有变量，避免按下标取值。
+  const [red, green, blue] = [1, 3, 5].map((offset) => {
+    const channel = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * (red ?? 0) + 0.7152 * (green ?? 0) + 0.0722 * (blue ?? 0) > 0.179
     ? "#020617"
     : "#FFFFFF";
 }

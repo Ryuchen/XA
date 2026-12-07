@@ -513,7 +513,10 @@ function InitialRegistrationPage() {
         Object.entries(form).forEach(([key, value]) =>
           data.append(key, key === "password" ? value : value.trim())
         )
-        requiredPhotos.forEach((key) => data.append(key, photos[key]))
+        requiredPhotos.forEach((key) => {
+          const file = photos[key]
+          if (file) data.append(key, file)
+        })
         next = await anonymous(
           resubmit
             ? "/provider-registration/resubmit/"
@@ -750,7 +753,7 @@ function InitialRegistrationPage() {
               <FormSection title="审核材料" description="上传清晰、完整的本人材料，仅审核人员可查看。">
                 <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
                   {requiredPhotos.map((key) => (
-                    <Field key={key} label={labels[key]}>
+                    <Field key={key} label={labels[key] ?? key}>
                       <UploadField
                         className="min-h-32 flex-col justify-center gap-2 text-center"
                         accept="image/jpeg,image/png,image/webp"

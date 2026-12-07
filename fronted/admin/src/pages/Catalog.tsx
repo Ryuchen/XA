@@ -1974,7 +1974,7 @@ export function ResourceEditor({
                             )}
                             {files[field.file] && (
                               <p className="text-xs text-muted-foreground">
-                                待保存：{files[field.file].name}
+                                待保存：{files[field.file]?.name}
                               </p>
                             )}
                           </div>
@@ -3296,6 +3296,7 @@ function ServiceEditor({
   function set(key: string, value: any) {
     setForm((old) => ({ ...old, [key]: value }))
   }
+  // 下面每一组都是同一张表单的字段分组，直接按字段名取用，缺失即视为空组。
   const definitions: Record<string, ResourceField[]> = {
     main: [
       { key: "name", label: "商品名称", required: true },
@@ -3489,21 +3490,22 @@ function ServiceEditor({
       { key: "gift_ends_at", label: "节日结束时间", type: "datetime-local" },
     ],
   }
+  const mainFields = definitions.main ?? []
   const fieldsByTab: Record<string, ResourceField[]> = {
     main: [
-      ...definitions.main.filter(
+      ...mainFields.filter(
         (field) =>
           !["catalog_family", "catalog_variant", "sort_order"].includes(
             field.key
           )
       ),
-      ...definitions.qualification,
-      ...definitions.gift,
+      ...(definitions.qualification ?? []),
+      ...(definitions.gift ?? []),
     ],
-    pricing: definitions.pricing,
+    pricing: definitions.pricing ?? [],
     content: [
-      ...definitions.content,
-      ...definitions.main.filter((field) =>
+      ...(definitions.content ?? []),
+      ...mainFields.filter((field) =>
         ["catalog_family", "catalog_variant", "sort_order"].includes(field.key)
       ),
     ],
@@ -3665,7 +3667,7 @@ function ServiceEditor({
                 ["introduction_images", "介绍配图地址，每行一张"],
                 ["images", "商品图片地址，每行一张"],
                 ["highlights", "商品亮点，每行一条"],
-              ].map(([key, label]) => (
+              ].map(([key = "", label = ""]) => (
                 <Field
                   key={key}
                   field={{ key, label, type: "textarea" }}

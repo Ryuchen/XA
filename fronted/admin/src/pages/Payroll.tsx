@@ -225,14 +225,16 @@ export function SalaryPlansPage() {
   )
 }
 
-const moneyFields = [
+/** 字段名与标题成对声明；写成元组类型，解构出来才不会是 undefined。 */
+type FieldPair = readonly [key: string, label: string]
+const moneyFields: readonly FieldPair[] = [
   ["base_fen", "人均月度底薪（元）"],
   ["performance_fen", "人均月度绩效上限（元）"],
   ["target_fen", "月度绩效目标（元）"],
   ["aftersale_fee_fen", "完成售后单次提成（元）"],
   ["exam_fee_fen", "考试单次抽前金额（元）"],
 ]
-const rateFields = [
+const rateFields: readonly FieldPair[] = [
   ["dispatch_day_bps", "日班派单提成（%）"],
   ["dispatch_night_bps", "夜班派单提成（%）"],
   ["recharge_bps", "预存充值提成（%）"],
@@ -253,7 +255,7 @@ function PlanEditor({
     target_scope: row.target_scope || "PERSON",
     remark: row.remark || "",
     ...Object.fromEntries(
-      [...moneyFields, ...rateFields].map(([key]) => [key, rmbText(row[key])])
+      [...moneyFields, ...rateFields].map(([key]) => [key, rmbText(row[key] ?? null)])
     ),
   }))
   const options = useLoad(() => dictionaryOptions("SALARY_POSITION"))
@@ -944,7 +946,7 @@ function ActivityEditor({
         (item) => String(item.id) === String(form.source_id)
       ) || []
     if (matching.length === 1)
-      setForm((old) => ({ ...old, cycle_key: matching[0].cycle_key || "" }))
+      setForm((old) => ({ ...old, cycle_key: matching[0]?.cycle_key || "" }))
   }, [sources.data, form.kind, form.source_id, form.cycle_key])
   return (
     <MutationDialog

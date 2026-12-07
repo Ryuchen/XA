@@ -1033,6 +1033,7 @@ function ClaimsPage() {
                                 ["CANCELLED", "取消交付"],
                               ]
                                 .filter(([status]) =>
+                                  status != null &&
                                   status === "PENDING"
                                     ? claim.status === "FULFILLING" ||
                                       (claim.kind_snapshot === "TAG" &&
@@ -1041,7 +1042,7 @@ function ClaimsPage() {
                                       (status !== "CANCELLED" ||
                                         claim.source === "REDEMPTION")
                                 )
-                                .map(([status, label]) => (
+                                .map(([status = "", label = ""]) => (
                                   <Button
                                     key={status}
                                     variant={
@@ -3324,7 +3325,7 @@ function OperationConfig() {
     ["season_code", "当前赛季编号"],
     ["season_ends_at", "赛季截止时间"],
   ].filter(
-    ([key]) => String(form[key] ?? "") !== String(result.data?.[key] ?? "")
+    ([key]) => key != null && String(form[key] ?? "") !== String(result.data?.[key] ?? "")
   )
   const displayChange = (key: string, value: any) =>
     key === "season_ends_at"
@@ -3377,7 +3378,7 @@ function OperationConfig() {
                     {resuming && resumePreview && <p className="border-b p-3 text-xs">
                       {resumePreview.baseline_known ? `将重算 ${resumePreview.affected_count} 位老板并按新达等级发放权益。` : `将重算 ${resumePreview.affected_count} 位老板，${resumePreview.manual_review_count} 项历史权益列入人工核对。`}
                     </p>}
-                    {changedFields.map(([key, label], index) => (
+                    {changedFields.map(([key = "", label = ""], index) => (
                       <div
                         key={key}
                         className={`grid grid-cols-[112px_minmax(0,1fr)] gap-x-4 gap-y-1 p-3 text-xs ${index ? "border-t" : ""}`}
@@ -3747,7 +3748,7 @@ export function CheckinPage() {
               ["rules", "签到规则"],
               ["gifts", "签到礼物"],
               ["progress", "月度进度"],
-            ].map(([key, label]) => (
+            ].map(([key = "", label = ""]) => (
               <Button
                 key={key}
                 size="sm"

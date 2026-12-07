@@ -740,7 +740,7 @@ export function WithdrawalsPage() {
                         ["amount", "申请金额"],
                         ["tax_amount", "扣除费用"],
                         ["actual_amount", ["PAID", "APPROVED"].includes(detail.status) ? "实际打款" : "预计打款"],
-                      ].map(([key, label]) => (
+                      ].map(([key = "", label = ""]) => (
                         <div key={key}>
                           <p className="text-xs text-muted-foreground">
                             {label}
@@ -1051,7 +1051,7 @@ export function WalletsPage() {
                     ["balance", coinText("平台资金余额 · 浪花")],
                     ["deposits", "陪玩押金 · 不可补贴"],
                     ["pending", coinText("待结算金额 · 浪花")],
-                  ].map(([key, label]) => ({
+                  ].map(([key = "", label = ""]) => ({
                     label,
                     value: <DataValue known={typeof (key === "pending" ? platform.data?.pending?.amount : platform.data?.[key]) === "number"} loading={platform.loading}>{amountToXaCoin(
                       key === "pending"
@@ -1682,7 +1682,7 @@ export function RecordsPage({
           
           <Feedback message={result.error} retry={result.reload} />
           <div className="fin-records-group"><DataTable
-            toolbar={<div className="space-y-4">{(query.wallet_id || query.order_no_exact) && <div className="fin-record-scopes">{[["wallet_id", "钱包"], ["order_no_exact", "订单"]].map(([key, title]) => query[key] && <span key={key}>{title} {query[key]}<Button type="button" variant="ghost" size="sm" onClick={() => { const withoutScope = (old: Row) => { const next = { ...old }; delete next[key]; if (key === "order_no_exact") delete next.order_no; return next }; setDraft(withoutScope); setQuery(withoutScope) }}>清除{title}筛选</Button></span>)}</div>}<form
+            toolbar={<div className="space-y-4">{(query.wallet_id || query.order_no_exact) && <div className="fin-record-scopes">{[["wallet_id", "钱包"], ["order_no_exact", "订单"]].map(([key = "", title = ""]) => query[key] && <span key={key}>{title} {query[key]}<Button type="button" variant="ghost" size="sm" onClick={() => { const withoutScope = (old: Row) => { const next = { ...old }; delete next[key]; if (key === "order_no_exact") delete next.order_no; return next }; setDraft(withoutScope); setQuery(withoutScope) }}>清除{title}筛选</Button></span>)}</div>}<form
             className="w-full"
             onSubmit={(event) => {
               event.preventDefault()

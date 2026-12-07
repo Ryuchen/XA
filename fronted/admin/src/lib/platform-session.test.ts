@@ -215,7 +215,7 @@ test("stores 请求严格校验结果、门店字段和唯一性", async () => {
     results: [{ id: 2, slug: "shenglang", name: "声浪电竞", status: "ACTIVE", currency_name: "浪花" }],
   })
   globalThis.fetch = (async () => json({ code: 0, data: { results: [store({ introduction: "第一行\n第二行" })] } })) as typeof fetch
-  assert.equal((await platformRequest<{ results: { slug: string }[] }>("stores")).results[0].slug, "shenglang")
+  assert.equal((await platformRequest<{ results: { slug: string }[] }>("stores")).results[0]?.slug, "shenglang")
   const malformed = [
     { results: {} },
     { results: [{ ...store(), id: "2" }] },

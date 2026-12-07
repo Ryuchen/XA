@@ -148,10 +148,12 @@ export function ownAddonRefundDecision(
   accountId: number,
   role: AddonRefundRole,
 ) {
-  const own = proposal.decisions?.filter(decision => decision.account_id === accountId && decision.role === role.toUpperCase())
-  if (own?.length !== 1 || (own[0].accepted !== null && typeof own[0].accepted !== "boolean"))
+  const own = proposal.decisions?.filter(decision => decision.account_id === accountId && decision.role === role.toUpperCase()) ?? []
+  if (own.length !== 1) throw new Error("本人确认记录暂无法核对，请联系客服。")
+  const accepted = own[0]?.accepted
+  if (accepted !== null && typeof accepted !== "boolean")
     throw new Error("本人确认记录暂无法核对，请联系客服。")
-  return own[0].accepted
+  return accepted
 }
 
 function addonRefundAmounts(proposal: AddonRefundProposal, role: AddonRefundRole) {

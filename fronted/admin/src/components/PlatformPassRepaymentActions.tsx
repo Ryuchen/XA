@@ -14,7 +14,7 @@ function parseUnits(text: string, decimals: 1 | 2): number {
   const value = text.trim()
   const pattern = decimals === 2 ? /^\d{1,10}(?:\.\d{1,2})?$/ : /^\d{1,10}(?:\.\d)?$/
   if (!pattern.test(value)) throw new Error(decimals === 2 ? "请输入有效人民币金额，最多两位小数。" : "请输入有效店币金额，最多一位小数。")
-  const [whole, fraction = ""] = value.split(".")
+  const [whole = "", fraction = ""] = value.split(".")
   const units = BigInt(whole) * (decimals === 2 ? 100n : 10n) + BigInt(fraction.padEnd(decimals, "0"))
   if (units <= 0n || units > 2147483647n) throw new Error("金额超出允许范围。")
   return Number(units)

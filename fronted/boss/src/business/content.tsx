@@ -43,7 +43,8 @@ import { delegationDetailPath, delegationListPath, StaffDelegation } from "./sta
 
 function destination(message: Row) {
   const delegation = /^\/staff-auditions\/([1-9]\d*)$/.exec(String(message.action_url || ""))
-  return bossMessageDestination(message) || (delegation ? delegationDetailPath(delegation[1]) : "")
+  const delegationId = delegation?.[1]
+  return bossMessageDestination(message) || (delegationId ? delegationDetailPath(delegationId) : "")
 }
 const noticeLabels: Row = { ORDER: "订单", SYSTEM: "系统", SUPPORT: "客服", PROMOTION: "活动" }
 const contentIcon = (kind: string) => kind === "HOT" ? Trophy : kind === "RIGHTS" ? Crown : kind === "POINT_RULES" ? Trophy : kind === "ORDER_RULES" ? FileCheck2 : kind === "PROVIDER_RULES" ? Headphones : kind === "RULES" || kind === "AFTERSALE_RULES" ? ShieldCheck : BookOpenText

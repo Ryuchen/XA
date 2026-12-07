@@ -102,7 +102,7 @@ function requestId(value: unknown): value is string {
 }
 function idList(value: unknown): value is number[] {
   return Array.isArray(value) && value.every(item => integer(item, true)) &&
-    new Set(value).size === value.length && value.every((item, index) => index === 0 || value[index - 1] < item)
+    new Set(value).size === value.length && value.every((item, index) => index === 0 || (value[index - 1] ?? 0) < item)
 }
 function invalid(message: string): never {
   throw new Error(message)
@@ -357,7 +357,9 @@ export async function findManualPushRecovery(intent: ManualPushIntent, io: {
   const matches = candidates.list.filter(item => item.client_request_id === intent.payload.client_request_id && item.creator_id === intent.creatorId)
   if (matches.length === 0) return { status: "NOT_FOUND" }
   if (matches.length !== 1) throw new Error("原请求号对应多个批次，不能自动恢复，请联系管理员核对")
-  const page = await io.detail(matches[0].campaign_id)
+  const matched = matches[0]
+  if (!matched) throw new Error("原请求号对应的批次待核对")
+  const page = await io.detail(matched.campaign_id)
   if (!manualPushCampaignMatchesIntent(page.campaign, intent, true)) {
     throw new Error("原请求号对应的消息内容或接收范围不同，不能覆盖原批次")
   }

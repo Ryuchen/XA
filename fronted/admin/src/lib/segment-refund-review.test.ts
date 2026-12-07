@@ -24,9 +24,11 @@ test("逐段试算校验原值和只读边界后才向下取整展示", () => {
     candidates: [{account_id: 42, original_share: 60000}], scope: [42], scope_locked: false,
     burdens: [{account_id: 42, wallet_amount: 3005, deposit_amount: 7007, shortfall: 1988}], payment_sources: []}
   assert.equal(matchesSegmentRefundPreview(quote, 19, request), true)
-  assert.equal(amountToXaCoin(quote.burdens[0].wallet_amount, request.coin_units_per_coin), "30")
-  assert.equal(amountToXaCoin(quote.burdens[0].deposit_amount, request.coin_units_per_coin), "70")
-  assert.equal(amountToXaCoin(quote.burdens[0].shortfall, request.coin_units_per_coin), "19")
+  const [burden] = quote.burdens
+  assert.ok(burden, "试算应返回一条分摊明细")
+  assert.equal(amountToXaCoin(burden.wallet_amount, request.coin_units_per_coin), "30")
+  assert.equal(amountToXaCoin(burden.deposit_amount, request.coin_units_per_coin), "70")
+  assert.equal(amountToXaCoin(burden.shortfall, request.coin_units_per_coin), "19")
   for (const changed of [{order_id: 20}, {refund_amount: 6000}, {coin_units_per_coin: 10},
     {coin_units_per_coin: undefined}, {scope: [43]}, {executable: true}]) {
     assert.equal(matchesSegmentRefundPreview({...quote, ...changed}, 19, request), false)

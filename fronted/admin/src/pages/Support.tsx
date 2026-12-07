@@ -1794,13 +1794,13 @@ function AuditionAction({
           {[
             ["boss_url", "老板入口"],
             ["provider_url", "陪玩入口"],
-          ].map(([key, label]) => (
+          ].map(([key = "", label = ""]) => (
             <div key={key} className="space-y-2">
               <Label>{label}</Label>
               {row[key] && !row[`${key}_placeholder`] ? (
                 <a
                   className="block text-sm break-all text-primary underline"
-                  href={row[key]}
+                  href={String(row[key])}
                   target="_blank"
                   rel="noreferrer"
                 >
@@ -1819,7 +1819,7 @@ function AuditionAction({
                   variant="outline"
                   onClick={async () => {
                     try {
-                      await navigator.clipboard.writeText(row[key])
+                      await navigator.clipboard.writeText(String(row[key]))
                       toast.success("入口已复制")
                     } catch {
                       toast.error("浏览器未允许复制，请选择入口文本复制。")

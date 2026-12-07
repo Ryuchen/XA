@@ -18,7 +18,8 @@
     "build:all": "npm --prefix fronted run build",
     "typecheck": "npm --prefix fronted run typecheck",
     "test:frontend": "npm --prefix fronted test",
-    "verify:frontend": "pnpm run typecheck && pnpm run test:frontend && pnpm run build:all"
+    "lint:frontend": "npm --prefix fronted run lint",
+    "verify:frontend": "pnpm run typecheck && pnpm run lint:frontend && pnpm run test:frontend && pnpm run build:all"
   },
   "devDependencies": {
     "playwright": "^1.64.1"

@@ -114,9 +114,11 @@ function receipt(id = 31) {
 test("目录严格接受三类后端 camelCase 字段并核对公开身份", () => {
   const parsed = parseH5PageDirectory(directory())
   assert.equal(parsed.total, 3)
-  assert.equal(parsed.list[2].currentVersion, 1)
-  assert.equal(parsed.list[1].published, false)
-  assert.equal(parsed.list[1].publicToken, secondToken)
+  const [first, second, third] = parsed.list
+  assert.ok(first && second && third, "目录应返回三条记录")
+  assert.equal(third.currentVersion, 1)
+  assert.equal(second.published, false)
+  assert.equal(second.publicToken, secondToken)
 
   const snake = directory()
   snake.list[2] = { ...publishedSummary(), public_token: token } as ReturnType<typeof publishedSummary>
@@ -162,7 +164,7 @@ test("历史目录和只读详情绑定请求版本、门店及不可变快照",
 
 test("合规回执必须属于所选版本的 receipt ids，且不接收额外身份字段", () => {
   const parsed = parseH5ReceiptList({ list: [receipt()], total: 1 }, { receiptIds: [31] })
-  assert.equal(parsed.list[0].contentType, "h5_page")
+  assert.equal(parsed.list[0]?.contentType, "h5_page")
   for (const value of [
     { list: [receipt(32)], total: 1 },
     { list: [], total: 0 },
@@ -201,14 +203,16 @@ test("公开链接只使用当前门店 boss_url 源站", () => {
     [`/h5/pages/${token}/?store=other`, store.bossUrl],
     [`/h5/pages/${token}/`, "javascript:alert(1)"],
     [`/h5/pages/${token}/`, "https://user:pass@sl.esports.club/boss/"],
-  ]) assert.throws(() => h5PublicUrl(path, { ...store, bossUrl }), /源站|公开路径/)
+  ]) assert.throws(() => h5PublicUrl(path ?? "", { ...store, bossUrl: bossUrl ?? "" }), /源站|公开路径/)
 })
 
 test("新操作使用同一目录条目的版本和状态，撤回前后的同一版本状态可区分", () => {
   const rows = directory()
   const online = parseH5PageDirectory(rows).list[2]
+  assert.ok(online, "目录应返回第三条记录")
   rows.list[2] = { ...publishedSummary(), published: false, currentVersion: null }
   const offline = parseH5PageDirectory(rows).list[2]
+  assert.ok(offline, "目录应返回第三条记录")
 
   for (const [page, expectedPublished] of [[online, true], [offline, false]] as const) {
     const intent = createH5WriteIntent(identity, page, "publish", "h5-publish-fixed")
