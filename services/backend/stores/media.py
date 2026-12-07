@@ -170,8 +170,10 @@ def legacy_public_media_redirect(request):
     """Resolve previously published URLs at the configured shared media origin."""
     from django.db import DatabaseError, InterfaceError
     from django.http.request import split_domain_port
-    from django.http import HttpResponseRedirect, JsonResponse
+    from django.http import HttpResponseRedirect
     from django.views.decorators.cache import add_never_cache_headers
+
+    from common.api_envelope import django_error_response
 
     from common.private_media import public_media_path
     from .context import default_store_slug
@@ -189,14 +191,14 @@ def legacy_public_media_redirect(request):
     slug = hints[0] if hints else default_store_slug()
     if (request.headers.get('X-Store-Slug') is not None or len(hints) > 1
             or not STORE_SLUG.fullmatch(slug)):
-        return JsonResponse({'code': 400, 'msg': '公开素材的门店地址无效'}, status=400)
+        return django_error_response(400, 'PUBLIC_MEDIA_STORE_INVALID', '公开素材的门店地址无效')
     try:
         hostname, _ = split_domain_port(base.netloc.lower())
         if StoreDomain.objects.filter(hostname=hostname).exists():
             return None
         store = Store.objects.filter(slug=slug, status=Store.Status.ACTIVE).first()
     except (DatabaseError, InterfaceError):
-        return JsonResponse({'code': 503, 'msg': '门店域名服务暂不可用，请稍后重试'}, status=503)
+        return django_error_response(503, 'STORE_DIRECTORY_UNAVAILABLE', '门店域名服务暂不可用，请稍后重试')
     origin = store_media_origin(store) if store else ''
     if not origin or urlsplit(origin).netloc.lower() == base.netloc.lower():
         return None

@@ -2,7 +2,6 @@ import json
 
 from django.core import signing
 from django.db import DatabaseError, InterfaceError
-from django.http import JsonResponse
 
 from common.api_envelope import django_error_response
 from .context import StoreNotFound, StoreUnavailable, resolve_store, store_context
@@ -30,11 +29,11 @@ class StoreMiddleware:
             response = legacy_public_media_redirect(request)
             if response is not None:
                 return response
-            return JsonResponse({'code': 404, 'msg': str(exc)}, status=404)
+            return django_error_response(404, 'STORE_NOT_FOUND', str(exc))
         except (DatabaseError, InterfaceError):
             return django_error_response(503, 'STORE_DIRECTORY_UNAVAILABLE', '门店域名服务暂不可用，请稍后重试')
         except ValueError as exc:
-            return JsonResponse({'code': 400, 'msg': str(exc)}, status=400)
+            return django_error_response(400, 'STORE_ROUTE_INVALID', str(exc))
         try:
             # Only QR login scenes carry a ticket-based routing hint. The H5
             # UUID is looked up with its polling secret in the host store.
@@ -54,7 +53,7 @@ class StoreMiddleware:
                     selected_slug = claim.get('store_slug')
                     if selected_slug:
                         if slug is not None and slug != selected_slug:
-                            return JsonResponse({'code': 400, 'msg': '授权请求与当前门店不一致，请重新发起'}, status=400)
+                            return django_error_response(400, 'WECHAT_AUTH_STORE_MISMATCH', '授权请求与当前门店不一致，请重新发起')
                         slug = selected_slug
                 elif ticket:
                     from .media import decode_login_scene
@@ -64,13 +63,13 @@ class StoreMiddleware:
                         if slug is not None and host_store_slug(request.get_host()) == slug:
                             selected = resolve_store(slug, allow_cached=True)
                             if selected.pk != store_id:
-                                return JsonResponse({'code': 400, 'msg': '登录票据与当前门店不一致，请重新扫码'}, status=400)
+                                return django_error_response(400, 'LOGIN_TICKET_STORE_MISMATCH', '登录票据与当前门店不一致，请重新扫码')
                         else:
                             selected = Store.objects.filter(pk=store_id).first()
                         if selected is None:
                             raise StoreNotFound('门店不存在，请重新扫码')
                         if slug is not None and slug != selected.slug:
-                            return JsonResponse({'code': 400, 'msg': '登录票据与当前门店不一致，请重新扫码'}, status=400)
+                            return django_error_response(400, 'LOGIN_TICKET_STORE_MISMATCH', '登录票据与当前门店不一致，请重新扫码')
                         slug = selected.slug
             # Offline routing is allowed only for the server-bound store host,
             # never merely because a query parameter/header named a store.
@@ -88,15 +87,15 @@ class StoreMiddleware:
                 if store.status != 'DISABLED':
                     raise
         except StoreNotFound as exc:
-            return JsonResponse({'code': 404, 'msg': str(exc)}, status=404)
+            return django_error_response(404, 'STORE_NOT_FOUND', str(exc))
         except StoreUnavailable as exc:
-            return JsonResponse({'code': 403, 'msg': str(exc)}, status=403)
+            return django_error_response(403, 'STORE_UNAVAILABLE', str(exc))
         except (DatabaseError, InterfaceError):
             return django_error_response(503, 'STORE_DIRECTORY_UNAVAILABLE', '门店服务暂不可用，请稍后重试')
         except signing.BadSignature:
-            return JsonResponse({'code': 400, 'msg': '微信授权请求已失效，请重新发起'}, status=400)
+            return django_error_response(400, 'WECHAT_AUTH_REQUEST_INVALID', '微信授权请求已失效，请重新发起')
         except (ValueError, TypeError):
-            return JsonResponse({'code': 400, 'msg': '登录票据格式不正确，请重新扫码'}, status=400)
+            return django_error_response(400, 'LOGIN_TICKET_INVALID', '登录票据格式不正确，请重新扫码')
         request.store = store
         with store_context(store):
             response = self.get_response(request)

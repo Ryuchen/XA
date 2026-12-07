@@ -4,7 +4,6 @@ import json
 from django.conf import settings
 from django.core import signing
 from django.db import DatabaseError, InterfaceError
-from django.http import JsonResponse
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
@@ -150,7 +149,7 @@ def neutral_admin_request(request, get_response):
         return get_response(request)
     if request.path.startswith('/media/platform/logos/'):
         if request.headers.get('X-Store-Slug') is not None or 'store' in request.GET:
-            return JsonResponse({'code': 400, 'msg': '平台素材不接受门店路由参数'}, status=400)
+            return django_error_response(400, 'PLATFORM_MEDIA_STORE_ROUTE_INVALID', '平台素材不接受门店路由参数')
         with store_context(None):
             return get_response(request)
     if request.path.startswith('/api/admin/platform/'):
@@ -159,9 +158,7 @@ def neutral_admin_request(request, get_response):
         # tenant database. All other platform entry points remain neutral.
         order_list_filter = path == '/api/admin/platform/orders' and request.method in ('GET', 'HEAD')
         if request.headers.get('X-Store-Slug') is not None or ('store' in request.GET and not order_list_filter):
-            response = JsonResponse({'code': 400, 'msg': '平台身份不接受门店路由参数'}, status=400)
-            response['Cache-Control'] = 'no-store'
-            return response
+            return django_error_response(400, 'PLATFORM_IDENTITY_STORE_ROUTE_INVALID', '平台身份不接受门店路由参数')
         request.store = None
         with store_context(None):
             response = get_response(request)
@@ -170,13 +167,13 @@ def neutral_admin_request(request, get_response):
         return response
     if path in (LOGIN_PATH, PASSWORD_LOGIN_PATH, INITIAL_OTP_PATH):
         if request.headers.get('X-Store-Slug') is not None or 'store' in request.GET:
-            return JsonResponse({'code': 400, 'msg': '登录由账号识别门店，请移除门店路由参数'}, status=400)
+            return django_error_response(400, 'LOGIN_STORE_ROUTE_INVALID', '登录由账号识别门店，请移除门店路由参数')
         request.store = None
         with store_context(None):
             return get_response(request)
     if path.startswith((WECHAT_PREFIX, H5_LOGIN_PREFIX)):
         if request.headers.get('X-Store-Slug') is not None or 'store' in request.GET:
-            return JsonResponse({'code': 400, 'msg': '微信登录由绑定账号识别门店，请移除门店路由参数'}, status=400)
+            return django_error_response(400, 'WECHAT_LOGIN_STORE_ROUTE_INVALID', '微信登录由绑定账号识别门店，请移除门店路由参数')
         if path == H5_LOGIN_PREFIX + 'status':
             # A H5 UUID selects an account only after the view verifies its polling secret.
             request.store = None
@@ -210,9 +207,9 @@ def neutral_admin_request(request, get_response):
                     response['X-Store-Slug'] = store.slug
                 return response
         except (signing.BadSignature, KeyError, TypeError, ValueError, UnicodeError, Store.DoesNotExist):
-            return JsonResponse({'code': 400, 'msg': '微信登录请求无效或已过期，请重新发起'}, status=400)
+            return django_error_response(400, 'WECHAT_LOGIN_REQUEST_INVALID', '微信登录请求无效或已过期，请重新发起')
         except (DatabaseError, InterfaceError):
-            return JsonResponse({'code': 503, 'msg': '微信登录服务暂不可用，请稍后重试'}, status=503)
+            return django_error_response(503, 'WECHAT_LOGIN_UNAVAILABLE', '微信登录服务暂不可用，请稍后重试')
     try:
         if path == REFRESH_PATH:
             claims = _verified_claims(_json_body(request).get('refresh'), RefreshToken)
@@ -231,7 +228,7 @@ def neutral_admin_request(request, get_response):
         store = _active_store(claims.get('store_slug'), require_control=path in CONTROL_DB_READ_ONLY_PATHS)
         hint = request_store_slug(request.get_host(), request.headers.get('X-Store-Slug'), request.GET.getlist('store'))
         if hint is not None and hint != store.slug:
-            return JsonResponse({'code': 400, 'msg': '请求门店与登录账号不一致，请重新登录'}, status=400)
+            return django_error_response(400, 'LOGIN_STORE_MISMATCH', '请求门店与登录账号不一致，请重新登录')
         with store_context(store):
             if store.status == store.Status.CONFIGURING:
                 from .setup_access import is_setup_admin, setup_request_allowed
@@ -263,7 +260,7 @@ def neutral_admin_request(request, get_response):
                 with transaction.atomic(using='default'):
                     locked = Store.objects.select_for_update().filter(pk=store.pk).first()
                     if not locked or locked.status not in (Store.Status.CONFIGURING, Store.Status.ACTIVE):
-                        return JsonResponse({'code': 409, 'msg': '门店状态已变化，请重新登录'}, status=409)
+                        return django_error_response(409, 'STORE_STATUS_CHANGED', '门店状态已变化，请重新登录')
                     request.store = locked
                     with store_context(locked):
                         response = get_response(request)
@@ -272,6 +269,6 @@ def neutral_admin_request(request, get_response):
             response['X-Store-Slug'] = store.slug
             return response
     except (TokenError, signing.BadSignature, KeyError, TypeError, ValueError, UnicodeError):
-        return JsonResponse({'code': 401, 'msg': '后台登录无效或未绑定所属门店，请重新登录'}, status=401)
+        return django_error_response(401, 'ADMIN_LOGIN_INVALID', '后台登录无效或未绑定所属门店，请重新登录')
     except (DatabaseError, InterfaceError):
         return django_error_response(503, 'STORE_DIRECTORY_UNAVAILABLE', '门店服务暂不可用，请稍后重试')

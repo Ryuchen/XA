@@ -359,6 +359,29 @@ class DomainError(Exception):
 | 全量 `test_settings` | 7407 项 / 778F+331E | 7388 项 / 778F+331E | 失败、错误数完全相同；用例数 +19 待查（见「遗留」） |
 | `ruff check .` | 0 | — | 通过 |
 
+### 第 6 轮：错误外壳收尾（`{'code', 'msg'}` 手写体清零）
+
+`common.api_envelope` 定的错误体是 `{'code': HTTP 状态码, 'errorCode': 业务码, 'msg': 中文提示}` 三个键。
+`stores/media.py`、`stores/admin_entry.py`、`stores/middleware.py` 里还有 **20 处**手写 `{'code': N, 'msg': ...}`
+旧外壳——少了 `errorCode`，前端读 `errorCode` 拿不到业务码，一处接口换提示语时也没法按码分支。
+这些位置都是中间件/路由兜底（未知域名、门店路由参数被拒、登录票据跨店），不在 DRF 视图里，
+所以第 3 轮没扫到。
+
+做法：全部改走 `django_error_response(status, ERROR_CODE, 提示语)`，每个错误补一个稳定的业务码
+（`STORE_NOT_FOUND`、`STORE_ROUTE_INVALID`、`STORE_UNAVAILABLE`、`STORE_DIRECTORY_UNAVAILABLE`、
+`LOGIN_STORE_ROUTE_INVALID`、`LOGIN_STORE_MISMATCH`、`LOGIN_TICKET_INVALID`、`LOGIN_TICKET_STORE_MISMATCH`、
+`WECHAT_AUTH_STORE_MISMATCH`、`WECHAT_AUTH_REQUEST_INVALID`、`WECHAT_LOGIN_REQUEST_INVALID`、
+`WECHAT_LOGIN_UNAVAILABLE`、`WECHAT_LOGIN_STORE_ROUTE_INVALID`、`PLATFORM_MEDIA_STORE_ROUTE_INVALID`、
+`PLATFORM_IDENTITY_STORE_ROUTE_INVALID`、`STORE_STATUS_CHANGED`、`ADMIN_LOGIN_INVALID`）。
+`django_error_response` 同时补上 `Cache-Control: no-store`（错误响应一律不回缓存，原来只有一处手写）。
+补两条契约测试锁住「能脱离 DRF 渲染」「三键齐全」「异常带 status/code 时按异常转」。
+
+非标准外壳保留并注明理由：`common/health.py` 的 `{'status': ...}` 是健康探针协议，
+`wallet/wechat_recharge_views.py` 的 `{'code': 'FAIL', 'message': ...}` 是微信 MP 服务器消息协议，
+两者都不是本仓库的 API 错误壳，不并入。
+
+验证：`stores` 838 项（含 common、config）26F+25E，与基线逐条相同；`ruff` 全绿。
+
 「用例数 +19」待查：两树同样在 `--settings=config.test_settings` 下跑全量，唯一结构性差异是第 3、5 轮里
 把 `common/test_access_redaction.py` 移到 `config/`、把 `users/api_contracts.py` 的 `PasswordSmsError` 留在原形状，
 不足以解释 19；已记为待查项，判据以「失败向量逐条相同 + 13 个 app 逐条相同」为准。

@@ -1,6 +1,9 @@
+import json
+
 from django.test import SimpleTestCase
 
-from common.api_envelope import error_payload, error_response, fail, json_response
+from common.errors import DomainError
+from common.api_envelope import django_error_response, error_from, error_payload, error_response, fail, json_response
 
 
 class ErrorPayloadTests(SimpleTestCase):
@@ -38,3 +41,22 @@ class ErrorPayloadTests(SimpleTestCase):
     def test_fail_requires_business_code(self):
         with self.assertRaises(TypeError):
             fail('缺少参数')  # noqa: PLW0108 - 故意漏传 code
+
+    def test_django_error_response_is_renderable_outside_drf_views(self):
+        # 中间件/纯 Django 视图直接返回 DRF Response 会在 render() 报
+        # `.accepted_renderer not set`；这条契约由下面三项锁住。
+        response = django_error_response(404, 'STORE_NOT_FOUND', '门店不存在')
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            json.loads(response.content),
+            {'code': 404, 'errorCode': 'STORE_NOT_FOUND', 'msg': '门店不存在'},
+        )
+        self.assertEqual(response['Cache-Control'], 'no-store')
+        self.assertEqual(response['Pragma'], 'no-cache')
+
+    def test_error_from_uses_domain_exception_status_and_code(self):
+        error = DomainError('门店不存在', status=404, code='STORE_NOT_FOUND')
+        response = error_from(error)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.data['errorCode'], 'STORE_NOT_FOUND')
+        self.assertEqual(response.data['msg'], '门店不存在')

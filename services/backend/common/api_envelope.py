@@ -45,7 +45,10 @@ def django_error_response(status, error_code, message, **extra):
     Django 会在 `render()` 时报 `.accepted_renderer not set`（站点 500）。
     这类位置要用 Django 自己的 `JsonResponse`，错误体仍走 `error_payload`。
     """
-    return JsonResponse(error_payload(status, error_code, message, **extra), status=status)
+    response = JsonResponse(error_payload(status, error_code, message, **extra), status=status)
+    response['Cache-Control'] = 'no-store'
+    response['Pragma'] = 'no-cache'
+    return response
 
 
 def error_from(exc):
