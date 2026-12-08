@@ -257,19 +257,34 @@ class TestPrivateMediaRegistry(unittest.TestCase):
 
 
 class TestConsoleViewsSplit(unittest.TestCase):
-    """后台视图只许继续变薄：`OrderViewSet` 必须留在 `console/views_orders.py`。"""
+    """`console/views.py` 只做 re-export：类定义必须留在 `console/views_*.py`。"""
 
-    LIMIT = 4600
+    LIMIT = 120
+    MODULES = (
+        'views_dashboard', 'views_people', 'views_wallet', 'views_catalog',
+        'views_growth', 'views_engagement', 'views_orders',
+    )
 
-    def test_order_view_lives_outside_console_views(self):
-        views = (BASE_DIR / 'console' / 'views.py').read_text(encoding='utf-8')
-        self.assertNotIn('class OrderViewSet(', views,
-                         'OrderViewSet 请放 console/views_orders.py，`console/views.py` 只做 re-export。')
-        self.assertIn('from .views_orders import OrderViewSet', views,
-                      '`console/views.py` 需要保留 re-export，兼容旧的 import 路径。')
+    def test_console_views_has_no_class_definitions(self):
+        tree = ast.parse((BASE_DIR / 'console' / 'views.py').read_text(encoding='utf-8'))
+        classes = [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
+        self.assertEqual(classes, [], '后台视图类请放进对应 console/views_*.py，views.py 只保留 re-export。')
+
+    def test_every_module_class_is_reexported(self):
+        import importlib
+        from console import views as facade
+        missing = []
+        for module in self.MODULES:
+            mod = importlib.import_module(f'console.{module}')
+            for name, value in vars(mod).items():
+                if not isinstance(value, type) or value.__module__ != mod.__name__:
+                    continue
+                if getattr(facade, name, None) is not value:
+                    missing.append(f'{module}.{name}')
+        self.assertEqual(missing, [], '这些类没有在 console/views.py 重新导出，旧 import 路径会断。')
 
     def test_console_views_does_not_grow(self):
         path = BASE_DIR / 'console' / 'views.py'
         lines = len(path.read_text(encoding='utf-8').splitlines())
         self.assertLessEqual(lines, self.LIMIT,
-                             f'console/views.py 已 {lines} 行，超过基线 {self.LIMIT} 行；新视图请按领域另开模块。')
+                             f'console/views.py 已 {lines} 行，超过门面基线 {self.LIMIT} 行；新视图请按领域另开模块。')

@@ -78,14 +78,21 @@
 
 | 文件 | 行数 | 类 / 方法 |
 | --- | --- | --- |
-| `console/views.py` | 4452 | 37 个类（第 11 轮把 `OrderViewSet` 切到 `console/views_orders.py`） |
+| `console/views.py` | 55 | 0 个类：只做 re-export（第 12 轮改成门面） |
+| `console/views_orders.py` | 2804 | `OrderViewSet` |
+| `console/views_wallet.py` | 1497 | 8 个类（钱包、报单、流水、提现） |
+| `console/views_people.py` | 1168 | 8 个类（账号、陪玩、封禁、评价、角色、审计） |
+| `console/views_engagement.py` | 707 | 4 个类（试音、消息、会话） |
+| `console/views_growth.py` | 456 | 8 个类（券、公告、横幅、成就、签到） |
+| `console/views_catalog.py` | 296 | 7 个类（服务项目与配置字典） |
+| `console/views_dashboard.py` | 279 | 2 个类（首页汇总） |
 | `console/serializers.py` | 2684 | — |
 | `orders/views.py` | 3177 | — |
 | `users/views.py` | 2039 | — |
 | `wallet/views.py` | 1452 | — |
 
 `console/OrderViewSet` 的 2700 行里同时有状态机、资金核对、转单、加购、售后等多条业务线，违反 Locality of Change。
-第 11 轮已把它单独切到 `console/views_orders.py`（2804 行），`console/views.py` 保留 re-export。
+第 11-12 轮按领域切到 7 个 `console/views_*.py`，`console/views.py` 只剩 55 行 re-export，守卫保证不再长回来。
 
 ### 4.4 摘要/指纹计算曾有 67 份平行实现（A-02 已收口）
 
@@ -159,7 +166,7 @@ created_at = models.DateTimeField(auto_now_add=True)
 | A-02 | canonical 摘要/指纹收口到一处 | 高 | 中 | 已完成 |
 | A-03 | `common/` 拆分：真基础层 vs 鉴权媒体层 | 高 | 中 | 部分完成：媒体判定已归位（第 10 轮），`common/compliance.py`、`common/catalog_images.py`、`common/rich_text.py`、`common/logging_utils.py` 仍反向依赖业务 |
 | A-04 | `common/` 里的 5 个测试文件归位 | 中 | 低 | 待办 |
-| A-05 | `console/views.py` 按领域拆分 | 高 | 低 | 进行中：订单视图已切出（第 11 轮），剩 37 个类 |
+| A-05 | `console/views.py` 按领域拆分 | 高 | 低 | 已完成：38 个类拆到 7 个领域模块（第 11-12 轮） |
 | A-06 | 通知投递骨架提取为深模块 | 高 | 高（需迁移） | 待办 |
 | A-07 | 通知表按 kind 收敛 | 高 | 高（需迁移+复核） | 待确认 |
 | A-08 | 测试配置改为场景注册表 | 中 | 中 | 待办 |
@@ -591,10 +598,59 @@ class DomainError(Exception):
 
 | 范围 | 用例 | 结果 |
 | --- | --- | --- |
-| `console` | 713 | 19F，`FAIL/ERROR` 名称与基线逐条相同（基线 711 / 19F） |
-| `orders` | 3647 | 619F+199E，`FAIL/ERROR` 名称与基线逐条相同 |
-| 守卫 | 12 | `OK` |
-| `manage check` | — | `System check identified no issues` |
+| `console` | 713 | 9F+10E，`FAIL/ERROR` 名称与新基线逐条相同（基线 711 / 19F） |
+| `orders` | 3647 | 618F+200E，名称与基线逐条相同（其中 1 项 FAIL→ERROR 已修回 FAIL） |
+| `wallet` | 823 | 13F+28E，名称与基线逐条相同 |
+| `users`+`chat`+`stores`+`engagement` | 1844 | 126F+48E，名称与基线逐条相同 |
+| 守卫 | 13 | `OK` |
+| `manage check` / `ruff check .` | — | 无问题 |
+
+### 第 12 轮：`console/views.py` 剩余 37 个类按领域拆完
+
+第 11 轮切走订单视图后还剩 37 个类、4452 行。这一轮按领域拆成 6 个模块，`console/views.py`
+只剩 re-export：
+
+| 模块 | 类 | 行数 |
+| --- | --- | --- |
+| `console/views_people.py` | Ban/User/Escort/Evaluation/Role/PermissionTree/AdminMembership/AuditLog | 1168 |
+| `console/views_wallet.py` | Wallet/RechargeRecord/DisposeRecord/Transaction/ProviderReport/CommissionConfig/WithdrawRequest/WithdrawConfig | 1497 |
+| `console/views_catalog.py` | ServiceItem/GameCategory/ServiceCategory/BossType/EscortLevel/Promotion/SupportCard | 296 |
+| `console/views_growth.py` | Coupon/UserCoupon/Announcement/Banner/Achievement/CheckinRuleConfig/CheckinGift/CheckinProgress | 456 |
+| `console/views_engagement.py` | AuditionLink/AuditionSignup/Message/ChatSession | 707 |
+| `console/views_dashboard.py` | DashboardView/PlayerDashboardView | 279 |
+
+模块级帮手跟着使用者走：封禁链路（`_do_ban`/`_do_unban`/`_ban_history`/`_actor_has_perm`/
+`_summarize_orders`/`_provider_active_orders`/`_customer_active_orders`/`_BAN_BLOCKING_ORDER_SAMPLE`）
+进 `views_people`；`_legacy_user_id_from_account_id`、`_withdraw_claim_is_current` 进 `views_wallet`；
+`_confirm_checkin_editor` 进 `views_growth`；`User = get_user_model()` 每个模块各取一次。
+切分后 `console/views.py` 里没人引用的 `_capacity_reject_reason` 副本随文件删除（定义在
+`views_orders.py`）。
+
+**切分方法**（可复用）：用 `symtable` 取每个类/函数作用域里 `is_global() and is_referenced()`
+的符号，而不是 `ast` 的 `Name(Load)`——后者会把循环变量、局部 import 当成模块级依赖
+（第 11 轮踩过，36 个 F821）。基类名（`APIView`、`ReadOnlyModelViewSet`）在类作用域里抓不到，
+生成后用 `ruff --select F821` 的 JSON 结果补 import，补完 `ruff check` 必须干净。
+
+**新增守卫**（`TestConsoleViewsSplit` 重写）：
+
+- `console/views.py` 不得出现任何 `class` 定义；
+- 7 个领域模块里定义的每个类，必须在 `console.views` 上重新导出（旧 import 路径不断）；
+- `console/views.py` 行数 ≤ 120（当前 55）。
+
+**验证**（第 12 轮）：
+
+| 范围 | 用例 | 结果 |
+| --- | --- | --- |
+| `console` | 713 | 9F+10E，名称与同基线一致 |
+| `wallet` | 823 | 13F+28E，名称与同基线一致 |
+| `orders` | 3647 | 618F+200E，名称与基线逐条一致 |
+| `users`+`chat`+`stores`+`engagement` | 1844 | 126F+48E，名称与基线逐条一致 |
+| 守卫 | 13 | `OK` |
+| `manage check` / `ruff check .` | — | 无问题 |
+
+**连带改动**：`wallet/test_wallet_precision_audit.py` 改打桩 `console.views_wallet.get_platform_wallet`；
+`console/test_provider_ban_dispatch_race.py` 改打桩 `console.views_people._provider_active_orders` /
+`apply_ban`。全仓库已没有 `console.views.<模块级别名>` 的引用。
 
 ## 8. 决策记录
 

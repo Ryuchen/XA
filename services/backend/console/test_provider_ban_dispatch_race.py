@@ -13,7 +13,7 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
 from console.ban_utils import apply_ban
 from console.models import AccountBan
-from console.views import _provider_active_orders
+from console.views_people import _provider_active_orders
 from console.views_orders import _capacity_reject_reason
 from orders.models import Order, ProviderDispatchLock
 from orders.services import ensure_provider_dispatch_locks, lock_provider_dispatch
@@ -80,7 +80,7 @@ class ProviderBanDispatchRaceTest(TransactionTestCase):
             return lock_provider_dispatch(ids)
 
         with patch('console.views_orders._capacity_reject_reason', side_effect=hold_capacity), \
-             patch('console.views._provider_active_orders', side_effect=observe_ban), \
+             patch('console.views_people._provider_active_orders', side_effect=observe_ban), \
              patch('console.views_orders.lock_provider_dispatch', side_effect=observe_ban_lock), \
              patch('console.views_orders.notify_order_update'), patch('console.views_orders._push_message_safe'), \
              ThreadPoolExecutor(max_workers=2) as workers:
@@ -118,7 +118,7 @@ class ProviderBanDispatchRaceTest(TransactionTestCase):
             attempted.set()
             return lock_provider_dispatch(ids)
 
-        with patch('console.views.apply_ban', side_effect=hold_ban), \
+        with patch('console.views_people.apply_ban', side_effect=hold_ban), \
              patch('orders.services.lock_provider_dispatch', side_effect=observe_assignment_lock), \
              patch('console.views_orders.notify_order_update'), patch('console.views_orders._push_message_safe'), \
              ThreadPoolExecutor(max_workers=2) as workers:
@@ -191,7 +191,7 @@ class ProviderBanDispatchRaceTest(TransactionTestCase):
             return lock_provider_dispatch(ids)
 
         payload = {'client_request_id': 'ban-race-grab'} if with_receipt else {}
-        with patch('console.views.apply_ban', side_effect=hold_ban), \
+        with patch('console.views_people.apply_ban', side_effect=hold_ban), \
              patch('orders.services.lock_provider_dispatch', side_effect=observe_grab_lock), \
              patch('orders.views.notify_order_update'), patch('orders.views._push_message_safe'), \
              ThreadPoolExecutor(max_workers=2) as workers:

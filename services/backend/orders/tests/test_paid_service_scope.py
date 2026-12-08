@@ -117,11 +117,11 @@ class PaidScopeStaffTest(APITransactionTestCase):
 
     @override_settings(GAME_COMMISSION_PAYMENT_ENABLED=False)
     def test_staff_scope_changed_before_debit_is_rejected(self):
-        from console import views
+        from console import views_orders
         staff = make_console_user(['order:view', 'order:dispatch']); account = self.link(staff)
         staff.admin_membership.account = account; staff.admin_membership.save(update_fields=['account'])
         self.auth(account)
-        original = views.ensure_provider_dispatch_locks
+        original = views_orders.ensure_provider_dispatch_locks
         def changed(ids):
             original(ids)
             type(self.service).objects.filter(pk=self.service.pk).update(catalog_family='new family')

@@ -1184,7 +1184,7 @@ class WalletPrecisionCutoverAuditTests(TransactionTestCase):
         self.assertEqual(actual.data['code'], 0, actual.data)
         with store_context(left):
             self.assertTrue(pause_wallet_writes('isolation-book-shop-replay'))
-        with patch('console.views.get_platform_wallet', side_effect=AssertionError('回读无需创建店铺钱包')):
+        with patch('console.views_wallet.get_platform_wallet', side_effect=AssertionError('回读无需创建店铺钱包')):
             restored = clients[left.slug].post(path, current, format='json')
             self.assertEqual(restored.data, actual.data)
         with store_context(left), transaction.atomic():

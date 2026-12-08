@@ -156,12 +156,12 @@ class GameCommissionPaymentTest(APITestCase):
     @skipUnless(os.environ.get('XA_ORDINARY_SETTLEMENT_FORMAL') == '1',
                 '游戏抽成付款/分组派单消息确认/游戏账号字段/抽成草稿/客服代下抢单池口径属正式契约深水区（18-盘点 游戏抽成/派单/企微KOOK待联调）；最终联调启用')
     def test_staff_stale_config_rejected_before_wallet_debit(self):
-        from console import views
+        from console import views_orders
         staff = make_console_user(['order:view', 'order:dispatch'])
         account = self.link(staff)
         staff.admin_membership.account = account; staff.admin_membership.save(update_fields=['account'])
         self.auth(account)
-        original = views.ensure_provider_dispatch_locks
+        original = views_orders.ensure_provider_dispatch_locks
         def changed(ids):
             original(ids)
             GameCommissionProfile.objects.filter(pk=self.config.pk).update(

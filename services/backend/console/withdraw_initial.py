@@ -9,7 +9,7 @@ from common.api_envelope import error_response
 
 
 def _same_review(row, request):
-    from .views import _withdraw_claim_is_current
+    from .views_wallet import _withdraw_claim_is_current
     return (row is not None and row.workflow_version == 2 and row.audited_at is not None
             and row.auditor_account_id == request.account.pk and row.claimed_by_account_id == request.account.pk
             and _withdraw_claim_is_current(row, request.data.get('expected_claimed_at')))
@@ -76,7 +76,7 @@ def store_approve(view, request, pk):
             return Response({'code': 404, 'msg': '提现申请不存在'}, status=404)
         if row.workflow_version != 2:
             return Response({'code': 409, 'msg': '历史提现须先人工核实付款状态，不能直接审核'}, status=409)
-        from .views import _withdraw_claim_is_current
+        from .views_wallet import _withdraw_claim_is_current
         replay = _approval_replay(view, request, row)
         if replay is not None:
             return replay
