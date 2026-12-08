@@ -166,11 +166,11 @@ created_at = models.DateTimeField(auto_now_add=True)
 | A-02 | canonical 摘要/指纹收口到一处 | 高 | 中 | 已完成 |
 | A-03 | `common/` 拆分：真基础层 vs 鉴权媒体层 | 高 | 中 | 部分完成：媒体判定已归位（第 10 轮），`common/compliance.py`、`common/catalog_images.py`、`common/rich_text.py`、`common/logging_utils.py` 仍反向依赖业务 |
 | A-04 | `common/` 里的 5 个测试文件归位 | 中 | 低 | 待办 |
-| A-05 | `console` 视图与序列化器按领域拆分 | 高 | 低 | 已完成：视图 38 类（第 11-12 轮）、序列化器 49 类（第 13 轮） |
+| A-05 | 大视图/序列化器文件按领域拆分 | 高 | 低 | 已完成：`console` 视图 38 类（第 11-12 轮）、序列化器 49 类（第 13 轮）、`users/views.py` 33 项（第 14 轮） |
 | A-06 | 通知投递骨架提取为深模块 | 高 | 高（需迁移） | 待办 |
 | A-07 | 通知表按 kind 收敛 | 高 | 高（需迁移+复核） | 待确认 |
 | A-08 | 测试配置改为场景注册表 | 中 | 中 | 待办 |
-| A-09 | 消除 `console/views.py` 的 422 处延迟 import | 高 | 中 | 待办（依赖 A-05） |
+| A-09 | 消除视图模块里的延迟 import（原 `console/views.py` 422 处） | 高 | 中 | 待办：A-05 已拆完，可按模块逐个体检 |
 | A-10 | 三轨 `orders` 是否合并 | 待评估 | 极高 | **待确认** |
 | A-11 | 修掉「单独跑一个 SimpleTestCase 文件就崩」的测试引导缺陷 | 中 | 低 | 已完成 |
 | A-12 | JSON 响应外壳归一：`errorCode` 手写字典、`_response`、`fail`、`finalize_response` 多份实现收敛到 `common/` | 高 | 中 | 已完成（60 处进基线，见 A-15） |
