@@ -1,3 +1,4 @@
+from config.test_isolation import in_memory_channel_backend, store_channel_layers, store_isolated_cache
 """Real MySQL tenant regression for local Docker and the historical preview."""
 from copy import deepcopy
 import os
@@ -25,12 +26,9 @@ for _alias, _name in _schemas.items():
 
 DATABASE_ROUTERS = ['stores.router.StoreRouter']
 STORE_DATABASE_ALIASES = tuple(alias for alias in _schemas if alias != 'default')
-STORE_CHANNEL_LAYER = {'BACKEND': 'channels.layers.InMemoryChannelLayer'}
-CHANNEL_LAYERS = {'default': {'BACKEND': 'stores.channels.StoreChannelLayer'}}
-CACHES = {'default': {
-    'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
-    'KEY_FUNCTION': 'stores.cache.make_key',
-}}
+STORE_CHANNEL_LAYER = in_memory_channel_backend()
+CHANNEL_LAYERS = store_channel_layers()
+CACHES = store_isolated_cache()
 LOGIN_OTP_REQUIRED = False
 LEGACY_FORCE_AUTH_COMPAT = False
 CELERY_TASK_ALWAYS_EAGER = False

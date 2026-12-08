@@ -88,12 +88,15 @@ if DATABASES['default']['NAME'] != _database_name or DATABASES['default']['HOST'
 # Optional additional acceptance stores use dedicated test schemas. Keep the
 # same tenant boundaries as deployment even when this module replaces backends.
 from stores.database_config import install_store_databases  # noqa: E402
+from config.test_isolation import (  # noqa: E402
+    in_memory_channel_backend, store_channel_layers, store_isolated_cache,
+)
 _store_databases = _runtime.get('store_databases', {})
 for _store_config in _store_databases.values():
     if (not str(_store_config.get('NAME', '')).startswith('xa_test_')
             or _store_config.get('HOST', '127.0.0.1') != '127.0.0.1'):
         raise ImproperlyConfigured('Additional acceptance stores must use local xa_test schemas.')
 STORE_DATABASE_ALIASES = install_store_databases(DATABASES, json.dumps(_store_databases))
-STORE_CHANNEL_LAYER = CHANNEL_LAYERS['default']
-CHANNEL_LAYERS = {'default': {'BACKEND': 'stores.channels.StoreChannelLayer'}}
-CACHES['default']['KEY_FUNCTION'] = 'stores.cache.make_key'
+STORE_CHANNEL_LAYER = in_memory_channel_backend()
+CHANNEL_LAYERS = store_channel_layers()
+CACHES = store_isolated_cache()

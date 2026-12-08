@@ -139,6 +139,10 @@ created_at = models.DateTimeField(auto_now_add=True)
 
 `DJANGO_SETTINGS_MODULE` 取值被 20 余个 `config.*settings` 模块分散引用，新增一个测试场景就要新增一个文件。
 
+**第 9 轮已收口其中一类重复**：隔离测试用的 Channel 层与缓存字典现在只在
+`config/test_isolation.py` 定义，10 个 settings 模块改为取用（见 7.9）。文件数量本身
+（33 个）**未变**，仍是待确认项：合并测试场景需要先定「哪些场景必须独立成 settings」。
+
 ### 4.7 三轨业务实现（暂不动）
 
 `orders/` 约 400 个文件，分 `ordinary_*`（83 个 / 13936 行）、`points_*`（155 个 / 38425 行）、`precise_*`（20 个 / 7485 行）。同名后缀有 8 组（`post_refund_transfer`、`prestart_release`、`transfer_followup_*` 等）。
@@ -454,6 +458,64 @@ class DomainError(Exception):
 **验证**：新增 `common/test_params.py` 7 项；`console` 713 项 9F+10E、`coupons` 113 项 1F、
 `wallet` 823 项 13F+28E、`stores` 760 项 26F+25E、`orders` 三个薪酬相关模块 70 项 28F——
 失败集合与基线**逐条相同**；守卫 5 项通过；`ruff` 全绿。
+
+### 第 9 轮：测试隔离配置收口（A-18）
+
+**同一份「隔离测试配置」抄了七遍**：`config/test_settings.py`、`multitenant_test_settings.py`、
+`multitenant_mysql_test_settings.py`、`ordinary_followup_mysql_test_settings.py`、
+`fronted_acceptance_settings.py`、`fronted_mysql_test_settings.py`、`container_test_settings.py`、
+`order_test_settings.py`、`chat/two_store_test_settings.py`、
+`console/test_platform_payroll_mysql_settings.py` 各自写一遍「内存 Channel 层 + 门店 cache key」。
+
+抄漏的后果已经出现了：`config/test_settings.py` 只覆盖了 `CHANNEL_LAYERS`，
+`STORE_CHANNEL_LAYER` 留在生产 settings 的 `channels_redis.core.RedisChannelLayer` 上——
+单测名义上「不连 Redis」，实际只要哪条代码路径构造门店 Channel 层就会去连 Redis。
+
+**做法**：`services/backend/config/test_isolation.py` 一处定义，两个形状分开命名，
+避免再次混用：
+
+| 帮手 | 返回 | 配给 |
+| --- | --- | --- |
+| `in_memory_channel_backend()` | `{'BACKEND': ...InMemory...}` | `STORE_CHANNEL_LAYER` |
+| `in_memory_channel_layers()` | `{'default': {...InMemory...}}` | `CHANNEL_LAYERS`（单店） |
+| `store_channel_layers()` | `{'default': StoreChannelLayer}` | `CHANNEL_LAYERS`（多店） |
+| `store_isolated_cache()` | LocMem + `stores.cache.make_key` | `CACHES`（多店） |
+| `plain_isolated_cache(location=None)` | LocMem | `CACHES`（单店） |
+| `sqlite_memory_databases(*aliases)` | `{alias: sqlite :memory:}` | `DATABASES`（测试库） |
+
+**顺带收口测试库本身**：`config/test_settings.py`、`migration_test_settings.py`、
+`multitenant_test_settings.py`、`isolated_control_test_settings.py`、`chat/two_store_test_settings.py`
+原来各写一份 `{'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}`，别名集合还不一样
+（2/3/4 个别名）。现在统一走 `sqlite_memory_databases(*aliases)`，别名集合仍在调用处明示——
+别名是场景的一部分，不该被顺手「统一」成同一个集合。带文件路径的 sqlite（跨进程场景）
+保持原样，不套这个帮手。
+
+**过程证据（两个都在验证中被抓到，说明只读代码判断不了这类问题）**：
+
+1. 第一版把 `in_memory_channel_layer()`（单层后端形状）同时赋给 `CHANNEL_LAYERS`，
+   导致 `channels.get_channel_layer()` 返回 `None`，`stores.tests_admin_entry.NeutralAdminSocketTest`
+   报 `'NoneType' object has no attribute 'group_add'`。基线树同一用例通过 → 定为本次引入，
+   把帮手拆成 `*_backend()` / `*_channel_layers()` 后恢复。
+2. `config/test_settings.py` 的门店层原本继承生产 Redis 后端，脚本打印实测值才看出来。
+
+**验证**（与基线逐条相同）：
+
+| 范围 | 用例 | 结果 |
+| --- | --- | --- |
+| `stores` + `users` | 1081 | 31F+37E，`FAIL/ERROR` 名称逐条相同（冒烟与最终两轮都跑） |
+| `console` + `chat` + `engagement` | 1476（基线 1474） | 104F+21E，`FAIL/ERROR` 名称逐条相同 |
+| `orders`（全量） | 3647 | 619F+199E，与第 7 轮记录的 818 条逐条相同 |
+| Channel 相关五模块 | 32 | 全部 `OK`（12 skip），两树相同 |
+| 守卫 | 7 | `OK` |
+
+用例数差 2 已定位：`console.test_payroll_refund_ledger.PayrollRefundConfigurationTest` 第 8 轮重写后
+由 1 项变 3 项（`test_default_is_off` / `test_override_settings_turns_it_on` /
+`test_env_bool_uses_shared_token_table`），基线树仍是旧的那 1 项。
+
+新增守卫 `config/test_architecture_baseline.py::TestIsolationSettingsTest`：测试 settings 里
+不许再手写 Channel/cache 字面量（`config/transport_test_settings.py` 例外——它验证真实 Redis 传输，
+故意用带前缀的 Redis 后端），也不许再写 `STORE_CHANNEL_LAYER = CHANNEL_LAYERS['default']`
+（替换 `CHANNEL_LAYERS` 之前取值，会把生产后端固化进门店层）。
 
 ## 8. 决策记录
 

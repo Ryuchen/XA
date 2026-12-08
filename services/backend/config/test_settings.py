@@ -1,4 +1,6 @@
 from .settings import *  # noqa: F403
+from .test_isolation import (in_memory_channel_backend, in_memory_channel_layers,
+                              sqlite_memory_databases)
 
 
 # 显式钉死安全基线相关配置，避免测试环境被 config.checks 的生产 fail-fast 打死：
@@ -18,11 +20,14 @@ STORE_HOST_BINDINGS = {'sl.esports.club': 'shenglang', 'xa.esports.club': 'xinan
 
 # Unit tests and the default CI job run without a database or Redis service.
 # Migration/MySQL settings override DATABASES for their separate checks.
-DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}, 'store_a': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}, 'store_b': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}, 'store_new': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}
+DATABASES = sqlite_memory_databases('default', 'store_a', 'store_b', 'store_new')
 # 宿主机可能导出 XA_STORE_DATABASES，使基础 settings 注入门店别名；
 # 单测无门店库服务，必须随 DATABASES 一并重置，否则系统检查找不到连接。
 STORE_DATABASE_ALIASES = ()
-CHANNEL_LAYERS = {'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}}
+# 单测不连 Redis：默认层与门店层都用内存，否则 STORE_CHANNEL_LAYER 会继承
+# 生产 settings 的 Redis 后端，任何打开门店 Channel 的用例都会去连 Redis。
+STORE_CHANNEL_LAYER = in_memory_channel_backend()
+CHANNEL_LAYERS = in_memory_channel_layers()
 CELERY_BROKER_URL = 'memory://'
 CELERY_RESULT_BACKEND = 'cache+memory://'
 LICENSE_NOTICE_DISPATCH_ENABLED = False

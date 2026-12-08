@@ -3,6 +3,7 @@ import os
 import re
 from django.core.exceptions import ImproperlyConfigured
 from config.migration_test_settings import *  # noqa: F403
+from config.test_isolation import in_memory_channel_backend, store_channel_layers, store_isolated_cache
 
 _run = os.environ.get('XA_PLATFORM_PAYROLL_MYSQL_RUN', '')
 _port = os.environ.get('XA_PLATFORM_PAYROLL_MYSQL_PORT', '')
@@ -22,10 +23,9 @@ for _alias, _suffix in (('default', 'a'), ('store_b', 'b')):
         'TEST': {'NAME': f'test_{_name}', 'CHARSET': 'utf8mb4'}}
 DATABASE_ROUTERS = ['stores.router.StoreRouter']
 STORE_DATABASE_ALIASES = ('store_b',)
-STORE_CHANNEL_LAYER = {'BACKEND': 'channels.layers.InMemoryChannelLayer'}
-CHANNEL_LAYERS = {'default': {'BACKEND': 'stores.channels.StoreChannelLayer'}}
-CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
-                      'KEY_FUNCTION': 'stores.cache.make_key'}}
+STORE_CHANNEL_LAYER = in_memory_channel_backend()
+CHANNEL_LAYERS = store_channel_layers()
+CACHES = store_isolated_cache()
 LEGACY_FORCE_AUTH_COMPAT = False
 CELERY_TASK_ALWAYS_EAGER = False
 KOOK_ENABLED = False

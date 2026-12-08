@@ -123,7 +123,7 @@ class BooleanParsingTest(unittest.TestCase):
 
     同一个开关，前端可能传 `1` / `'true'` / `'True'`；迁移前各视图各写一套判断，
     接受的写法互不相同（有的认 `yes`，有的只认 `'true'/'True'`）。现在统一走
-    `common.params.truthy()` / `require_flag()`，字面量在 `common/booleans.py`。
+    `common.params.truthy()` / `parse_flag()`，字面量在 `common/booleans.py`。
     """
 
     #: 允许出现对照表的文件（定义处本身）。
@@ -142,7 +142,7 @@ class BooleanParsingTest(unittest.TestCase):
                     offenders.append(f'{rel}:{lineno}')
         self.assertEqual(
             offenders, [],
-            '开关写法请用 common.params.truthy()/require_flag()，字面量在 common/booleans.py。',
+            '开关写法请用 common.params.truthy()/parse_flag()，字面量在 common/booleans.py。',
         )
 
     def test_no_local_truthy_helper_definitions(self):
@@ -154,3 +154,58 @@ class BooleanParsingTest(unittest.TestCase):
                 if isinstance(node, ast.FunctionDef) and node.name in ('_truthy', '_is_truthy'):
                     offenders.append(f'{rel}:{node.lineno}')
         self.assertEqual(offenders, [], '本地 truthy 帮手请直接改用 common.params.truthy()。')
+
+
+class TestIsolationSettingsTest(unittest.TestCase):
+    """测试 settings 的 Channel/缓存口径只在 `config/test_isolation.py` 定义。
+
+    迁移前四五个 `*_test_settings.py` 各抄一份「内存 Channel + 门店 cache key」字典，
+    漏抄一个键就会让某套测试偷偷连 Redis；`config/test_settings.py` 更是只覆盖了
+    `CHANNEL_LAYERS`，把 `STORE_CHANNEL_LAYER` 留在生产 settings 的 Redis 后端上。
+    """
+
+    ALLOWED_ISOLATION = 'config/test_isolation.py'
+    #: 真实 Redis 传输验证故意使用带前缀的 Redis 后端，不是「隔离配置抄漏」。
+    ALLOWED_REAL_TRANSPORT = {'config/transport_test_settings.py'}
+    BANNED_LITERALS = (
+        'channels.layers.InMemoryChannelLayer',
+        'stores.cache.make_key',
+        'stores.channels.StoreChannelLayer',
+    )
+
+    def _isolation_settings_files(self):
+        for path in sorted(BASE_DIR.rglob('*.py')):
+            name = path.name
+            if 'test' not in name or 'settings' not in name:
+                continue
+            if name == 'test_isolation.py':
+                continue  # 由 ALLOWED_ISOLATION 统一跳过
+            yield path.relative_to(BASE_DIR), path
+
+    def test_isolation_literals_only_in_test_isolation(self):
+        offenders = []
+        for rel, path in self._isolation_settings_files():
+            if str(rel) in self.ALLOWED_REAL_TRANSPORT or str(rel) == self.ALLOWED_ISOLATION:
+                continue
+            source = path.read_text(encoding='utf-8')
+            for lineno, line in enumerate(source.splitlines(), 1):
+                if any(literal in line for literal in self.BANNED_LITERALS):
+                    offenders.append(f'{rel}:{lineno}')
+        self.assertEqual(
+            offenders, [],
+            '测试隔离的 Channel/缓存口径请从 config.test_isolation 取，不要各抄一份。',
+        )
+
+    def test_store_channel_layer_is_not_derived_from_channel_layers(self):
+        """`STORE_CHANNEL_LAYER = CHANNEL_LAYERS['default']` 在替换 CHANNEL_LAYERS 之前取值，
+        会把生产 Redis 后端固化进门店层；测试 settings 必须显式给内存后端。"""
+        offenders = []
+        for rel, path in self._isolation_settings_files():
+            if str(rel) == self.ALLOWED_ISOLATION:
+                continue
+            for lineno, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+                if 'STORE_CHANNEL_LAYER' in line and "CHANNEL_LAYERS['default']" in line.replace(' ', ''):
+                    offenders.append(f'{rel}:{lineno}')
+                elif 'STORE_CHANNEL_LAYER' in line and 'CHANNEL_LAYERS["default"]' in line:
+                    offenders.append(f'{rel}:{lineno}')
+        self.assertEqual(offenders, [], '门店层后端请显式指定（内存），不要从 CHANNEL_LAYERS 派生。')
