@@ -26,9 +26,10 @@ from club_accounts.authentication import ClubAccountAuthentication, ClubAccountA
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from club_accounts.tokens import account_for_claims
-from console.permissions import get_account_permissions, is_console_account
 from stores.context import current_store
 from stores.media import media_root, store_slug, with_store_query
+
+from .media_access import reader_for
 
 SALT = 'xa.private-media.v1'
 MAX_AGE = 15 * 60
@@ -66,113 +67,15 @@ def public_media_path(url):
     return path.startswith(PUBLIC_PREFIXES)
 
 
-def _may_read_application_voice(account, recording, proof):
-    if any(type(proof.get(key)) is not int or proof[key] <= 0 for key in ('id', 'application_id', 'order_id')):
-        return False
-    voice = recording.submissions.filter(pk=proof['id'], application_id=proof['application_id'],
-        application__order_id=proof['order_id'], owner_id=recording.owner_id).select_related(
-        'application__order', 'owner__escort_profile__user').first()
-    if voice is None:
-        return False
-    application, owner = voice.application, voice.owner
-    if owner.pk == application.applicant_id:
-        cycle = application.applicant_business_cycle
-    elif owner.pk == application.partner_id:
-        cycle = application.partner_business_cycle
-    else:
-        return False
-    if account.account_type == ClubAccount.AccountType.PROVIDER:
-        return account.pk == owner.pk
-    if account.account_type == ClubAccount.AccountType.BOSS:
-        if application.order.customer_account_id != account.pk:
-            return False
-    elif not is_console_account(account) or 'order:view' not in get_account_permissions(account):
-        return False
-    if application.status == 'SELECTED':
-        return True
-    if (application.status != 'PENDING' or owner.business_cycle != cycle
-            or owner.account_type != ClubAccount.AccountType.PROVIDER or not owner.is_active
-            or not owner.can_login or not owner.license_membership_active):
-        return False
-    profile = getattr(owner, 'escort_profile', None)
-    if (not profile or not profile.user.is_active or not profile.is_verified
-            or (settings.PROVIDER_WECHAT_GATE_ENABLED and profile.wechat_acceptance_error())):
-        return False
-    from orders.applications import ApplicationError, check_application_intake
-    try:
-        check_application_intake(application.order)
-    except ApplicationError:
-        return False
-    from users.recruitment_eligibility import recruitment_acceptance_error
-    return not recruitment_acceptance_error(owner)
-
-
 def may_read(account, obj, *, application_voice=None):
+    """账号状态先过关，再交给文件所属 app 的读取判定。"""
     if not account or not account.is_active or not account.can_login:
         return False
     if account.account_type in (ClubAccount.AccountType.BOSS, ClubAccount.AccountType.PROVIDER):
         if not account.license_membership_active:
             return False
-    label = obj._meta.label_lower
-    if label == 'orders.orderroommessageimage':
-        from orders.rooms import message_role
-        role = message_role(obj.message.room.order, account)
-        return role in ('BOSS', 'PROVIDER', 'STAFF') or (role == 'FORMER_PROVIDER' and obj.message.author_id == account.pk)
-    if label == 'users.voicerecording':
-        if account.account_type in (ClubAccount.AccountType.BOSS, ClubAccount.AccountType.PROVIDER) and not account.can_view:
-            return False
-        if application_voice is not None:
-            return _may_read_application_voice(account, obj, application_voice)
-        return account.account_type == ClubAccount.AccountType.PROVIDER and obj.owner_id == account.pk
-    if label in ('orders.ordersegmentreportimage', 'orders.ordersegmentreportsubmission', 'orders.ordersegmentsubmissionimage'):
-        if label == 'orders.ordersegmentreportimage':
-            report = obj.report
-            return account.account_type == ClubAccount.AccountType.PROVIDER and report.segment.provider_account_id == account.pk
-        submission = obj.submission if label == 'orders.ordersegmentsubmissionimage' else obj
-        if account.account_type == ClubAccount.AccountType.PROVIDER:
-            return submission.report.segment.provider_account_id == account.pk
-        return is_console_account(account) and 'report:view' in get_account_permissions(account)
-    if label == 'wallet.providerreportimage':
-        obj = obj.report
-        label = obj._meta.label_lower
-    if label == 'orders.orderparticipationsegment':
-        if account.account_type == ClubAccount.AccountType.PROVIDER:
-            return obj.provider_account_id == account.pk
-        return is_console_account(account) and 'report:view' in get_account_permissions(account)
-    if label == 'wallet.providerreport':
-        if account.account_type == ClubAccount.AccountType.PROVIDER:
-            if obj.provider_account_id == account.pk:
-                return True
-            if obj.provider_account_id is None:
-                from club_accounts.models import LegacyAccountMap
-                if LegacyAccountMap.objects.filter(account=account, legacy_user_id=obj.provider_id).exists():
-                    return True
-        # The console report list intentionally excludes drafts.
-        if obj.status == 'DRAFT':
-            return False
-        permission = 'report:view'
-    elif label == 'wallet.rechargerecord':
-        permission = 'recharge:view'
-    elif label == 'wallet.cashdeposittopup':
-        permission = 'escort:deposit_topup'
-    elif label == 'wallet.storecardcashproof':
-        from wallet.store_card_cash_proof import may_read_cash_proof
-        return may_read_cash_proof(account, obj)
-    elif label == 'wallet.storecardbankentry':
-        from wallet.store_card_bank import may_read_bank_entry
-        return may_read_bank_entry(account, obj)
-    elif label == 'users.escortprofile':
-        if account.account_type == ClubAccount.AccountType.PROVIDER and obj.account_id == account.pk:
-            return True
-        permission = 'escort:view'
-    elif label == 'users.providerregistration':
-        permission = 'registration:view'
-    elif label == 'chat.chatmessage':
-        from chat.authorization import can_read_session
-        return can_read_session(account, obj.session)
-    else:
-        return False
-    return is_console_account(account) and permission in get_account_permissions(account)
+    reader = reader_for(obj._meta.label_lower)
+    return reader is not None and reader(account, obj, application_voice)
 
 
 def _fingerprint(field):

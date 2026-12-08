@@ -5,4 +5,4 @@ class WalletConfig(AppConfig):
     name = 'wallet'
 
     def ready(self):
-        pass # 注册信号
+        from . import media_access  # noqa: F401  登记私有媒体读取判定

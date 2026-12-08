@@ -68,7 +68,8 @@
 `common/` 名义是基础层，实际内容混杂：
 
 - `common/media.py` 顶层 import `stores.context`、`stores.hosts`
-- `common/private_media.py` 顶层 import `club_accounts`（4 个模块）、`console.permissions`、`stores`（3 个模块）
+- `common/private_media.py` 顶层 import `club_accounts`（4 个模块）、`stores`（2 个模块 infra）
+  ——**第 10 轮后不再 import 任何业务 app**，读取判定改由 app 登记（见 7.10）
 - `common/` 里还有 5 个 `test_*.py` 测试文件，位置与 `*/tests/` 约定不一致
 
 即 `common` 不是 L0，而是「共享 + 鉴权 + 媒体」的混合体。
@@ -155,7 +156,7 @@ created_at = models.DateTimeField(auto_now_add=True)
 | --- | --- | --- | --- | --- |
 | A-01 | 建立跨 app 依赖基线与 CI 守卫 | 高 | 低 | 已完成 |
 | A-02 | canonical 摘要/指纹收口到一处 | 高 | 中 | 已完成 |
-| A-03 | `common/` 拆分：真基础层 vs 鉴权媒体层 | 高 | 中 | 待办 |
+| A-03 | `common/` 拆分：真基础层 vs 鉴权媒体层 | 高 | 中 | 部分完成：媒体判定已归位（第 10 轮），`common/compliance.py`、`common/catalog_images.py`、`common/rich_text.py`、`common/logging_utils.py` 仍反向依赖业务 |
 | A-04 | `common/` 里的 5 个测试文件归位 | 中 | 低 | 待办 |
 | A-05 | `console/views.py` 按领域拆分 | 高 | 低 | 待办 |
 | A-06 | 通知投递骨架提取为深模块 | 高 | 高（需迁移） | 待办 |
@@ -166,6 +167,7 @@ created_at = models.DateTimeField(auto_now_add=True)
 | A-11 | 修掉「单独跑一个 SimpleTestCase 文件就崩」的测试引导缺陷 | 中 | 低 | 已完成 |
 | A-12 | JSON 响应外壳归一：`errorCode` 手写字典、`_response`、`fail`、`finalize_response` 多份实现收敛到 `common/` | 高 | 中 | 已完成（60 处进基线，见 A-15） |
 | A-15 | 60 处响应的 `code` 与 HTTP 状态不同（如 `code: 409` 配 `status=200`），统一要改对外契约 | 中 | 中（需产品确认） | **待确认** |
+| A-19 | 私有媒体读取判定按 app 登记（`common/private_media.py` 不再 import 业务 app） | 高 | 中 | 已完成（第 10 轮） |
 | A-13 | 序列化器里的图片 URL 拼接（`get_image_url` ×4、`_file_url`/`_abs_url`） | 低 | 低 | 已评估，不改（见下） |
 | A-14 | 77 组重复函数体 | 中 | 中 | 进行中（平台准入已收口，见第 4 轮） |
 | A-16 | 平台后台准入：`is_admin_host + platform_may` 判定散在 6 个文件 | 高 | 低 | 已完成（第 4 轮） |
@@ -516,6 +518,43 @@ class DomainError(Exception):
 不许再手写 Channel/cache 字面量（`config/transport_test_settings.py` 例外——它验证真实 Redis 传输，
 故意用带前缀的 Redis 后端），也不许再写 `STORE_CHANNEL_LAYER = CHANNEL_LAYERS['default']`
 （替换 `CHANNEL_LAYERS` 之前取值，会把生产后端固化进门店层）。
+
+### 第 10 轮：私有媒体读取判定按 app 登记（4.2 的媒体部分）
+
+`common/private_media.py` 原来用 200 行 if/elif 分派「谁可以看这份材料」，为此模块级 import
+了 `console.permissions`、`orders.applications`、`users.*`、`wallet.*`、`chat.*`。
+
+现在机制与判定分开：
+
+| 层 | 位置 | 职责 |
+| --- | --- | --- |
+| 机制 | `common/private_media.py` | 签发 15 分钟链接、指纹、`MEDIA_ROOT` 约束、图片嗅探、音频分段、`PRIVATE_FIELDS` |
+| 登记 | `common/media_access.py` | `register_readers` / `reader_for` / `registered_labels`，未登记即拒绝 |
+| 判定 | `orders|users|wallet|chat/media_access.py` | 各 app 规则，由 `AppConfig.ready()` 导入登记 |
+
+`may_read()` 只剩账号状态前置检查（未激活 / 不可登录 / 会员失效 → 拒绝），然后交给登记函数；
+签名统一 `reader(account, obj, application_voice=None)`。
+
+**验证中抓到的两个错**（都是迁移手法本身引入的）：
+
+1. `read_provider_report` 少写 `application_voice=None` 参数 → 调用即 `TypeError`，
+   `common.test_private_media` 的 18 个用例同时报错；
+2. 转写 SA05 试听逻辑时把 `profile.is_verified` 抄成 `profile.user.is_verified`
+   （`is_verified` 在 `EscortProfile` 上，不在 `CustomUser` 上）→ 只有
+   `users.test_voice_multistore` 的多店用例能抓到，单文件用例全部通过。
+   教训：移动鉴权代码必须逐条与原文 diff，不能只跑「相关」用例。
+
+**验证**：
+
+| 范围 | 用例 | 结果 |
+| --- | --- | --- |
+| 媒体相关 7 个模块 | 185（115 skip） | 全部 `OK` |
+| `common` + `users` + `wallet` + `chat` | 1335（基线 1294） | 25F+40E，修完后 `FAIL/ERROR` 名称逐条相同 |
+| 守卫 | 10 | `OK`（新增 3 项：登记完整、common 不 import 业务 app、判定函数必须在本 app） |
+
+新增行为基线 `common/test_media_access.py`（14 项）：用桩对象逐条钉住「什么账号能看什么材料」，
+覆盖原来没有直接用例的 `ordersegmentreportimage`、`orderroommessageimage`、`providerreportimage`、
+`providerregistration`、`cashdeposittopup` 等分支。
 
 ## 8. 决策记录
 

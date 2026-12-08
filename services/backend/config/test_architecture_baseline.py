@@ -209,3 +209,48 @@ class TestIsolationSettingsTest(unittest.TestCase):
                 elif 'STORE_CHANNEL_LAYER' in line and 'CHANNEL_LAYERS["default"]' in line:
                     offenders.append(f'{rel}:{lineno}')
         self.assertEqual(offenders, [], '门店层后端请显式指定（内存），不要从 CHANNEL_LAYERS 派生。')
+
+
+class TestPrivateMediaRegistry(unittest.TestCase):
+    """私有媒体的读取判定由文件所属 app 登记，`common` 只负责签发与提供文件。"""
+
+    BUSINESS_APPS = (
+        'orders', 'users', 'console', 'chat', 'wallet', 'engagement',
+        'coupons', 'permissions', 'promotions', 'site_messages', 'support',
+    )
+    # 租户上下文与媒体根目录是每个媒体路径都要用的基础设施，不算业务判定。
+    INFRA_MODULES = ('stores.context', 'stores.media')
+
+    def test_every_private_field_label_has_a_reader(self):
+        from common.media_access import registered_labels
+        from common.private_media import PRIVATE_FIELDS
+        missing = sorted(set(PRIVATE_FIELDS) - set(registered_labels()))
+        self.assertEqual(missing, [], '这些私有媒体字段没有登记读取判定，任何人都看不到（fail closed）')
+
+    def test_common_private_media_does_not_import_business_apps(self):
+        """只查模块级导入：函数内的延迟导入不产生导入期耦合，允许保留。"""
+        path = BASE_DIR / 'common' / 'private_media.py'
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        offenders = []
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module:
+                head = node.module.split('.')[0]
+                if node.module in self.INFRA_MODULES:
+                    continue
+                if head in self.BUSINESS_APPS:
+                    offenders.append(f'common/private_media.py:{node.lineno} {node.module}')
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split('.')[0] in self.BUSINESS_APPS:
+                        offenders.append(f'common/private_media.py:{node.lineno} {alias.name}')
+        self.assertEqual(offenders, [], '读取判定请放到文件所属 app 的 media_access.py 并登记。')
+
+    def test_readers_live_in_owning_app(self):
+        """登记的每个模型，其判定函数必须来自同名 app 的 media_access。"""
+        from common.media_access import _READERS
+        offenders = [
+            f'{label} -> {reader.__module__}'
+            for label, reader in _READERS.items()
+            if reader.__module__ != f'{label.split(".")[0]}.media_access'
+        ]
+        self.assertEqual(offenders, [], '判定函数必须放在所属 app 的 media_access.py 里。')
