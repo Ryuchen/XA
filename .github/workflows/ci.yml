@@ -86,7 +86,7 @@ jobs:
       # 空库跑完整迁移链。这一步目前是红的：用例要先有种好的门店会员规则
       # （ClubOperationConfig pk=1），干净库里没有，报「门店会员规则尚未配置」。
       # 与本轮改动无关，属既有的测试数据缺口，修好前只报数、不阻断。
-      - name: Migration chain (known red: store config not seeded)
+      - name: 'Migration chain (known red: store config not seeded)'
         continue-on-error: true
         run: python manage.py test support orders.tests.test_release_flow orders.tests.test_release_websocket console.test_bootstrap --settings=config.migration_test_settings --noinput
       - run: python manage.py makemigrations --check --dry-run --settings=config.migration_test_settings
