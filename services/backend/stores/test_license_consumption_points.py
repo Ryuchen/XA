@@ -547,7 +547,7 @@ class LicenseConsumptionPointsTests(TestCase):
         with store_context(self.second):
             category = ServiceCategory.objects.create(name='隔离会员礼物', is_gift=True)
             gift = make_service(price=100, service_category=category)
-            with patch('engagement.services.confirm_gift_vip_consumption', side_effect=confirm_during_outage):
+            with patch('orders.views.confirm_gift_vip_consumption', side_effect=confirm_during_outage):
                 paid = self.boss.post('/api/orders/gifts/send/', {'gift_service_id': gift.pk,
                     'provider_id': self.provider.pk, 'quantity': 1, 'expected_amount': 100,
                     'client_request_id': str(uuid4())}, format='json')

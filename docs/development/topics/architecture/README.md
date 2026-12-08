@@ -894,6 +894,16 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 - 结论：**暂不拆**，记为待确认。要拆必须先决定打桩口径（改成按模块显式打桩，或改用可注入的通知端口），
   这是测试策略决定，不是纯搬家。证据见上，记进任务池 A-05。
 
+**全量回归**：`manage.py test`（`config.test_settings`，含双店库）在分支上 7458 用例、779F+332E，
+基线工作树同样的跑法 7388 用例、778F+331E。多出的 70 个用例正是各轮新增的防回归守卫；
+失败名单逐条比对只多 2 条，都是「打桩还指向源模块」：
+
+- `stores/test_business_certificates.py` 把 `patch('orders.financial_lock.lock_order_money')` 改成 `patch('orders.views.lock_order_money')`——第 17 轮把这个函数提到了 `orders/views.py` 顶部；
+- `stores/test_license_consumption_points.py` 把 `patch('engagement.services.confirm_gift_vip_consumption')` 改成 `patch('orders.views.confirm_gift_vip_consumption')`——同一原因。
+
+改完两个模块 56 用例全过。这类问题正是 ADR 0008 说的「import 上提把打桩变成静默失效」，
+以后每轮上提 import 都要在全量回归里核失败名单，不能只看 app 级数量。
+
 同轮其它池子的复查结论：
 
 - **A-14 重复函数体已收敛**：按 AST 归一化后扫全后端，≥5 条语句的重复函数体只剩 1 组

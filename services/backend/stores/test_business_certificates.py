@@ -272,7 +272,7 @@ class BusinessCertificateTests(TestCase):
         for payload in (single, basket):
             current_time = now + timedelta(seconds=1)
             with (patch('django.utils.timezone.now', side_effect=lambda: current_time),
-                  patch('orders.financial_lock.lock_order_money', side_effect=cross_deadline_after_lock)):
+                  patch('orders.views.lock_order_money', side_effect=cross_deadline_after_lock)):
                 refused = buyer.post('/api/orders/gifts/send/', payload, format='json')
             self.assertEqual(refused.status_code, 403, refused.data)
             with store_context(self.branch):
