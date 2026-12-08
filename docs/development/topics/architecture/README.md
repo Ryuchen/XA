@@ -459,6 +459,8 @@ class DomainError(Exception):
 `wallet` 823 项 13F+28E、`stores` 760 项 26F+25E、`orders` 三个薪酬相关模块 70 项 28F——
 失败集合与基线**逐条相同**；守卫 5 项通过；`ruff` 全绿。
 
+提交：`ae9e346f`（开关收口）、`95dffb3c`（索引补记）。
+
 ### 第 9 轮：测试隔离配置收口（A-18）
 
 **同一份「隔离测试配置」抄了七遍**：`config/test_settings.py`、`multitenant_test_settings.py`、
@@ -516,6 +518,8 @@ class DomainError(Exception):
 不许再手写 Channel/cache 字面量（`config/transport_test_settings.py` 例外——它验证真实 Redis 传输，
 故意用带前缀的 Redis 后端），也不许再写 `STORE_CHANNEL_LAYER = CHANNEL_LAYERS['default']`
 （替换 `CHANNEL_LAYERS` 之前取值，会把生产后端固化进门店层）。
+
+提交：`04c43a01`。
 
 ## 8. 决策记录
 
