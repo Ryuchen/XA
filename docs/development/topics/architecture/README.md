@@ -983,3 +983,4 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 | `a9065fb4` | `orders/views.py` 函数内 import 273→4 |
 | `de17bb49` | `console/views_people.py` 函数内 import 47→0 |
 | `de17bb49` 之后 | `orders/serializers.py` 按用途拆 4 模块 + ADR 0009 + 守卫（3 项） |
+| `de17bb49` 之后 | 分层守卫改按依赖关系判断（ADR 0010）：拆文件不再误报新增耦合 |
