@@ -311,7 +311,7 @@ class ClosureConsoleNewActivityTests(APITestCase):
                 self.close(self.first)
             return actual()
 
-        with patch('console.closure_recharge_accounts.account_create_closure_refusal',
+        with patch('console.views_people.account_create_closure_refusal',
                    side_effect=close_before_locked_write):
             response = self.create_provider(fixture, 'lock-race')
         self.assert_blocked(response)
@@ -331,7 +331,7 @@ class ClosureConsoleNewActivityTests(APITestCase):
                 self.close(self.first)
             return actual()
 
-        with patch('console.closure_recharge_accounts.account_create_closure_refusal',
+        with patch('console.views_people.account_create_closure_refusal',
                    side_effect=close_before_locked_write):
             response = self.create_admin(fixture, 'lock-race')
         self.assert_blocked(response)

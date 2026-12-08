@@ -861,6 +861,26 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 注意：`orders/tests/test_release_flow.py` 的多数用例在基线里本来就有失败（`门店会员规则尚未配置`），
 做模块级冒烟对比时要先查基线名单，别当成自己的回归。
 
+### 第 18 轮：`console/views_people.py` 的函数内 import 清零
+
+第 15 轮留下 47 处没动，卡在一个测试上：`console/test_closure_new_activity.py` 打的是源模块
+`console.closure_recharge_accounts.account_create_closure_refusal`，靠视图里的延迟 import 才生效。
+按 ADR 0008 把两处打桩改到消费方 `console.views_people.account_create_closure_refusal`，然后照
+第 16 轮的脚本上提：43 条进顶部、删 49 行，函数内 import 归零。
+
+**验证**：`console` 713 用例 9F+10E，与基线逐条相同；守卫上限 47→0。
+
+### 第 17 轮的补记：视图 import 上提会「吃掉」按源模块打的桩
+
+第 17 轮跑完整 `orders` 全量时冒出 8 条新失败，全部是同一类：测试按**源模块**打桩
+（`patch('orders.grab_pool_snapshot.initialize_entry')`、`patch('orders.discount_selection.lock_selected_discount')`、
+`patch('orders.points_service_payment.record_locked')`），而 `orders/views.py` 现在在文件顶部就把
+这些函数绑到自己的命名空间，源模块上的补丁到不了视图。改成打 `orders.views.<名字>` 后，
+4 个模块 117 用例全过。
+
+教训：**每轮视图 import 上提之后，要扫一遍该端测试里对源模块的打桩**。扫描办法是按
+「补丁指向的名字是否出现在视图模块顶层」逐个比对，只看补丁列表不看名字来源会漏。
+
 ## 8. 决策记录
 
 每个收口掉的「唯一权威实现」配一份 ADR，写清背景、决策、被否决的方案和一致性规则，避免后人重新长出一套平行实现。
