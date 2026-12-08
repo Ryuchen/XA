@@ -319,7 +319,7 @@ class BusinessCertificateTests(TestCase):
             return wallet
 
         with (patch('django.utils.timezone.now', side_effect=lambda: current_time),
-              patch('users.views.get_platform_wallet', side_effect=cross_deadline_after_lock)):
+              patch('users.views_escort.get_platform_wallet', side_effect=cross_deadline_after_lock)):
             refused = PassPointsPaymentTests.buy(self, quote, request_id='certificate-pass')
         self.assertEqual(refused.status_code, 403, refused.data)
         with store_context(self.branch):

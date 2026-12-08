@@ -152,7 +152,7 @@ class FlexibleScheduleTest(TransactionTestCase):
     def test_failure_during_replacement_rolls_back_the_old_schedule(self):
         old = {'weekday': 0, 'start_minute': 0, 'end_minute': 360}
         self.assertEqual(self.save([old]).data['code'], 0)
-        with patch('users.views.EscortSchedule.objects.bulk_create', side_effect=IntegrityError('isolated failure')):
+        with patch('users.views_escort.EscortSchedule.objects.bulk_create', side_effect=IntegrityError('isolated failure')):
             with self.assertRaises(IntegrityError):
                 self.save([{'weekday': 0, 'start_minute': 1110, 'end_minute': 120}])
         self.assertEqual(self.client.get(URL, HTTP_HOST='sl.esports.club').data['data'], [old])

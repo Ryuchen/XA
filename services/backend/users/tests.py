@@ -642,7 +642,7 @@ class CheckinTest(APITestCase):
         self.assertEqual(res.data['data']['makeup_cards'], 3)
         self.assertEqual(progress.makeup_cards, 3)
 
-    @patch('users.views.timezone.localdate', return_value=date(2026, 7, 15))
+    @patch('users.views_checkin.timezone.localdate', return_value=date(2026, 7, 15))
     def test_makeup_consumes_card_and_checks_past_day(self, _mock_date):
         CheckinMonthProgress.objects.create(
             user=self.user, year=2026, month=7, makeup_cards=1,
@@ -654,8 +654,8 @@ class CheckinTest(APITestCase):
         self.assertTrue(record.is_makeup)
         self.assertEqual(res.data['data']['makeup_cards'], 0)
 
-    @patch('users.views._daily_paid_amount', return_value=18800)
-    @patch('users.views.timezone.localdate', return_value=date(2026, 7, 31))
+    @patch('users.views_checkin._daily_paid_amount', return_value=18800)
+    @patch('users.views_checkin.timezone.localdate', return_value=date(2026, 7, 31))
     def test_full_month_awards_kook_tag(self, _mock_date, _mock_spend):
         for day in range(1, 31):
             CheckinRecord.objects.create(
@@ -669,7 +669,7 @@ class CheckinTest(APITestCase):
         progress = CheckinMonthProgress.objects.get(user=self.user, year=2026, month=7)
         self.assertEqual(progress.full_attendance_reward_name, 'KOOK专属Tag')
 
-    @patch('users.views.timezone.localdate', return_value=date(2026, 8, 1))
+    @patch('users.views_checkin.timezone.localdate', return_value=date(2026, 8, 1))
     def test_new_month_starts_with_fresh_progress(self, _mock_date):
         CheckinMonthProgress.objects.create(
             user=self.user, year=2026, month=7, makeup_cards=3,

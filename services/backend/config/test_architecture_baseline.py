@@ -322,3 +322,34 @@ class TestConsoleSerializersSplit(unittest.TestCase):
         lines = len(path.read_text(encoding='utf-8').splitlines())
         self.assertLessEqual(lines, self.LIMIT,
                              f'console/serializers.py 已 {lines} 行，超过门面基线 {self.LIMIT} 行；新序列化器请按领域另开模块。')
+
+
+class TestUsersViewsSplit(unittest.TestCase):
+    """`users/views.py` 只做 re-export：视图定义必须留在 `users/views_*.py`。"""
+
+    LIMIT = 120
+    MODULES = ('views_auth', 'views_profile', 'views_escort', 'views_checkin')
+
+    def _defined(self, module_name):
+        import importlib
+        mod = importlib.import_module(f'users.{module_name}')
+        return {n: v for n, v in vars(mod).items()
+                if getattr(v, '__module__', None) == mod.__name__
+                and isinstance(v, (type,))}
+
+    def test_users_views_has_no_class_definitions(self):
+        tree = ast.parse((BASE_DIR / 'users' / 'views.py').read_text(encoding='utf-8'))
+        classes = [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
+        self.assertEqual(classes, [], '视图请放进对应 users/views_*.py，views.py 只保留 re-export。')
+
+    def test_every_view_is_reexported(self):
+        from users import views as facade
+        missing = [f'{m}.{n}' for m in self.MODULES for n, v in self._defined(m).items()
+                   if getattr(facade, n, None) is not v]
+        self.assertEqual(missing, [], '这些视图没有在 users/views.py 重新导出，旧 import 路径会断。')
+
+    def test_users_views_does_not_grow(self):
+        path = BASE_DIR / 'users' / 'views.py'
+        lines = len(path.read_text(encoding='utf-8').splitlines())
+        self.assertLessEqual(lines, self.LIMIT,
+                             f'users/views.py 已 {lines} 行，超过门面基线 {self.LIMIT} 行；新视图请按领域另开模块。')

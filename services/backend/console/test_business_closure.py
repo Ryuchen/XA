@@ -336,7 +336,7 @@ class BusinessClosureTest(APITestCase):
     def test_pass_failure_rolls_back_both_wallets_and_purchase(self):
         make_wallet(self.provider, balance=10000)
         before = get_platform_wallet().balance
-        with patch('users.views.ProviderPassPurchase.objects.create', side_effect=RuntimeError('simulate storage failure')):
+        with patch('users.views_escort.ProviderPassPurchase.objects.create', side_effect=RuntimeError('simulate storage failure')):
             with self.assertRaises(RuntimeError):
                 self.provider_client.post('/api/users/provider-pass/', {'tier': 'BLACK', 'client_request_id': 'rollback'})
         self.assertEqual(get_wallet(account=self.accounts[self.provider.pk]).balance, 10000)

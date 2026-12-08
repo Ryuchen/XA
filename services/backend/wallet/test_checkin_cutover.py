@@ -89,12 +89,12 @@ class CheckinCutoverTest(TransactionTestCase):
         with store_context(self.left):
             self.assertTrue(convert_live_wallets(pause_request_id='checkin-signed-cutover')['changed'])
             self.assertTrue(resume_wallet_writes('checkin-signed-cutover', expected_coin_units=100))
-        with patch('users.views.timezone.localdate', return_value=today + timedelta(days=1)):
+        with patch('users.views_checkin.timezone.localdate', return_value=today + timedelta(days=1)):
             self.assertEqual(client.post(self.url, payload, format='json').data['data'], first.data['data'])
             stale = client.post(self.url, {**payload, 'client_request_id': 'stale-checkin-date'}, format='json')
             self.assertEqual(stale.status_code, 409, stale.data)
         next_month = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
-        with patch('users.views.timezone.localdate', return_value=next_month):
+        with patch('users.views_checkin.timezone.localdate', return_value=next_month):
             stale_makeup = client.post(self.url, {'day': 20, 'expected_date': today.replace(day=20).isoformat(),
                 'client_request_id': 'stale-month-makeup', 'account_business_cycle': account.business_cycle}, format='json')
             self.assertEqual((stale_makeup.status_code, stale_makeup.data.get('errorCode')),
@@ -165,7 +165,7 @@ class CheckinCutoverTest(TransactionTestCase):
             makeup_today = record.checkin_date
             if makeup_today.day == 1:
                 makeup_today += timedelta(days=2)
-            with patch('users.views.timezone.localdate', return_value=makeup_today):
+            with patch('users.views_checkin.timezone.localdate', return_value=makeup_today):
                 body = {'day': makeup_today.day - 1, 'expected_date': (makeup_today - timedelta(days=1)).isoformat(),
                         'client_request_id': 'checkin-makeup-original', 'account_business_cycle': left.business_cycle}
                 self.assertTrue(pause_wallet_writes('checkin-makeup-pause'))

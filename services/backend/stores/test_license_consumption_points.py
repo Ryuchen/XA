@@ -132,8 +132,8 @@ class LicenseConsumptionPointsTests(TestCase):
         self.license.ends_at = timezone.now() - timedelta(days=days)
         self.license.save(update_fields=['starts_at', 'activated_at', 'ends_at'])
 
-    @patch('users.views._daily_paid_amount', return_value=38800)
-    @patch('users.views.timezone.localdate', return_value=date(2026, 7, 15))
+    @patch('users.views_checkin._daily_paid_amount', return_value=38800)
+    @patch('users.views_checkin.timezone.localdate', return_value=date(2026, 7, 15))
     def test_checkin_expiry_preserves_earned_makeup_but_stops_new_rewards(self, _date, _spend):
         from users.models import CheckinMonthProgress, CheckinRecord
         from engagement.services import wallet_funding_parts

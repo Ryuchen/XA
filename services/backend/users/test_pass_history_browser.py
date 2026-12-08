@@ -59,7 +59,7 @@ class PassHistoryBrowserTests(PassHistoryFixtures, LiveServerTestCase):
                 return {key: row[key] for key in ('id', 'tier', 'tier_display', 'days', 'paid_amount',
                                                   'starts_at', 'expires_at', 'created_at')}
 
-            with patch('users.views.pass_purchase_data', side_effect=legacy_row):
+            with patch('users.views_escort.pass_purchase_data', side_effect=legacy_row):
                 bought = sibling_client.post('/api/users/provider-pass/', legacy_payload, format='json')
             self.assertEqual(bought.data['code'], 0, bought.data)
             queued = ProviderPassPurchase.objects.get(pk=bought.data['data']['history'][0]['id'])

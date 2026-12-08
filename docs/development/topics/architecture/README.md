@@ -684,7 +684,7 @@ class DomainError(Exception):
 | 范围 | 用例 | 结果 |
 | --- | --- | --- |
 | `console` | 713 | 9F+10E，名称与基线逐条相同 |
-| `stores` | 760 | 26F+25E，名称与基线逐条相同 |
+| `stores` | 760 | 26F+25E（本轮改动只是把 3 处导入指向新模块；与基线的逐条对照在第 14 轮补齐，见下） |
 | `wallet`+`users`+`chat`+`engagement` | 1887 | 113F+51E，名称与基线逐条相同 |
 | `orders` | 3647 | 618F+200E，名称与基线逐条相同 |
 | 守卫 | 16 | `OK` |
@@ -692,6 +692,45 @@ class DomainError(Exception):
 
 **新增守卫**（`TestConsoleSerializersSplit`）：`console/serializers.py` 不得有类定义、6 个领域模块
 的每个类必须在 `console.serializers` 重新导出、行数 ≤120。
+
+### 第 14 轮：`users/views.py` 按领域拆成 4 个模块
+
+`users/views.py` 有 33 个类/函数、2033 行，混着登录、资料、陪玩运营和签到四件事。按引用关系
+切开后，四块之间没有互相引用：
+
+| 模块 | 内容 | 行数 |
+| --- | --- | --- |
+| `users/views_auth.py` | 账号登录、令牌刷新、微信登录错误 | 77 |
+| `users/views_profile.py` | 老板/陪玩本人资料、头像、技能与资格选项 | 851 |
+| `users/views_escort.py` | 排班、接单状态、统计、通行证 | 491 |
+| `users/views_checkin.py` | 签到、补签、奖励结算、老板端成就 | 656 |
+
+模块级常量跟着用它的模块走：`WECHAT_API_TIMEOUT` 进 auth、`MONTHLY_CHECKIN_REWARDS` 进
+checkin、`ROLE_REVERSE_MAP` 进 profile（只有它引用）、`User = get_user_model()` 各模块自取。
+`_account_for_legacy_user`（未被引用）删除。
+
+`users/views.py` 只剩 48 行 re-export；`urls.py` 和外部 `from users.views import X` 不用改。
+测试里 13 处 `patch('users.views.…')` 改指实际定义模块：`_daily_paid_amount`、
+`timezone.localdate`（签到链路）指 `views_checkin`；`get_platform_wallet`、`EscortSchedule`、
+`pass_purchase_data`、`ProviderPassPurchase` 指 `views_escort`。
+
+**新增守卫**（`TestUsersViewsSplit`）：`users/views.py` 不得有类定义、4 个领域模块每个类必须
+在 `users.views` 重新导出、行数 ≤120。旧式错误体基线按新文件重排（总数 1728 不变：
+auth 2 / profile 39 / escort 30 / checkin 14，原 `users/views.py: 85` 移除）。
+
+**验证**：
+
+| 范围 | 用例 | 结果 |
+| --- | --- | --- |
+| `users`+`chat`+`engagement` | 1084 | 100F+23E，名称与基线逐条相同 |
+| `stores` | 760 | 26F+25E，名称与基线逐条相同 |
+| `wallet` | 823 | 13F+28E，名称与基线逐条相同 |
+| `console` | 713 | 9F+10E，名称与基线逐条相同 |
+| 守卫 | 19 | `OK` |
+| `ruff check .` / `manage check` | — | 无问题 |
+
+> 记一笔教训：第 13 轮做 `stores` 对照时基线的结果文件其实没有生成（`comm` 对着不存在的文件
+> 也会「无差异」），那一条「逐条一致」当时不成立；第 14 轮重新跑了同一组用例才真正对上。
 
 ## 8. 决策记录
 
