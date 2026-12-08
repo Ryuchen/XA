@@ -444,7 +444,7 @@ class NegotiatedReportQueueStoreTest(TestCase):
         return APIClient(HTTP_HOST=host, HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
 
     def test_matching_ids_and_corrupt_receipt_do_not_change_other_store_queue(self):
-        from console.serializers import pending_report_order_block_q
+        from console.serializers_wallet import pending_report_order_block_q
         from stores.context import resolve_store, store_context
         from stores.tests_hosts import xinan_store
         stores = (resolve_store(), xinan_store())

@@ -64,7 +64,7 @@ class ServiceItemViewSet(CatalogMutationMixin, EnvelopeViewSetMixin, ModelViewSe
             return super().update(request, *args, **kwargs)
 
     def perform_create(self, serializer):
-        from .serializers import _record_content_field
+        from .serializer_content import _record_content_field
         instance = serializer.save()
         compliance_fields = {'rules': 'SERVICE_RULES', 'details_html': 'SERVICE_DETAILS'}
         for field, compliance_field in compliance_fields.items():

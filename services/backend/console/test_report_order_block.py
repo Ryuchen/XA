@@ -231,7 +231,7 @@ class RefundedReportWorkQueueTest(APITransactionTestCase):
     def test_regular_pending_reports_do_not_scan_receipt_tables_or_each_report(self):
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
-        from console.serializers import pending_report_order_block_q
+        from console.serializers_wallet import pending_report_order_block_q
         self.prepare()
         ProviderReport.objects.bulk_create([ProviderReport(provider=self.provider,
             provider_account=self.accounts[self.provider.pk], game_name=f'隔离普通报单 {i}',

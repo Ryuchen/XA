@@ -86,7 +86,7 @@
 | `console/views_growth.py` | 456 | 8 个类（券、公告、横幅、成就、签到） |
 | `console/views_catalog.py` | 296 | 7 个类（服务项目与配置字典） |
 | `console/views_dashboard.py` | 279 | 2 个类（首页汇总） |
-| `console/serializers.py` | 2684 | — |
+| `console/serializers.py` | 66 | 0 个类：只做 re-export（第 13 轮改成门面） |
 | `orders/views.py` | 3177 | — |
 | `users/views.py` | 2039 | — |
 | `wallet/views.py` | 1452 | — |
@@ -166,7 +166,7 @@ created_at = models.DateTimeField(auto_now_add=True)
 | A-02 | canonical 摘要/指纹收口到一处 | 高 | 中 | 已完成 |
 | A-03 | `common/` 拆分：真基础层 vs 鉴权媒体层 | 高 | 中 | 部分完成：媒体判定已归位（第 10 轮），`common/compliance.py`、`common/catalog_images.py`、`common/rich_text.py`、`common/logging_utils.py` 仍反向依赖业务 |
 | A-04 | `common/` 里的 5 个测试文件归位 | 中 | 低 | 待办 |
-| A-05 | `console/views.py` 按领域拆分 | 高 | 低 | 已完成：38 个类拆到 7 个领域模块（第 11-12 轮） |
+| A-05 | `console` 视图与序列化器按领域拆分 | 高 | 低 | 已完成：视图 38 类（第 11-12 轮）、序列化器 49 类（第 13 轮） |
 | A-06 | 通知投递骨架提取为深模块 | 高 | 高（需迁移） | 待办 |
 | A-07 | 通知表按 kind 收敛 | 高 | 高（需迁移+复核） | 待确认 |
 | A-08 | 测试配置改为场景注册表 | 中 | 中 | 待办 |
@@ -651,6 +651,47 @@ class DomainError(Exception):
 **连带改动**：`wallet/test_wallet_precision_audit.py` 改打桩 `console.views_wallet.get_platform_wallet`；
 `console/test_provider_ban_dispatch_race.py` 改打桩 `console.views_people._provider_active_orders` /
 `apply_ban`。全仓库已没有 `console.views.<模块级别名>` 的引用。
+
+### 第 13 轮：`console/serializers.py` 按领域拆开，与视图模块同构
+
+`console/serializers.py` 有 49 个类、2684 行，和已拆开的视图模块是同一批领域。这一轮按同样的
+边界切开，`console/serializers.py` 只剩 re-export：
+
+| 模块 | 类 | 行数 |
+| --- | --- | --- |
+| `console/serializers_orders.py` | 订单、订单陪玩、身份、日志 | 557 |
+| `console/serializers_people.py` | 用户、陪玩、角色、会员、封禁、评价、审计 | 648 |
+| `console/serializers_catalog.py` | 服务项目与配置字典 | 293 |
+| `console/serializers_wallet.py` | 钱包、流水、报单、提现 | 551 |
+| `console/serializers_growth.py` | 券、公告、横幅、成就、签到 | 316 |
+| `console/serializers_engagement.py` | 会话、消息、试音 | 297 |
+
+模块级帮手：
+
+- `_check_content_field` / `_official_name_allowed` / `_record_content_field` 被陪玩与服务项目
+  两组共用，单独放 `console/serializer_content.py`（33 行）；`stores/platform_setup_catalog.py`、
+  `console/gameplay.py`、`console/views_catalog.py` 的导入改指这里。
+- `normalize_escort_skills` 进 `serializers_people`；`_order_provider_identity` 进
+  `serializers_orders`；`report_order_approval_block_reason`、`pending_report_order_block_q` 进
+  `serializers_wallet`（`views_dashboard`、`views_wallet`、`console/test_report_order_block.py`、
+  `orders/tests/test_negotiation_settlement.py` 的导入同步改指）。
+
+拆分前先跑了一遍「类之间引用」检查：只有订单一组内部互相引用、横幅两个类互相引用，没有跨领域
+引用，所以不需要在领域模块之间建立 import 边——这也是能安全切分的前提。
+
+**验证**：
+
+| 范围 | 用例 | 结果 |
+| --- | --- | --- |
+| `console` | 713 | 9F+10E，名称与基线逐条相同 |
+| `stores` | 760 | 26F+25E，名称与基线逐条相同 |
+| `wallet`+`users`+`chat`+`engagement` | 1887 | 113F+51E，名称与基线逐条相同 |
+| `orders` | 3647 | 618F+200E，名称与基线逐条相同 |
+| 守卫 | 16 | `OK` |
+| `manage check` / `ruff check .` | — | 无问题 |
+
+**新增守卫**（`TestConsoleSerializersSplit`）：`console/serializers.py` 不得有类定义、6 个领域模块
+的每个类必须在 `console.serializers` 重新导出、行数 ≤120。
 
 ## 8. 决策记录
 

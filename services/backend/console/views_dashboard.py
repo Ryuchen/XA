@@ -41,7 +41,7 @@ class DashboardView(APIView):
         from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
         order_units = order_amount_units()
         snapshot_at = timezone.now()
-        from .serializers import pending_report_order_block_q
+        from .serializers_wallet import pending_report_order_block_q
         operational_reports = ProviderReport.objects.filter(Q(order__isnull=True) | Q(order__direct_payment__isnull=True))
         paid = with_net_amount(orders.filter(payment_status__in=PAID_STATES)).aggregate(
             amount=Sum('_net_paid_amount'), count=Count('id'),

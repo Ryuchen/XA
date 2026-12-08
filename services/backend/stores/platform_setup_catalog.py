@@ -51,7 +51,7 @@ def _record_catalog_text_receipts(serializer, kind, previous, saved):
     }.get(kind)
     if not fields:
         return
-    from console.serializers import _record_content_field
+    from console.serializer_content import _record_content_field
     content_type = 'service_item' if kind == 'service' else 'gameplay'
     for field, compliance_field in fields.items():
         if field in serializer.validated_data and (

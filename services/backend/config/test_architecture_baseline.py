@@ -288,3 +288,37 @@ class TestConsoleViewsSplit(unittest.TestCase):
         lines = len(path.read_text(encoding='utf-8').splitlines())
         self.assertLessEqual(lines, self.LIMIT,
                              f'console/views.py 已 {lines} 行，超过门面基线 {self.LIMIT} 行；新视图请按领域另开模块。')
+
+
+class TestConsoleSerializersSplit(unittest.TestCase):
+    """`console/serializers.py` 只做 re-export：序列化器定义必须留在 `console/serializers_*.py`。"""
+
+    LIMIT = 120
+    MODULES = (
+        'serializers_orders', 'serializers_people', 'serializers_catalog',
+        'serializers_wallet', 'serializers_growth', 'serializers_engagement',
+    )
+
+    def test_console_serializers_has_no_class_definitions(self):
+        tree = ast.parse((BASE_DIR / 'console' / 'serializers.py').read_text(encoding='utf-8'))
+        classes = [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
+        self.assertEqual(classes, [], '序列化器请放进对应 console/serializers_*.py，serializers.py 只保留 re-export。')
+
+    def test_every_serializer_is_reexported(self):
+        import importlib
+        from console import serializers as facade
+        missing = []
+        for module in self.MODULES:
+            mod = importlib.import_module(f'console.{module}')
+            for name, value in vars(mod).items():
+                if not isinstance(value, type) or value.__module__ != mod.__name__:
+                    continue
+                if getattr(facade, name, None) is not value:
+                    missing.append(f'{module}.{name}')
+        self.assertEqual(missing, [], '这些序列化器没有在 console/serializers.py 重新导出，旧 import 路径会断。')
+
+    def test_console_serializers_does_not_grow(self):
+        path = BASE_DIR / 'console' / 'serializers.py'
+        lines = len(path.read_text(encoding='utf-8').splitlines())
+        self.assertLessEqual(lines, self.LIMIT,
+                             f'console/serializers.py 已 {lines} 行，超过门面基线 {self.LIMIT} 行；新序列化器请按领域另开模块。')

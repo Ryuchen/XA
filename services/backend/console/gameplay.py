@@ -56,7 +56,7 @@ class GameplayViewSet(CatalogMutationMixin, EnvelopeViewSetMixin, ModelViewSet):
         return Gameplay.objects.filter(is_archived=archived)
 
     def perform_create(self, serializer):
-        from .serializers import _record_content_field
+        from .serializer_content import _record_content_field
         instance = serializer.save()
         compliance_fields = {'rules': 'GAMEPLAY_RULES', 'details_html': 'GAMEPLAY_DETAILS'}
         for field, compliance_field in compliance_fields.items():
@@ -64,7 +64,7 @@ class GameplayViewSet(CatalogMutationMixin, EnvelopeViewSetMixin, ModelViewSet):
                 _record_content_field(serializer, 'gameplay', instance, compliance_field)
 
     def perform_update(self, serializer):
-        from .serializers import _record_content_field
+        from .serializer_content import _record_content_field
         old_values = {field: getattr(serializer.instance, field) for field in ('rules', 'details_html')}
         instance = serializer.save()
         compliance_fields = {'rules': 'GAMEPLAY_RULES', 'details_html': 'GAMEPLAY_DETAILS'}

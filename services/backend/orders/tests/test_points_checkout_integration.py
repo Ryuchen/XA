@@ -447,7 +447,7 @@ class PointsCheckoutIntegrationTests(TestCase):
     @override_settings(ORIGINAL_ATTRIBUTION_ENABLED=True, SEGMENT_ECONOMICS_CAPTURE_ENABLED=True,
                        SERVICE_POINTS_ASSIGN_TESTING=True)
     def test_existing_report_is_hidden_and_blocked_with_damaged_payment_marker(self):
-        from console.serializers import AdminProviderReportSerializer, pending_report_order_block_q
+        from console.serializers_wallet import AdminProviderReportSerializer, pending_report_order_block_q
         from wallet.models import ProviderReport
         from wallet.serializers import ReportSerializer
         order, application = self.create_assigned_points_order()
