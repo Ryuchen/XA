@@ -4,8 +4,6 @@
 钉死，改口径必须先改这份测试。
 """
 from django.test import SimpleTestCase
-from rest_framework.exceptions import ValidationError
-
 from common.booleans import parse_token
 from common.params import parse_flag, truthy
 
