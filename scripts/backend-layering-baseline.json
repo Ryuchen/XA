@@ -19,16 +19,143 @@
     "users",
     "wallet"
   ],
+  "edges": [
+    "announcements->identifiers",
+    "audition->club_accounts",
+    "audition->identifiers",
+    "audition->site_messages",
+    "audition->stores",
+    "banners->announcements",
+    "banners->club_accounts",
+    "banners->engagement",
+    "banners->identifiers",
+    "banners->orders",
+    "chat->club_accounts",
+    "chat->console",
+    "chat->engagement",
+    "chat->identifiers",
+    "chat->orders",
+    "chat->site_messages",
+    "chat->stores",
+    "club_accounts->audition",
+    "club_accounts->chat",
+    "club_accounts->console",
+    "club_accounts->coupons",
+    "club_accounts->engagement",
+    "club_accounts->orders",
+    "club_accounts->site_messages",
+    "club_accounts->stores",
+    "club_accounts->users",
+    "club_accounts->wallet",
+    "common->club_accounts",
+    "common->console",
+    "common->orders",
+    "common->stores",
+    "common->users",
+    "common->wallet",
+    "console->announcements",
+    "console->audition",
+    "console->banners",
+    "console->chat",
+    "console->club_accounts",
+    "console->coupons",
+    "console->engagement",
+    "console->identifiers",
+    "console->integrations",
+    "console->orders",
+    "console->promotions",
+    "console->site_messages",
+    "console->stores",
+    "console->support",
+    "console->users",
+    "console->wallet",
+    "coupons->club_accounts",
+    "coupons->console",
+    "coupons->engagement",
+    "coupons->identifiers",
+    "coupons->orders",
+    "coupons->stores",
+    "coupons->wallet",
+    "engagement->announcements",
+    "engagement->club_accounts",
+    "engagement->console",
+    "engagement->coupons",
+    "engagement->identifiers",
+    "engagement->integrations",
+    "engagement->orders",
+    "engagement->site_messages",
+    "engagement->stores",
+    "engagement->users",
+    "engagement->wallet",
+    "identifiers->stores",
+    "integrations->console",
+    "integrations->orders",
+    "integrations->stores",
+    "orders->announcements",
+    "orders->chat",
+    "orders->club_accounts",
+    "orders->console",
+    "orders->coupons",
+    "orders->engagement",
+    "orders->identifiers",
+    "orders->integrations",
+    "orders->promotions",
+    "orders->site_messages",
+    "orders->stores",
+    "orders->support",
+    "orders->users",
+    "orders->wallet",
+    "site_messages->audition",
+    "site_messages->club_accounts",
+    "site_messages->console",
+    "site_messages->engagement",
+    "site_messages->identifiers",
+    "site_messages->orders",
+    "site_messages->stores",
+    "site_messages->users",
+    "site_messages->wallet",
+    "stores->announcements",
+    "stores->chat",
+    "stores->club_accounts",
+    "stores->console",
+    "stores->coupons",
+    "stores->engagement",
+    "stores->integrations",
+    "stores->orders",
+    "stores->site_messages",
+    "stores->support",
+    "stores->users",
+    "stores->wallet",
+    "support->club_accounts",
+    "support->console",
+    "support->identifiers",
+    "support->orders",
+    "users->club_accounts",
+    "users->console",
+    "users->engagement",
+    "users->identifiers",
+    "users->orders",
+    "users->site_messages",
+    "users->stores",
+    "users->wallet",
+    "wallet->club_accounts",
+    "wallet->console",
+    "wallet->engagement",
+    "wallet->identifiers",
+    "wallet->integrations",
+    "wallet->orders",
+    "wallet->site_messages",
+    "wallet->stores",
+    "wallet->users"
+  ],
   "top": {
     "announcements->identifiers": 1,
     "audition->club_accounts": 4,
     "audition->identifiers": 1,
     "audition->stores": 2,
     "banners->club_accounts": 1,
-    "banners->common": 1,
     "banners->identifiers": 1,
     "chat->club_accounts": 14,
-    "chat->common": 1,
     "chat->console": 5,
     "chat->engagement": 4,
     "chat->identifiers": 1,
@@ -44,25 +171,23 @@
     "club_accounts->users": 2,
     "club_accounts->wallet": 1,
     "common->club_accounts": 4,
-    "common->console": 1,
     "common->stores": 4,
     "console->announcements": 3,
-    "console->audition": 2,
+    "console->audition": 3,
     "console->banners": 2,
-    "console->chat": 3,
-    "console->club_accounts": 35,
-    "console->common": 7,
-    "console->coupons": 3,
-    "console->engagement": 17,
-    "console->identifiers": 6,
+    "console->chat": 9,
+    "console->club_accounts": 45,
+    "console->coupons": 5,
+    "console->engagement": 38,
+    "console->identifiers": 13,
     "console->integrations": 4,
-    "console->orders": 86,
+    "console->orders": 306,
     "console->promotions": 2,
-    "console->site_messages": 4,
-    "console->stores": 118,
-    "console->support": 2,
-    "console->users": 26,
-    "console->wallet": 92,
+    "console->site_messages": 14,
+    "console->stores": 131,
+    "console->support": 3,
+    "console->users": 36,
+    "console->wallet": 157,
     "coupons->club_accounts": 5,
     "coupons->engagement": 2,
     "coupons->identifiers": 1,
@@ -70,7 +195,6 @@
     "coupons->stores": 6,
     "coupons->wallet": 6,
     "engagement->club_accounts": 26,
-    "engagement->common": 6,
     "engagement->console": 17,
     "engagement->coupons": 3,
     "engagement->identifiers": 1,
@@ -84,18 +208,18 @@
     "integrations->stores": 5,
     "orders->announcements": 1,
     "orders->chat": 2,
-    "orders->club_accounts": 128,
-    "orders->common": 7,
-    "orders->console": 41,
-    "orders->coupons": 10,
-    "orders->engagement": 61,
-    "orders->identifiers": 3,
+    "orders->club_accounts": 133,
+    "orders->console": 43,
+    "orders->coupons": 12,
+    "orders->engagement": 77,
+    "orders->identifiers": 6,
     "orders->integrations": 12,
     "orders->promotions": 2,
-    "orders->site_messages": 5,
-    "orders->stores": 341,
-    "orders->users": 55,
-    "orders->wallet": 327,
+    "orders->site_messages": 18,
+    "orders->stores": 348,
+    "orders->support": 1,
+    "orders->users": 59,
+    "orders->wallet": 356,
     "site_messages->club_accounts": 3,
     "site_messages->console": 1,
     "site_messages->identifiers": 1,
@@ -103,7 +227,6 @@
     "site_messages->wallet": 4,
     "stores->chat": 1,
     "stores->club_accounts": 23,
-    "stores->common": 6,
     "stores->console": 44,
     "stores->coupons": 1,
     "stores->engagement": 16,
@@ -114,18 +237,16 @@
     "support->club_accounts": 4,
     "support->console": 2,
     "support->identifiers": 1,
-    "users->club_accounts": 31,
-    "users->common": 6,
-    "users->console": 5,
-    "users->engagement": 6,
-    "users->identifiers": 1,
-    "users->orders": 10,
-    "users->site_messages": 1,
-    "users->stores": 46,
-    "users->wallet": 40,
-    "wallet->club_accounts": 38,
-    "wallet->common": 4,
-    "wallet->console": 8,
+    "users->club_accounts": 37,
+    "users->console": 6,
+    "users->engagement": 11,
+    "users->identifiers": 2,
+    "users->orders": 18,
+    "users->site_messages": 2,
+    "users->stores": 55,
+    "users->wallet": 55,
+    "wallet->club_accounts": 39,
+    "wallet->console": 9,
     "wallet->engagement": 16,
     "wallet->identifiers": 3,
     "wallet->integrations": 12,
@@ -150,27 +271,22 @@
     "club_accounts->stores": 7,
     "club_accounts->users": 2,
     "club_accounts->wallet": 3,
-    "common->chat": 1,
-    "common->club_accounts": 1,
     "common->console": 1,
-    "common->orders": 4,
+    "common->orders": 2,
     "common->stores": 9,
-    "common->users": 4,
-    "common->wallet": 3,
-    "console->audition": 4,
+    "common->users": 3,
+    "common->wallet": 1,
     "console->banners": 2,
-    "console->chat": 18,
-    "console->club_accounts": 29,
-    "console->common": 8,
-    "console->coupons": 4,
-    "console->engagement": 80,
-    "console->identifiers": 7,
-    "console->orders": 663,
-    "console->site_messages": 19,
-    "console->stores": 48,
-    "console->support": 2,
-    "console->users": 24,
-    "console->wallet": 180,
+    "console->chat": 4,
+    "console->club_accounts": 18,
+    "console->engagement": 49,
+    "console->identifiers": 3,
+    "console->orders": 463,
+    "console->site_messages": 4,
+    "console->stores": 34,
+    "console->support": 1,
+    "console->users": 17,
+    "console->wallet": 79,
     "coupons->club_accounts": 5,
     "coupons->console": 1,
     "coupons->engagement": 19,
@@ -179,7 +295,6 @@
     "coupons->wallet": 3,
     "engagement->announcements": 1,
     "engagement->club_accounts": 77,
-    "engagement->common": 5,
     "engagement->console": 17,
     "engagement->coupons": 30,
     "engagement->orders": 269,
@@ -192,19 +307,17 @@
     "integrations->orders": 4,
     "integrations->stores": 1,
     "orders->chat": 8,
-    "orders->club_accounts": 152,
-    "orders->common": 24,
-    "orders->console": 144,
-    "orders->coupons": 47,
-    "orders->engagement": 291,
-    "orders->identifiers": 1,
+    "orders->club_accounts": 147,
+    "orders->console": 141,
+    "orders->coupons": 44,
+    "orders->engagement": 274,
     "orders->integrations": 7,
     "orders->promotions": 4,
-    "orders->site_messages": 107,
-    "orders->stores": 142,
-    "orders->support": 3,
-    "orders->users": 300,
-    "orders->wallet": 599,
+    "orders->site_messages": 99,
+    "orders->stores": 131,
+    "orders->support": 2,
+    "orders->users": 298,
+    "orders->wallet": 567,
     "site_messages->audition": 2,
     "site_messages->club_accounts": 52,
     "site_messages->console": 7,
@@ -216,7 +329,6 @@
     "stores->announcements": 1,
     "stores->chat": 1,
     "stores->club_accounts": 36,
-    "stores->common": 12,
     "stores->console": 40,
     "stores->coupons": 10,
     "stores->engagement": 52,
@@ -225,19 +337,15 @@
     "stores->site_messages": 2,
     "stores->users": 25,
     "stores->wallet": 38,
-    "support->common": 1,
     "support->orders": 2,
-    "users->club_accounts": 16,
-    "users->common": 5,
+    "users->club_accounts": 14,
     "users->console": 5,
-    "users->engagement": 14,
-    "users->identifiers": 3,
-    "users->orders": 120,
-    "users->site_messages": 2,
-    "users->stores": 19,
-    "users->wallet": 30,
-    "wallet->club_accounts": 28,
-    "wallet->common": 1,
+    "users->engagement": 6,
+    "users->identifiers": 2,
+    "users->orders": 110,
+    "users->stores": 13,
+    "users->wallet": 18,
+    "wallet->club_accounts": 29,
     "wallet->console": 12,
     "wallet->engagement": 14,
     "wallet->identifiers": 3,
@@ -270,9 +378,6 @@
     "banners->club_accounts": {
       "banners/views.py": 1
     },
-    "banners->common": {
-      "banners/serializers.py": 1
-    },
     "banners->engagement": {
       "banners/availability.py": 1
     },
@@ -288,9 +393,6 @@
       "chat/group_member_views.py": 2,
       "chat/views.py": 2,
       "chat/store_user_groups.py": 1
-    },
-    "chat->common": {
-      "chat/serializers.py": 1
     },
     "chat->console": {
       "chat/group_admin_views.py": 2,
@@ -373,18 +475,14 @@
       "club_accounts/provider_lifecycle.py": 1,
       "club_accounts/management/commands/verify_business_account_relations.py": 1
     },
-    "common->chat": {
-      "common/private_media.py": 1
-    },
     "common->club_accounts": {
-      "common/private_media.py": 5
+      "common/private_media.py": 4
     },
     "common->console": {
-      "common/compliance.py": 1,
-      "common/private_media.py": 1
+      "common/compliance.py": 1
     },
     "common->orders": {
-      "common/private_media.py": 4
+      "common/private_media.py": 2
     },
     "common->stores": {
       "common/compliance.py": 3,
@@ -394,107 +492,102 @@
       "common/mysql_test_support.py": 1
     },
     "common->users": {
-      "common/private_media.py": 4
+      "common/private_media.py": 3
     },
     "common->wallet": {
-      "common/private_media.py": 2,
       "common/mysql_test_support.py": 1
     },
     "console->announcements": {
       "console/options.py": 1,
-      "console/serializers.py": 1,
-      "console/views.py": 1
+      "console/serializers_growth.py": 1,
+      "console/views_growth.py": 1
     },
     "console->audition": {
-      "console/views.py": 5,
-      "console/serializers.py": 1
+      "console/views_engagement.py": 2,
+      "console/serializers_engagement.py": 1
     },
     "console->banners": {
-      "console/serializers.py": 3,
-      "console/views.py": 1
+      "console/serializers_growth.py": 3,
+      "console/views_growth.py": 1
     },
     "console->chat": {
-      "console/views.py": 16,
-      "console/serializers.py": 5
+      "console/views_engagement.py": 7,
+      "console/serializers_engagement.py": 5,
+      "console/views_dashboard.py": 1
     },
     "console->club_accounts": {
-      "console/views.py": 13,
       "console/order_export_audit.py": 4,
       "console/deposit_refund.py": 4,
       "console/dual_auth.py": 4,
+      "console/views_people.py": 4,
       "console/auth.py": 3
     },
-    "console->common": {
-      "console/serializers.py": 5,
-      "console/gameplay.py": 3,
-      "console/provider_registration.py": 2,
-      "console/views.py": 2,
-      "console/cash_deposit.py": 1
-    },
     "console->coupons": {
-      "console/views.py": 5,
-      "console/serializers.py": 2
+      "console/serializers_growth.py": 2,
+      "console/views_growth.py": 2,
+      "console/views_orders.py": 1
     },
     "console->engagement": {
-      "console/views.py": 31,
       "console/roi_period.py": 10,
       "console/urls.py": 8,
-      "console/serializers.py": 6,
+      "console/views_orders.py": 6,
+      "console/views_people.py": 5,
       "console/config_readiness.py": 4
     },
     "console->identifiers": {
-      "console/views.py": 4,
-      "console/serializers.py": 3,
+      "console/serializers_orders.py": 2,
+      "console/serializers_wallet.py": 2,
       "console/auth.py": 1,
-      "console/provider_pass.py": 1,
-      "console/payroll.py": 1
+      "console/serializers_growth.py": 1,
+      "console/serializers_engagement.py": 1
     },
     "console->integrations": {
       "console/kook_dispatch.py": 2,
       "console/wecom_dispatch.py": 2
     },
     "console->orders": {
-      "console/views.py": 225,
+      "console/views_orders.py": 213,
       "console/roi_period.py": 83,
-      "console/serializers.py": 65,
       "console/deposit_points_clearance.py": 32,
-      "console/deposit_clearance.py": 27
+      "console/serializers_orders.py": 31,
+      "console/serializers_wallet.py": 27
     },
     "console->promotions": {
-      "console/serializers.py": 1,
-      "console/views.py": 1
+      "console/serializers_catalog.py": 1,
+      "console/views_catalog.py": 1
     },
     "console->site_messages": {
-      "console/views.py": 17,
+      "console/views_wallet.py": 4,
+      "console/views_orders.py": 3,
+      "console/views_people.py": 3,
       "console/deposit_refund.py": 2,
-      "console/serializers.py": 1,
-      "console/cash_deposit.py": 1,
-      "console/urls.py": 1
+      "console/views_engagement.py": 2
     },
     "console->stores": {
       "console/urls.py": 41,
-      "console/views.py": 16,
       "console/dual_auth.py": 9,
-      "console/serializers.py": 7,
-      "console/order_export_audit.py": 7
+      "console/order_export_audit.py": 7,
+      "console/roi_period.py": 5,
+      "console/payroll.py": 4
     },
     "console->support": {
-      "console/serializers.py": 2,
-      "console/views.py": 2
+      "console/serializers_catalog.py": 2,
+      "console/views_orders.py": 1,
+      "console/views_catalog.py": 1
     },
     "console->users": {
-      "console/views.py": 8,
-      "console/serializers.py": 7,
       "console/provider_pass.py": 7,
       "console/recruitment_admission.py": 4,
-      "console/recruitment_application_results.py": 3
+      "console/recruitment_application_results.py": 3,
+      "console/views_people.py": 3,
+      "console/serializers_people.py": 3
     },
     "console->wallet": {
-      "console/views.py": 106,
-      "console/serializers.py": 29,
+      "console/views_wallet.py": 25,
+      "console/views_orders.py": 18,
       "console/deposit_clearance.py": 18,
       "console/deposit_refund.py": 16,
-      "console/cash_deposit.py": 10
+      "console/serializers_wallet.py": 14
     },
     "coupons->club_accounts": {
       "coupons/claims.py": 2,
@@ -545,13 +638,6 @@
       "engagement/console.py": 9,
       "engagement/vip_threshold_change.py": 6,
       "engagement/provider_entitlement_lifecycle.py": 6
-    },
-    "engagement->common": {
-      "engagement/serializers.py": 4,
-      "engagement/console.py": 1,
-      "engagement/h5_branding.py": 1,
-      "engagement/h5_brand_views.py": 1,
-      "engagement/h5_publishing.py": 1
     },
     "engagement->console": {
       "engagement/console.py": 7,
@@ -641,14 +727,7 @@
       "orders/continuations.py": 8,
       "orders/addon_handover.py": 8,
       "orders/grab_receipt_probe.py": 7,
-      "orders/views.py": 7
-    },
-    "orders->common": {
-      "orders/serializers.py": 5,
-      "orders/early_completion_hours.py": 2,
-      "orders/reservation_serializers.py": 2,
-      "orders/reservation_replacement_candidates.py": 2,
-      "orders/views.py": 2
+      "orders/reservation_team.py": 6
     },
     "orders->console": {
       "orders/addon_payment.py": 7,
@@ -665,17 +744,18 @@
       "orders/discount_selection.py": 3
     },
     "orders->engagement": {
-      "orders/views.py": 17,
+      "orders/views.py": 16,
       "orders/services.py": 15,
       "orders/negotiation_execution.py": 12,
       "orders/refunds.py": 9,
       "orders/points_refunded_settlement.py": 6
     },
     "orders->identifiers": {
-      "orders/serializers.py": 1,
+      "orders/serializers_orders.py": 1,
+      "orders/serializers_catalog.py": 1,
       "orders/reservation_serializers.py": 1,
       "orders/aftersale.py": 1,
-      "orders/views.py": 1
+      "orders/serializers_evaluations.py": 1
     },
     "orders->integrations": {
       "orders/dispatching.py": 6,
@@ -692,21 +772,21 @@
       "orders/discount_recommendation.py": 1
     },
     "orders->site_messages": {
+      "orders/views.py": 13,
       "orders/applications.py": 8,
       "orders/aftersale.py": 8,
-      "orders/views.py": 8,
       "orders/reservation_team.py": 6,
       "orders/grab_team_flow.py": 6
     },
     "orders->stores": {
-      "orders/views.py": 13,
       "orders/precise_discount_funding_release.py": 9,
-      "orders/serializers.py": 8,
+      "orders/views.py": 9,
+      "orders/serializers_orders.py": 7,
       "orders/points_transfer_followup_addon_version.py": 6,
       "orders/points_funding_evidence.py": 5
     },
     "orders->support": {
-      "orders/serializers.py": 1,
+      "orders/serializers_create.py": 1,
       "orders/reservation_services.py": 1,
       "orders/views.py": 1
     },
@@ -718,8 +798,8 @@
       "orders/addon_funding_release.py": 7
     },
     "orders->wallet": {
-      "orders/views.py": 37,
       "orders/segment_settlement.py": 32,
+      "orders/views.py": 32,
       "orders/aftersale.py": 25,
       "orders/refunds.py": 24,
       "orders/ordinary_refunded_addon_settlement.py": 23
@@ -790,13 +870,6 @@
       "stores/routing_snapshot.py": 4,
       "stores/tests_hosts.py": 4
     },
-    "stores->common": {
-      "stores/media.py": 4,
-      "stores/serializers.py": 3,
-      "stores/tests_runtime.py": 2,
-      "stores/views.py": 2,
-      "stores/opening_materials.py": 2
-    },
     "stores->console": {
       "stores/platform_store_setup.py": 20,
       "stores/tests_foundation.py": 8,
@@ -853,9 +926,6 @@
       "support/assignment.py": 1,
       "support/views.py": 1
     },
-    "support->common": {
-      "support/serializers.py": 1
-    },
     "support->console": {
       "support/assignment.py": 1,
       "support/tests.py": 1
@@ -870,25 +940,19 @@
     "users->club_accounts": {
       "users/tests.py": 9,
       "users/password_login.py": 6,
-      "users/views.py": 6,
       "users/pass_refund.py": 3,
+      "users/views_escort.py": 3,
       "users/pass_history.py": 3
-    },
-    "users->common": {
-      "users/views.py": 5,
-      "users/provider_registration.py": 3,
-      "users/voice_views.py": 1,
-      "users/h5_login.py": 1,
-      "users/voice_availability.py": 1
     },
     "users->console": {
       "users/h5_login.py": 5,
       "users/recruitment_readmission.py": 3,
-      "users/recruitment_reentry.py": 2
+      "users/recruitment_reentry.py": 2,
+      "users/media_access.py": 1
     },
     "users->engagement": {
-      "users/views.py": 8,
       "users/pass_points.py": 3,
+      "users/views_checkin.py": 3,
       "users/tests.py": 3,
       "users/pass_refund.py": 2,
       "users/recruitment_readmission.py": 2
@@ -897,31 +961,31 @@
       "users/qualification_serializers.py": 1,
       "users/h5_login.py": 1,
       "users/password_login.py": 1,
-      "users/views.py": 1
+      "users/views_profile.py": 1
     },
     "users->orders": {
       "users/receipt_usage_sources.py": 80,
       "users/receipt_usage_paged.py": 14,
-      "users/views.py": 13,
       "users/tests.py": 10,
-      "users/pass_points.py": 2
+      "users/views_profile.py": 5,
+      "users/views_escort.py": 4
     },
     "users->site_messages": {
-      "users/views.py": 3
+      "users/views_checkin.py": 2
     },
     "users->stores": {
       "users/h5_login.py": 11,
-      "users/views.py": 9,
       "users/receipt_usage_sources.py": 6,
-      "users/provider_registration.py": 4,
-      "users/recruitment_readmission.py": 3
+      "users/views_escort.py": 4,
+      "users/views_checkin.py": 4,
+      "users/views_profile.py": 4
     },
     "users->wallet": {
-      "users/views.py": 18,
       "users/models.py": 9,
       "users/pass_refund.py": 7,
-      "users/pass_points.py": 5,
-      "users/pass_history.py": 4
+      "users/views_escort.py": 7,
+      "users/views_checkin.py": 7,
+      "users/views_profile.py": 7
     },
     "wallet->club_accounts": {
       "wallet/deposit_applications.py": 8,
@@ -929,13 +993,6 @@
       "wallet/wechat_recharge_views.py": 4,
       "wallet/income.py": 4,
       "wallet/views.py": 4
-    },
-    "wallet->common": {
-      "wallet/store_card_cash_proof.py": 1,
-      "wallet/serializers.py": 1,
-      "wallet/store_card_admin.py": 1,
-      "wallet/precision_upgrade.py": 1,
-      "wallet/views.py": 1
     },
     "wallet->console": {
       "wallet/deposit_applications.py": 6,
