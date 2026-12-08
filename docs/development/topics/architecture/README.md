@@ -901,7 +901,7 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 - `stores/test_business_certificates.py` 把 `patch('orders.financial_lock.lock_order_money')` 改成 `patch('orders.views.lock_order_money')`——第 17 轮把这个函数提到了 `orders/views.py` 顶部；
 - `stores/test_license_consumption_points.py` 把 `patch('engagement.services.confirm_gift_vip_consumption')` 改成 `patch('orders.views.confirm_gift_vip_consumption')`——同一原因。
 
-改完两个模块 56 用例全过。这类问题正是 ADR 0008 说的「import 上提把打桩变成静默失效」，
+改完两个模块 56 用例全过，再跑全量：**7458 用例、778F+331E，失败名单与基线 1109 条逐条相同（多 0、少 0）**。这类问题正是 ADR 0008 说的「import 上提把打桩变成静默失效」，
 以后每轮上提 import 都要在全量回归里核失败名单，不能只看 app 级数量。
 
 同轮其它池子的复查结论：
