@@ -172,11 +172,11 @@ class DispatchRouteTest(APITestCase):
         deadline = order.auto_cancel_at
         url = f'/api/orders/orders/{order.pk}/'
         self.auth(self.boss_account)
-        with patch('orders.serializers.timezone.now', return_value=deadline - timedelta(microseconds=1)):
+        with patch('orders.serializers_orders.timezone.now', return_value=deadline - timedelta(microseconds=1)):
             row = self.client.get(url).data['data']
             self.assertFalse(row['pending_deadline_expired'])
             self.assertIn('SELECT_PROVIDER', row['allowed_actions'])
-        with patch('orders.serializers.timezone.now', return_value=deadline):
+        with patch('orders.serializers_orders.timezone.now', return_value=deadline):
             row = self.client.get(url).data['data']
             self.assertTrue(row['pending_deadline_expired'])
             self.assertNotIn('SELECT_PROVIDER', row['allowed_actions'])
@@ -190,7 +190,7 @@ class DispatchRouteTest(APITestCase):
         self.auth(self.provider_account)
         self.assertEqual(self.client.get(url).status_code, 404)
         self.auth(self.staff_account)
-        with patch('orders.serializers.timezone.now', return_value=deadline):
+        with patch('orders.serializers_orders.timezone.now', return_value=deadline):
             row = self.client.get(url).data['data']
             self.assertTrue(row['pending_deadline_expired'])
             self.assertNotIn('SELECT_PROVIDER', row['allowed_actions'])
@@ -199,16 +199,16 @@ class DispatchRouteTest(APITestCase):
         response = self.create(dispatch_route='STAFF', client_request_id='staff-deadline-view')
         order = Order.objects.get(pk=response.data['data']['id'])
         self.auth(self.boss_account)
-        with patch('orders.serializers.timezone.now', return_value=order.auto_cancel_at):
+        with patch('orders.serializers_orders.timezone.now', return_value=order.auto_cancel_at):
             row = self.client.get(f'/api/orders/orders/{order.pk}/').data['data']
             self.assertTrue(row['pending_deadline_expired'])
             self.assertEqual(row['allowed_actions'], ['CANCEL'])
         Order.objects.filter(pk=order.pk).update(auto_cancel_at=None)
-        with patch('orders.serializers.timezone.now', return_value=order.auto_cancel_at + timedelta(seconds=1)):
+        with patch('orders.serializers_orders.timezone.now', return_value=order.auto_cancel_at + timedelta(seconds=1)):
             row = self.client.get(f'/api/orders/orders/{order.pk}/').data['data']
             self.assertFalse(row['pending_deadline_expired'])
         Order.objects.filter(pk=order.pk).update(status='GRABBED', auto_cancel_at=order.auto_cancel_at)
-        with patch('orders.serializers.timezone.now', return_value=order.auto_cancel_at + timedelta(seconds=1)):
+        with patch('orders.serializers_orders.timezone.now', return_value=order.auto_cancel_at + timedelta(seconds=1)):
             row = self.client.get(f'/api/orders/orders/{order.pk}/').data['data']
             self.assertFalse(row['pending_deadline_expired'])
 

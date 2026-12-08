@@ -881,6 +881,29 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 教训：**每轮视图 import 上提之后，要扫一遍该端测试里对源模块的打桩**。扫描办法是按
 「补丁指向的名字是否出现在视图模块顶层」逐个比对，只看补丁列表不看名字来源会漏。
 
+### 第 19 轮：`orders/serializers.py` 按用途拆成四个模块
+
+1799 行的 `orders/serializers.py` 里 9 个序列化器，`OrderSerializer` 一个类就 1142 行，订单读、
+下单、评价三类字段挤在一起。拆成：
+
+| 模块 | 内容 | 行数 |
+| --- | --- | --- |
+| `orders/serializers_catalog.py` | 服务项目两个序列化器 | 214 |
+| `orders/serializers_orders.py` | 订单读：列表/详情、期望服务与报价、`reservation_origin` | 1818 |
+| `orders/serializers_create.py` | 下单序列化器 | 312 |
+| `orders/serializers_evaluations.py` | 评价两个序列化器 | 118 |
+| `orders/serializers.py` | 门面，只 re-export + `__all__` | 30 |
+
+跨模块引用单向：`serializers_orders` → `serializers_catalog`，`serializers_create` → `serializers_orders`。
+守卫 `TestOrdersSerializersSplit`（门面无类定义、每个序列化器都能从门面拿到同一对象、门面 ≤120 行），
+守卫总数 23。
+
+**踩到的坑**：`orders/tests/test_dispatch_route.py` 6 处 `patch('orders.serializers.timezone.now')`，
+拆分后 `timezone` 在 `serializers_orders` 里，打桩要跟着改到 `orders.serializers_orders.timezone.now`，
+否则 `AttributeError: module 'orders.serializers' has no attribute 'timezone'`。
+
+**验证**：`orders` 3647 用例 619F+199E，与基线逐条相同；架构守卫 23 项通过；`ruff check`、`manage check` 无问题。
+
 ## 8. 决策记录
 
 每个收口掉的「唯一权威实现」配一份 ADR，写清背景、决策、被否决的方案和一致性规则，避免后人重新长出一套平行实现。
@@ -922,3 +945,7 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 | `04c43a01` | 测试隔离配置收口（12 个 settings 模块 → `config/test_isolation.py`） |
 | `27cc7bba` | 索引补第 8、9 轮提交号 |
 | `6624b0d8` | 视图模块函数内 import 上提（六个模块清零）+ ADR 0008 + 守卫 |
+| `7050309e` | `console/views_orders.py` 函数内 import 258→15 |
+| `a9065fb4` | `orders/views.py` 函数内 import 273→4 |
+| `de17bb49` | `console/views_people.py` 函数内 import 47→0 |
+| `de17bb49` 之后 | `orders/serializers.py` 按用途拆 4 模块 + ADR 0009 + 守卫（3 项） |

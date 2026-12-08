@@ -355,6 +355,36 @@ class TestUsersViewsSplit(unittest.TestCase):
                              f'users/views.py 已 {lines} 行，超过门面基线 {self.LIMIT} 行；新视图请按领域另开模块。')
 
 
+class TestOrdersSerializersSplit(unittest.TestCase):
+    """`orders/serializers.py` 只做 re-export：序列化器定义必须留在 `orders/serializers_*.py`。"""
+
+    LIMIT = 120
+    MODULES = ('serializers_catalog', 'serializers_orders', 'serializers_create', 'serializers_evaluations')
+
+    def _defined(self, module_name):
+        import importlib
+        mod = importlib.import_module(f'orders.{module_name}')
+        return {n: v for n, v in vars(mod).items()
+                if getattr(v, '__module__', None) == mod.__name__ and isinstance(v, type)}
+
+    def test_orders_serializers_has_no_class_definitions(self):
+        tree = ast.parse((BASE_DIR / 'orders' / 'serializers.py').read_text(encoding='utf-8'))
+        classes = [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
+        self.assertEqual(classes, [], '序列化器请放进对应 orders/serializers_*.py，serializers.py 只保留 re-export。')
+
+    def test_every_order_serializer_is_reexported(self):
+        from orders import serializers as facade
+        missing = [f'{m}.{n}' for m in self.MODULES for n, v in self._defined(m).items()
+                   if getattr(facade, n, None) is not v]
+        self.assertEqual(missing, [], '这些序列化器没有在 orders/serializers.py 重新导出，旧 import 路径会断。')
+
+    def test_orders_serializers_does_not_grow(self):
+        path = BASE_DIR / 'orders' / 'serializers.py'
+        lines = len(path.read_text(encoding='utf-8').splitlines())
+        self.assertLessEqual(lines, self.LIMIT,
+                             f'orders/serializers.py 已 {lines} 行，超过门面基线 {self.LIMIT} 行；新序列化器请按用途另开模块。')
+
+
 class TestViewModuleImports(unittest.TestCase):
     """视图模块的依赖在文件顶部；函数内 import 只许减少，不许增加（ADR 0008）。"""
 
