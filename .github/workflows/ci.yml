@@ -71,10 +71,12 @@ jobs:
       # sha256(json.dumps(...))，否则凭证指纹会在无人察觉时换值。
       - name: Canonical digest guard
         run: python3 scripts/check_canonical_digests.py
+        working-directory: .
       # 响应外壳守卫：不许再手写错误体、不许再自己重写 finalize_response（基线见
       # scripts/canonical-envelope-baseline.json，只许减少）。
       - name: API envelope guard
         run: python3 scripts/check_canonical_envelope.py
+        working-directory: .
       # 平台后台准入守卫：不许再手写「本域超管 + 某权限」的判定（唯一实现见
       # services/backend/stores/platform_gate.py）。
       - name: Platform admin gate guard
