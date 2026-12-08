@@ -217,7 +217,7 @@ class PointsTransferRevisionTests(TestCase):
                             'transferred': transferred, 'agreement': '双方同意'}}]}
                 first_body = body(old, new, 4000, 6000)
                 from django.db import DatabaseError
-                with patch('orders.points_transfer_revision.record_latest_revision_locked',
+                with patch('console.views_orders.record_latest_revision_locked',
                            side_effect=DatabaseError('injected missing storage')):
                     denied = admin.post(url, first_body, format='json')
                 self.assertNotEqual(denied.data.get('code', 400), 0, denied.data)

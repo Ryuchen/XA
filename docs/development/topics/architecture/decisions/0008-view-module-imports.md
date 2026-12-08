@@ -30,6 +30,9 @@
   恢复成依赖清单。
 - 代价：跨 app 的循环导入会更早暴露，需要在模块边界上解决，而不是靠延迟导入绕开；打桩
   要写清消费方，测试替身不再「全局生效」。
-- 没有全量推进：`console/views_orders.py`（258 处）和 `console/views_people.py`（47 处）
-  保持原样，原因记在第 15 轮记录里——前者同名不同源大量存在，后者依赖打源模块的测试还没
-  改写。这两块留给后续专门处理，不在本轮硬推。
+- `console/views_orders.py` 已从 258 处降到 15 处（第 16 轮）。剩下的 15 处集中在 6 个函数里，
+  都是同一函数内同名不同源的 import：函数内 import 在运行时才绑定，静态分析判断不出实际
+  走哪个分支，硬提会改变语义，所以保留在原处（详见第 16 轮记录）。
+- `console/views_people.py`（47 处）保持原样：`console/test_closure_new_activity.py` 打的是源
+  模块 `console.closure_recharge_accounts.account_create_closure_refusal`，靠延迟绑定生效。
+  要清掉得先按本 ADR 把测试打桩改到消费方，属于下一轮的事。

@@ -300,7 +300,7 @@ class RoomTransferConfirmationTest(APITransactionTestCase):
 
     def test_failed_transfer_rolls_back_confirmation_and_assignment(self):
         wait = self.verify_application()
-        with patch('orders.room_completion_review.invalidate_for_transfer_locked', side_effect=RuntimeError('failed')):
+        with patch('console.views_orders.invalidate_for_transfer_locked', side_effect=RuntimeError('failed')):
             with self.assertRaises(RuntimeError):
                 self.transfer()
         wait.refresh_from_db()

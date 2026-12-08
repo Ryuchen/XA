@@ -289,7 +289,7 @@ class SegmentSettlementCreditTest(APITransactionTestCase):
                         return_value=promotion.end_at + timedelta(seconds=1)))
                     return terms
 
-                transfer_attempt.enter_context(patch('orders.segment_native_wallet.prepare',
+                transfer_attempt.enter_context(patch('console.views_orders.prepare',
                                                      side_effect=finish_after_promotion_expires))
                 response = self.client.post(transfer_path, payload, format='json')
                 self.assertEqual((response.data['code'], response.data['msg']),

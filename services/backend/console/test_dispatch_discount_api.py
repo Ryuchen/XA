@@ -140,7 +140,7 @@ class DispatchDiscountApiTest(APITestCase):
         def change_then_validate(*args):
             Coupon.objects.filter(pk=self.coupon.pk).update(amount=2000)
             return lock_selected_discount(*args)
-        with patch('orders.discount_selection.lock_selected_discount', side_effect=change_then_validate):
+        with patch('console.views_orders.lock_selected_discount', side_effect=change_then_validate):
             response = self.submit(quote, boss_confirmation='老板确认活动加金额券')
         self.assertEqual(response.status_code, 400)
         self.assertFalse(Order.objects.exists())

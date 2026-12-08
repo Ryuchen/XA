@@ -791,6 +791,50 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 | `orders` | 3647 | 619F+199E，名称与基线逐条相同 |
 | `ruff check .` / `manage check` | — | 无问题 |
 
+### 第 16 轮：`console/views_orders.py` 的函数内 import 从 258 处降到 15 处
+
+第 15 轮把六个模块的函数内 import 清零，剩下 `console/views_orders.py` 258 处没动。这一轮用
+脚本（`services/backend/hoist_tmp.py`，用完即删）把它降到 15 处，删掉 236 行函数内 import。
+
+做法：
+
+- 函数内 import 与顶层同源：直接删掉那条，函数体引用不用改；
+- 函数内 import 顶层没有的：提到顶层，函数体引用不用改；
+- **同一函数里同名不同源**（`transfer()` 的 `record_locked` 来自
+  `orders.transfer_limit` 和 `orders.ordinary_post_refund_transfer`；`dispatch_quote()` 的
+  `parse_funding_selection`、`single_grab_enabled` 等）：**整条保留，不上提**。函数内 import
+  在运行时才绑定，静态分析看不出实际走哪个分支，上提或按「名字+来源」全局改名都会改变运行语义
+  （试过：`transfer()` 里 `record_locked` 用错模块，运行时 `TypeError: ... unexpected keyword
+  argument 'terminated_segment'`）。
+
+**留下的 15 处**就是上面这类同名不同源的 import，共 6 个函数（`get_queryset`、`dispatch_quote`、
+`transfer`、`_quick_dispatch`、`refund_preview` 等）。要彻底清掉得先把这些函数拆小或把本地变量
+改名，那是另一轮的事。
+
+**连带改动（测试打桩从源模块改到消费方，见 ADR 0008）**：
+
+- `console/test_dispatch_discount_api.py`：`orders.discount_selection.lock_selected_discount` →
+  `console.views_orders.lock_selected_discount`；
+- `orders/tests/test_room_transfer_confirmation.py`：`orders.room_completion_review.invalidate_for_transfer_locked`
+  → `console.views_orders.invalidate_for_transfer_locked`；
+- `orders/tests/test_segment_settlement_credit.py`：`orders.segment_native_wallet.prepare` →
+  `console.views_orders.prepare`；
+- `orders/tests/test_points_transfer_revision.py`：`orders.points_transfer_revision.record_latest_revision_locked`
+  → `console.views_orders.record_latest_revision_locked`。
+
+**验证**：
+
+| 范围 | 用例数 | 结果 |
+| --- | --- | --- |
+| `console` | 713 | 9F+10E，名称与基线逐条相同 |
+| `orders` | 3647 | 619F+199E，名称与基线逐条相同 |
+| 上面 4 个模块单独复跑 | 75 | 全过 |
+| `ruff check .` / `manage check` | — | 无问题 |
+
+中间踩过的坑记两条，免得下一轮重犯：把「同一函数里既 import 又赋值」的本地变量一起改名会
+`F823 Local variable referenced before assignment`；别名只能改写 `ast.Name` 的读取位置，赋值
+左边不能动。
+
 ## 8. 决策记录
 
 每个收口掉的「唯一权威实现」配一份 ADR，写清背景、决策、被否决的方案和一致性规则，避免后人重新长出一套平行实现。
@@ -831,3 +875,4 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 | `95dffb3c` | 轮次索引补记 |
 | `04c43a01` | 测试隔离配置收口（12 个 settings 模块 → `config/test_isolation.py`） |
 | `27cc7bba` | 索引补第 8、9 轮提交号 |
+| `6624b0d8` | 视图模块函数内 import 上提（六个模块清零）+ ADR 0008 + 守卫 |
