@@ -204,7 +204,7 @@ class StoreCardProductTest(TestCase):
                 self.assertTrue(RechargeRecord.objects.filter(receipt_key=key).exists())
                 raise RuntimeError('test rollback after claiming wallet receipt')
 
-            with patch('wallet.recharge_posting.post_recharge_assets', side_effect=fail_after_claim):
+            with patch('console.views_wallet.post_recharge_assets', side_effect=fail_after_claim):
                 with self.assertRaisesRegex(RuntimeError, 'after claiming wallet receipt'):
                     post('ordinary-cash-reference', 'wallet-claim-conflict')
             self.assertFalse(StoreReceiptClaim.objects.filter(receipt_key=receipt_key('ordinary-cash-reference')).exists())

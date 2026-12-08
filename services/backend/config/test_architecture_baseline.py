@@ -353,3 +353,42 @@ class TestUsersViewsSplit(unittest.TestCase):
         lines = len(path.read_text(encoding='utf-8').splitlines())
         self.assertLessEqual(lines, self.LIMIT,
                              f'users/views.py 已 {lines} 行，超过门面基线 {self.LIMIT} 行；新视图请按领域另开模块。')
+
+
+class TestViewModuleImports(unittest.TestCase):
+    """视图模块的依赖在文件顶部；函数内 import 只许减少，不许增加（ADR 0008）。"""
+
+    # 路径 → 函数内 import 的当前上限；提到顶部之后把数字往下改。
+    CEILINGS = {
+        'console/views.py': 0,
+        'console/views_catalog.py': 0,
+        'console/views_dashboard.py': 0,
+        'console/views_engagement.py': 0,
+        'console/views_growth.py': 0,
+        'console/views_wallet.py': 0,
+        'console/views_people.py': 47,
+        'console/views_orders.py': 258,
+        'users/views.py': 0,
+        'users/views_auth.py': 0,
+        'users/views_checkin.py': 0,
+        'users/views_escort.py': 0,
+        'users/views_profile.py': 0,
+        'orders/views.py': 273,
+    }
+
+    def _count(self, relative):
+        tree = ast.parse((BASE_DIR / relative).read_text(encoding='utf-8'))
+        count = 0
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                count += sum(1 for child in ast.walk(node)
+                             if isinstance(child, (ast.Import, ast.ImportFrom)))
+        return count
+
+    def test_no_module_gains_function_level_imports(self):
+        grown = []
+        for relative, ceiling in self.CEILINGS.items():
+            count = self._count(relative)
+            if count > ceiling:
+                grown.append(f'{relative}: {ceiling} → {count}')
+        self.assertEqual(grown, [], '这些视图模块新增了函数内 import；依赖请写到文件顶部（见 ADR 0008）。')

@@ -170,7 +170,7 @@ created_at = models.DateTimeField(auto_now_add=True)
 | A-06 | 通知投递骨架提取为深模块 | 高 | 高（需迁移） | 待办 |
 | A-07 | 通知表按 kind 收敛 | 高 | 高（需迁移+复核） | 待确认 |
 | A-08 | 测试配置改为场景注册表 | 中 | 中 | 待办 |
-| A-09 | 消除视图模块里的延迟 import（原 `console/views.py` 422 处） | 高 | 中 | 待办：A-05 已拆完，可按模块逐个体检 |
+| A-09 | 消除视图模块里的延迟 import（原 `console/views.py` 422 处） | 高 | 中 | 部分完成：266 处提到顶部（第 15 轮）；`console/views_orders.py`（258 处，同名不同源）与 `console/views_people.py`（47 处，测试打源模块）待续 |
 | A-10 | 三轨 `orders` 是否合并 | 待评估 | 极高 | **待确认** |
 | A-11 | 修掉「单独跑一个 SimpleTestCase 文件就崩」的测试引导缺陷 | 中 | 低 | 已完成 |
 | A-12 | JSON 响应外壳归一：`errorCode` 手写字典、`_response`、`fail`、`finalize_response` 多份实现收敛到 `common/` | 高 | 中 | 已完成（60 处进基线，见 A-15） |
@@ -731,6 +731,65 @@ auth 2 / profile 39 / escort 30 / checkin 14，原 `users/views.py: 85` 移除�
 
 > 记一笔教训：第 13 轮做 `stores` 对照时基线的结果文件其实没有生成（`comm` 对着不存在的文件
 > 也会「无差异」），那一条「逐条一致」当时不成立；第 14 轮重新跑了同一组用例才真正对上。
+
+### 第 15 轮：视图模块的依赖提到顶部，函数内 import 从 571 处降到 305 处
+
+第 11–14 轮拆完之后，视图模块里还留着大量函数内 `import`（拆开前 `console/views.py` 422 处）。
+这一轮把能提的提到文件顶部，能提的判据是「提上去以后模块仍能独立导入，且没有同名不同源」：
+
+| 模块 | 函数内 import |
+| --- | --- |
+| `console/views_catalog.py` | 15 → 0 |
+| `console/views_dashboard.py` | 13 → 0 |
+| `console/views_engagement.py` | 33 → 0 |
+| `console/views_growth.py` | 32 → 0 |
+| `console/views_wallet.py` | 104 → 0 |
+| `users/views_auth.py` | 1 → 0 |
+| `users/views_checkin.py` | 17 → 0 |
+| `users/views_escort.py` | 23 → 0 |
+| `users/views_profile.py` | 28 → 0 |
+| `console/views_orders.py` | 258（不动） |
+| `console/views_people.py` | 47（不动） |
+
+一共 266 处提到顶部（含原本就在顶部的 import 一并去重合并）。
+
+**两个模块没提，原因记在这里**：
+
+- `console/views_orders.py`：同名不同源大量存在——`preview`、`apply`、`options`、
+  `record_locked`、`request_key`、`verify_payment_shares` 分别从不同模块导入、给不同方法用，
+  提到顶部会互相覆盖（`ruff` 报 F811/F823，其中 `preview` 直接变成 F823 引用未赋值）。
+  要提得先给这些替身改名字，属于下一步的活。
+- `console/views_people.py`：`console/test_closure_new_activity.py` 打的是源模块
+  `console.closure_recharge_accounts.account_create_closure_refusal`，靠的正是函数内导入的
+  延迟绑定；提到顶部后替身失效，两个用例失败。按 ADR 0008，正确做法是打消费方，但这块
+  打桩面还没盘完，本轮先不动。
+
+**顺手抓到的一个真问题**：`users/views_escort.py` 里既有模块级 `from stores.conf import
+settings`（这是 `StoreSettings()`，会按门店取集成配置），又有一个函数内 `from django.conf
+import settings`。两个同名对象，提到顶部会互相覆盖。已把后者改名为 `django_settings`，并在
+`_income_stats` 里只改这一处引用——不这么改，钱包开关会读到门店配置对象而不是 Django 设置。
+
+**连带改动**：`wallet/test_store_card_product.py` 的打桩从
+`wallet.recharge_posting.post_recharge_assets` 改成 `console.views_wallet.post_recharge_assets`
+（消费者查名处）。
+
+**防回归**：`config/test_architecture_baseline.py` 新增 `TestViewModuleImports`，按模块记下函数内
+import 的当前上限（如 `console/views_orders.py: 258`），只许减少不许增加；提到顶部的模块上限
+是 0。守卫总数 20。
+
+**约定**：见 [ADR 0008](decisions/0008-view-module-imports.md)——视图模块依赖写顶部；测试打桩
+打在消费方模块，不打源模块。
+
+**验证**：
+
+| 范围 | 用例 | 结果 |
+| --- | --- | --- |
+| `console` | 713 | 9F+10E，名称与基线逐条相同 |
+| `wallet` | 823 | 13F+28E，名称与基线逐条相同 |
+| `stores` | 760 | 26F+25E，名称与基线逐条相同 |
+| `users`+`chat`+`engagement` | 1084 | 100F+23E，名称与基线逐条相同 |
+| `orders` | 3647 | 619F+199E，名称与基线逐条相同 |
+| `ruff check .` / `manage check` | — | 无问题 |
 
 ## 8. 决策记录
 
