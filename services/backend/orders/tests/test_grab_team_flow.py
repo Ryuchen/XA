@@ -462,7 +462,7 @@ class GrabTeamFlowTest(APITransactionTestCase):
         self.service.fulfillment_provider_count = 2
         self.service.save(update_fields=['fulfillment_provider_count'])
         save_grab_window(30, current_rules()['version'], lambda *args: None)
-        with patch('orders.grab_pool_snapshot.initialize_entry', return_value=None):
+        with patch('orders.views.initialize_entry', return_value=None):
             bought = self.create(dispatch_mode='AUTO_GRAB', client_request_id=client_request_id)
         self.assertEqual(bought.data['code'], 0, bought.data)
         order = Order.objects.get(pk=bought.data['data']['id'])

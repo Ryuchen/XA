@@ -366,14 +366,14 @@ class TestViewModuleImports(unittest.TestCase):
         'console/views_engagement.py': 0,
         'console/views_growth.py': 0,
         'console/views_wallet.py': 0,
-        'console/views_people.py': 47,
+        'console/views_people.py': 47,  # 第 18 轮清零
         'console/views_orders.py': 15,
         'users/views.py': 0,
         'users/views_auth.py': 0,
         'users/views_checkin.py': 0,
         'users/views_escort.py': 0,
         'users/views_profile.py': 0,
-        'orders/views.py': 273,
+        'orders/views.py': 4,
     }
 
     def _count(self, relative):

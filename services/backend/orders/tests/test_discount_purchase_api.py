@@ -81,7 +81,7 @@ class DiscountPurchaseApiTest(APITestCase):
         def change_then_validate(*args):
             Coupon.objects.filter(pk=self.coupon.pk).update(amount=2000)
             return lock_selected_discount(*args)
-        with patch('orders.discount_selection.lock_selected_discount', side_effect=change_then_validate):
+        with patch('orders.views.lock_selected_discount', side_effect=change_then_validate):
             response = self.submit(selected)
         self.assertEqual(response.status_code, 400)
         self.assertFalse(Order.objects.exists())

@@ -835,6 +835,32 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 `F823 Local variable referenced before assignment`；别名只能改写 `ast.Name` 的读取位置，赋值
 左边不能动。
 
+### 第 17 轮：`orders/views.py` 的函数内 import 从 273 处降到 4 处
+
+沿用第 16 轮的脚本和规则（`hoist_tmp.py` 临时脚本，用完删除）：
+
+- 顶层没有的：提到顶部，函数体不动（226 条）；
+- 与顶层同源的：删掉函数内那条；
+- **顶层已有同名但不同源**：函数内那条保留。这一条是踩出来的——第一版直接跳过插入、把函数内
+  的删了，引用就指到顶层另一个模块的同名对象上，`orders.tests.test_release_flow` 里下单直接
+  报 `门店会员规则尚未配置`（400）。保留之后恢复正常。
+- **同一函数里同名不同源**（`_post_impl` 的 `verify_payment_shares`）：整条保留；
+- **同名还在函数里被赋值或作参数**（`checkout_entitlement` 这类）：保留，否则 `F823`。
+
+剩 4 处，就是上面三类保留下来的。
+
+**验证**：
+
+| 范围 | 用例数 | 结果 |
+| --- | --- | --- |
+| `orders.tests.test_points_transfer_revision` + `test_room_transfer_confirmation` + `test_segment_settlement_credit` | 44 | 全过（9 skip） |
+| `orders.tests.test_grab_team_flow` + `test_discount_purchase_api` + `test_points_checkout_integration` + `test_group_dispatch`（改完打桩后） | 117 | 全过（36 skip） |
+| `orders` 全量 | 3647 | 619F+199E，名称与基线逐条相同 |
+| `ruff check .` / `manage check` | — | 无问题 |
+
+注意：`orders/tests/test_release_flow.py` 的多数用例在基线里本来就有失败（`门店会员规则尚未配置`），
+做模块级冒烟对比时要先查基线名单，别当成自己的回归。
+
 ## 8. 决策记录
 
 每个收口掉的「唯一权威实现」配一份 ADR，写清背景、决策、被否决的方案和一致性规则，避免后人重新长出一套平行实现。

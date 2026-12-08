@@ -325,7 +325,7 @@ class PointsCheckoutIntegrationTests(TestCase):
             receipt = original(**kwargs)
             Transaction.objects.filter(pk=receipt.payment_id).update(amount=-1)
             return receipt
-        with patch('orders.points_service_payment.record_locked', side_effect=tamper):
+        with patch('orders.views.record_locked', side_effect=tamper):
             result = self.client.post('/api/orders/create/', payload, format='json')
         self.assertEqual(result.status_code, 400)
         self.wallet.refresh_from_db(); self.profile.refresh_from_db()
