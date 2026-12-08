@@ -90,55 +90,53 @@ def find_issues(path: Path):
 def main() -> int:
     report = '--report' in sys.argv
     write_baseline = '--write-baseline' in sys.argv
-    hits = {}
+    # 按 app 聚合，不按文件：模块拆分会把同一批手写错误体搬到新文件名下，
+    # 按文件冻结就会把「搬家」报成「新增」。口径见 ADR 0011。
+    hits: dict[str, list[tuple[str, str]]] = {}
     for path in iter_sources():
         try:
             issues = find_issues(path)
         except SyntaxError as exc:
             print(f'{path.relative_to(BACKEND)}: 解析失败：{exc}')
             return 2
-        if issues:
-            hits[path.relative_to(BACKEND).as_posix()] = issues
+        if not issues:
+            continue
+        rel = path.relative_to(BACKEND).as_posix()
+        app = rel.split('/', 1)[0]
+        hits.setdefault(app, []).extend((rel, issue) for issue in issues)
+
+    counts = {app: len(items) for app, items in sorted(hits.items())}
 
     if write_baseline:
         import json
-        base = {str(k): len(v) for k, v in sorted(hits.items())}
-        BASELINE.write_text(json.dumps(base, indent=2, ensure_ascii=False) + '\n')
-        print(f'已写入基线：{len(base)} 个文件 / {sum(base.values())} 处')
+        BASELINE.write_text(json.dumps(counts, indent=2, ensure_ascii=False) + '\n')
+        print(f'已写入基线：{len(counts)} 个 app / {sum(counts.values())} 处')
+        return 0
+
+    if report:
+        total = sum(counts.values())
+        print(f'响应外壳守卫：当前 {total} 处手写错误体/本地壳子，分布在 {len(counts)} 个 app')
+        for app, items in sorted(hits.items()):
+            print(f'  {app}: {len(items)} 处')
+            for rel, issue in items[:5]:
+                print(f'    {rel}: {issue}')
         return 0
 
     import json
     baseline = json.loads(BASELINE.read_text()) if BASELINE.exists() else {}
-    regressions = {}
-    for path, issues in hits.items():
-        allowed = baseline.get(path, 0)
-        if len(issues) > allowed:
-            regressions[path] = (len(issues), allowed, issues)
+    regressions = {app: (now, baseline.get(app, 0), hits[app])
+                   for app, now in counts.items() if now > baseline.get(app, 0)}
     if not regressions:
-        left = sum(len(v) for v in hits.values())
-        print(f'响应外壳守卫：没有新增回退（基线内待收敛 {left} 处）。')
+        print(f'响应外壳守卫：没有新增回退（基线内待收敛 {sum(counts.values())} 处）。')
         return 0
-    print(f'响应外壳守卫：发现 {len(regressions)} 个文件新增了手写错误体/本地壳子')
-    for path, (now, allowed, issues) in sorted(regressions.items()):
-        print(f'  services/backend/{path}: {now} 处（基线 {allowed}）')
-        for issue in issues[:3]:
-            print(f'    {issue}')
+    print(f'响应外壳守卫：{len(regressions)} 个 app 新增了手写错误体/本地壳子')
+    for app, (now, allowed, items) in sorted(regressions.items()):
+        print(f'  {app}: {now} 处（基线 {allowed}）')
+        for rel, issue in items[:3]:
+            print(f'    {rel} {issue}')
     print('改法：错误响应用 common.api_envelope 的 error_response()/fail()，')
     print('普通 JSON 用 json_response()，不回缓存用 NoStoreCacheMixin。')
     return 1
-
-    if not hits:
-        print('响应外壳守卫：没有发现手写错误体或本地壳子。')
-        return 0
-
-    total = sum(len(v) for v in hits.values())
-    print(f'响应外壳守卫：发现 {total} 处回退（{len(hits)} 个文件）')
-    for path, issues in sorted(hits.items()):
-        for issue in issues:
-            print(f'  services/backend/{path.relative_to(BACKEND)} {issue}')
-    print('改法：错误响应用 common.api_envelope 的 error_response()/fail()，')
-    print('普通 JSON 用 json_response()，不回缓存用 NoStoreCacheMixin。')
-    return 0 if report else 1
 
 
 if __name__ == '__main__':

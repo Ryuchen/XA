@@ -80,4 +80,10 @@ XA 是供第三方电竞陪玩门店入驻经营的多租户 SaaS，覆盖开店
 - **交付可复查的记录。** 日常只记改了什么、定向验证及未验项；涉及财务、跨店、真实渠道或里程碑时，附对应门店、角色、请求号、前后状态和账目核对结果或实录。正式进度进[开发进度](docs/development/16-开发进度.md)、[剩余任务](docs/development/18-后端剩余任务盘点.md)和[决策实现状态](docs/development/19-产品决策实现状态.md)；D/G/T 映射变化才运行 `python3 docs/development/generate_trace.py` 并复核[追踪表](docs/development/11-需求与验收追踪.md)。
 - **守住操作权限。** 删除文件或分支、清库、强推、对外渠道提审、部署和生产数据操作须获用户明确批准。清理前核对真实调用方。密钥、`.env`、数据库、上传、日志、虚拟环境和构建产物禁止提交，授权码仅展示一次，摘要入库，禁止写入明文日志。提交遵循 Conventional Commits，说明行为变化、验证结果和未覆盖范围。同一阻塞连续三轮无进展，带证据上报。[发布清单](docs/ops/deployment/RELEASE_READINESS.md)
 
+## 分支与合并
+
+- 只保留 `main`、`develop`、`feature/<主题>` 三种分支。改动从 `develop` 拉 `feature/*`，PR 回 `develop`；`develop` 的 Actions 全绿后再 PR 合 `main`。
+- `main` 不直接推送，也不接受 `feature/*` 直连：`branch-policy` 作业会检查来源分支必须是 `develop`。一人小改同样走这条线。
+- 具体检查项与分支保护设置见 [CONTRIBUTING.md](CONTRIBUTING.md#分支与合并)。
+
 根指南只维护跨任务的约定。改业务规则时更新对应 PRD，改协作约定须经用户确认。文档用平实中文写结论、依据和待办，润色时遵循用户的 `shuorenhua` 规则。专题与证据按文档中心归档，被覆盖的决定保留供追溯。[文档中心](docs/README.md) · [研发专题索引](docs/development/topics/README.md) · [历史归档](docs/history/README.md)

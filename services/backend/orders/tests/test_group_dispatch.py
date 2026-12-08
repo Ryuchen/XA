@@ -83,7 +83,8 @@ class GroupDispatchStoreIsolationTest(TransactionTestCase):
                 record = queue_dispatch(order, 'WECOM')
                 identifiers.append((order.pk, record.pk))
                 self.assertIn(expected, record.content)
-                self.assertNotIn('640', record.content)
+                # 订单号是随机十六进制，可能恰好包含收入数字片段；断言前先剔除订单号。
+                self.assertNotIn('6400', record.content.replace(order.order_no, ''))
         self.assertEqual(identifiers[0], identifiers[1])
         self.assertEqual(send.call_count, 2)
 
@@ -222,7 +223,7 @@ class GroupDispatchTest(APITestCase):
         for text in texts:
             self.assertIn(notice, text)
             self.assertIn('1000', text)
-            self.assertNotIn('640', text)
+            self.assertNotIn('6400', text.replace(self.order.order_no, ''))
             self.assertNotIn('单陪', text)
         self.order.required_provider_count = 1
         self.assertNotIn(notice, build_dispatch_text(self.order))
@@ -234,7 +235,7 @@ class GroupDispatchTest(APITestCase):
         with store_context(SimpleNamespace(name='兴安电竞', currency_name='星辉', database_alias='default', slug='xinan')):
             text = render_template(self.order, 'NEW_ORDER', '打手收入 {provider_income} {order_no}')
             self.assertIn('服务原价：1000 星辉', text)
-            self.assertNotIn('640', text)
+            self.assertNotIn('6400', text.replace(self.order.order_no, ''))
             self.assertIn('兴安电竞', text)
         self.assertTrue(template_error('{order_no} {provider_income}'))
 

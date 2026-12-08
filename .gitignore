@@ -59,3 +59,8 @@ services/backend/celerybeat-schedule*
 .DS_Store
 .idea/
 .vscode/
+
+# 本地工作树与基线副本：git worktree 在这个仓库里创建，不该入库
+/.wt-r3/
+/.baseline-wt/
+/.tools/arch-governance/
