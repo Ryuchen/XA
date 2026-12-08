@@ -166,7 +166,7 @@ created_at = models.DateTimeField(auto_now_add=True)
 | A-02 | canonical 摘要/指纹收口到一处 | 高 | 中 | 已完成 |
 | A-03 | `common/` 拆分：真基础层 vs 鉴权媒体层 | 高 | 中 | 部分完成：媒体判定已归位（第 10 轮），`common/compliance.py`、`common/catalog_images.py`、`common/rich_text.py`、`common/logging_utils.py` 仍反向依赖业务 |
 | A-04 | `common/` 里的 5 个测试文件归位 | 中 | 低 | 待办 |
-| A-05 | 大视图/序列化器文件按领域拆分 | 高 | 低 | 已拆分：`console` 视图 38 类（第 11-12 轮）、`console` 序列化器 49 类（第 13 轮）、`users/views.py` 33 项（第 14 轮）、`orders/serializers.py` 9 类（第 19 轮）。`orders/views.py`（3916 行、31 个类）**待办**：拆开会牵连大量按 `orders.views.<名字>` 打的桩，需要一轮专门迁移 |
+| A-05 | 大视图/序列化器文件按领域拆分 | 高 | 低 | 已拆分（`orders/views.py` 除外，见第 20 轮）。`console` 视图 38 类（第 11-12 轮）、`console` 序列化器 49 类（第 13 轮）、`users/views.py` 33 项（第 14 轮）、`orders/serializers.py` 9 类（第 19 轮）。`orders/views.py`（3916 行、31 个类）**待确认**：55 处 `patch('orders.views.<名字>')`，且 `notify_order_update` 被 9 个类调用，拆开后单点打桩会静默失效 |
 | A-06 | 通知投递骨架提取为深模块 | 高 | 高（需迁移） | 待办 |
 | A-07 | 通知表按 kind 收敛 | 高 | 高（需迁移+复核） | 待确认 |
 | A-08 | 测试配置改为场景注册表 | 中 | 中 | 待办 |
@@ -177,7 +177,7 @@ created_at = models.DateTimeField(auto_now_add=True)
 | A-15 | 60 处响应的 `code` 与 HTTP 状态不同（如 `code: 409` 配 `status=200`），统一要改对外契约 | 中 | 中（需产品确认） | **待确认** |
 | A-19 | 私有媒体读取判定按 app 登记（`common/private_media.py` 不再 import 业务 app） | 高 | 中 | 已完成（第 10 轮） |
 | A-13 | 序列化器里的图片 URL 拼接（`get_image_url` ×4、`_file_url`/`_abs_url`） | 低 | 低 | 已评估，不改（见下） |
-| A-14 | 77 组重复函数体 | 中 | 中 | 进行中（平台准入已收口，见第 4 轮） |
+| A-14 | 77 组重复函数体 | 中 | 中 | 已完成：≥5 语句的重复函数体只剩两条造数命令里的 1 组（第 20 轮复查） |
 | A-16 | 平台后台准入：`is_admin_host + platform_may` 判定散在 6 个文件 | 高 | 低 | 已完成（第 4 轮） |
 
 ### 4.8 A-13 评估结论：不改
@@ -880,6 +880,30 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 
 教训：**每轮视图 import 上提之后，要扫一遍该端测试里对源模块的打桩**。扫描办法是按
 「补丁指向的名字是否出现在视图模块顶层」逐个比对，只看补丁列表不看名字来源会漏。
+
+### 第 20 轮：`orders/views.py` 暂不拆，并把剩余池子清点一遍
+
+`orders/views.py`（3916 行、31 个类）是唯一还没拆的大视图文件。这轮先做只读盘点：
+
+- 测试按 `orders.views.<名字>` 打的桩共 **55 处、17 个名字**，分布在 33 个文件；
+  其中 `_schedule_auto_cancel` 14 处、`notify_order_update` 8 处、`ensure_provider_dispatch_locks` 6 处。
+- 更麻烦的是扇出：`notify_order_update` 被 **9 个视图类**调用、`ensure_provider_dispatch_locks`
+  被 5 个类调用。按领域拆开后，同一个名字会在三四个模块里各有一份绑定，
+  一处 `patch('orders.views.notify_order_update')` 只能拦住其中一个模块，
+  其余模块照常发通知——测试会「通过但没验到」，这比拆文件本身危险。
+- 结论：**暂不拆**，记为待确认。要拆必须先决定打桩口径（改成按模块显式打桩，或改用可注入的通知端口），
+  这是测试策略决定，不是纯搬家。证据见上，记进任务池 A-05。
+
+同轮其它池子的复查结论：
+
+- **A-14 重复函数体已收敛**：按 AST 归一化后扫全后端，≥5 条语句的重复函数体只剩 1 组
+  （`orders/management/commands/seed_stage_test_data.py::_seed_status_logs` 与
+  `reset_and_seed.py::_seed_status_logs`），是两条开发期造数命令里的同一段，属于可删的重复，
+  但造数命令不进生产、合并收益极低，保留并记在这里。
+- **A-03 反向依赖**仍在：`common/compliance.py`、`common/catalog_images.py`、`common/rich_text.py`、
+  `common/logging_utils.py` 在函数内 import `stores.context.current_store` 等业务对象。
+  它们都是惰性 import（不在模块顶部），拆掉要引入「门店上下文」的注册钩子，
+  按 Deletion Test 这层间接是为规则而规则，暂不改，保留为已知偏离。
 
 ### 第 19 轮：`orders/serializers.py` 按用途拆成四个模块
 
