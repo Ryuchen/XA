@@ -125,7 +125,7 @@ class PaidScopeStaffTest(APITransactionTestCase):
         def changed(ids):
             original(ids)
             type(self.service).objects.filter(pk=self.service.pk).update(catalog_family='new family')
-        with patch('console.views.ensure_provider_dispatch_locks', side_effect=changed):
+        with patch('console.views_orders.ensure_provider_dispatch_locks', side_effect=changed):
             result = self.client.post('/api/admin/orders/dispatch/', {'customer_id':self.boss_account.pk,
                 'service_id':self.service.pk, 'provider_id':self.accounts[0].pk,
                 'client_request_id':'staff-scope-race'}, format='json')

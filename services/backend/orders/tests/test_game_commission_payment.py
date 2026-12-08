@@ -166,7 +166,7 @@ class GameCommissionPaymentTest(APITestCase):
             original(ids)
             GameCommissionProfile.objects.filter(pk=self.config.pk).update(
                 rules={'companion': 11, 'grind': 35}, version=2)
-        with patch('console.views.ensure_provider_dispatch_locks', side_effect=changed):
+        with patch('console.views_orders.ensure_provider_dispatch_locks', side_effect=changed):
             response = self.client.post('/api/admin/orders/dispatch/', {'customer_id': self.boss_account.pk,
                 'service_id': self.service.pk, 'provider_id': self.accounts[0].pk,
                 'client_request_id': 'game-commission-staff-race'}, format='json')

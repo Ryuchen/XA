@@ -205,7 +205,7 @@ class TeamPartialRefundTest(TeamRefundFixtures, APITestCase):
                 '双陪团队下单/履约/退款/评价资金来源匹配与分账属正式资金契约深水区（18-盘点 双陪资金组合待联调）；最终联调启用')
     def test_refund_notifies_both_wallet_owners_once_only_after_commit(self):
         order = self.team()
-        with patch('console.views.notify_order_update') as orders, patch('orders.services.notify_wallet_update') as wallets:
+        with patch('console.views_orders.notify_order_update') as orders, patch('orders.services.notify_wallet_update') as wallets:
             with self.captureOnCommitCallbacks(execute=False) as callbacks:
                 self.ok(self.pay_refund(order, 1000, key='team-committed'))
                 orders.assert_not_called(); wallets.assert_not_called()

@@ -365,7 +365,7 @@ class DirectClearingApiFlowTest(TestCase):
         base = timezone.now() - timedelta(hours=80)
         with patch('django.utils.timezone.now', return_value=base), \
              patch('orders.direct_payment._notify_paid'), \
-             patch('console.views.notify_order_update'), patch('console.views._push_message_safe'), \
+             patch('console.views_orders.notify_order_update'), patch('console.views_orders._push_message_safe'), \
              patch('orders.views.notify_order_update'):
             quote = quote_direct_payment(service_units=10000, appid='wx-test', mchid='mch-test')
             payload = {'service_id': service.pk, 'expected_amount': 10000, 'client_request_id': 'api-clear-1',
@@ -407,7 +407,7 @@ class DirectClearingApiFlowTest(TestCase):
         scoped = client.get('/api/admin/reports/', {'status': 'PENDING', 'exclude_direct_test': '1'}).data['data']
         self.assertEqual((unscoped['total'], scoped['total']), (1, 0))
         self.assertTrue(scoped['exclude_direct_test_applied'])
-        with patch('console.views.notify_order_update'), patch('console.views._push_message_safe'):
+        with patch('console.views_orders.notify_order_update'), patch('console.views_orders._push_message_safe'):
             response = client.post(f'/api/admin/reports/{report.pk}/approve/', {}, format='json')
             self.assertEqual(response.data['code'], 0, response.data)
         before = list(Wallet.objects.order_by('pk').values_list('pk', 'balance', 'frozen_amount'))

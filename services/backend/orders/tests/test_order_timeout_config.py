@@ -167,7 +167,7 @@ class OrderTimeoutConfigTest(APITestCase):
     def test_admin_selected_order_also_freezes_duration_for_rejection(self):
         self.assertEqual(self.config(9, 0).data['code'], 0)
         self.auth(self.editor)
-        with patch('console.views._schedule_auto_cancel'):
+        with patch('console.views_orders._schedule_auto_cancel'):
             response = self.client.post('/api/admin/orders/dispatch/', {
                 'customer_id': self.accounts[self.boss.pk].pk, 'service_id': self.service.pk,
                 'provider_id': self.accounts[self.provider.pk].pk, 'client_request_id': 'admin-selected',

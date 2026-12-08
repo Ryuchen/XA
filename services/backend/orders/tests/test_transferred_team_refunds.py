@@ -271,7 +271,7 @@ class TransferredTeamRefundTest(TransferredFixtures, APITestCase):
                 '转单团队退款被转入陪玩抽成快照能力闸门拦截属正式契约深水区（18-盘点 转单/逐段结算待联调）；最终联调启用')
     def test_transfer_order_notification_follows_outer_commit_or_rollback(self):
         order = self.in_service()
-        with patch('console.views.notify_order_update') as notify:
+        with patch('console.views_orders.notify_order_update') as notify:
             with self.captureOnCommitCallbacks(execute=False) as callbacks:
                 with self.assertRaisesRegex(RuntimeError,'outer rollback'):
                     with transaction.atomic():
@@ -363,7 +363,7 @@ class TransferredTeamConcurrencyTest(TransferredFixtures, APITransactionTestCase
             self.assertTrue(profile_held.wait(timeout=8))
             transfer_started.set()
             return self.transfer(pending,client=self.client_for(self.admin_account)).data
-        with patch('orders.refunds.build_refund_plan',side_effect=observe_plan), patch('console.views.get_wallet',side_effect=observe_wallet):
+        with patch('orders.refunds.build_refund_plan',side_effect=observe_plan), patch('console.views_orders.get_wallet',side_effect=observe_wallet):
             refund,moved = self.race(self.refund_action(settled,2500,'cross-order-transfer',token),transfer)
         self.assertEqual(refund['code'],0,refund); self.assertEqual(moved['code'],0,moved)
         self.assertEqual(self.recovered(settled),[400,875,600,625])
@@ -413,7 +413,7 @@ class TransferredTeamConcurrencyTest(TransferredFixtures, APITransactionTestCase
             self.assertTrue(profile_held.wait(timeout=8))
             transfer_started.set()
             return self.transfer(order,client=self.client_for(self.admin_account)).data
-        with patch('console.deposit_refund.get_wallet',side_effect=deposit_wallet), patch('console.views.get_wallet',side_effect=transfer_wallet):
+        with patch('console.deposit_refund.get_wallet',side_effect=deposit_wallet), patch('console.views_orders.get_wallet',side_effect=transfer_wallet):
             returned,moved = self.race(deposit,transfer)
         self.assertEqual(returned['code'],0,returned);self.assertEqual(moved['code'],0,moved)
         profile.refresh_from_db();self.provider_wallet.refresh_from_db();self.platform.refresh_from_db()

@@ -107,7 +107,7 @@ class DispatchMessageRealtimeTest(APITransactionTestCase):
             buyer = self.sockets[0]
             self.assertTrue((await buyer.connect())[0])
             try:
-                with patch('console.views.fund_success', side_effect=RuntimeError('回执写入中断')):
+                with patch('console.views_orders.fund_success', side_effect=RuntimeError('回执写入中断')):
                     with self.assertRaisesMessage(RuntimeError, '回执写入中断'):
                         await database_sync_to_async(self.dispatch)()
                 self.assertTrue(await buyer.receive_nothing(timeout=0.1))

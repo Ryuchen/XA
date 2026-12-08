@@ -69,7 +69,7 @@
 
 - `common/media.py` 顶层 import `stores.context`、`stores.hosts`
 - `common/private_media.py` 顶层 import `club_accounts`（4 个模块）、`stores`（2 个模块 infra）
-  ——**第 10 轮后不再 import 任何业务 app**，读取判定改由 app 登记（见 7.10）
+  ——第 10 轮后不再模块级 import 其他业务 app；读取判定改由 app 登记（见第 10 轮记录）
 - `common/` 里还有 5 个 `test_*.py` 测试文件，位置与 `*/tests/` 约定不一致
 
 即 `common` 不是 L0，而是「共享 + 鉴权 + 媒体」的混合体。
@@ -78,13 +78,14 @@
 
 | 文件 | 行数 | 类 / 方法 |
 | --- | --- | --- |
-| `console/views.py` | 7218 | 38 个类，`OrderViewSet` 单类约 2700 行 / 27 个方法 |
+| `console/views.py` | 4452 | 37 个类（第 11 轮把 `OrderViewSet` 切到 `console/views_orders.py`） |
 | `console/serializers.py` | 2684 | — |
 | `orders/views.py` | 3177 | — |
 | `users/views.py` | 2039 | — |
 | `wallet/views.py` | 1452 | — |
 
 `console/OrderViewSet` 的 2700 行里同时有状态机、资金核对、转单、加购、售后等多条业务线，违反 Locality of Change。
+第 11 轮已把它单独切到 `console/views_orders.py`（2804 行），`console/views.py` 保留 re-export。
 
 ### 4.4 摘要/指纹计算曾有 67 份平行实现（A-02 已收口）
 
@@ -158,7 +159,7 @@ created_at = models.DateTimeField(auto_now_add=True)
 | A-02 | canonical 摘要/指纹收口到一处 | 高 | 中 | 已完成 |
 | A-03 | `common/` 拆分：真基础层 vs 鉴权媒体层 | 高 | 中 | 部分完成：媒体判定已归位（第 10 轮），`common/compliance.py`、`common/catalog_images.py`、`common/rich_text.py`、`common/logging_utils.py` 仍反向依赖业务 |
 | A-04 | `common/` 里的 5 个测试文件归位 | 中 | 低 | 待办 |
-| A-05 | `console/views.py` 按领域拆分 | 高 | 低 | 待办 |
+| A-05 | `console/views.py` 按领域拆分 | 高 | 低 | 进行中：订单视图已切出（第 11 轮），剩 37 个类 |
 | A-06 | 通知投递骨架提取为深模块 | 高 | 高（需迁移） | 待办 |
 | A-07 | 通知表按 kind 收敛 | 高 | 高（需迁移+复核） | 待确认 |
 | A-08 | 测试配置改为场景注册表 | 中 | 中 | 待办 |
@@ -521,8 +522,9 @@ class DomainError(Exception):
 
 ### 第 10 轮：私有媒体读取判定按 app 登记（4.2 的媒体部分）
 
-`common/private_media.py` 原来用 200 行 if/elif 分派「谁可以看这份材料」，为此模块级 import
-了 `console.permissions`、`orders.applications`、`users.*`、`wallet.*`、`chat.*`。
+`common/private_media.py` 原来用 200 行 if/elif 分派「谁可以看这份材料」；模块级 import 了
+`console.permissions`（其余 `orders/users/wallet/chat` 的依赖是函数内延迟导入），
+所以本轮收益是判定归位与去导入期耦合 1 处，不是「消除 5 个 app 依赖」。
 
 现在机制与判定分开：
 
@@ -555,6 +557,44 @@ class DomainError(Exception):
 新增行为基线 `common/test_media_access.py`（14 项）：用桩对象逐条钉住「什么账号能看什么材料」，
 覆盖原来没有直接用例的 `ordersegmentreportimage`、`orderroommessageimage`、`providerreportimage`、
 `providerregistration`、`cashdeposittopup` 等分支。
+
+### 第 11 轮：`console/views.py` 切出订单视图（4.3 的第一刀）
+
+`console/views.py` 原有 38 个类、7190 行，其中 `OrderViewSet` 一个类占 2676 行。这里装的是
+后台的全部接口，任何一处改动都要在一个七千行文件里定位。
+
+现在按领域切开，第一批只动最大的一块：
+
+| 文件 | 内容 |
+| --- | --- |
+| `console/views_orders.py`（2804 行） | `OrderViewSet` + 三个解析帮手（`_legacy_user_for_account`、`_business_account`、`_capacity_reject_reason`）+ `STAFF_DIRECT_VERIFY_LIMIT` |
+| `console/views.py`（4452 行） | 其余 37 个类；顶部 `from .views_orders import OrderViewSet` 保留旧 import 路径 |
+
+`orders/staff_audition_views.py` 里 `from console.views import OrderViewSet` 的延迟导入保持不变。
+
+**同轮修掉的测试耦合**：19 个测试文件用 `patch('console.views.<名字>')` 打桩订单视图里的
+模块级别名（`notify_order_update`、`_push_message_safe`、`get_wallet` 等）。代码搬走后这些
+名字不再属于 `console.views`，打桩会静默失效或直接报错。按「谁调用谁定义」把打桩目标改到
+`console.views_orders`；仍留在 `console/views.py` 的名字（`apply_ban`、`_provider_active_orders`、
+`get_platform_wallet`）保持不动。改完 `console` 套件失败条目与基线逐条相同。
+
+**新增守卫**（`config/test_architecture_baseline.py::TestConsoleViewsSplit`）：
+
+- `console/views.py` 里不得再出现 `class OrderViewSet(`；
+- 必须保留 `from .views_orders import OrderViewSet` 的 re-export；
+- `console/views.py` 行数不得超过 4600（当前 4452），新视图按领域另开模块。
+
+**其余守卫**：旧式错误体基线从 `console/views.py: 320` 拆成 `console/views.py: 206` +
+`console/views_orders.py: 114`（总数不变，只换文件归属）。
+
+**验证**：
+
+| 范围 | 用例 | 结果 |
+| --- | --- | --- |
+| `console` | 713 | 19F，`FAIL/ERROR` 名称与基线逐条相同（基线 711 / 19F） |
+| `orders` | 3647 | 619F+199E，`FAIL/ERROR` 名称与基线逐条相同 |
+| 守卫 | 12 | `OK` |
+| `manage check` | — | `System check identified no issues` |
 
 ## 8. 决策记录
 

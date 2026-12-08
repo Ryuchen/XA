@@ -254,3 +254,22 @@ class TestPrivateMediaRegistry(unittest.TestCase):
             if reader.__module__ != f'{label.split(".")[0]}.media_access'
         ]
         self.assertEqual(offenders, [], '判定函数必须放在所属 app 的 media_access.py 里。')
+
+
+class TestConsoleViewsSplit(unittest.TestCase):
+    """后台视图只许继续变薄：`OrderViewSet` 必须留在 `console/views_orders.py`。"""
+
+    LIMIT = 4600
+
+    def test_order_view_lives_outside_console_views(self):
+        views = (BASE_DIR / 'console' / 'views.py').read_text(encoding='utf-8')
+        self.assertNotIn('class OrderViewSet(', views,
+                         'OrderViewSet 请放 console/views_orders.py，`console/views.py` 只做 re-export。')
+        self.assertIn('from .views_orders import OrderViewSet', views,
+                      '`console/views.py` 需要保留 re-export，兼容旧的 import 路径。')
+
+    def test_console_views_does_not_grow(self):
+        path = BASE_DIR / 'console' / 'views.py'
+        lines = len(path.read_text(encoding='utf-8').splitlines())
+        self.assertLessEqual(lines, self.LIMIT,
+                             f'console/views.py 已 {lines} 行，超过基线 {self.LIMIT} 行；新视图请按领域另开模块。')

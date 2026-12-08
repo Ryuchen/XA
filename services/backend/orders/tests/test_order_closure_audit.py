@@ -220,9 +220,9 @@ class OrderClosureAuditTest(APITestCase):
         self.login(self.admin)
         payload = {'customer_id': self.accounts[self.boss.pk].pk, 'service_id': self.service.pk,
                    'client_request_id': str(uuid4())}
-        with patch('console.views.notify_order_update') as notify, \
-             patch('console.views._schedule_auto_cancel') as schedule, \
-             patch('console.views.enqueue_kook_dispatch'), patch('console.views.enqueue_wecom_dispatch'):
+        with patch('console.views_orders.notify_order_update') as notify, \
+             patch('console.views_orders._schedule_auto_cancel') as schedule, \
+             patch('console.views_orders.enqueue_kook_dispatch'), patch('console.views_orders.enqueue_wecom_dispatch'):
             with self.captureOnCommitCallbacks(execute=True):
                 order = self.ok(self.client.post('/api/admin/orders/dispatch/', payload, format='json'))
                 notify.assert_not_called()
@@ -234,9 +234,9 @@ class OrderClosureAuditTest(APITestCase):
         self.login(self.admin)
         payload = {'customer_id': self.accounts[self.boss.pk].pk, 'service_id': self.service.pk,
                    'client_request_id': str(uuid4())}
-        with patch('console.views.notify_order_update') as notify, \
-             patch('console.views._schedule_auto_cancel') as schedule, \
-             patch('console.views.enqueue_kook_dispatch'), patch('console.views.enqueue_wecom_dispatch'):
+        with patch('console.views_orders.notify_order_update') as notify, \
+             patch('console.views_orders._schedule_auto_cancel') as schedule, \
+             patch('console.views_orders.enqueue_kook_dispatch'), patch('console.views_orders.enqueue_wecom_dispatch'):
             with self.captureOnCommitCallbacks(execute=True):
                 with transaction.atomic():
                     self.ok(self.client.post('/api/admin/orders/dispatch/', payload, format='json'))
@@ -250,9 +250,9 @@ class OrderClosureAuditTest(APITestCase):
         self.login(self.admin)
         payload = {'customer_id': self.accounts[self.boss.pk].pk, 'service_id': self.service.pk,
                    'provider_id': self.accounts[self.first.pk].pk, 'client_request_id': str(uuid4())}
-        with patch('console.views.transition', side_effect=IllegalTransitionError('指派状态已变化')), \
-             patch('console.views.notify_order_update') as notify, \
-             patch('console.views._push_message_safe') as push:
+        with patch('console.views_orders.transition', side_effect=IllegalTransitionError('指派状态已变化')), \
+             patch('console.views_orders.notify_order_update') as notify, \
+             patch('console.views_orders._push_message_safe') as push:
             with self.captureOnCommitCallbacks(execute=True):
                 response = self.client.post('/api/admin/orders/dispatch/', payload, format='json')
             self.assertEqual(response.data['code'], 400)
@@ -261,7 +261,7 @@ class OrderClosureAuditTest(APITestCase):
         self.assertFalse(Order.objects.exists())
         self.assertFalse(Transaction.objects.filter(tx_type='PAY').exists())
         self.assertEqual(Wallet.objects.get(user=self.boss).balance, 100000)
-        with patch('console.views.notify_order_update') as notify:
+        with patch('console.views_orders.notify_order_update') as notify:
             with self.captureOnCommitCallbacks(execute=True):
                 order = self.ok(self.client.post('/api/admin/orders/dispatch/', payload, format='json'))
                 notify.assert_not_called()

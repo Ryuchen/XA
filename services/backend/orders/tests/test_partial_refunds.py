@@ -245,7 +245,7 @@ class PartialRefundTest(APITestCase):
     def test_partial_and_successful_replay_emit_one_committed_invalidation(self):
         order=self.settled(hold=72)
         token=self.preview_amount(order,2500)['plan_token']
-        with patch('console.views.notify_order_update') as order_notify,patch('orders.services.notify_wallet_update') as wallet_notify:
+        with patch('console.views_orders.notify_order_update') as order_notify,patch('orders.services.notify_wallet_update') as wallet_notify:
             with self.captureOnCommitCallbacks(execute=False) as callbacks:
                 self.ok(self.pay_refund(order,2500,key='notify-partial',token=token))
                 order_notify.assert_not_called();wallet_notify.assert_not_called()

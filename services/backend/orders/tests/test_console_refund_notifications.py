@@ -83,7 +83,7 @@ class ConsoleRefundNotificationTest(APITransactionTestCase):
 
         with patch('orders.notifier.get_channel_layer') as get_layer:
             get_layer.return_value.group_send = AsyncMock()
-            with patch('console.views.notify_order_update', side_effect=publish) as notify:
+            with patch('console.views_orders.notify_order_update', side_effect=publish) as notify:
                 response = self.post(order, action)
             self.assertEqual(response.data['code'], 0, response.data)
             notify.assert_called_once()
@@ -109,7 +109,7 @@ class ConsoleRefundNotificationTest(APITransactionTestCase):
                 order = self.order(status)
                 self.wallet.refresh_from_db()
                 before = self.wallet.balance
-                with patch('console.views.notify_order_update') as notify:
+                with patch('console.views_orders.notify_order_update') as notify:
                     self.assertEqual(self.post(order, action).data['code'], 0)
                     self.assertNotEqual(self.post(order, action).data['code'], 0)
                 notify.assert_called_once()
@@ -119,7 +119,7 @@ class ConsoleRefundNotificationTest(APITransactionTestCase):
 
     def test_invalid_cancel_does_not_publish_or_refund(self):
         order = self.order()
-        with patch('console.views.notify_order_update') as notify:
+        with patch('console.views_orders.notify_order_update') as notify:
             self.assertNotEqual(self.post(order, 'cancel').data['code'], 0)
         notify.assert_not_called()
         order.refresh_from_db()
@@ -128,8 +128,8 @@ class ConsoleRefundNotificationTest(APITransactionTestCase):
 
     def test_ledger_failure_rolls_back_without_notification(self):
         order = self.order()
-        with patch('console.views.notify_order_update') as notify:
-            with patch('console.views.Transaction.objects.create', side_effect=RuntimeError('simulated ledger failure')):
+        with patch('console.views_orders.notify_order_update') as notify:
+            with patch('console.views_orders.Transaction.objects.create', side_effect=RuntimeError('simulated ledger failure')):
                 with self.assertRaisesRegex(RuntimeError, 'simulated ledger failure'):
                     self.post(order, 'refund')
         notify.assert_not_called()
@@ -141,7 +141,7 @@ class ConsoleRefundNotificationTest(APITransactionTestCase):
 
     def test_enclosing_commit_defers_notification_until_transaction_finishes(self):
         order = self.order()
-        with patch('console.views.notify_order_update') as notify:
+        with patch('console.views_orders.notify_order_update') as notify:
             with transaction.atomic():
                 self.assertEqual(self.post(order, 'refund').data['code'], 0)
                 notify.assert_not_called()
@@ -149,7 +149,7 @@ class ConsoleRefundNotificationTest(APITransactionTestCase):
 
     def test_enclosing_rollback_discards_notification_and_refund(self):
         order = self.order()
-        with patch('console.views.notify_order_update') as notify:
+        with patch('console.views_orders.notify_order_update') as notify:
             with self.assertRaisesRegex(RuntimeError, 'rollback outer transaction'):
                 with transaction.atomic():
                     self.assertEqual(self.post(order, 'refund').data['code'], 0)

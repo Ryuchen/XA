@@ -25,7 +25,7 @@ class ReportSettlementConcurrencyTest(TransactionTestCase):
         media = tempfile.TemporaryDirectory()
         self.addCleanup(media.cleanup)
         self.enterContext(override_settings(MEDIA_ROOT=media.name))
-        self.enterContext(patch('console.views.notify_order_update'))
+        self.enterContext(patch('console.views_orders.notify_order_update'))
         self.boss, self.provider = make_user(), make_provider()
         admin = make_console_user(['order:refund', 'report:audit'])
         accounts = {user.pk: get_or_create_account_for_legacy_user(user) for user in (self.boss, self.provider, admin)}

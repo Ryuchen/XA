@@ -15,11 +15,14 @@ elif label == 'wallet.providerreport': ...
 ...
 ```
 
-后果：
+后果（按独立复核核对过的实际口径）：
 
-- `common` 为了做业务判定，模块级 import 了 `console.permissions`、`stores.context`、`stores.media`、
-  `orders.applications`、`users.*`、`wallet.*`、`chat.*`——基础设施反向依赖业务，任何业务 app 的
-  导入期改动都可能影响所有媒体路径；
+- 模块级只有 `console.permissions` 一处业务依赖（`stores.context`、`stores.media` 属基础设施）；
+  `orders.applications`、`orders.rooms`、`users.recruitment_eligibility`、`wallet.store_card_*`、
+  `chat.authorization`、`club_accounts.LegacyAccountMap` 都是 `may_read()` 函数内延迟导入。
+  也就是说，这一轮的收益是「消除 1 处导入期耦合 + 判定局部性 + 新增材料不必改 common」，
+  不是「消除 5 个 app 的导入期依赖」；
+- 一个 app 增加新的私有材料字段，要改 `common` 里的分派；「改动局部性」被破坏；
 - 一个 app 增加新的私有材料字段，要改 `common` 里的分派；「改动局部性」被破坏；
 - 分派函数据 200 行，权限位、账号类型、业务周期、状态机混在一个函数里。
 
@@ -35,7 +38,10 @@ elif label == 'wallet.providerreport': ...
    `users/media_access.py` 接管原 `_may_read_application_voice`（SA05 试听凭证）。
 4. **登记签名统一** `reader(account, obj, application_voice=None)`；类型不一致直接报错，
    不再靠调用方记得参数顺序。
-5. **允许的延迟导入**：`users.voice_availability`、`orders.room_image_integrity`、
+5. **边界说明**：`common/private_media.py` 仍模块级 import `club_accounts`（4 个模块）与
+   `stores.context`/`stores.media`；`club_accounts` 在守卫里被当作基础设施豁免，所以
+   「common 不 import 业务 app」只在守卫白名单口径下成立。
+6. **允许的延迟导入**：`users.voice_availability`、`orders.room_image_integrity`、
    `orders.staff_auditions`、`orders.rooms.message_role` 等仍在函数内导入——它们只影响
    请求期行为，不产生导入期耦合，也不会形成循环。
 

@@ -56,7 +56,7 @@ class StaffPointsDispatchTest(APITransactionTestCase):
         self.admin = APIClient(HTTP_HOST='admin.esports.club',
             HTTP_AUTHORIZATION='Bearer '+issue_account_tokens(self.staff)[0])
         for name in ('_schedule_auto_cancel', 'notify_order_update', '_push_message_safe'):
-            self.enterContext(patch('console.views.'+name))
+            self.enterContext(patch('console.views_orders.'+name))
         self.payload = {'customer_id': self.account.pk, 'service_id': self.service.pk,
                         'escort_mode': 'DOUBLE' if team else 'SINGLE',
                         'gift_balance_amount': 600, 'compensation_balance_amount': 400,

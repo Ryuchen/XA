@@ -615,7 +615,7 @@ class StaffAuditionMySQLTest(TransactionTestCase):
                         pool.submit(revoke).result(timeout=5)
                     return locked_wallet
 
-                with patch('console.views.get_wallet', side_effect=revoke_after_wallet_lock):
+                with patch('console.views_orders.get_wallet', side_effect=revoke_after_wallet_lock):
                     self.assertEqual(self.post(f'{work}execute/', execute).status_code, 403)
                 self.assertFalse(Order.objects.exists())
                 self.assertEqual(list(wallet.transactions.order_by('pk').values_list('pk', 'tx_type', 'amount')), prior_entries)

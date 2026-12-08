@@ -93,7 +93,7 @@ class SafeBoxSegmentCaptureTest(TestCase):
         def discard_snapshot(order):
             sync_single_provider_share(order)
             del order._subsidy_entry_terms
-        with patch('console.views.sync_single_provider_share', side_effect=discard_snapshot):
+        with patch('console.views_orders.sync_single_provider_share', side_effect=discard_snapshot):
             result = staff.post(f'/api/admin/orders/{order_id}/assign/', {'provider_id':players[0].pk}, format='json')
         self.assertNotEqual(result.data.get('code'), 0)
         order = Order.objects.get(pk=order_id)

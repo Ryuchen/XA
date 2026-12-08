@@ -467,7 +467,7 @@ class ReleaseFlowTest(APITestCase):
         self.assertEqual(sum(Transaction.objects.filter(order=order).values_list('amount', flat=True)), 0)
 
     def test_recharge_rollback_allows_same_request_after_database_failure(self):
-        with patch('console.views.Transaction.objects.create', side_effect=RuntimeError('simulated ledger failure')):
+        with patch('console.views_orders.Transaction.objects.create', side_effect=RuntimeError('simulated ledger failure')):
             with self.assertRaises(RuntimeError):
                 self.recharge()
         self.assertEqual(RechargeRecord.objects.count(), 0)

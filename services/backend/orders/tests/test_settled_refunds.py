@@ -276,7 +276,7 @@ class SettledRefundTest(APITestCase):
     def test_late_refund_failure_rolls_back_recoveries_and_notifications(self):
         order = self.settled(hold=72)
         token = self.preview(order)['plan_token']; before = self.snapshot()
-        with patch('orders.services.notify_wallet_update') as wallet_notify,patch('console.views.notify_order_update') as order_notify:
+        with patch('orders.services.notify_wallet_update') as wallet_notify,patch('console.views_orders.notify_order_update') as order_notify:
             with patch('engagement.refunds.reverse_refund_benefits',side_effect=RuntimeError('late refund failure')):
                 with self.assertRaisesRegex(RuntimeError,'late refund failure'):
                     self.refund(order,token=token)
@@ -285,7 +285,7 @@ class SettledRefundTest(APITestCase):
 
     def test_refund_notifications_publish_each_touched_wallet_once_after_commit(self):
         order = self.settled(hold=72)
-        with patch('orders.services.notify_wallet_update') as wallet_notify,patch('console.views.notify_order_update') as order_notify:
+        with patch('orders.services.notify_wallet_update') as wallet_notify,patch('console.views_orders.notify_order_update') as order_notify:
             with self.captureOnCommitCallbacks(execute=True):
                 self.ok(self.refund(order))
                 wallet_notify.assert_not_called();order_notify.assert_not_called()

@@ -168,7 +168,7 @@ class StaffPendingReconciliationTest(APITestCase):
         Order.objects.filter(pk=first.order_id).update(auto_cancel_at=now + timedelta(minutes=3))
         Order.objects.filter(pk=second.order_id).update(auto_cancel_at=now + timedelta(minutes=10))
         self.authenticate(['order:view', 'order:dispatch'])
-        with patch('console.views.STAFF_DIRECT_VERIFY_LIMIT', 1):
+        with patch('console.views_orders.STAFF_DIRECT_VERIFY_LIMIT', 1):
             page = self.client.get('/api/admin/orders/?actionable_staff=1&page_size=20').data['data']
         self.assertTrue(page['staff_queue_needs_review'])
         self.assertEqual(page['total'], 2)

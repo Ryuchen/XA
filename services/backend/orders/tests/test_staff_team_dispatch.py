@@ -49,7 +49,7 @@ class StaffTeamDispatchTest(APITestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         for name in ('notify_order_update', '_push_message_safe'):
-            patcher = patch('console.views.' + name)
+            patcher = patch('console.views_orders.' + name)
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
 

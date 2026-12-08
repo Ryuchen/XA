@@ -292,7 +292,7 @@ class RoomTransferConfirmationTest(APITransactionTestCase):
         self.assertEqual(OrderRoomConfirmation.objects.get(request_id=result.data['data']['id']).config_minutes, 20)
 
     def test_pending_application_restored_if_transfer_fails(self):
-        with patch('console.views.log_only', side_effect=RuntimeError('failed')):
+        with patch('console.views_orders.log_only', side_effect=RuntimeError('failed')):
             with self.assertRaises(RuntimeError):
                 self.transfer()
         self.application.refresh_from_db()

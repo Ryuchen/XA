@@ -135,7 +135,7 @@ class MenuOperationsTest(APITestCase):
         provider_wallet.refresh_from_db()
         self.assertEqual(provider_wallet.balance, 200)
 
-    @patch('console.views._schedule_auto_cancel')
+    @patch('console.views_orders._schedule_auto_cancel')
     @override_settings(GRAB_SINGLE_WINDOW_ENABLED=True, GRAB_POOL_ENTRY_SNAPSHOT_ENABLED=True,
                        GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=True)
     def test_dispatch_and_cancel_fund_records_identify_actual_operator(self, _schedule):

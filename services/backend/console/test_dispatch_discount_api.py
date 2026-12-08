@@ -83,7 +83,7 @@ class DispatchDiscountApiTest(APITestCase):
 
         # The retry passed both early checks before the first debit consumed the coupon.
         with patch('wallet.receipts._replay', side_effect=observe_receipt_after_first_lookup), \
-                patch('console.views.peek_fund_write', return_value=(False, '')):
+                patch('console.views_orders.peek_fund_write', return_value=(False, '')):
             replay = self.submit(quote, **confirmation).data
         self.assertEqual(replay.get('errorCode'), 'FUND_ALREADY_PROCESSED', replay)
         self.assertEqual(replay['fundResult'], committed)
