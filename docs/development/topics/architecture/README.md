@@ -956,7 +956,7 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 | `7fc649c8` | users、wallet | 281 |
 | `c8a093ae` | stores | 334 |
 | `4e463e56` | console | 482 |
-| 本批 | orders（含 17 处带 errorCode 但漏 status 的外壳）+ 其余漏 status 外壳 | 836 |
+| `7034b482` | orders（含 17 处带 errorCode 但漏 status 的外壳）+ 其余漏 status 外壳 | 836 |
 
 **守卫**：`scripts/check_canonical_envelope.py` 增加「`code`+`msg` 缺 `errorCode`」检查
 （成功体除外），基线从 60 处降到 0；以后再手写旧错误体直接失败。
