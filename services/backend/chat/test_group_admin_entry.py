@@ -382,7 +382,7 @@ class StoreGroupTenantAuthorityTests(GroupAuthorityCase):
         for other in (outsider_reader, neighbor_reader):
             with self.subTest(host=other.defaults['HTTP_HOST']):
                 denied = other.get(message_url)
-                self.assertEqual(denied.json(), {'code': 404, 'msg': '消息不存在'})
+                self.assertEqual(denied.json(), {'code': 404, 'errorCode': 'NOT_FOUND', 'msg': '消息不存在'})
         self.assertEqual(reader.get(message_url, HTTP_HOST='xa.esports.club').status_code, 401)
         self.assertEqual(neighbor_reader.get(message_url, HTTP_HOST='sl.esports.club').status_code, 401)
 

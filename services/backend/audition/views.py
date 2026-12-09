@@ -14,6 +14,7 @@ from .serializers import (
     AuditionSignupCreateSerializer,
     MyAuditionSignupSerializer,
 )
+from common.api_envelope import error_from_status
 
 VALID_ROLES = ('boss', 'provider')
 
@@ -24,21 +25,21 @@ class AuditionEnterView(APIView):
 
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.BOSS:
-            return Response({'code': 403, 'msg': '请登录对应的老板账号'}, status=403)
+            return error_from_status(403, '请登录对应的老板账号')
         token = request.query_params.get('token', '')
         if not isinstance(token, str) or not token or len(token) > 64 or request.query_params.get('role', 'boss') != 'boss':
-            return Response({'code': 400, 'msg': '邀请参数无效'}, status=400)
+            return error_from_status(400, '邀请参数无效')
         link = AuditionLink.objects.filter(boss_token=token).first()
         if not link:
-            return Response({'code': 404, 'msg': '邀请不存在或已撤销'}, status=404)
+            return error_from_status(404, '邀请不存在或已撤销')
         if not link.is_active or (link.expire_at and link.expire_at <= timezone.now()):
-            return Response({'code': 410, 'msg': '邀请已停用或过期'}, status=410)
+            return error_from_status(410, '邀请已停用或过期')
         owner_id = link.boss_account_id
         if not owner_id and link.boss_user_id:
             from club_accounts.models import LegacyAccountMap
             owner_id = LegacyAccountMap.objects.filter(legacy_user_id=link.boss_user_id).values_list('account_id', flat=True).first()
         if owner_id != request.account.pk:
-            return Response({'code': 403, 'msg': '当前老板账号与邀请不匹配，请联系平台客服'}, status=403)
+            return error_from_status(403, '当前老板账号与邀请不匹配，请联系平台客服')
         return Response({'code': 0, 'data': {'matched': True, 'link': AuditionPublicSerializer(link).data}})
 
 
@@ -55,18 +56,18 @@ class AuditionPublicView(APIView):
         token = (request.query_params.get('token') or '').strip()
         role = (request.query_params.get('role') or '').strip()
         if not token or role not in VALID_ROLES:
-            return Response({'code': 400, 'msg': '链接参数无效'})
+            return error_from_status(400, '链接参数无效')
 
         token_field = 'boss_token' if role == 'boss' else 'provider_token'
         try:
             link = AuditionLink.objects.get(**{token_field: token})
         except AuditionLink.DoesNotExist:
-            return Response({'code': 404, 'msg': '链接不存在或已被撤销'})
+            return error_from_status(404, '链接不存在或已被撤销')
 
         if not link.is_active:
-            return Response({'code': 410, 'msg': '该试音活动已停用'})
+            return error_from_status(410, '该试音活动已停用')
         if link.expire_at and link.expire_at <= timezone.now():
-            return Response({'code': 410, 'msg': '该试音链接已过期'})
+            return error_from_status(410, '该试音链接已过期')
 
         data = AuditionPublicSerializer(link).data
         data['role'] = role
@@ -82,7 +83,7 @@ class AuditionExchangeView(APIView):
         token = (request.data.get('token') or '').strip()
         role = (request.data.get('role') or '').strip()
         if not token or role not in VALID_ROLES:
-            return Response({'code': 400, 'msg': '链接参数无效'})
+            return error_from_status(400, '链接参数无效')
 
         token_field = 'boss_token' if role == 'boss' else 'provider_token'
         try:
@@ -93,27 +94,27 @@ class AuditionExchangeView(APIView):
                 **{token_field: token}
             )
         except AuditionLink.DoesNotExist:
-            return Response({'code': 404, 'msg': '链接不存在或已被撤销'})
+            return error_from_status(404, '链接不存在或已被撤销')
 
         if not link.is_active:
-            return Response({'code': 410, 'msg': '该试音活动已停用'})
+            return error_from_status(410, '该试音活动已停用')
         if link.expire_at and link.expire_at <= timezone.now():
-            return Response({'code': 410, 'msg': '该试音链接已过期'})
+            return error_from_status(410, '该试音链接已过期')
 
         bound_account = link.boss_account if role == 'boss' else link.provider_account
         if bound_account is None:
-            return Response({'code': 409, 'msg': '该入口尚未绑定账号，请联系客服'})
+            return error_from_status(409, '该入口尚未绑定账号，请联系客服')
         expected_type = (
             ClubAccount.AccountType.BOSS
             if role == 'boss'
             else ClubAccount.AccountType.PROVIDER
         )
         if bound_account.account_type != expected_type:
-            return Response({'code': 409, 'msg': '入口绑定账号类型错误，请联系客服'})
+            return error_from_status(409, '入口绑定账号类型错误，请联系客服')
         if request.account.pk != bound_account.pk or request.account.account_type != expected_type:
-            return Response({'code': 403, 'msg': '当前账号与邀请不匹配，请使用受邀账号登录'}, status=403)
+            return error_from_status(403, '当前账号与邀请不匹配，请使用受邀账号登录')
         if not bound_account.is_active or not bound_account.can_login:
-            return Response({'code': 403, 'msg': '该账号已被禁用'}, status=403)
+            return error_from_status(403, '该账号已被禁用')
         return Response({'code': 0, 'data': {'matched': True, 'link': AuditionPublicSerializer(link).data}})
 
 
@@ -129,23 +130,23 @@ class AuditionSignupView(APIView):
 
     def post(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩账号可报名试音'})
+            return error_from_status(403, '仅陪玩账号可报名试音')
 
         token = (request.data.get('token') or '').strip()
         if not token:
-            return Response({'code': 400, 'msg': '链接参数无效'})
+            return error_from_status(400, '链接参数无效')
 
         try:
             link = AuditionLink.objects.get(provider_token=token)
         except AuditionLink.DoesNotExist:
-            return Response({'code': 404, 'msg': '链接不存在或已被撤销'})
+            return error_from_status(404, '链接不存在或已被撤销')
 
         if not link.is_active:
-            return Response({'code': 410, 'msg': '该试音活动已停用'})
+            return error_from_status(410, '该试音活动已停用')
         if link.expire_at and link.expire_at <= timezone.now():
-            return Response({'code': 410, 'msg': '该试音链接已过期'})
+            return error_from_status(410, '该试音链接已过期')
         if link.provider_account_id and link.provider_account_id != request.account.pk:
-            return Response({'code': 403, 'msg': '当前陪玩账号与邀请不匹配'}, status=403)
+            return error_from_status(403, '当前陪玩账号与邀请不匹配')
 
         serializer = AuditionSignupCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -156,23 +157,23 @@ class AuditionSignupView(APIView):
             try:
                 ensure_provider_lifecycle(request.account)
             except ProviderLifecycleError:
-                return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验'}, status=503)
+                return error_from_status(503, '陪玩账号状态暂不可核验')
         try:
             with transaction.atomic():
                 if guarded:
                     from club_accounts.provider_lifecycle import lock_active_provider_operation
                     try:
                         if not lock_active_provider_operation(request.account):
-                            return Response({'code': 409, 'msg': '陪玩账号状态已变化，请重新登录'}, status=409)
+                            return error_from_status(409, '陪玩账号状态已变化，请重新登录')
                     except ProviderLifecycleError:
-                        return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验'}, status=503)
+                        return error_from_status(503, '陪玩账号状态暂不可核验')
                 # Staff can revoke or rebind an invitation while the request
                 # is in flight; serialize the final check with that change.
                 link = AuditionLink.objects.select_for_update().filter(pk=link.pk, provider_token=token).first()
                 if not link or not link.is_active or (link.expire_at and link.expire_at <= timezone.now()):
-                    return Response({'code': 410, 'msg': '该试音链接已停用或过期'}, status=410)
+                    return error_from_status(410, '该试音链接已停用或过期')
                 if link.provider_account_id and link.provider_account_id != request.account.pk:
-                    return Response({'code': 403, 'msg': '当前陪玩账号与邀请不匹配'}, status=403)
+                    return error_from_status(403, '当前陪玩账号与邀请不匹配')
                 signup = serializer.save(
                     link=link,
                     applicant=getattr(request, 'legacy_user', None),
@@ -180,7 +181,7 @@ class AuditionSignupView(APIView):
                     applicant_business_cycle=request.account.business_cycle,
                 )
         except IntegrityError:
-            return Response({'code': 409, 'msg': '您已报名该试音活动，请勿重复提交'})
+            return error_from_status(409, '您已报名该试音活动，请勿重复提交')
 
         return Response({
             'code': 0,

@@ -20,6 +20,7 @@ from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize
 from .db_conflict import api_lock_conflict
 from .models import StoreFollow
 from .views import IsBoss
+from common.api_envelope import error_from_status
 
 
 SCOPE = 'club.store-follow'
@@ -52,7 +53,7 @@ def _result(data):
 
 
 def _conflict():
-    return Response({'code': 409, 'msg': '请求编号已使用或老板账号周期已变化，请刷新后重试'}, status=409)
+    return error_from_status(409, '请求编号已使用或老板账号周期已变化，请刷新后重试')
 
 
 class BossStoreFollowView(APIView):

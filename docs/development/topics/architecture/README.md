@@ -950,19 +950,19 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 
 ### 待确认与下一轮候选（第 7 轮结束时盘点）
 
-需要先定口径才能动，不擅自开工：
+需要先定口径才能动，不擅自开工。2026-12-09 用户已就第 2、3、4 项拍板，记录如下。
 
-1. **A-0 三份订单快照解析器**（`orders/fee_engine.py`、`console/settlement_rules.py`、`wallet/closure_statements.py`）：
-   同一份价格快照三种写法，字段兜底不同。归一需要跨语言 parity 测试（`packages/money` 与后端对齐）
-   与历史订单复算证据，属产品/财务口径。
-2. **遗留 1728 处 `{'code': N, 'msg': ...}` 错误体**：已用基线冻结。要真正迁移，得先定「哪些接口前端需要
-   `errorCode` 分支、业务码怎么命名」，否则等于给 1728 个接口临时编名字。
-3. **疑似死代码**（全库零调用）：`orders/ordinary_transfer_referral_refund.py::required_for_refund`、
-   `users/login_sessions.py::session_for`。两者看着像「没接线的契约」而不是写完不要的代码，
-   删之前要确认需求是否还留着。
-4. **`common/` 依赖业务应用 39 处、跨应用导入环约 170 组**：真实存在，是 Django 单体常见形态。
-   拆解需要单独立项（先定分层规则再动），不适合放在「小步可验证」的轮次里。
-5. **全量用例数 7407 vs 基线 7388（+19）**：失败向量一致，多出的 19 项未定位，记录在案。
+1. **A-0 三份订单快照解析器**：第 7 轮记录写的是 `orders/fee_engine.py`、`console/settlement_rules.py`、
+   `wallet/closure_statements.py`，但当前代码里查不到这三个文件（全库搜索与提交历史都没有）。
+   先重新定位到现在的实现，再谈是否归一；归一是财务口径，仍待确认。
+2. **遗留的 `{'code': N, 'msg': ...}` 错误体**：**用户已定：迁移**，迁移时把发现的错误（
+   含 `code` 与 HTTP 状态不一致等）一并修掉，不只为凑格式做机械替换。业务码命名与前端需要的分支范围
+   随迁移逐批确定，新接口一律用 `error_response`/`fail`。
+3. **疑似零调用函数**（`orders/ordinary_transfer_referral_refund.py::required_for_refund`、
+   `users/login_sessions.py::session_for`）：**用户已定：留存**。两者是需要保留的契约，暂不接线、不删。
+4. **`common/` 依赖业务应用、应用间依赖环**（守卫基线：18 个应用、127 条依赖边、97 处函数内延迟导入）：
+   **用户已定：保留现状，不整改**。守卫只拦新增，不再申报专项。
+5. **全量用例数比基线多出的一批用例**：失败向量一致，多出的用例尚未逐条定位；由架构治理侧查清，不需要用户决定。
 
 已完成轮次（每轮独立 commit、逐 app 对比基线；本轮次的正文见上文各节）：
 

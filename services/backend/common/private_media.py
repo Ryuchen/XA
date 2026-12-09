@@ -30,6 +30,7 @@ from stores.context import current_store
 from stores.media import media_root, store_slug, with_store_query
 
 from .media_access import reader_for
+from common.api_envelope import error_from_status
 
 SALT = 'xa.private-media.v1'
 MAX_AGE = 15 * 60
@@ -200,7 +201,7 @@ class RenewPrivateMediaView(APIView):
                    if 'audition_candidate' in grant else _signed_url(request, grant))
             return Response({'code': 0, 'data': {'url': url}})
         except (signing.BadSignature, KeyError, TypeError, ValueError, Http404):
-            return Response({'code': 404, 'msg': '图片已变更或无查看权限，请刷新列表'}, status=404)
+            return error_from_status(404, '图片已变更或无查看权限，请刷新列表')
 
 
 def _local_file(field):

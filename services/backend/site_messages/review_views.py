@@ -6,6 +6,7 @@ from rest_framework.views import APIView
 from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import get_account_permissions, is_console_account
 from stores.db import transaction
+from common.api_envelope import error_from_status
 
 
 def _allowed(account, *permissions):
@@ -45,18 +46,18 @@ class NoticeReviewListView(APIView):
         domain_permission = ('withdraw:view' if kind == 'withdrawal' else
             'recharge:view' if kind in ('recharge', 'recharge-gift-decision') else 'order:view')
         if not _allowed(request.account, 'message:view', domain_permission):
-            return Response({'code': 403, 'msg': '无权查看订单通知核对'}, status=403)
+            return error_from_status(403, '无权查看订单通知核对')
         if kind == 'withdrawal':
             from .withdrawal_review import list_reviews
             return list_reviews(request)
         spec = _sources(kind)
         if not spec:
-            return Response({'code': 400, 'msg': '请选择受支持的通知类型'}, status=400)
+            return error_from_status(400, '请选择受支持的通知类型')
         try:
             page = max(1, int(request.query_params.get('page', 1)))
             size = max(1, min(100, int(request.query_params.get('page_size', 20))))
         except (ValueError, TypeError):
-            return Response({'code': 400, 'msg': '分页参数无效'}, status=400)
+            return error_from_status(400, '分页参数无效')
         model, _, order_path, source_path = spec
         qs = model.objects.filter(status='REVIEW').order_by('-pk')
         total = qs.count()
@@ -95,9 +96,9 @@ class NoticeReviewActionView(APIView):
 
     def get(self, request, kind, notice_id):
         if kind != 'withdrawal':
-            return Response({'code': 404, 'msg': '通知类型不存在'}, status=404)
+            return error_from_status(404, '通知类型不存在')
         if not _allowed(request.account, 'message:view', 'withdraw:view'):
-            return Response({'code': 403, 'msg': '无权查看提现通知核对'}, status=403)
+            return error_from_status(403, '无权查看提现通知核对')
         from .withdrawal_review import detail
         return detail(notice_id)
 
@@ -105,33 +106,33 @@ class NoticeReviewActionView(APIView):
         domain_permission = ('withdraw:view' if kind == 'withdrawal' else
             'recharge:view' if kind in ('recharge', 'recharge-gift-decision') else 'order:view')
         if not _allowed(request.account, 'message:push', domain_permission):
-            return Response({'code': 403, 'msg': '无权处理订单通知核对'}, status=403)
+            return error_from_status(403, '无权处理订单通知核对')
         if kind == 'withdrawal':
             from .withdrawal_review import act
             return act(request, notice_id)
         spec = _sources(kind)
         if not spec:
-            return Response({'code': 404, 'msg': '通知类型不存在'}, status=404)
+            return error_from_status(404, '通知类型不存在')
         if set(request.data.keys()) - {'action', 'reason', 'expected_note'}:
-            return Response({'code': 400, 'msg': '不可修改原收件账号、周期或来源'}, status=400)
+            return error_from_status(400, '不可修改原收件账号、周期或来源')
         action = request.data.get('action')
         reason = request.data.get('reason')
         expected_note = request.data.get('expected_note')
         if action not in ('recheck', 'dismiss') or not isinstance(reason, str) or not 2 <= len(reason.strip()) <= 255:
-            return Response({'code': 400, 'msg': '请选择处理方式并填写2至255字原因'}, status=400)
+            return error_from_status(400, '请选择处理方式并填写2至255字原因')
         if not isinstance(expected_note, str):
-            return Response({'code': 400, 'msg': '请先刷新并核对当前待处理原因'}, status=400)
+            return error_from_status(400, '请先刷新并核对当前待处理原因')
         model, handler, _, _ = spec
         if action == 'recheck' and not handler.enabled():
-            return Response({'code': 409, 'msg': '该类通知恢复尚未启用'}, status=409)
+            return error_from_status(409, '该类通知恢复尚未启用')
         with transaction.atomic():
             row = model.objects.select_for_update().filter(pk=notice_id).first()
             if not row:
-                return Response({'code': 404, 'msg': '待核对通知不存在'}, status=404)
+                return error_from_status(404, '待核对通知不存在')
             if row.status != 'REVIEW' or row.note != expected_note:
-                return Response({'code': 409, 'msg': '待核对状态已变化，请刷新后处理'}, status=409)
+                return error_from_status(409, '待核对状态已变化，请刷新后处理')
             if action == 'recheck' and (not row.account_id or type(row.business_cycle) is not int or row.business_cycle <= 0):
-                return Response({'code': 409, 'msg': '原收件账号或周期未记录，无法自动重核；请核实后结束提醒'}, status=409)
+                return error_from_status(409, '原收件账号或周期未记录，无法自动重核；请核实后结束提醒')
             if action == 'recheck':
                 row.status, row.note, row.completed_at = 'PENDING', '', None
             else:

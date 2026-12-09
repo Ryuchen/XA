@@ -6,6 +6,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated
 from .assignment import selectable_cards
 from .models import SupportContactCard
 from .serializers import SupportContactCardSerializer
+from common.api_envelope import error_from_status
 
 
 class PublicContactCardView(APIView):
@@ -32,9 +33,9 @@ class ContactCardView(APIView):
             try:
                 order = Order.objects.filter(pk=int(order_id), customer_account=request.account).first()
             except (TypeError, ValueError):
-                return Response({'code': 400, 'msg': '订单标识无效'})
+                return error_from_status(400, '订单标识无效')
             if not order:
-                return Response({'code': 404, 'msg': '订单不存在'})
+                return error_from_status(404, '订单不存在')
             # Order contacts must still be bound to an available store staff
             # member, just like the cards offered at order creation.
             cards = selectable_cards().order_by('sort_order', '-updated_at')
@@ -43,7 +44,7 @@ class ContactCardView(APIView):
             try:
                 card = cards.filter(pk=int(card_id)).first()
             except (TypeError, ValueError):
-                return Response({'code': 400, 'msg': '客服标识无效'})
+                return error_from_status(400, '客服标识无效')
             # 原负责客服停用后由当前默认客服接待。
             card = card or cards.first()
         else:

@@ -1,4 +1,4 @@
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .db_conflict import api_lock_conflict
 from stores.db import transaction
 from django.db.models import Q, Sum
@@ -232,7 +232,7 @@ class ClaimsView(APIView):
                     raise ValueError
                 rows = rows.filter(id__lt=before)
         except (TypeError, ValueError):
-            return Response({'code': 400, 'msg': '权益记录页码无效'}, status=400)
+            return error_from_status(400, '权益记录页码无效')
         window = list(rows[:size + 1])
         page = window[:size]
         return Response({'code': 0, 'data': {'items': ClaimSerializer(page, many=True).data,
@@ -358,7 +358,7 @@ class OpenLotteryCampaignsView(APIView):
             if not 1 <= size <= 100 or (before is not None and before < 1):
                 raise ValueError
         except (TypeError, ValueError):
-            return Response({'code': 400, 'msg': '活动列表页码无效'}, status=400)
+            return error_from_status(400, '活动列表页码无效')
         campaigns = _open_lottery_campaigns().order_by('-id')
         if before is not None:
             campaigns = campaigns.filter(id__lt=before)

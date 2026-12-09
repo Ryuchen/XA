@@ -6,6 +6,7 @@ from rest_framework.views import APIView
 from .models import OtpCredential
 from .otp import otp_login_gate
 from .permissions import IsClubAccountAuthenticated
+from common.api_envelope import error_from_status
 
 
 def _no_store(response):
@@ -26,7 +27,7 @@ class OtpSetupView(APIView):
 
     def post(self, request):
         if not isinstance(request.data, Mapping):
-            return _no_store(Response({'code': 400, 'msg': '验证请求格式不正确'}, status=400))
+            return _no_store(error_from_status(400, '验证请求格式不正确'))
         result = otp_login_gate(request.account, request.data, 'setup', setup_only=True)
         if isinstance(result, Response):
             return _no_store(result)
