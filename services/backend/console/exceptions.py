@@ -1,9 +1,8 @@
-from common.api_envelope import STATUS_ERROR_CODES, error_payload
 from rest_framework.views import exception_handler as drf_exception_handler
 
 
 def console_exception_handler(exc, context):
-    """将 DRF 异常统一包成 {code, errorCode, msg, errors}，与前端解包约定一致。"""
+    """将 DRF 异常统一包成 {code, msg, errors}；白名单业务异常额外带 errorCode。"""
     response = drf_exception_handler(exc, context)
     if response is None:
         return None
@@ -22,12 +21,12 @@ def console_exception_handler(exc, context):
     elif isinstance(detail, (list, tuple)) and detail:
         msg = str(detail[0])
 
-    response.data = error_payload(
-        response.status_code,
-        STATUS_ERROR_CODES.get(response.status_code, 'ERROR'),
-        msg,
-        errors=detail,
-    )
+    # 只有白名单里的业务异常才带 errorCode；普通校验错误带通用码会让前端误按业务码分支。
+    response.data = {
+        'code': response.status_code,
+        'msg': msg,
+        'errors': detail,
+    }
     error_code = getattr(exc, 'default_code', None)
     if error_code in ('STORE_CLOSURE_RESTRICTED', 'STORE_CLOSURE_STATUS_UNAVAILABLE',
                       'WALLET_BOOK_WRITE_PAUSED', 'WALLET_BOOK_GATE_UNAVAILABLE', 'WALLET_BOOK_READ_UNAVAILABLE',

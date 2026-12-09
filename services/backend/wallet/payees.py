@@ -10,7 +10,7 @@ from club_accounts.provider_lifecycle import provider_membership_current
 from .book_write_gate import admit_wallet_write
 from .models import WithdrawalAccount, WithdrawRequest
 from .services import get_wallet
-from common.api_envelope import error_from_status
+from common.api_envelope import error_from_status, error_response
 
 
 def serialize_account(row):
@@ -86,8 +86,7 @@ class WithdrawalAccountDetailView(APIView):
             ).first()
             if (row.version if row else 0) != expected or (row.pk if row else 0) != expected_id:
                 transaction.set_rollback(True)
-                return Response({'code': 409, 'errorCode': 'PAYEE_CHANGED',
-                                 'msg': '收款账户已变化，请刷新后核对再操作'})
+                return error_response(409, 'PAYEE_CHANGED', '收款账户已变化，请刷新后核对再操作')
             if delete:
                 if row:
                     row.delete()

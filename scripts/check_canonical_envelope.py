@@ -31,6 +31,8 @@ ALLOWED = {BACKEND / 'common' / 'api_envelope.py'}
 # 错误体允许的键：三件套之外只允许这些业务附加字段。
 ENVELOPE_KEYS = {'code', 'errorCode', 'msg'}
 ALLOWED_EXTRA_KEYS = {'data', 'detail', 'status', 'error', 'fields', 'retryAfter'}
+# 成功体（code 0）可以只有 code/msg，它不承载错误语义，不在这里拦。
+SUCCESS_CODE = 0
 
 RESPONSE_NAMES = {'Response', 'JsonResponse'}
 # 只拦语义无歧义的：给响应加缓存头的 finalize_response 已经统一到 NoStoreCacheMixin。
@@ -79,7 +81,16 @@ def find_issues(path: Path):
         if not isinstance(first, ast.Dict):
             continue
         keys = dict_keys(first)
-        if keys is None or 'errorCode' not in keys or 'msg' not in keys:
+        if keys is None or 'msg' not in keys:
+            continue
+        if 'errorCode' not in keys:
+            # 迁移后仍手写 {code, msg} 的，就是又回到了旧外壳。
+            code = first.values[keys.index('code')] if 'code' in keys else None
+            if isinstance(code, ast.Constant) and code.value == SUCCESS_CODE:
+                continue
+            if 'code' not in keys:
+                continue
+            issues.append(f'第 {node.lineno} 行：旧错误体（缺 errorCode）{sorted(keys)}')
             continue
         if not set(keys) <= ENVELOPE_KEYS | ALLOWED_EXTRA_KEYS:
             continue
@@ -134,7 +145,8 @@ def main() -> int:
         print(f'  {app}: {now} 处（基线 {allowed}）')
         for rel, issue in items[:3]:
             print(f'    {rel} {issue}')
-    print('改法：错误响应用 common.api_envelope 的 error_response()/fail()，')
+    print('改法：错误响应用 common.api_envelope 的 error_response()/fail()/error_from_status()；')
+    print('      error_from_status() 是旧接口迁移期的缺省写法（业务码按 HTTP 状态给名）。')
     print('普通 JSON 用 json_response()，不回缓存用 NoStoreCacheMixin。')
     return 1
 

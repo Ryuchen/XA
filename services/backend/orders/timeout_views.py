@@ -4,7 +4,7 @@ from rest_framework.views import APIView
 
 from console.permissions import IsConsoleUser, get_account_permissions
 from console.pagination import ConsolePagination
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import OrderTimeoutConfigHistory
 from .timeout import current_timeout_config
 
@@ -18,15 +18,15 @@ class OrderTimeoutConfigView(APIView):
 
     def get(self, request):
         if 'order:view' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权查看待接单时限'}, status=403)
+            return error_from_status(403, '无权查看待接单时限')
         return Response({'code': 0, 'data': config_response(current_timeout_config())})
 
     def put(self, request):
         if not {'order:view', 'order:timeout'}.issubset(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权修改待接单时限'}, status=403)
+            return error_from_status(403, '无权修改待接单时限')
         minutes, revision = request.data.get('minutes'), request.data.get('revision')
         if type(minutes) is not int or not 1 <= minutes <= 1440 or type(revision) is not int or revision < 0:
-            return Response({'code': 400, 'msg': '时限须为 1 至 1440 的整数分钟，版本号须为非负整数'}, status=400)
+            return error_from_status(400, '时限须为 1 至 1440 的整数分钟，版本号须为非负整数')
         with transaction.atomic():
             row = current_timeout_config(lock=True)
             if row.revision != revision:
@@ -46,7 +46,7 @@ class OrderTimeoutConfigHistoryView(APIView):
 
     def get(self, request):
         if 'audit:view' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权查看时限变更记录'}, status=403)
+            return error_from_status(403, '无权查看时限变更记录')
         paginator = ConsolePagination()
         rows = paginator.paginate_queryset(OrderTimeoutConfigHistory.objects.order_by('-revision'), request, view=self)
         return paginator.get_paginated_response([{

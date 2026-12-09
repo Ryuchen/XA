@@ -3,7 +3,10 @@ import json
 from django.test import SimpleTestCase
 
 from common.errors import DomainError
-from common.api_envelope import django_error_response, error_from, error_payload, error_response, fail, json_response
+from common.api_envelope import (
+    STATUS_ERROR_CODES, django_error_response, error_from, error_from_status, error_payload,
+    error_response, fail, json_response,
+)
 
 
 class ErrorPayloadTests(SimpleTestCase):
@@ -45,6 +48,24 @@ class ErrorPayloadTests(SimpleTestCase):
         self.assertEqual(
             response.data, error_response(503, 'UNAVAILABLE', '暂不可用').data,
         )
+
+    def test_error_from_status_names_the_code_by_http_status(self):
+        response = error_from_status(404, '门店不存在')
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            response.data, {'code': 404, 'errorCode': 'NOT_FOUND', 'msg': '门店不存在'},
+        )
+
+    def test_error_from_status_keeps_extra_fields(self):
+        response = error_from_status(409, '冲突', data={'id': 7})
+        self.assertEqual(response.data['errorCode'], 'CONFLICT')
+        self.assertEqual(response.data['data'], {'id': 7})
+
+    def test_every_status_error_code_is_upper_snake(self):
+        for status, code in STATUS_ERROR_CODES.items():
+            self.assertGreaterEqual(status, 400)
+            self.assertEqual(code, code.upper())
+            self.assertRegex(code, r'^[A-Z][A-Z_]+$')
 
     def test_fail_requires_business_code(self):
         with self.assertRaises(TypeError):

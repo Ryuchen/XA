@@ -8,7 +8,7 @@ from rest_framework.views import APIView
 
 from console.pagination import ConsolePagination
 from console.permissions import IsConsoleUser, get_account_permissions
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .payment_fee_policy_models import PaymentFeePolicy, PaymentFeePolicyHistory
 from .payment_fee_quote import PaymentFeeQuoteError, quote_payment_fee
 
@@ -56,16 +56,16 @@ class PaymentFeePolicyView(APIView):
 
     def get(self, request):
         if 'payment_fee:view' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权查看支付费率配置'}, status=403)
+            return error_from_status(403, '无权查看支付费率配置')
         return Response({'code': 0, 'data': _data(PaymentFeePolicy.objects.filter(pk=1).first())})
 
     def put(self, request):
         if not {'payment_fee:view', 'payment_fee:edit'}.issubset(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权修改支付费率配置'}, status=403)
+            return error_from_status(403, '无权修改支付费率配置')
         try:
             revision, merchant_id, appid, rate, basis, rounding = _parse(request.data)
         except ValueError as exc:
-            return Response({'code': 400, 'msg': str(exc)}, status=400)
+            return error_from_status(400, str(exc))
         with transaction.atomic():
             PaymentFeePolicy.objects.get_or_create(pk=1)
             row = PaymentFeePolicy.objects.select_for_update().get(pk=1)
@@ -86,7 +86,7 @@ class PaymentFeePolicyHistoryView(APIView):
 
     def get(self, request):
         if 'payment_fee:view' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权查看支付费率配置'}, status=403)
+            return error_from_status(403, '无权查看支付费率配置')
         paginator = ConsolePagination()
         rows = paginator.paginate_queryset(PaymentFeePolicyHistory.objects.order_by('-revision'), request, view=self)
         return paginator.get_paginated_response([{**_data(row), 'operator_name': row.operator_name,
@@ -98,17 +98,17 @@ class PaymentFeePolicyPreviewView(APIView):
 
     def post(self, request):
         if 'payment_fee:view' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权查看支付费率配置'}, status=403)
+            return error_from_status(403, '无权查看支付费率配置')
         amount = request.data.get('service_fen')
         if type(amount) is not int or not 0 < amount <= 2147483647:
-            return Response({'code': 400, 'msg': '服务金额须为有效的人民币分'}, status=400)
+            return error_from_status(400, '服务金额须为有效的人民币分')
         row = PaymentFeePolicy.objects.filter(pk=1).first()
         if not row or not row.revision:
-            return Response({'code': 409, 'msg': '请先配置费率'}, status=409)
+            return error_from_status(409, '请先配置费率')
         try:
             quote = quote_payment_fee(service_fen=amount, rate_numerator=row.rate_millionths,
                 rate_denominator=RATE_DENOMINATOR, fee_basis=row.fee_basis, rounding=row.rounding)
         except PaymentFeeQuoteError:
-            return Response({'code': 400, 'msg': '金额超出支持范围'}, status=400)
+            return error_from_status(400, '金额超出支持范围')
         return Response({'code': 0, 'data': {'revision': row.revision, 'service_fen': quote.service_fen,
             'fee_fen': quote.estimated_fee_fen, 'total_fen': quote.payment_total_fen}})

@@ -34,7 +34,7 @@ from wallet.services import (
 from common.logging_utils import log_money_event, new_trace_id
 from common.media import build_media_url
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .traffic import OrderTrafficThrottle
 from .capacity import current_capacity_limit
 from .h5_order_admission import h5_order_entitlement_response, require_h5_order_entitlement
@@ -351,7 +351,7 @@ class ServiceListView(APIView):
             value = request.query_params.get(key)
             if value:
                 if key == "gameplay" and not value.isdigit():
-                    return Response({"code": 400, "msg": "玩法参数无效"}, status=400)
+                    return error_from_status(400, "玩法参数无效")
                 services = services.filter(**{key: value})
         category = request.query_params.get("category", "").upper()
         if category == "GIFT":
@@ -369,12 +369,12 @@ class ServiceListView(APIView):
         coupon_id = request.query_params.get("coupon_id")
         if coupon_id:
             if account is None:
-                return Response({"code": 401, "msg": "登录后可查看优惠券适用套餐"}, status=401)
+                return error_from_status(401, "登录后可查看优惠券适用套餐")
             if not coupon_id.isascii() or not coupon_id.isdigit() or len(coupon_id) > 18:
-                return Response({"code": 400, "msg": "优惠券参数无效"})
+                return error_from_status(400, "优惠券参数无效")
             coupon = usable_coupons(account).filter(pk=int(coupon_id)).first()
             if not coupon:
-                return Response({"code": 400, "msg": "优惠券已不可用，请返回我的券重新查看"})
+                return error_from_status(400, "优惠券已不可用，请返回我的券重新查看")
             services = [service for service in services if applies_to(coupon.coupon, service)]
         serializer = ServiceItemSerializer(services, many=True, context={"catalog_coin_units": order_amount_units()})
         return Response({"code": 0, "data": serializer.data})
@@ -409,17 +409,17 @@ class ServiceDetailView(APIView):
         try:
             service = ServiceItem.objects.filter(visible_service_q(), account_service_q(account)).get(id=service_id)
         except ServiceItem.DoesNotExist:
-            return Response({"code": 404, "msg": "服务不存在"})
+            return error_from_status(404, "服务不存在")
         coupon_id = request.query_params.get("coupon_id")
         coupon = None
         if coupon_id:
             if account is None:
-                return Response({"code": 401, "msg": "登录后可查看优惠券适用套餐"}, status=401)
+                return error_from_status(401, "登录后可查看优惠券适用套餐")
             if not coupon_id.isascii() or not coupon_id.isdigit() or len(coupon_id) > 18:
-                return Response({"code": 400, "msg": "优惠券参数无效"})
+                return error_from_status(400, "优惠券参数无效")
             coupon = usable_coupons(account).filter(pk=int(coupon_id)).first()
             if not coupon or not applies_to(coupon.coupon, service):
-                return Response({"code": 400, "msg": "优惠券已不可用或不适用于此套餐，请返回重新选择"})
+                return error_from_status(400, "优惠券已不可用或不适用于此套餐，请返回重新选择")
         return Response(
             {
                 "code": 0,
@@ -492,13 +492,13 @@ class FavoriteToggleView(APIView):
     def post(self, request):
         service_id = request.data.get("service_id")
         if not service_id:
-            return Response({"code": 400, "msg": "缺少 service_id"})
+            return error_from_status(400, "缺少 service_id")
         try:
             service = ServiceItem.objects.filter(visible_service_q(), account_service_q(request.account)).get(
                 id=service_id
             )
         except ServiceItem.DoesNotExist:
-            return Response({"code": 404, "msg": "服务不存在"})
+            return error_from_status(404, "服务不存在")
 
         favorite = ServiceFavorite.objects.filter(
             account=request.account,
@@ -559,9 +559,9 @@ class RankingView(APIView):
         # personal order statistics are core business and remain available.
         admission, _ = check_license_benefits("ACHIEVEMENTS_RANKINGS")
         if admission == "UNKNOWN":
-            return Response({"code": 503, "msg": "暂时无法核验门店授权，请联系平台后重试"}, status=503)
+            return error_from_status(503, "暂时无法核验门店授权，请联系平台后重试")
         if admission != "ALLOW":
-            return Response({"code": 403, "msg": "门店授权暂不允许查看排行榜，请联系门店管理员"}, status=403)
+            return error_from_status(403, "门店授权暂不允许查看排行榜，请联系门店管理员")
         period = request.query_params.get("period", "month")
         if period not in ("day", "week", "month"):
             period = "month"
@@ -706,7 +706,7 @@ class OrderListView(APIView):
                 orders = Order.objects.filter(ownership).distinct()
         elif account.account_type == ClubAccount.AccountType.STAFF:
             if "order:view" not in get_account_permissions(account):
-                return Response({"code": 403, "msg": "无订单查看权限"}, status=403)
+                return error_from_status(403, "无订单查看权限")
             orders = Order.objects.all()
             context["_staff_order_view"] = True
         else:
@@ -721,14 +721,7 @@ class OrderListView(APIView):
                 # 不认识的筛选值以前会被静默忽略，于是前端拼错一个 status
                 # （例如把 in_progress 写成 in_service）就会拿到「全部订单」，
                 # 看上去像后端漏了过滤，实则是契约没对齐。直接报错，问题当场暴露。
-                return Response(
-                    {
-                        "code": 400,
-                        "msg": (
-                            f"不支持的订单状态筛选：{status_filter}；可选值 all/{'/'.join(ORDER_STATUS_FILTER_MAP)}"
-                        ),
-                    }
-                )
+                return error_from_status(400, f"不支持的订单状态筛选：{status_filter}；可选值 all/{'/'.join(ORDER_STATUS_FILTER_MAP)}")
             orders = orders.filter(status=backend_status)
 
         paginated = (
@@ -740,7 +733,7 @@ class OrderListView(APIView):
             page_value = request.query_params.get("page", "1")
             size_value = request.query_params.get("page_size", "20")
             if any(not value.isascii() or not value.isdigit() or int(value) < 1 for value in (page_value, size_value)):
-                return Response({"code": 400, "msg": "页码和每页数量须为正整数"}, status=400)
+                return error_from_status(400, "页码和每页数量须为正整数")
             page, page_size = int(page_value), min(int(size_value), 100)
             query = request.query_params.get("q", "").strip()
             if query:
@@ -757,12 +750,12 @@ class OrderListView(APIView):
                         key
                     ]
                 ):
-                    return Response({"code": 400, "msg": "订单资格筛选参数无效"}, status=400)
+                    return error_from_status(400, "订单资格筛选参数无效")
                 orders = orders.filter(**{"provider_requirement_snapshot__" + key: value})
         game = request.query_params.get("game_category", "")
         if game:
             if not game.isascii() or not game.isdigit():
-                return Response({"code": 400, "msg": "游戏类目参数无效"}, status=400)
+                return error_from_status(400, "游戏类目参数无效")
             if paid_scope_enabled():
                 orders = orders.filter(
                     Q(paid_service_scope__scope__game_category_id=int(game))
@@ -885,7 +878,7 @@ class OrderDetailView(APIView):
         elif account.account_type != ClubAccount.AccountType.STAFF:
             orders = orders.none()
         elif "order:view" not in get_account_permissions(account):
-            return Response({"code": 403, "msg": "无订单查看权限"}, status=403)
+            return error_from_status(403, "无订单查看权限")
         order = (
             orders.select_related(
                 "customer",
@@ -932,7 +925,7 @@ class OrderDetailView(APIView):
                     _provider_pool_refund_deficits=read_state.refund_deficits,
                 )
         if order is None:
-            return Response({"code": 404, "msg": "订单不存在或无权查看"}, status=404)
+            return error_from_status(404, "订单不存在或无权查看")
         data = OrderSerializer(order, context=context).data
         if (
             account.account_type == ClubAccount.AccountType.BOSS
@@ -964,7 +957,7 @@ class CreateOrderView(APIView):
     @h5_order_entitlement_response
     def post(self, request):
         if isinstance(request.data, Mapping) and "card_id" in request.data:
-            return Response({"code": 400, "msg": "店存卡订单付款尚未开放"}, status=400)
+            return error_from_status(400, "店存卡订单付款尚未开放")
         return self._post_order(request)
 
     def _post_order(self, request, *, card_id=None):
@@ -988,7 +981,7 @@ class CreateOrderView(APIView):
                 service_id = rest_serializers.IntegerField(min_value=1).run_validation(request.data.get("service_id"))
                 service = ServiceItem.objects.filter(pk=service_id, is_active=True).first()
                 if not service:
-                    return Response({"code": 404, "msg": "服务不存在或不可用"}, status=404)
+                    return error_from_status(404, "服务不存在或不可用")
                 # Dispatch mutex rows must exist before entering the business
                 # transaction; never create an FK row while holding service or wallet locks.
                 raw_ids = request.data.get("provider_ids")
@@ -1013,9 +1006,9 @@ class CreateOrderView(APIView):
                     with checkout(account=request.account, service=service):
                         return self._post_impl(request, book_admitted=True)
             except rest_serializers.ValidationError as exc:
-                return Response({"code": 400, "msg": _format_serializer_errors(exc.detail)}, status=400)
+                return error_from_status(400, _format_serializer_errors(exc.detail))
             except (ValueError, ProviderLifecycleError) as exc:
-                return Response({"code": 409, "msg": str(exc)}, status=409)
+                return error_from_status(409, str(exc))
         if getattr(settings, "PROVIDER_LIFECYCLE_INTEGRATION_ENABLED", False):
             raw_ids = request.data.get("provider_ids")
             if raw_ids is None:
@@ -1029,7 +1022,7 @@ class CreateOrderView(APIView):
                     request._ordinary_referral_lifecycle = snapshot
                     return self._post_impl(request, book_admitted=True, card_id=card_id)
             except (ProviderLifecycleError, ValueError) as exc:
-                return Response({"code": 409, "msg": str(exc)}, status=409)
+                return error_from_status(409, str(exc))
         return self._post_impl(request, card_id=card_id)
 
     def _post_impl(self, request, *, book_admitted=False, card_id=None):
@@ -1045,7 +1038,7 @@ class CreateOrderView(APIView):
                 for error in errors.get(api_settings.NON_FIELD_ERRORS_KEY, ())
             ):
                 return error_response(503, "GRAB_WINDOW_UNAVAILABLE", "抢单暂不可用，请稍后下单或联系客服")
-            return Response({"code": 400, "msg": _format_serializer_errors(errors)})
+            return error_from_status(400, _format_serializer_errors(errors))
 
         data = serializer.validated_data
         if card_id is not None:
@@ -1092,7 +1085,7 @@ class CreateOrderView(APIView):
         gift_balance_amount = serializer.validated_data["gift_balance_amount"]
         compensation_balance_amount = serializer.validated_data["compensation_balance_amount"]
         if gift_balance_amount + compensation_balance_amount > amount:
-            return Response({"code": 400, "msg": "赠送和赔付不能超过应付金额"})
+            return error_from_status(400, "赠送和赔付不能超过应付金额")
         provider = serializer.validated_data.get("provider")
         providers = serializer.validated_data["providers"]
         provider_accounts = serializer.validated_data["provider_accounts"]
@@ -1120,7 +1113,7 @@ class CreateOrderView(APIView):
                     request.account, serializer.validated_data, points_token
                 )
             except rest_serializers.ValidationError as exc:
-                return Response({"code": 400, "msg": _format_serializer_errors(exc.detail)}, status=400)
+                return error_from_status(400, _format_serializer_errors(exc.detail))
             pool_requested = (
                 serializer.validated_data["dispatch_mode"] == "AUTO_GRAB"
                 or serializer.validated_data["dispatch_route"] == Order.DispatchRoute.STAFF
@@ -1233,7 +1226,7 @@ class CreateOrderView(APIView):
                 idempotent_hit=True,
                 reason=replay_reason,
             )
-            return Response({"code": 409, "msg": replay_reason})
+            return error_from_status(409, replay_reason)
 
         paid_scope = capture_paid_scope(service)
         native_subsidy_checkout = bool(
@@ -1250,9 +1243,9 @@ class CreateOrderView(APIView):
                 try:
                     eligible = lock_active_provider_operations(provider_accounts)
                 except ProviderLifecycleError:
-                    return Response({"code": 503, "msg": "陪玩状态暂不可核验，请稍后重试"}, status=503)
+                    return error_from_status(503, "陪玩状态暂不可核验，请稍后重试")
                 if not eligible:
-                    return Response({"code": 409, "msg": "陪玩门店身份已变化，请重新选择"}, status=409)
+                    return error_from_status(409, "陪玩门店身份已变化，请重新选择")
             current_owner = Q(account_id=request.account.pk)
             if request.legacy_user:
                 current_owner |= Q(user_id=request.legacy_user.pk)
@@ -1308,15 +1301,13 @@ class CreateOrderView(APIView):
                 or current_terms != service_terms(service)
                 or any(current_terms[key] != value for key, value in expected_service.items())
             ):
-                return Response(
-                    {"code": 400, "errorCode": "SERVICE_CHANGED", "msg": "商品信息已变化，请刷新报价后重新确认"}
-                )
+                return error_response(400, "SERVICE_CHANGED", "商品信息已变化，请刷新报价后重新确认")
             try:
                 lock_and_validate(
                     locked_service, {"game_region": game_region, "game_nickname": game_nickname, "game_uid": game_uid}
                 )
             except rest_serializers.ValidationError as exc:
-                return Response({"code": 400, "msg": _format_serializer_errors(exc.detail)}, status=400)
+                return error_from_status(400, _format_serializer_errors(exc.detail))
             if paid_scope is not None:
                 ServiceItem.objects.select_for_update().get(pk=service.pk)
             if serializer.validated_data.get("discount_selection_token"):
@@ -1336,20 +1327,20 @@ class CreateOrderView(APIView):
                         p.account_id: p for p in lock_providers([account.pk for account in provider_accounts])
                     }
                 except ValueError as exc:
-                    return Response({"code": 409, "msg": str(exc)}, status=409)
+                    return error_from_status(409, str(exc))
             for selected_account in provider_accounts:
                 current_profile = EscortProfile.objects.select_related("account", "user", "level").get(
                     account=selected_account
                 )
                 if current_profile.status == EscortProfile.Status.OFFLINE:
-                    return Response({"code": 400, "msg": "指定的大神当前不可接单"})
+                    return error_from_status(400, "指定的大神当前不可接单")
                 reason = current_profile.order_acceptance_error(
                     service, provider_gender=provider_gender, allow_refund_recovery=True
                 )
                 if reason:
-                    return Response({"code": 400, "msg": reason})
+                    return error_from_status(400, reason)
                 if count_capacity_orders(selected_account) >= current_capacity_limit():
-                    return Response({"code": 400, "msg": "该大神接单名额已满，请重新选择"})
+                    return error_from_status(400, "该大神接单名额已满，请重新选择")
             if getattr(settings, "GAME_COMMISSION_PAYMENT_ENABLED", False):
                 try:
                     if commission_pending:
@@ -1400,7 +1391,7 @@ class CreateOrderView(APIView):
                 try:
                     validate(referral_lifecycle, buyer_locked, request.legacy_user, provider_accounts)
                 except ValueError as exc:
-                    return Response({"code": 409, "msg": str(exc)}, status=409)
+                    return error_from_status(409, str(exc))
             native_subsidy_profile = None
             if native_subsidy_checkout:
                 native_subsidy_profile = (
@@ -1410,7 +1401,7 @@ class CreateOrderView(APIView):
             if card_id is None:
                 wallet = get_wallet(account=request.account, user=request.legacy_user, for_update=True)
                 if not wallet.is_active:
-                    return Response({"code": 403, "msg": "钱包不可用"})
+                    return error_from_status(403, "钱包不可用")
             else:
                 amount, card_funding = lock_card_for_order(request.account, card_id, locked_service, original_amount)
                 if amount != original_amount:
@@ -1446,16 +1437,12 @@ class CreateOrderView(APIView):
             if expected_amount is not None and expected_amount != convert_coin_units(
                 quoted_amount, LEGACY_COIN_UNITS, units
             ):
-                return Response(
-                    {"code": 409, "errorCode": "PRICE_CHANGED", "msg": "价格或优惠已变化，请刷新报价后重新确认"}
-                )
+                return error_response(409, "PRICE_CHANGED", "价格或优惠已变化，请刷新报价后重新确认")
             if expected_quote is not None and any(
                 convert_coin_units(data[key], LEGACY_COIN_UNITS, units) != value
                 for key, value in expected_quote.items()
             ):
-                return Response(
-                    {"code": 400, "errorCode": "PRICE_CHANGED", "msg": "价格或优惠已变化，请刷新报价后重新确认"}
-                )
+                return error_response(400, "PRICE_CHANGED", "价格或优惠已变化，请刷新报价后重新确认")
             native_subsidy = units != LEGACY_COIN_UNITS and bool(safe_box_subsidy_basis)
             if native_subsidy:
                 if not subsidy_capture_enabled() or not provider or len(providers) != 1:
@@ -1561,19 +1548,17 @@ class CreateOrderView(APIView):
                 and native_points_provider is None
                 and (points_quote or funding_allocated and precise_provider is None)
             ):
-                return Response({"code": 409, "msg": "该付款方式的钱包记账单位待核对"}, status=409)
+                return error_from_status(409, "该付款方式的钱包记账单位待核对")
             wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
             if wallet is not None and wallet.balance < wallet_amount:
-                return Response({"code": 400, "msg": f"{current_currency_name()}不足，请联系企业微信客服充值"})
+                return error_from_status(400, f"{current_currency_name()}不足，请联系企业微信客服充值")
 
             # The committed value observed here is the new order's immutable
             # snapshot; configuration edits need not serialize all payments.
             timeout_minutes = current_timeout_config().minutes
             expected_timeout = serializer.validated_data.get("expected_timeout_minutes")
             if expected_timeout is not None and expected_timeout != timeout_minutes:
-                return Response(
-                    {"code": 409, "errorCode": "TIMEOUT_CHANGED", "msg": "待接单时限已变化，请刷新后重新确认"}
-                )
+                return error_response(409, "TIMEOUT_CHANGED", "待接单时限已变化，请刷新后重新确认")
 
             discount_token = serializer.validated_data.get("discount_selection_token")
             if discount_token:
@@ -1656,7 +1641,7 @@ class CreateOrderView(APIView):
                     idempotent_hit=True,
                     reason=reason,
                 )
-                return Response({"code": 409, "msg": reason})
+                return error_from_status(409, reason)
 
             support_contact = (
                 selected_card(support_contact.pk, lock=True, expected_staff_id=support_contact.staff_account_id)
@@ -1869,7 +1854,7 @@ class CreateOrderView(APIView):
                     )
                 except IllegalTransitionError as exc:
                     transaction.set_rollback(True)
-                    return Response({"code": 400, "msg": str(exc) or "指定陪玩失败"})
+                    return error_from_status(400, str(exc) or "指定陪玩失败")
 
                 if assignment_notice_enabled():
                     assignment_log = (
@@ -1979,9 +1964,9 @@ class StoreCardOrderCreateView(CreateOrderView):
     def post(self, request):
 
         if request.account.account_type != ClubAccount.AccountType.BOSS:
-            return Response({"code": 403, "msg": "仅店存卡所属老板可以付款或核对原订单"}, status=403)
+            return error_from_status(403, "仅店存卡所属老板可以付款或核对原订单")
         if not isinstance(request.data, Mapping):
-            return Response({"code": 400, "msg": "请提供店存卡付款资料"}, status=400)
+            return error_from_status(400, "请提供店存卡付款资料")
         request_id = request.data.get("client_request_id")
         if (
             not isinstance(request_id, str)
@@ -1989,7 +1974,7 @@ class StoreCardOrderCreateView(CreateOrderView):
             or request_id != request_id.strip()
             or request_id.startswith(DERIVED_KEY_PREFIX)
         ):
-            return Response({"code": 400, "msg": "请提供有效的原交易编号"}, status=400)
+            return error_from_status(400, "请提供有效的原交易编号")
         result = self._post_selected_card(request)
         if result.data.get("errorCode") == "FUND_ALREADY_PROCESSED":
             try:
@@ -2005,7 +1990,7 @@ class StoreCardOrderCreateView(CreateOrderView):
     def _post_selected_card(self, request):
 
         if getattr(settings, "PREPAID_CARD_ENABLED", False) is not True:
-            return Response({"code": 403, "msg": "店存卡付款尚未开放"}, status=403)
+            return error_from_status(403, "店存卡付款尚未开放")
         data = request.data
         if "points_checkout_test_token" in data or "preview_points_hundredths" in data:
             raise StoreCardOrderConflict("店存卡付款暂不支持积分抵扣")
@@ -2015,13 +2000,13 @@ class StoreCardOrderCreateView(CreateOrderView):
             type(data.get(field)) is not int or not 0 < data[field] < 2**63
             for field in ("card_id", "service_id", "provider_id")
         ):
-            return Response({"code": 400, "msg": "请选择本店店存卡、服务和一名陪玩"}, status=400)
+            return error_from_status(400, "请选择本店店存卡、服务和一名陪玩")
         if (
             data.get("dispatch_mode") != "BOSS_SELECT"
             or type(data.get("expected_amount")) is not int
             or data["expected_amount"] <= 0
         ):
-            return Response({"code": 400, "msg": "请指定一名陪玩并确认实付卡价"}, status=400)
+            return error_from_status(400, "请指定一名陪玩并确认实付卡价")
         if type(data.get("coin_units_per_coin")) is not int or data["coin_units_per_coin"] != LEGACY_COIN_UNITS:
             return error_response(409, "WALLET_UNIT_CHANGED", "请按当前店存卡订单记账单位确认价格")
         store = current_store()
@@ -2059,7 +2044,7 @@ class ResolveOrderRequestView(APIView):
     def post(self, request):
 
         if request.account.account_type != ClubAccount.AccountType.BOSS:
-            return Response({"code": 403, "msg": "仅下单老板可以核对请求"}, status=403)
+            return error_from_status(403, "仅下单老板可以核对请求")
         request_id = request.data.get("client_request_id")
         payload = request.data.get("payload")
         if (
@@ -2071,7 +2056,7 @@ class ResolveOrderRequestView(APIView):
             or not isinstance(payload, dict)
             or payload.get("client_request_id") != request_id
         ):
-            return Response({"code": 400, "msg": "请提供原下单请求和有效交易编号"}, status=400)
+            return error_from_status(400, "请提供原下单请求和有效交易编号")
         # Preserve any deployment SCRIPT_NAME prefix used by the original URL.
         create_path = request.path[: -len("resolve/")]
         fingerprint = fingerprint_for(create_path, payload)
@@ -2115,7 +2100,7 @@ class OrderDiscountOptionsPreviewView(APIView):
         if not getattr(settings, "DISCOUNT_OPTIONS_PREVIEW_ENABLED", False) and not payment_enabled:
             return error_response(404, "DISCOUNT_PREVIEW_DISABLED", "优惠组合预览尚未开放")
         if request.account.account_type != ClubAccount.AccountType.BOSS:
-            return Response({"code": 403, "msg": "仅老板本人可查看优惠组合"}, status=403)
+            return error_from_status(403, "仅老板本人可查看优惠组合")
         return self._preview(request, payment_enabled)
 
     @wallet_book_read
@@ -2126,14 +2111,14 @@ class OrderDiscountOptionsPreviewView(APIView):
                 request.data.get("game_rounds", 1)
             )
         except rest_serializers.ValidationError:
-            return Response({"code": 400, "msg": "请选择有效的服务及数量"}, status=400)
+            return error_from_status(400, "请选择有效的服务及数量")
         service = (
             ServiceItem.objects.filter(visible_service_q(), pk=service_id)
             .select_related("service_category", "gameplay")
             .first()
         )
         if service is None:
-            return Response({"code": 404, "msg": "服务不存在或不可用"}, status=404)
+            return error_from_status(404, "服务不存在或不可用")
         if (
             is_experience(service)
             or (service.service_category_id and service.service_category.is_gift)
@@ -2188,12 +2173,12 @@ class OrderQuoteView(APIView):
             if not getattr(settings, "POINTS_REDEMPTION_PREVIEW_ENABLED", False):
                 return error_response(400, "POINTS_PREVIEW_DISABLED", "积分试算尚未开放")
             if request.account.account_type != ClubAccount.AccountType.BOSS:
-                return Response({"code": 403, "msg": "仅老板本人可查看积分试算"}, status=403)
+                return error_from_status(403, "仅老板本人可查看积分试算")
             if type(selected_points) is not int or not 0 <= selected_points <= 2147483647:
-                return Response({"code": 400, "msg": "请选择有效的积分数量"}, status=400)
+                return error_from_status(400, "请选择有效的积分数量")
         serializer = CreateOrderSerializer(data=request.data, context={"request": request})
         if not serializer.is_valid():
-            return Response({"code": 400, "msg": _format_serializer_errors(serializer.errors)})
+            return error_from_status(400, _format_serializer_errors(serializer.errors))
 
         data = serializer.validated_data
         book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
@@ -2247,7 +2232,7 @@ class OrderQuoteView(APIView):
                                     data, request.account, formal_payable
                                 )
                     except rest_serializers.ValidationError as exc:
-                        return Response({"code": 409, "msg": _format_serializer_errors(exc.detail)}, status=409)
+                        return error_from_status(409, _format_serializer_errors(exc.detail))
                     points_preview.update(
                         checkout_test_token=token,
                         checkout_test_only=False,
@@ -2279,7 +2264,7 @@ class OrderQuoteView(APIView):
                             account_id=account_id,
                         )
                     except rest_serializers.ValidationError as exc:
-                        return Response({"code": 409, "msg": _format_serializer_errors(exc.detail)}, status=409)
+                        return error_from_status(409, _format_serializer_errors(exc.detail))
                     points_preview["payment_available"] = points_funding["balance_sufficient"]
                 precise_provider = None
                 store_funding_required = 0
@@ -2402,7 +2387,7 @@ class GiftContextView(APIView):
                     provider_id=request.query_params.get("provider_id"),
                 )
         except rest_serializers.ValidationError as exc:
-            return Response({"code": 400, "msg": str(exc.detail[0])})
+            return error_from_status(400, str(exc.detail[0]))
         gifts = (
             ServiceItem.objects.filter(
                 is_active=True,
@@ -2487,14 +2472,14 @@ class TipOrderView(APIView):
 
     def create_one(self, request, order_id=None, *, book_admitted=False, feed_publication=None):
         if request.account.account_type != ClubAccount.AccountType.BOSS:
-            return Response({"code": 403, "msg": "仅老板可以赠送礼物"})
+            return error_from_status(403, "仅老板可以赠送礼物")
         try:
             gift_service_id = positive_id(request.data.get("gift_service_id"), "礼物")
         except rest_serializers.ValidationError as exc:
-            return Response({"code": 400, "msg": str(exc.detail[0])})
+            return error_from_status(400, str(exc.detail[0]))
         quantity = request.data.get("quantity", 1)
         if type(quantity) is not int or not 1 <= quantity <= MAX_GIFT_QUANTITY:
-            return Response({"code": 400, "msg": f"赠送数量须为 1–{MAX_GIFT_QUANTITY} 的整数"})
+            return error_from_status(400, f"赠送数量须为 1–{MAX_GIFT_QUANTITY} 的整数")
 
         trace_id = new_trace_id()
         # 只读探测重放：首单成功后余额已扣，重放会先撞「余额不足」返回 400，
@@ -2511,7 +2496,7 @@ class TipOrderView(APIView):
                 idempotent_hit=True,
                 reason=replay_reason,
             )
-            return Response({"code": 409, "msg": replay_reason})
+            return error_from_status(409, replay_reason)
 
         selected_id = (
             feed_publication.approval.review.author_id
@@ -2525,12 +2510,12 @@ class TipOrderView(APIView):
             elif isinstance(request, LineRequest):
                 lifecycle_participants = request.lifecycle_participants
                 if lifecycle_participants is None:
-                    return Response({"code": 503, "msg": "陪玩账号状态暂不可核验，请联系客服"}, status=503)
+                    return error_from_status(503, "陪玩账号状态暂不可核验，请联系客服")
             else:
                 try:
                     lifecycle_participants = participants(request, order_id)
                 except rest_serializers.ValidationError as exc:
-                    return Response({"code": 400, "msg": str(exc.detail[0])})
+                    return error_from_status(400, str(exc.detail[0]))
 
         if feed_publication is not None:
             ensure_provider_dispatch_locks([selected_id], include_capacity=False)
@@ -2541,9 +2526,9 @@ class TipOrderView(APIView):
                 try:
                     active = lock_and_check(*lifecycle_participants)
                 except ProviderLifecycleError:
-                    return Response({"code": 503, "msg": "陪玩账号状态暂不可核验，请联系客服"}, status=503)
+                    return error_from_status(503, "陪玩账号状态暂不可核验，请联系客服")
                 if not active:
-                    return Response({"code": 409, "msg": "收礼陪玩状态已变化，请重新选择"}, status=409)
+                    return error_from_status(409, "收礼陪玩状态已变化，请重新选择")
             if getattr(settings, "PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED", False):
                 lock_payment_refund_events()
             if feed_publication is not None:
@@ -2583,24 +2568,24 @@ class TipOrderView(APIView):
                 if feed_publication is None:
                     gift_service = gift_catalog.get(pk=gift_service_id)
             except rest_serializers.ValidationError as exc:
-                return Response({"code": 400, "msg": str(exc.detail[0])})
+                return error_from_status(400, str(exc.detail[0]))
             except ServiceItem.DoesNotExist:
-                return Response({"code": 400, "msg": "礼物不存在或已下架"})
+                return error_from_status(400, "礼物不存在或已下架")
             if not gift_available(gift_service):
-                return Response({"code": 400, "msg": "该限定礼物不在售卖时间内或价格未符合起步价"})
+                return error_from_status(400, "该限定礼物不在售卖时间内或价格未符合起步价")
             try:
                 title = naming_title(request.data.get("naming_title", ""), required=gift_service.gift_naming_days > 0)
             except rest_serializers.ValidationError as exc:
-                return Response({"code": 400, "msg": str(exc.detail[0])})
+                return error_from_status(400, str(exc.detail[0]))
             if selected_id is None and len(recipients) > 1:
-                return Response({"code": 400, "msg": "请选择本次服务的收礼陪玩"})
+                return error_from_status(400, "请选择本次服务的收礼陪玩")
             profile = (
                 next((item for item in recipients if item.account_id == int(selected_id)), recipients[0])
                 if selected_id is not None
                 else recipients[0]
             )
             if lifecycle_participants and profile.account_id != lifecycle_participants[0].pk:
-                return Response({"code": 409, "msg": "收礼陪玩已变化，请重新选择"}, status=409)
+                return error_from_status(409, "收礼陪玩已变化，请重新选择")
             if deficit_protected():
                 # Deposit-refund applications lock the profile before its provider account.
                 profile = EscortProfile.objects.select_for_update().get(pk=profile.pk)
@@ -2612,13 +2597,13 @@ class TipOrderView(APIView):
                 try:
                     _, current_recipients = gift_context(request, provider_id=review.author_id)
                 except rest_serializers.ValidationError as exc:
-                    return Response({"code": 400, "msg": str(exc.detail[0])})
+                    return error_from_status(400, str(exc.detail[0]))
                 current_profile = current_recipients[0]
                 if profile.pk != current_profile.pk or selected_id != current_profile.account_id:
-                    return Response({"code": 409, "msg": "收礼陪玩已变化，请重新选择"}, status=409)
+                    return error_from_status(409, "收礼陪玩已变化，请重新选择")
                 profile = current_profile
                 if customer_wallet is None:
-                    return Response({"code": 400, "msg": f"{current_currency_name()}不足，请联系企业微信客服充值"})
+                    return error_from_status(400, f"{current_currency_name()}不足，请联系企业微信客服充值")
                 if customer_wallet.account_id is None or customer_wallet.user_id is None:
                     customer_wallet = get_wallet(
                         user=request.legacy_user, account=request.account, for_update=True, create=False
@@ -2626,28 +2611,24 @@ class TipOrderView(APIView):
             provider, provider_account = profile.user, profile.account
             amount = gift_service.price * quantity
             if not 0 < amount <= MAX_LEDGER_AMOUNT:
-                return Response({"code": 400, "msg": "礼物总金额超出支持范围"})
+                return error_from_status(400, "礼物总金额超出支持范围")
             units = customer_wallet.coin_units_per_coin
             submitted_units = request.data.get("coin_units_per_coin", LEGACY_COIN_UNITS)
             if type(submitted_units) is not int or submitted_units != units:
-                return Response(
-                    {"code": 409, "errorCode": "WALLET_UNIT_CHANGED", "msg": "钱包记账单位已变化，请刷新后重新确认"}
-                )
+                return error_response(409, "WALLET_UNIT_CHANGED", "钱包记账单位已变化，请刷新后重新确认")
             wallet_amount = convert_coin_units(amount, LEGACY_COIN_UNITS, units)
             expected_amount = request.data.get("expected_amount")
             if expected_amount is not None or units != LEGACY_COIN_UNITS:
                 if isinstance(expected_amount, bool) or not isinstance(expected_amount, int) or expected_amount < 0:
-                    return Response({"code": 400, "msg": "礼物确认金额无效"})
+                    return error_from_status(400, "礼物确认金额无效")
                 if expected_amount != wallet_amount:
-                    return Response(
-                        {"code": 409, "msg": "礼物价格已变化，请刷新后重新确认", "errorCode": "PRICE_CHANGED"}
-                    )
+                    return error_response(409, "PRICE_CHANGED", "礼物价格已变化，请刷新后重新确认")
             if not customer_wallet.is_active:
-                return Response({"code": 403, "msg": "钱包不可用"})
+                return error_from_status(403, "钱包不可用")
             if customer_wallet.balance < wallet_amount:
-                return Response({"code": 400, "msg": f"{current_currency_name()}不足，请联系企业微信客服充值"})
+                return error_from_status(400, f"{current_currency_name()}不足，请联系企业微信客服充值")
             if wallet_funding_parts(customer_wallet)["prepaid_balance"] < wallet_amount:
-                return Response({"code": 400, "msg": "本金余额不足，礼物只能使用本金支付"})
+                return error_from_status(400, "本金余额不足，礼物只能使用本金支付")
 
             commission_rate = gift_commission_rate(gift_service, amount)
             # Referral commission applies to service orders only.  A gift is
@@ -2663,16 +2644,16 @@ class TipOrderView(APIView):
                     or profile.deposit_mode != "CASH"
                     or gaps.exclude(source_kind="DIRECT", profile=profile, account=provider_account).exists()
                 ):
-                    return Response({"code": 409, "msg": "收礼陪玩的收益补押金待核对"})
+                    return error_from_status(409, "收礼陪玩的收益补押金待核对")
             provider_wallet = get_wallet(user=provider, account=provider_account, for_update=True)
             if provider_wallet.coin_units_per_coin != units:
-                return Response({"code": 409, "errorCode": "WALLET_UNIT_CHANGED", "msg": "收礼陪玩钱包单位待核对"})
+                return error_response(409, "WALLET_UNIT_CHANGED", "收礼陪玩钱包单位待核对")
             if not provider_wallet.is_active:
-                return Response({"code": 400, "msg": "收礼陪玩钱包不可用"})
+                return error_from_status(400, "收礼陪玩钱包不可用")
             if provider_wallet.balance + posting.provider_income > coin_amount_limit(units):
-                return Response({"code": 400, "msg": "收礼陪玩余额超出支持范围，请联系客服"})
+                return error_from_status(400, "收礼陪玩余额超出支持范围，请联系客服")
             if provider_wallet.frozen_amount + posting.provider_income > coin_amount_limit(units):
-                return Response({"code": 400, "msg": "收礼陪玩冻结余额超出支持范围，请联系客服"})
+                return error_from_status(400, "收礼陪玩冻结余额超出支持范围，请联系客服")
 
             # 资金守恒闸门：礼物单同样必须满足
             # 陪玩实得 + 推荐分佣 + 平台留存 <= 老板实付。
@@ -2686,7 +2667,7 @@ class TipOrderView(APIView):
                     posting.shop_income,
                 )
             except SettlementError as exc:
-                return Response({"code": 400, "msg": str(exc)})
+                return error_from_status(400, str(exc))
 
             # 校验全部通过后再占幂等键：连点两次只会送出一份礼物。
             # （校验失败的 `return` 会正常提交事务，提前占键会误伤合法重试。）
@@ -2708,7 +2689,7 @@ class TipOrderView(APIView):
                     idempotent_hit=True,
                     reason=reason,
                 )
-                return Response({"code": 409, "msg": reason})
+                return error_from_status(409, reason)
 
             operation_config()
             gift_vip_enabled = ClubOperationConfig.objects.select_for_update().get(pk=1).vip_enabled
@@ -2800,12 +2781,12 @@ class TipOrderView(APIView):
                 if units == LEGACY_COIN_UNITS:
                     raise
                 transaction.set_rollback(True)
-                return Response({"code": 503, "msg": str(exc)}, status=503)
+                return error_from_status(503, str(exc))
             except (ClockConflict, ValueError, rest_serializers.ValidationError) as exc:
                 if units == LEGACY_COIN_UNITS:
                     raise
                 transaction.set_rollback(True)
-                return Response({"code": 409, "msg": str(exc)}, status=409)
+                return error_from_status(409, str(exc))
             changed_wallets = [customer_wallet, provider_wallet]
             if posting.shop_income:
                 platform_wallet = get_platform_wallet(for_update=True)
@@ -2817,7 +2798,7 @@ class TipOrderView(APIView):
                     )
                 ):
                     transaction.set_rollback(True)
-                    return Response({"code": 409, "msg": "门店钱包单位或余额范围待核对"})
+                    return error_from_status(409, "门店钱包单位或余额范围待核对")
                 platform_before = platform_wallet.balance
                 platform_wallet.balance += posting.shop_income
                 platform_wallet.save(update_fields=["balance"])
@@ -2908,7 +2889,7 @@ class GrabOrderView(APIView):
         if Order.objects.filter(pk=order_id, requires_boss_selection=True).exists():
             return ApplyOrderView().post(request, order_id)
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({"code": 403, "msg": "仅大神用户可接单"})
+            return error_from_status(403, "仅大神用户可接单")
 
         # The old direct grab would assign the first caller, bypassing the
         # ordered window. An unsnapshotted paid order remains cancellable by
@@ -2929,25 +2910,20 @@ class GrabOrderView(APIView):
             # The timed receipt must start outside the legacy transaction.
             if not transaction.get_connection().in_atomic_block and applies(order_id):
                 return submit(request, order_id)
-            return Response({"code": 503, "msg": "抢单暂不可用，请联系客服核对订单"}, status=503)
+            return error_from_status(503, "抢单暂不可用，请联系客服核对订单")
 
         try:
             escort_profile = request.account.escort_profile
         except EscortProfile.DoesNotExist:
-            return Response({"code": 403, "msg": "当前账号未创建大神资料，无法接单"})
+            return error_from_status(403, "当前账号未创建大神资料，无法接单")
         reason = escort_profile.order_acceptance_error(allow_refund_recovery=True)
         if reason:
-            return Response({"code": 400, "msg": reason})
+            return error_from_status(400, reason)
 
         active_count = count_capacity_orders(request.account)
         capacity_limit = current_capacity_limit()
         if active_count >= capacity_limit:
-            return Response(
-                {
-                    "code": 400,
-                    "msg": f"最多同时进行 {capacity_limit} 单，请完成当前订单后再接单",
-                }
-            )
+            return error_from_status(400, f"最多同时进行 {capacity_limit} 单，请完成当前订单后再接单")
 
         ensure_provider_dispatch_locks([request.account.pk])
 
@@ -3016,9 +2992,9 @@ class GrabOrderView(APIView):
                 update_fields=["provider", "provider_account", "provider_name_snapshot"],
             )
         except Order.DoesNotExist:
-            return Response({"code": 404, "msg": "订单不存在"})
+            return error_from_status(404, "订单不存在")
         except IllegalTransitionError as exc:
-            return Response({"code": 400, "msg": str(exc) or "当前订单状态不允许接单"})
+            return error_from_status(400, str(exc) or "当前订单状态不允许接单")
 
         transaction.on_commit(lambda: notify_order_update(order))
 
@@ -3050,16 +3026,16 @@ class StartOrderServiceView(APIView):
     @fulfillment_receipt("start", "entry_image")
     def post(self, request, order_id):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({"code": 403, "msg": "仅大神用户可开始服务"})
+            return error_from_status(403, "仅大神用户可开始服务")
 
         entry_image = request.FILES.get("entry_image")
         if settings.REQUIRE_ORDER_EVIDENCE_IMAGES and not entry_image:
-            return Response({"code": 400, "msg": "请上传入队截图"})
+            return error_from_status(400, "请上传入队截图")
         if entry_image:
             try:
                 rest_serializers.ImageField().run_validation(entry_image)
             except (rest_serializers.ValidationError, DjangoValidationError):
-                return Response({"code": 400, "msg": "入队截图必须为有效图片"})
+                return error_from_status(400, "入队截图必须为有效图片")
 
         if Order.objects.filter(pk=order_id, escort_mode="DOUBLE", requires_boss_selection=True).exists():
             return submit_team_evidence(request, order_id, "entry_image", entry_image)
@@ -3136,9 +3112,9 @@ class StartOrderServiceView(APIView):
             else:
                 order = start_transition()
         except Order.DoesNotExist:
-            return Response({"code": 404, "msg": "订单不存在"})
+            return error_from_status(404, "订单不存在")
         except IllegalTransitionError as exc:
-            return Response({"code": 400, "msg": str(exc) or "当前订单状态不允许开始服务"})
+            return error_from_status(400, str(exc) or "当前订单状态不允许开始服务")
 
         transaction.on_commit(lambda: notify_order_update(order))
 
@@ -3158,25 +3134,25 @@ class CompleteOrderView(APIView):
     @fulfillment_receipt("complete", "completion_image")
     def post(self, request, order_id):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({"code": 403, "msg": "仅大神用户可完成订单"})
+            return error_from_status(403, "仅大神用户可完成订单")
 
         # Room orders use this endpoint only to collect each provider's
         # fulfilment evidence. Boss confirmation remains a separate transition.
         room_order = Order.objects.filter(pk=order_id, room_required_snapshot=True).first()
         if room_order:
             if message_role(room_order, request.account) != "PROVIDER":
-                return Response({"code": 404, "msg": "订单不存在"}, status=404)
+                return error_from_status(404, "订单不存在")
             if not getattr(settings, "ROOM_COMPLETION_REVIEW_ENABLED", False):
-                return Response({"code": 409, "msg": "房间订单需经客服核实并由老板确认，结单流程尚未开放"}, status=409)
+                return error_from_status(409, "房间订单需经客服核实并由老板确认，结单流程尚未开放")
 
         completion_image = request.FILES.get("completion_image")
         if settings.REQUIRE_ORDER_EVIDENCE_IMAGES and not completion_image:
-            return Response({"code": 400, "msg": "请上传结单截图"})
+            return error_from_status(400, "请上传结单截图")
         if completion_image:
             try:
                 rest_serializers.ImageField().run_validation(completion_image)
             except (rest_serializers.ValidationError, DjangoValidationError):
-                return Response({"code": 400, "msg": "结单截图必须为有效图片"})
+                return error_from_status(400, "结单截图必须为有效图片")
 
         if Order.objects.filter(pk=order_id, escort_mode="DOUBLE", requires_boss_selection=True).exists():
             return submit_team_evidence(request, order_id, "completion_image", completion_image)
@@ -3305,14 +3281,14 @@ class CompleteOrderView(APIView):
                     customer_completion_notice=True,
                 )
         except Order.DoesNotExist:
-            return Response({"code": 404, "msg": "订单不存在"})
+            return error_from_status(404, "订单不存在")
         except IllegalTransitionError as exc:
-            return Response({"code": 400, "msg": str(exc) or "当前订单状态不允许完成"})
+            return error_from_status(400, str(exc) or "当前订单状态不允许完成")
         except SettlementError as exc:
             # 分账超额已被闸门阻断，整笔事务回滚，订单保持服务中待人工核对
-            return Response({"code": 400, "msg": f"{exc}，请联系客服核对分账"})
+            return error_from_status(400, f"{exc}，请联系客服核对分账")
         except WalletAddressingError as exc:
-            return Response({"code": 400, "msg": f"钱包数据异常：{exc}"})
+            return error_from_status(400, f"钱包数据异常：{exc}")
 
         transaction.on_commit(lambda: notify_order_update(order))
 
@@ -3357,7 +3333,7 @@ class CancelOrderView(APIView):
         ).exists():
             return request_cancellation(request, order_id, request_key=request.data.get("client_request_id"))
         if raw_reason is not None and not isinstance(raw_reason, str):
-            return Response({"code": 400, "msg": "取消原因必须为文本"}, status=400)
+            return error_from_status(400, "取消原因必须为文本")
         external = book_enabled and DirectPaymentIntent.objects.filter(order_id=order_id).exists()
         refund_fact = {}
         stored_response = None
@@ -3433,7 +3409,7 @@ class CancelOrderView(APIView):
                 locked = Order.objects.select_for_update().get(pk=order_id)
                 pre_check(locked)
                 if marked(locked) and not key:
-                    return Response({"code": 400, "msg": "请提交原取消操作编号"}, status=400)
+                    return error_from_status(400, "请提交原取消操作编号")
                 record_receipt = bool(
                     key and locked.payment_status == Order.PaymentStatus.PAID and supports_receipt(locked)
                 )
@@ -3475,9 +3451,9 @@ class CancelOrderView(APIView):
                 return team_cancel(request, order_id)
             return request_cancellation(request, order_id, request_key=request.data.get("client_request_id"))
         except Order.DoesNotExist:
-            return Response({"code": 404, "msg": "订单不存在"})
+            return error_from_status(404, "订单不存在")
         except DirectPaymentCancellationUnconfirmed as exc:
-            return Response({"code": 409, "errorCode": "DIRECT_PAYMENT_CANCELLATION_UNCONFIRMED", "msg": str(exc)})
+            return error_response(409, "DIRECT_PAYMENT_CANCELLATION_UNCONFIRMED", str(exc))
         except (WalletBookWritePaused, CancellationReceiptConflict):
             replay = recover_cancellation(request, order_id, key, reason)
             if replay is not None:
@@ -3487,7 +3463,7 @@ class CancelOrderView(APIView):
             replay = recover_cancellation(request, order_id, key, reason)
             if replay is not None:
                 return replay
-            return Response({"code": 400, "msg": str(exc) or "当前状态不允许取消"})
+            return error_from_status(400, str(exc) or "当前状态不允许取消")
 
         transaction.on_commit(lambda: notify_order_update(order))
 
@@ -3523,13 +3499,7 @@ class RejectOrderView(APIView):
         # No order lookup is needed: the action is unavailable for every
         # account and state, so a stale or forged client cannot mutate a paid
         # assignment or obtain any information about someone else's order.
-        return Response(
-            {
-                "code": 400,
-                "errorCode": "ORDER_SELF_REJECTION_DISABLED",
-                "msg": "订单已分配后不能自行拒单，请联系客服协调处理",
-            }
-        )
+        return error_response(400, "ORDER_SELF_REJECTION_DISABLED", "订单已分配后不能自行拒单，请联系客服协调处理")
 
 
 class RefundOrderView(APIView):
@@ -3543,11 +3513,11 @@ class RefundOrderView(APIView):
     @protect_gift_refund("id", protect_book=True)
     def post(self, request, order_id):
         if request.account.account_type != ClubAccount.AccountType.STAFF:
-            return Response({"code": 403, "msg": "仅客服可强制退款"})
+            return error_from_status(403, "仅客服可强制退款")
 
         reason = (request.data.get("reason") or "").strip()[:255]
         if not reason:
-            return Response({"code": 400, "msg": "请填写退款原因"})
+            return error_from_status(400, "请填写退款原因")
 
         try:
             order = apply_admin_refund(
@@ -3564,18 +3534,16 @@ class RefundOrderView(APIView):
                 gift_direct_request=request,
             )
         except Order.DoesNotExist:
-            return Response({"code": 404, "msg": "订单不存在"})
+            return error_from_status(404, "订单不存在")
         except (IllegalTransitionError, SettlementError, WalletAddressingError) as exc:
             if isinstance(exc, RefundError):
-                return Response(
-                    {
-                        "code": 409 if exc.code in ("REFUND_PLAN_CHANGED", "REFUND_REQUEST_CONFLICT") else 400,
-                        "errorCode": exc.code,
-                        "msg": str(exc),
-                        "data": exc.data,
-                    }
-                )
-            return Response({"code": 400, "msg": str(exc) or "当前状态不允许退款"})
+                return error_response(
+                           409 if exc.code in ("REFUND_PLAN_CHANGED", "REFUND_REQUEST_CONFLICT") else 400,
+                           exc.code,
+                           str(exc),
+                           data=exc.data,
+                       )
+            return error_from_status(400, str(exc) or "当前状态不允许退款")
 
         if getattr(order, "_refund_replayed", False):
             return Response(
@@ -3598,7 +3566,7 @@ class EvaluateOrderView(APIView):
     def post(self, request):
         serializer = CreateEvaluationSerializer(data=request.data, context={"request": request})
         if not serializer.is_valid():
-            return Response({"code": 400, "msg": _format_serializer_errors(serializer.errors)})
+            return error_from_status(400, _format_serializer_errors(serializer.errors))
 
         order = serializer.context["order"]
         score = serializer.validated_data["score"]
@@ -3618,20 +3586,20 @@ class EvaluateOrderView(APIView):
                 ),
             )
         except ProviderLifecycleError:
-            return Response({"code": 409, "msg": "评价陪玩或售后来源周期待核对"}, status=409)
+            return error_from_status(409, "评价陪玩或售后来源周期待核对")
 
         with transaction.atomic():
             if rating_provider is not None:
                 try:
                     lock_provider_operation(rating_provider)
                 except ProviderLifecycleError:
-                    return Response({"code": 503, "msg": "陪玩账号状态暂不可核验，请稍后重试"}, status=503)
+                    return error_from_status(503, "陪玩账号状态暂不可核验，请稍后重试")
             # Serialize simultaneous submissions for the same completed order.
             # Validation happens before the transaction, so another request may
             # have created the evaluation while this request was waiting.
             order = Order.objects.select_for_update().get(pk=order.pk)
             if rating_provider is not None and not verify(order, rating_provider):
-                return Response({"code": 409, "msg": "评价陪玩或售后来源周期待核对"}, status=409)
+                return error_from_status(409, "评价陪玩或售后来源周期待核对")
             current = next(
                 (
                     item
@@ -3642,9 +3610,9 @@ class EvaluateOrderView(APIView):
                 None,
             )
             if order.status != Order.Status.COMPLETED or current is None:
-                return Response({"code": 400, "msg": "订单或陪玩状态已变化，请刷新后重试"})
+                return error_from_status(400, "订单或陪玩状态已变化，请刷新后重试")
             if Evaluation.objects.filter(order_id=order.pk, provider_id=current["provider_legacy_id"]).exists():
-                return Response({"code": 400, "msg": "该陪玩已评价，请查看订单详情"})
+                return error_from_status(400, "该陪玩已评价，请查看订单详情")
             evaluation = Evaluation.objects.create(
                 order=order,
                 customer=order.customer,
@@ -3745,7 +3713,7 @@ class MyEvaluationListView(APIView):
 
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({"code": 403, "msg": "仅陪玩可查看收到的评价"})
+            return error_from_status(403, "仅陪玩可查看收到的评价")
         ownership = Q(provider_account=request.account)
         if request.legacy_user is not None:
             ownership |= Q(provider_account__isnull=True, provider=request.legacy_user)
@@ -3763,7 +3731,7 @@ class MyEvaluationListView(APIView):
             value = request.query_params.get(parameter)
             if value is not None:
                 if not value.isascii() or not value.isdigit() or int(value) < 1:
-                    return Response({"code": 400, "msg": "评价查询参数无效"}, status=400)
+                    return error_from_status(400, "评价查询参数无效")
                 filtered = filtered.filter(**{field: int(value)})
         filtered_total = filtered.count() if filtered is not evaluations else totals["total"]
         page_value = request.query_params.get("page")
@@ -3774,7 +3742,7 @@ class MyEvaluationListView(APIView):
             if any(
                 not value.isascii() or not value.isdigit() or int(value) < 1 for value in (page_value, page_size_value)
             ):
-                return Response({"code": 400, "msg": "分页参数无效"}, status=400)
+                return error_from_status(400, "分页参数无效")
             page, page_size = int(page_value), min(int(page_size_value), 100)
             filtered = filtered[(page - 1) * page_size : page * page_size]
         return Response(
@@ -3800,27 +3768,27 @@ class ReplyEvaluationView(APIView):
 
     def post(self, request, evaluation_id):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({"code": 403, "msg": "仅被评价的陪玩可回复"})
+            return error_from_status(403, "仅被评价的陪玩可回复")
         content = request.data.get("reply_content", "")
         if not isinstance(content, str) or len(content.strip()) > 1000:
-            return Response({"code": 400, "msg": "回复内容须为1000字以内的文本"})
+            return error_from_status(400, "回复内容须为1000字以内的文本")
         content = content.strip()
         if not content:
-            return Response({"code": 400, "msg": "回复内容不能为空"})
+            return error_from_status(400, "回复内容不能为空")
         try:
             evaluation = Evaluation.objects.get(id=evaluation_id, voided_at__isnull=True)
         except Evaluation.DoesNotExist:
-            return Response({"code": 404, "msg": "评价不存在"})
+            return error_from_status(404, "评价不存在")
         owns_evaluation = (
             evaluation.provider_account_id == request.account.pk
             if evaluation.provider_account_id
             else (request.legacy_user is not None and evaluation.provider_id == request.legacy_user.pk)
         )
         if not owns_evaluation:
-            return Response({"code": 403, "msg": "仅被评价的陪玩可回复"})
+            return error_from_status(403, "仅被评价的陪玩可回复")
         version = request.data.get("reply_version")
         if not valid_reply_version(version):
-            return Response({"code": 400, "msg": "请刷新评价后再回复"}, status=400)
+            return error_from_status(400, "请刷新评价后再回复")
         with transaction.atomic():
             reply_order = Order.objects.select_for_update().get(pk=evaluation.order_id)
             if not write_reply_if_current(evaluation, content, version, "PROVIDER"):
@@ -3849,14 +3817,8 @@ class AssignOrderView(APIView):
 
     def post(self, request, order_id):
         if not Order.objects.filter(pk=order_id).exists():
-            return Response({"code": 404, "msg": "订单不存在"}, status=404)
-        return Response(
-            {
-                "code": 409,
-                "msg": "客服安排的新单由抢单池自动分发，不能直接指定陪玩；已安排订单请使用改派或转单流程",
-            },
-            status=409,
-        )
+            return error_from_status(404, "订单不存在")
+        return error_from_status(409, "客服安排的新单由抢单池自动分发，不能直接指定陪玩；已安排订单请使用改派或转单流程")
 
 
 class OrderStatsView(APIView):

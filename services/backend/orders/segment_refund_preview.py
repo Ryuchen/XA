@@ -19,7 +19,7 @@ from console.permissions import get_account_permissions, is_console_account
 from users.models import EscortProfile
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units, submitted_coin_units
 from wallet.settlement_clocks import require_clock
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .amount_contract import order_amount_units
 from .financial_lock import lock_existing_order_money
 from .models import Order, OrderSegmentSettlementManifest
@@ -177,15 +177,15 @@ class SegmentRefundPreviewView(APIView):
 
     def post(self, request, order_id):
         if not segment_refund_preview_enabled():
-            return Response({'code':404, 'msg':'逐段退款核对暂未开放'}, status=404)
+            return error_from_status(404, '逐段退款核对暂未开放')
         if not is_console_account(request.account) or 'order:refund' not in get_account_permissions(request.account):
-            return Response({'code':403, 'msg':'无退款核对权限'}, status=403)
+            return error_from_status(403, '无退款核对权限')
         try:
             amount = serializers.IntegerField(min_value=1).run_validation(request.data.get('refund_amount'))
             with transaction.atomic():
                 order = Order.objects.select_for_update().filter(pk=order_id).first()
                 if not order:
-                    return Response({'code':404, 'msg':'订单不存在'}, status=404)
+                    return error_from_status(404, '订单不存在')
                 from .points_service_payment import needs_integrated_processing
                 from .models import OrderOriginalShareTransfer
                 points = needs_integrated_processing(order) and OrderOriginalShareTransfer.objects.filter(

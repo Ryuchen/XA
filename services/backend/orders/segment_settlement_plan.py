@@ -27,6 +27,7 @@ from stores.db import transaction
 from wallet.settlement_clocks import (ClockConflict, ClockUnavailable, clock_scope,
                                       require_clock, verify)
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from common.api_envelope import error_from_status
 
 
 @dataclass(frozen=True)
@@ -433,13 +434,13 @@ class SegmentSettlementPlanView(APIView):
         from .models import Order
         from .points_service_payment import needs_integrated_processing
         if not enabled():
-            return Response({'code':404, 'msg':'当前不支持逐段收益核对'}, status=404)
+            return error_from_status(404, '当前不支持逐段收益核对')
         if not is_console_account(request.account) or not {'order:view', 'report:view'}.issubset(get_account_permissions(request.account)):
-            return Response({'code':403, 'msg':'查看收益核对需要订单及报单查看权限'}, status=403)
+            return error_from_status(403, '查看收益核对需要订单及报单查看权限')
         with transaction.atomic():
             order = Order.objects.select_for_update().filter(pk=order_id).first()
             if not order:
-                return Response({'code':404, 'msg':'订单当前不支持逐段收益核对'}, status=404)
+                return error_from_status(404, '订单当前不支持逐段收益核对')
             try:
                 with clock_scope(require_clock()):
                     from .dual_hourly_transfer_refund import transferred_refund, verify_transferred_refund, waits_for_refund
@@ -465,7 +466,7 @@ class SegmentSettlementPlanView(APIView):
                             else:
                                 plan = plan_points_transfer(order.pk, read_only=True).segments
                     elif not supports(order):
-                        return Response({'code':404, 'msg':'订单当前不支持逐段收益核对'}, status=404)
+                        return error_from_status(404, '订单当前不支持逐段收益核对')
                     elif refund := transferred_refund(order):
                         plan = verify_transferred_refund(order, refund).settlement
                     elif waits_for_refund(order):
@@ -478,11 +479,11 @@ class SegmentSettlementPlanView(APIView):
             except ValidationError as exc:
                 detail = exc.detail
                 message = str(detail[0]) if isinstance(detail, list) and len(detail) == 1 else '积分转单凭证待核对'
-                return Response({'code':409, 'msg':message}, status=409)
+                return error_from_status(409, message)
             except ClockUnavailable as exc:
-                return Response({'code':503, 'msg':str(exc)}, status=503)
+                return error_from_status(503, str(exc))
             except (SettlementError, PointsFundingPlanError) as exc:
-                return Response({'code':409, 'msg':str(exc)}, status=409)
+                return error_from_status(409, str(exc))
             data = asdict(plan)
             data.pop('native_wallet_transfer')
             if plan.native_wallet_transfer:

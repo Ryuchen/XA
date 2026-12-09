@@ -16,6 +16,7 @@ from .room_objections import _valid_text
 from .state_machine import IllegalTransitionError, transition
 from .settlement import SettlementError
 from .room_completion_lifecycle import boss_confirmation
+from common.api_envelope import error_from_status
 
 
 def preflight_confirmation(order, room, row, wait):
@@ -95,29 +96,29 @@ class RoomBossConfirmView(APIView):
     def post(self, request, order_id, completion_id):
         if not (getattr(settings, 'ROOM_COMPLETION_REVIEW_ENABLED', False)
                 and getattr(settings, 'ROOM_BOSS_CONFIRMATION_ENABLED', False)):
-            return Response({'code': 503, 'msg': '房间结单流程尚未开放'}, status=503)
+            return error_from_status(503, '房间结单流程尚未开放')
         if (request.account.account_type != ClubAccount.AccountType.BOSS
                 or not 0 < order_id <= 9223372036854775807 or not 0 < completion_id <= 9223372036854775807):
-            return Response({'code': 404, 'msg': '结单申请不存在'}, status=404)
+            return error_from_status(404, '结单申请不存在')
         order = Order.objects.select_for_update().filter(pk=order_id, customer_account=request.account).first()
         room = OrderRoom.objects.select_for_update().filter(order=order).first() if order else None
         row = (OrderRoomCompletionRequest.objects.select_for_update().select_related('room').filter(
             pk=completion_id, room=room).first() if room else None)
         wait = OrderRoomConfirmation.objects.select_for_update().filter(request=row).first() if row else None
         if not wait:
-            return Response({'code': 404, 'msg': '结单申请不存在'}, status=404)
+            return error_from_status(404, '结单申请不存在')
         if (not isinstance(request.data, dict) or set(request.data) != {'client_request_id'}
                 or not _valid_text(request.data['client_request_id'], 64)):
-            return Response({'code': 400, 'msg': '请填写有效请求编号'}, status=400)
+            return error_from_status(400, '请填写有效请求编号')
         key = request.data['client_request_id']
         if wait.status == 'CONFIRMED':
             if (wait.confirmed_by_id == request.account.pk and wait.confirmation_request_id == key
                     and order.status == Order.Status.COMPLETED):
                 return Response({'code': 0, 'data': _data(row), 'msg': '已确认结单'})
-            return Response({'code': 409, 'msg': '该结单申请已处理，请查看订单'}, status=409)
+            return error_from_status(409, '该结单申请已处理，请查看订单')
         participants, error = preflight_confirmation(order, room, row, wait)
         if error:
-            return Response({'code': 409, 'msg': error}, status=409)
+            return error_from_status(409, error)
         now = timezone.now()
         try:
             # A failed completion must roll back the confirmation too.  The
@@ -126,5 +127,5 @@ class RoomBossConfirmView(APIView):
                 order = complete_confirmation_locked(order, row, wait, participants, actor=request.account,
                     legacy_actor=request.legacy_user, key=key, at=now)
         except (IllegalTransitionError, SettlementError) as exc:
-            return Response({'code': 409, 'msg': str(exc) or '订单结单待核对'}, status=409)
+            return error_from_status(409, str(exc) or '订单结单待核对')
         return Response({'code': 0, 'data': _data(row), 'msg': '已确认结单，收益仍按报单及售后规则处理'})

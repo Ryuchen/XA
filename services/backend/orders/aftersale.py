@@ -1,4 +1,4 @@
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .points_business_access import scoped_refund_case_action, scoped_transfer_open_action, scoped_customer_aftersale_action
 from .referral_refund_lifecycle import protect_execution as protect_referral_execution
 from .referral_refund_lifecycle import recheck_ordinary_receipt_staff
@@ -327,7 +327,7 @@ class AfterSaleView(APIView):
             try:
                 opening_clock = precise_discount_aftersale.sample_opening(order)
             except ClockUnavailable:
-                return Response({'code': 503, 'msg': '门店时钟暂不可用，可按原请求编号重试'}, status=503)
+                return error_from_status(503, '门店时钟暂不可用，可按原请求编号重试')
             if opening_clock is None:
                 raise serializers.ValidationError('已超过原订单售后期限，不能新开售后')
         else:
@@ -338,7 +338,7 @@ class AfterSaleView(APIView):
                 try:
                     opened_at = sample_service_aftersale_opening(order)
                 except ClockUnavailable:
-                    return Response({'code': 503, 'msg': '门店时钟暂不可用，可按原请求编号重试'}, status=503)
+                    return error_from_status(503, '门店时钟暂不可用，可按原请求编号重试')
                 if opened_at is None:
                     raise serializers.ValidationError('已超过原订单售后期限，不能新开售后')
         if existing:
@@ -427,9 +427,9 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                                    reason=reason, request_id=key, full_equivalent=full_equivalent,
                                    partial_equivalent=partial_equivalent)
         except ClockUnavailable as exc:
-            return Response({'code': 503, 'msg': str(exc)}, status=503)
+            return error_from_status(503, str(exc))
         except (ClockConflict, ProviderLifecycleError) as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         except (ValueError, SettlementError, WalletAddressingError) as exc:
             raise serializers.ValidationError(str(exc)) from exc
         if POINTS_BASIS in result:
@@ -447,7 +447,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def negotiation_proposal(self, request, pk=None):
         from . import negotiation_proposals as proposals
         if not proposals.enabled():
-            return Response({'code':404, 'msg':'协商方案暂未开放'}, status=404)
+            return error_from_status(404, '协商方案暂未开放')
         case = self.get_object()
         if request.method == 'GET':
             version, latest = proposals.latest_for_case(case)
@@ -564,7 +564,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         from . import negotiation_proposals as proposals
         from .negotiation_financial import preview
         if not proposals.enabled():
-            return Response({'code':404, 'msg':'协商方案暂未开放'}, status=404)
+            return error_from_status(404, '协商方案暂未开放')
         requested = serializers.IntegerField(min_value=0).run_validation(request.query_params.get('refund_units'))
         initial = self.get_object()
         order, case = proposals._lock_case(initial.pk)
@@ -782,7 +782,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         from .negotiation_financial import preview
         from .negotiation_funding import funding_preview
         if not proposals.enabled():
-            return Response({'code':404, 'msg':'协商方案暂未开放'}, status=404)
+            return error_from_status(404, '协商方案暂未开放')
         requested = serializers.IntegerField(min_value=0).run_validation(request.query_params.get('refund_units'))
         initial = self.get_object()
         order, case = proposals._lock_case(initial.pk)
@@ -1003,7 +1003,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         """Execute an agreed zero-payment safety-box termination, or read it back."""
         from .subsidy_execution import execute, table_available, verify_execution
         if not table_available():
-            return Response({'code':503, 'msg':'安全箱协商记录尚未就绪'}, status=503)
+            return error_from_status(503, '安全箱协商记录尚未就绪')
         data = request.query_params if request.method == 'GET' else request.data
         if set(data) != {'proposal_id', 'client_request_id'}:
             raise serializers.ValidationError('协商执行请求格式无效')
@@ -1049,7 +1049,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         missing_execution_fields = []
         legacy_execution_columns = False
         if not enabled and (request.method != 'GET' or set(data) != {'proposal_id', 'client_request_id'}):
-            return Response({'code':404, 'msg':'协商退款暂未开放'}, status=404)
+            return error_from_status(404, '协商退款暂未开放')
         if request.method == 'GET' and data:
             # A store can still reconcile its historical receipts before a schema upgrade.
             from .models import NegotiationDecision, NegotiationExecution, NegotiationExecutionShare, NegotiationProposal
@@ -1058,7 +1058,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 tables = set(connection.introspection.table_names(cursor))
             if not {NegotiationExecution._meta.db_table, NegotiationExecutionShare._meta.db_table,
                     NegotiationProposal._meta.db_table, NegotiationDecision._meta.db_table}.issubset(tables):
-                return Response({'code':404, 'msg':'协商退款暂未开放'}, status=404)
+                return error_from_status(404, '协商退款暂未开放')
             with connection.cursor() as cursor:
                 columns = {item.name for item in connection.introspection.get_table_description(
                     cursor, NegotiationExecution._meta.db_table)}
@@ -1858,7 +1858,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             try:
                 opening_clock = precise_discount_aftersale.sample_opening(order)
             except ClockUnavailable:
-                return Response({'code': 503, 'msg': '门店时钟暂不可用，可按原请求编号重试'}, status=503)
+                return error_from_status(503, '门店时钟暂不可用，可按原请求编号重试')
             if opening_clock is None:
                 raise serializers.ValidationError('已超过原订单售后期限，不能新开售后')
             opened_at = opening_clock.at
@@ -1869,7 +1869,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             try:
                 opened_at = sample_opening(order)
             except ClockUnavailable:
-                return Response({'code': 503, 'msg': '门店时钟暂不可用，可按原请求编号重试'}, status=503)
+                return error_from_status(503, '门店时钟暂不可用，可按原请求编号重试')
             if opened_at is None:
                 raise serializers.ValidationError('已超过原订单售后期限，不能新开售后')
         elif precise_addon_case:
@@ -1879,7 +1879,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             try:
                 opened_at = sample(fresh=True).at
             except ClockUnavailable:
-                return Response({'code': 503, 'msg': '门店时钟暂不可用，可按原请求编号重试'}, status=503)
+                return error_from_status(503, '门店时钟暂不可用，可按原请求编号重试')
             if not timely_case_opening(order, opened_at):
                 raise serializers.ValidationError('已超过原订单售后期限，不能新开加购售后')
         else:
@@ -2075,7 +2075,7 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                                                            units=request.data.get('coin_units_per_coin'))
             existing = replay_refund(order, request_id, original_amount, resolution, operator_account=actor, case_id=row.pk)
         except RefundError as exc:
-            return Response({'code':409,'errorCode':exc.code,'msg':str(exc),'data':exc.data})
+            return error_response(409, exc.code, str(exc), data=exc.data)
         if existing:
             effects = existing.benefit_effects
             if book_enabled or (isinstance(effects, dict) and MARKER in effects) or audits_for(existing).exists():
@@ -2094,8 +2094,12 @@ class AfterSaleViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 book_admitted=getattr(request, '_admin_refund_book_admitted', False),
                 gift_case_id=row.pk if order.is_gift_snapshot else None)
         except RefundError as exc:
-            return Response({'code':409 if exc.code in ('REFUND_PLAN_CHANGED','REFUND_REQUEST_CONFLICT') else 400,
-                             'errorCode':exc.code,'msg':str(exc),'data':exc.data})
+            return error_response(
+                       409 if exc.code in ('REFUND_PLAN_CHANGED','REFUND_REQUEST_CONFLICT') else 400,
+                       exc.code,
+                       str(exc),
+                       data=exc.data,
+                   )
         except (IllegalTransitionError, SettlementError, WalletAddressingError) as exc:
             raise serializers.ValidationError(str(exc)) from exc
         row.status = 'REFUNDED' if order.payment_status == 'REFUNDED' else 'PARTIALLY_REFUNDED'

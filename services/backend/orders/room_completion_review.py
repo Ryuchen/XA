@@ -14,6 +14,7 @@ from .models import Order, OrderRoom, OrderRoomCompletionRequest, OrderRoomConfi
 from .room_objections import _authorized, _valid_text, _notify_store_support
 from .rooms import message_role
 from .room_review_lifecycle import submit as protect_submit, review as protect_review, review_lookup
+from common.api_envelope import error_from_status
 
 
 def _formal_points_transfer(order):
@@ -226,14 +227,14 @@ class RoomCompletionRequestView(APIView):
     @transaction.atomic
     def get(self, request, order_id):
         if not getattr(settings, 'ROOM_COMPLETION_REVIEW_ENABLED', False):
-            return Response({'code': 503, 'msg': '房间结单流程尚未开放'}, status=503)
+            return error_from_status(503, '房间结单流程尚未开放')
         if not 0 < order_id <= 9223372036854775807:
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         order = Order.objects.select_for_update().filter(pk=order_id).first()
         room = OrderRoom.objects.select_for_update().filter(order=order).first() if order else None
         role = message_role(order, request.account) if room else None
         if role not in ('BOSS', 'PROVIDER', 'STAFF'):
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         from console.pagination import ConsolePagination
         paginator = ConsolePagination()
         page = paginator.paginate_queryset(room.completion_requests.select_related('room').order_by('-pk'), request)
@@ -243,41 +244,41 @@ class RoomCompletionRequestView(APIView):
     @transaction.atomic
     def post(self, request, order_id):
         if not getattr(settings, 'ROOM_COMPLETION_REVIEW_ENABLED', False):
-            return Response({'code': 503, 'msg': '房间结单流程尚未开放'}, status=503)
+            return error_from_status(503, '房间结单流程尚未开放')
         if not 0 < order_id <= 9223372036854775807:
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         order = Order.objects.select_for_update().filter(pk=order_id).first()
         room = OrderRoom.objects.select_for_update().filter(order=order).first() if order else None
         if not room or message_role(order, request.account) != 'PROVIDER':
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         if (not isinstance(request.data, dict) or set(request.data) != {'description', 'client_request_id'}
                 or not _valid_text(request.data['description'], 1000)
                 or not _valid_text(request.data['client_request_id'], 64)):
-            return Response({'code': 400, 'msg': '请填写结单说明及有效请求编号'}, status=400)
+            return error_from_status(400, '请填写结单说明及有效请求编号')
         description, key = request.data['description'], request.data['client_request_id']
         existing = room.completion_requests.filter(submitted_by=request.account, request_id=key).first()
         if existing:
             if existing.description != description:
-                return Response({'code': 409, 'msg': '请求编号已用于其他内容'}, status=409)
+                return error_from_status(409, '请求编号已用于其他内容')
             return Response({'code': 0, 'data': _data(existing)})
         if order.status != Order.Status.IN_SERVICE:
-            return Response({'code': 409, 'msg': '订单当前不能申请房间结单'}, status=409)
+            return error_from_status(409, '订单当前不能申请房间结单')
         if room.objections.filter(status='OPEN').exists():
-            return Response({'code': 409, 'msg': '房间异议尚未处理'}, status=409)
+            return error_from_status(409, '房间异议尚未处理')
         from .refunds import negotiated_aftersale_blocks_completion
         if negotiated_aftersale_blocks_completion(order):
-            return Response({'code': 409, 'msg': '售后处理中，暂不能结单'}, status=409)
+            return error_from_status(409, '售后处理中，暂不能结单')
         blocker = _addon_handover_blocker(order)
         if blocker:
-            return Response({'code': 409, 'msg': blocker}, status=409)
+            return error_from_status(409, blocker)
         participants = _participants(order)
         if participants is None or not _payment_eligible(order, participants):
-            return Response({'code': 409, 'msg': '订单陪玩身份待核对'}, status=409)
+            return error_from_status(409, '订单陪玩身份待核对')
         if not _completion_evidence_ready(order, participants):
-            return Response({'code': 409, 'msg': '请先提交所需的陪玩结单凭证'}, status=409)
+            return error_from_status(409, '请先提交所需的陪玩结单凭证')
         if (room.completion_requests.filter(status='PENDING').exists()
                 or room.completion_requests.filter(status='VERIFIED').exclude(confirmation__status='INVALIDATED').exists()):
-            return Response({'code': 409, 'msg': '已有结单申请待处理'}, status=409)
+            return error_from_status(409, '已有结单申请待处理')
         row = OrderRoomCompletionRequest.objects.create(room=room, submitted_by=request.account,
             request_id=key, description=description, participants=participants)
         _notify_store_support('房间结单待核实', '本店有房间结单申请，请在后台核实。')
@@ -289,9 +290,9 @@ class RoomCompletionReviewQueueView(APIView):
 
     def get(self, request):
         if not getattr(settings, 'ROOM_COMPLETION_REVIEW_ENABLED', False):
-            return Response({'code': 503, 'msg': '房间结单流程尚未开放'}, status=503)
+            return error_from_status(503, '房间结单流程尚未开放')
         if not _authorized(request.account):
-            return Response({'code': 403, 'msg': '无权查看结单申请'}, status=403)
+            return error_from_status(403, '无权查看结单申请')
         from console.pagination import ConsolePagination
         paginator = ConsolePagination()
         rows = OrderRoomCompletionRequest.objects.filter(status='PENDING').select_related('room').order_by('pk')
@@ -304,7 +305,7 @@ class RoomConfirmationProblemQueueView(APIView):
 
     def get(self, request):
         if not _authorized(request.account):
-            return Response({'code': 403, 'msg': '无权查看待核对房间'}, status=403)
+            return error_from_status(403, '无权查看待核对房间')
         from console.pagination import ConsolePagination
         paginator = ConsolePagination()
         rows = OrderRoomCompletionRequest.objects.filter(confirmation__status='RUNNING',
@@ -333,21 +334,21 @@ class RoomCompletionReviewView(APIView):
     @transaction.atomic
     def post(self, request, completion_id):
         if not getattr(settings, 'ROOM_COMPLETION_REVIEW_ENABLED', False):
-            return Response({'code': 503, 'msg': '房间结单流程尚未开放'}, status=503)
+            return error_from_status(503, '房间结单流程尚未开放')
         with review_lookup():
             if not _authorized(request.account):
-                return Response({'code': 403, 'msg': '无权核实结单申请'}, status=403)
+                return error_from_status(403, '无权核实结单申请')
         if not 0 < completion_id <= 9223372036854775807:
-            return Response({'code': 404, 'msg': '结单申请不存在'}, status=404)
+            return error_from_status(404, '结单申请不存在')
         if (not isinstance(request.data, dict) or set(request.data) != {'decision', 'note', 'client_request_id'}
                 or request.data['decision'] not in ('VERIFIED', 'REJECTED')
                 or not _valid_text(request.data['note'], 1000)
                 or not _valid_text(request.data['client_request_id'], 64)):
-            return Response({'code': 400, 'msg': '请填写核实结果、说明及有效请求编号'}, status=400)
+            return error_from_status(400, '请填写核实结果、说明及有效请求编号')
         with review_lookup():
             initial = OrderRoomCompletionRequest.objects.filter(pk=completion_id).values('room__order_id').first()
             if not initial:
-                return Response({'code': 404, 'msg': '结单申请不存在'}, status=404)
+                return error_from_status(404, '结单申请不存在')
             order = Order.objects.select_for_update().get(pk=initial['room__order_id'])
             room = OrderRoom.objects.select_for_update().get(order=order)
             row = OrderRoomCompletionRequest.objects.select_for_update().select_related('room').get(pk=completion_id, room=room)
@@ -365,31 +366,31 @@ class RoomCompletionReviewView(APIView):
                                 request.auth.check_exp(current_time=timezone.now())
                                 current = account_for_claims(request.auth)
                             except TokenError:
-                                return Response({'code': 403, 'msg': '无权核实结单申请'}, status=403)
+                                return error_from_status(403, '无权核实结单申请')
                             if (current.pk != row.reviewed_by_id
                                     or current.business_cycle != request.account.business_cycle
                                     or not _authorized(current)):
-                                return Response({'code': 403, 'msg': '无权核实结单申请'}, status=403)
+                                return error_from_status(403, '无权核实结单申请')
                         return Response({'code': 0, 'data': _data(row)})
-            return Response({'code': 409, 'msg': '该申请已核实'}, status=409)
+            return error_from_status(409, '该申请已核实')
         if order.status != Order.Status.IN_SERVICE:
-            return Response({'code': 409, 'msg': '订单状态已变化，请核对'}, status=409)
+            return error_from_status(409, '订单状态已变化，请核对')
         if decision == 'VERIFIED':
             from .refunds import negotiated_aftersale_blocks_completion
             blocker = _addon_handover_blocker(order)
             if blocker:
-                return Response({'code': 409, 'msg': blocker}, status=409)
+                return error_from_status(409, blocker)
             participants = _participants(order)
             if (room.objections.filter(status='OPEN').exists() or participants != row.participants
                     or not _payment_eligible(order, participants)
                     or not _completion_evidence_ready(order, participants)
                     or negotiated_aftersale_blocks_completion(order)):
-                return Response({'code': 409, 'msg': '房间异议、售后、结单凭证或陪玩人员待核对'}, status=409)
+                return error_from_status(409, '房间异议、售后、结单凭证或陪玩人员待核对')
             from .room_confirmation_config import required_rules
             try:
                 rules = required_rules(lock=True)
             except ValueError as exc:
-                return Response({'code': 409, 'msg': str(exc)}, status=409)
+                return error_from_status(409, str(exc))
         row.status, row.review_note, row.review_request_id = decision, note, key
         row.reviewed_by, row.reviewed_at = request.account, timezone.now()
         row.save(update_fields=['status', 'review_note', 'review_request_id', 'reviewed_by', 'reviewed_at'])

@@ -15,7 +15,7 @@ from stores.db import transaction
 from wallet.book_snapshot import wallet_book_read
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 from common.canonical_json import digest
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .addon_intents import _commission
 from .aftersale_scope import applies_to
 from .amount_contract import order_amount_units
@@ -50,7 +50,7 @@ def enabled():
 def _replay_followup_create(request, order_id, payment_id):
     """Return an existing create request without changing money."""
     if 'order:dispatch' not in get_account_permissions(request.account):
-        return Response({'code': 403, 'msg': '无权安排加购负责人'}, status=403)
+        return error_from_status(403, '无权安排加购负责人')
     body = request.data
     request_id = body.get('request_id') if isinstance(body, Mapping) else None
     if not isinstance(request_id, str) or not 1 <= len(request_id.strip()) <= 64:
@@ -196,7 +196,7 @@ def _points_handover_scope(method):
                                 payment__intent__order=order, request_id=request_id.strip(),
                                 kind='STANDARD', status='ACCEPTED').exists()
                             if replay and 'order:dispatch' not in get_account_permissions(request.account):
-                                return Response({'code': 403, 'msg': '无权安排加购负责人'}, status=403)
+                                return error_from_status(403, '无权安排加购负责人')
                     if replay:
                         request._points_transferred_handover_replay = True
                         scope = after_transfer(order.pk, phase='report', pending_payment_id=payment_id, read_only=True)
@@ -248,7 +248,7 @@ def _handover_lifecycle(method):
             payment__intent__order_id=order_id, decisions__account=request.account)
             .values_list('source_segment__provider_account_id', 'target_segment__provider_account_id').first())
         if snapshot is None:
-            return Response({'code': 404, 'msg': '换人方案不存在'}, status=404)
+            return error_from_status(404, '换人方案不存在')
         from club_accounts.provider_lifecycle import ProviderLifecycleError, lock_provider_operations
         from engagement.settlement_lifecycle import capture
         try:
@@ -1191,7 +1191,7 @@ class StaffAddonHandoverView(APIView):
     @wallet_book_read
     def get(self, request, order_id, payment_id):
         if not {'order:view', 'order:dispatch'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看加购负责人变更'}, status=403)
+            return error_from_status(403, '无权查看加购负责人变更')
         rows = OrderAddonHandover.objects.select_related('source_segment', 'target_segment').filter(
             payment_id=payment_id, payment__intent__order_id=order_id).order_by('-version')
         units = order_amount_units()
@@ -1203,7 +1203,7 @@ class StaffAddonHandoverView(APIView):
     @_points_handover_scope
     def post(self, request, order_id, payment_id):
         if 'order:dispatch' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权安排加购负责人'}, status=403)
+            return error_from_status(403, '无权安排加购负责人')
         body = request.data
         required = {'request_id', 'target_provider_account_id', 'retained_basis_raw', 'completed_work', 'remaining_work'}
         if not isinstance(body, Mapping) or not required <= set(body) <= required | {'kind', 'coin_units_per_coin'}:
@@ -1720,7 +1720,7 @@ class UserAddonHandoverDecisionView(APIView):
         proposal = (payment.handovers.select_for_update().select_related('source_segment', 'target_segment')
                     .filter(pk=handover_id, decisions__account=request.account).first())
         if proposal is None:
-            return Response({'code': 404, 'msg': '换人方案不存在'}, status=404)
+            return error_from_status(404, '换人方案不存在')
         decision = proposal.decisions.select_for_update().get(account=request.account)
         _verify_vote_account(decision, order, proposal, request)
         _verify_hundredths_handover_audit(proposal)

@@ -15,6 +15,7 @@ from wallet.services import DERIVED_KEY_PREFIX, claim_idempotency_key, normalize
 
 from .direct_payment_models import DirectPaymentIntent
 from .models import Order, OrderCommissionApplication, OrderCommissionRule, OrderProvider
+from common.api_envelope import error_from_status
 
 
 SCOPE = 'order.commission-rule'
@@ -92,7 +93,7 @@ def _rule_data(rule):
 
 
 def _order_conflict(message):
-    return Response({'code': 409, 'msg': message}, status=409)
+    return error_from_status(409, message)
 
 
 class OrderCommissionRuleView(APIView):
@@ -102,7 +103,7 @@ class OrderCommissionRuleView(APIView):
     def get(self, request, order_id):
         order = Order.objects.filter(pk=order_id).first()
         if not order:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         rule = order.commission_rules.order_by('-version').first()
         rows = OrderCommissionApplication.objects.filter(rule__order=order).select_related('rule').order_by('pk')
         return Response({'code': 0, 'data': {
@@ -137,7 +138,7 @@ class OrderCommissionRuleView(APIView):
             raise ValidationError('请求编号不可使用服务端保留前缀')
         order = Order.objects.select_for_update().filter(pk=order_id).first()
         if not order:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         actor = ClubAccount.objects.filter(pk=request.account.pk).first()
         if (not actor or actor._state.db != request.account._state.db
                 or not set(REQUIRED_PERMISSIONS).issubset(get_account_permissions(actor))):

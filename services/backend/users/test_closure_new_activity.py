@@ -142,8 +142,8 @@ class ClosureProviderPassEntryTests(APITestCase):
         self.assertNotIn('内部闭店秘密原因', str(response.data))
 
     def assert_replayed(self, response):
-        # 既有资金回执恢复使用 HTTP 200 + 信封 code 409。
-        self.assertEqual(response.status_code, 200, response.content)
+        # 既有资金回执恢复与其它冲突一样返回 409，结果放 fundResult。
+        self.assertEqual(response.status_code, 409, response.content)
         self.assertEqual(response.data['code'], 409)
         self.assertEqual(response.data['errorCode'], 'FUND_ALREADY_PROCESSED')
         self.assertEqual(response.data['fundResult']['code'], 0)

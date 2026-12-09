@@ -68,7 +68,7 @@ from wallet.models import RefundDepositDeficit, SystemConfig
 from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from wallet.refund_deposit import protection_enabled
 from wallet.refund_recovery_order import RecoveryOfferRead, annotate_recovery_offer, enabled as recovery_order_enabled
-from common.api_envelope import error_from_status
+from common.api_envelope import error_from_status, error_response
 
 
 ROLE_REVERSE_MAP = {
@@ -155,15 +155,9 @@ class MeView(APIView):
         if "phone" in request.data:
             phone = request.data.get("phone") or ""
             if not isinstance(phone, str):
-                return Response({"code": 400, "errorCode": "INVALID_INPUT", "msg": "手机号格式错误"})
+                return error_response(400, "INVALID_INPUT", "手机号格式错误")
             if account.account_type == ClubAccount.AccountType.BOSS and phone.strip() != (account.phone or ""):
-                return Response(
-                    {
-                        "code": 400,
-                        "errorCode": "PHONE_VERIFICATION_REQUIRED",
-                        "msg": "请通过微信手机号授权修改绑定手机号",
-                    }
-                )
+                return error_response(400, "PHONE_VERIFICATION_REQUIRED", "请通过微信手机号授权修改绑定手机号")
         # Validate every scalar before game profile writes, so malformed mixed
         # updates cannot save one part and then report a validation failure.
         editable = {"nickname": 50, "phone": 20, "game_region": 50, "game_nickname": 50, "game_uid": 50}
@@ -311,7 +305,7 @@ class MeAvatarView(APIView):
         try:
             _validate_avatar(avatar)
         except ValueError as exc:
-            return Response({"code": 400, "errorCode": "INVALID_AVATAR", "msg": str(exc)})
+            return error_response(400, "INVALID_AVATAR", str(exc))
         with transaction.atomic():
             account = ClubAccount.objects.select_for_update().get(pk=request.account.pk)
             account.avatar = avatar

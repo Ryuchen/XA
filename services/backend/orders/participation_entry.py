@@ -14,6 +14,7 @@ from stores.db import transaction
 from wallet.models import ProviderReport
 from .models import Order, OrderOriginalAttribution, OrderParticipationSegment, OrderProvider
 from .order_operation_receipts import order_receipt
+from common.api_envelope import error_from_status
 
 
 def pending_transfer_segments(order, *, account_id=None):
@@ -52,46 +53,46 @@ class TransferParticipationStartView(APIView):
                 and not original_attribution_enabled())):
             return self._independent_start(request, order_id)
         if request.account.account_type != 'PROVIDER':
-            return Response({'code': 403, 'msg': '仅接替陪玩本人可以确认入队'}, status=403)
+            return error_from_status(403, '仅接替陪玩本人可以确认入队')
         try:
             segment_id = serializers.IntegerField(min_value=1).run_validation(request.data.get('segment_id'))
         except serializers.ValidationError:
-            return Response({'code': 400, 'msg': '请选择当前转入记录'})
+            return error_from_status(400, '请选择当前转入记录')
         image = request.FILES.get('entry_image')
         if settings.REQUIRE_ORDER_EVIDENCE_IMAGES and not image:
-            return Response({'code': 400, 'msg': '请上传本次入队截图'})
+            return error_from_status(400, '请上传本次入队截图')
         if image:
             try:
                 serializers.ImageField().run_validation(image)
             except (serializers.ValidationError, DjangoValidationError):
-                return Response({'code': 400, 'msg': '入队截图必须为有效图片'})
+                return error_from_status(400, '入队截图必须为有效图片')
         with transaction.atomic():
             order = Order.objects.select_for_update().filter(pk=order_id).first()
             if not order:
-                return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+                return error_from_status(404, '订单不存在')
             if order.payment_status != Order.PaymentStatus.PAID:
                 from rest_framework.exceptions import ValidationError
                 from .ordinary_transfer_continuation import verify_locked
                 try:
                     verify_locked(order)
                 except (ValidationError, ValueError):
-                    return Response({'code': 409, 'msg': '协商退款后的履约凭证待核对'}, status=409)
+                    return error_from_status(409, '协商退款后的履约凭证待核对')
             attribution = OrderOriginalAttribution.objects.select_for_update().filter(order=order).first()
             if not attribution or attribution.status != 'ACTIVE':
-                return Response({'code': 409, 'msg': '原价参与记录待核对，请联系客服'}, status=409)
+                return error_from_status(409, '原价参与记录待核对，请联系客服')
             segments = list(OrderParticipationSegment.objects.select_for_update().filter(
                 attribution=attribution, provider_account=request.account, released_at__isnull=True))
             if len(segments) != 1 or segments[0].pk != segment_id:
-                return Response({'code': 409, 'msg': '本次转入记录已变化，请刷新订单'}, status=409)
+                return error_from_status(409, '本次转入记录已变化，请刷新订单')
             segment = segments[0]
             if not hasattr(segment, 'original_transfer_in'):
-                return Response({'code': 400, 'msg': '该记录不是服务中转入'})
+                return error_from_status(400, '该记录不是服务中转入')
             if order.status != Order.Status.IN_SERVICE:
-                return Response({'code': 409, 'msg': '订单状态已变化，请刷新后核对'}, status=409)
+                return error_from_status(409, '订单状态已变化，请刷新后核对')
             assignment = OrderProvider.objects.filter(order=order, provider_account=request.account,
                                                        released_at__isnull=True).first()
             if not assignment or not request.legacy_user or assignment.provider_id != request.legacy_user.pk:
-                return Response({'code': 403, 'msg': '仅本次转入的陪玩可以确认入队'}, status=403)
+                return error_from_status(403, '仅本次转入的陪玩可以确认入队')
             # New orders maintain both the money-independent work interval and
             # the authoritative original-price segment under this order lock.
             # Bind the two to the same committed seat transfer before writing.
@@ -103,7 +104,7 @@ class TransferParticipationStartView(APIView):
                 rows = list(OrderWorkStint.objects.select_for_update().filter(order=order,
                     account=request.account, released_at__isnull=True, incoming__isnull=False)[:2])
                 if len(rows) != 1 or not transfer:
-                    return Response({'code': 409, 'msg': '本次履约与原价记录待核对'}, status=409)
+                    return error_from_status(409, '本次履约与原价记录待核对')
                 work = rows[0]
                 event = work.incoming
                 previous_work = list(OrderWorkStint.objects.filter(order=order, account_id=event.old_account_id,
@@ -118,13 +119,13 @@ class TransferParticipationStartView(APIView):
                         or event.sequence != event.seat.transfer_count
                         or bool(work.started_at) != bool(segment.started_at)
                         or (work.started_at and work.started_at != segment.started_at)):
-                    return Response({'code': 409, 'msg': '本次履约与原价记录待核对'}, status=409)
+                    return error_from_status(409, '本次履约与原价记录待核对')
             if segment.started_at is None:
                 report, _ = ProviderReport.objects.get_or_create(order=order, provider=request.legacy_user,
                     defaults={'provider_account':request.account, 'game_name':order.service_name_snapshot,
                               'description':order.remark, 'amount':assignment.settlement_base, 'status':'DRAFT'})
                 if report.provider_account_id and report.provider_account_id != request.account.pk:
-                    return Response({'code': 409, 'msg': '报单归属待核对，请联系客服'}, status=409)
+                    return error_from_status(409, '报单归属待核对，请联系客服')
                 segment.started_at = timezone.now(); segment.start_source = 'TRANSFER_ENTRY'
                 if image:
                     segment.entry_image = image
@@ -150,38 +151,38 @@ class TransferParticipationStartView(APIView):
     def _independent_start(self, request, order_id):
         from .models import OrderWorkStint
         if request.account.account_type != 'PROVIDER':
-            return Response({'code': 403, 'msg': '仅接替陪玩本人可以确认入队'}, status=403)
+            return error_from_status(403, '仅接替陪玩本人可以确认入队')
         try:
             stint_id = serializers.IntegerField(min_value=1).run_validation(request.data.get('work_stint_id'))
             image = request.FILES.get('entry_image')
             if settings.REQUIRE_ORDER_EVIDENCE_IMAGES and not image:
-                return Response({'code': 400, 'msg': '请上传本次入队截图'})
+                return error_from_status(400, '请上传本次入队截图')
             if image:
                 serializers.ImageField().run_validation(image)
         except (serializers.ValidationError, DjangoValidationError):
-            return Response({'code': 400, 'msg': '请选择本次转入并上传有效入队截图'})
+            return error_from_status(400, '请选择本次转入并上传有效入队截图')
         with transaction.atomic():
             order = Order.objects.select_for_update().filter(pk=order_id).first()
             if not order:
-                return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+                return error_from_status(404, '订单不存在')
             stint = OrderWorkStint.objects.select_for_update().select_related('incoming__seat').filter(
                 pk=stint_id, order=order, account=request.account, released_at__isnull=True,
                 incoming__isnull=False).first()
             if (not stint or stint.incoming.seat.current_account_id != request.account.pk
                     or stint.incoming.sequence != stint.incoming.seat.transfer_count):
-                return Response({'code': 409, 'msg': '本次转入记录已变化，请刷新订单'}, status=409)
+                return error_from_status(409, '本次转入记录已变化，请刷新订单')
             if order.status != Order.Status.IN_SERVICE or order.payment_status != Order.PaymentStatus.PAID:
-                return Response({'code': 409, 'msg': '订单状态已变化，请刷新后核对'}, status=409)
+                return error_from_status(409, '订单状态已变化，请刷新后核对')
             assignment = OrderProvider.objects.filter(order=order, provider_account=request.account,
                                                        released_at__isnull=True).first()
             if not assignment or not request.legacy_user or assignment.provider_id != request.legacy_user.pk:
-                return Response({'code': 403, 'msg': '仅本次转入的陪玩可以确认入队'}, status=403)
+                return error_from_status(403, '仅本次转入的陪玩可以确认入队')
             if stint.started_at is None:
                 report, _ = ProviderReport.objects.get_or_create(order=order, provider=request.legacy_user,
                     defaults={'provider_account': request.account, 'game_name': order.service_name_snapshot,
                               'description': order.remark, 'amount': assignment.settlement_base, 'status': 'DRAFT'})
                 if report.provider_account_id and report.provider_account_id != request.account.pk:
-                    return Response({'code': 409, 'msg': '报单归属待核对，请联系客服'}, status=409)
+                    return error_from_status(409, '报单归属待核对，请联系客服')
                 stint.started_at = timezone.now()
                 if image:
                     stint.entry_image = image
@@ -244,18 +245,18 @@ class TransferParticipationCompletionEvidenceView(APIView):
     def post(self, request, order_id):
         from .original_attribution import enabled as original_attribution_enabled
         if request.account.account_type != 'PROVIDER':
-            return Response({'code':403, 'msg':'仅本人可上传履约凭证'}, status=403)
+            return error_from_status(403, '仅本人可上传履约凭证')
         try:
             segment_id = serializers.IntegerField(min_value=1).run_validation(request.data.get('segment_id'))
             image = serializers.ImageField().run_validation(request.FILES.get('completion_image'))
         except (serializers.ValidationError, DjangoValidationError):
-            return Response({'code':400, 'msg':'请选择本人履约记录并上传有效结单截图'})
+            return error_from_status(400, '请选择本人履约记录并上传有效结单截图')
         from contextlib import ExitStack
         from django.conf import settings
         with transaction.atomic(), ExitStack() as scopes:
             order = Order.objects.select_for_update().filter(pk=order_id).first()
             if not order:
-                return Response({'code':404, 'msg':'订单不存在'}, status=404)
+                return error_from_status(404, '订单不存在')
             if getattr(settings, 'SERVICE_POINTS_MYSQL_ENABLED', False) is True:
                 from .points_service_payment import needs_integrated_processing
                 from .models import OrderOriginalShareTransfer
@@ -266,13 +267,13 @@ class TransferParticipationCompletionEvidenceView(APIView):
             if not original_attribution_enabled():
                 from .principal_segments import enabled_for_order
                 if not enabled_for_order(order):
-                    return Response({'code':404, 'msg':'当前不支持记录履约凭证'})
+                    return error_from_status(404, '当前不支持记录履约凭证')
             segment = OrderParticipationSegment.objects.select_for_update().filter(pk=segment_id,
                 attribution__order=order, attribution__status='ACTIVE', provider_account=request.account,
                 started_at__isnull=False).first()
             negotiated_current = bool(segment and not segment.released_at and negotiated_current_completion_allowed(order, segment))
             if not segment or (not segment.released_at and not negotiated_current):
-                return Response({'code':404, 'msg':'本人已转出的履约记录不存在'}, status=404)
+                return error_from_status(404, '本人已转出的履约记录不存在')
             report = ProviderReport.objects.select_for_update().filter(order=order, provider_account=request.account).first()
             from .services import report_edit_error
             from .segment_reports import supports as segment_reports_support
@@ -282,13 +283,13 @@ class TransferParticipationCompletionEvidenceView(APIView):
                 from .models import OrderSegmentReport
                 segment_report = OrderSegmentReport.objects.select_for_update().filter(segment=segment).first()
             if segment_report and segment_report.status not in ('DRAFT', 'REJECTED'):
-                return Response({'code':409, 'msg':'本段报单已提交，请先撤回或等待审核'}, status=409)
+                return error_from_status(409, '本段报单已提交，请先撤回或等待审核')
             from .points_service_payment import needs_integrated_processing
             from .points_transfer_capture import enabled as points_transfer_enabled
             isolated_points_segment = segment_supported and points_transfer_enabled() and needs_integrated_processing(order)
             error = '' if segment_report or isolated_points_segment or negotiated_current else (report_edit_error(report) if report else '请先创建本人订单报单')
             if error:
-                return Response({'code':400, 'msg':error})
+                return error_from_status(400, error)
             previous_image = segment.completion_image.name if segment.completion_image else ''
             segment.completion_image = image
             segment.save(update_fields=['completion_image'])

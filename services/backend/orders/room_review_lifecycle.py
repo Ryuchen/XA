@@ -4,10 +4,10 @@ from functools import wraps
 
 from django.conf import settings
 from django.db import DatabaseError, InterfaceError
-from rest_framework.response import Response
 
 from club_accounts.authentication import ClubAccountAuthenticationUnavailable
 from stores.db import transaction
+from common.api_envelope import error_from_status
 
 
 @contextmanager
@@ -27,7 +27,7 @@ def _run(fn, view, request, order_id, args, kwargs, replay):
         result = replay()
         if result is not None:
             return result
-        return Response({'code': 409, 'msg': '结单陪玩或原业务周期待核对'}, status=409)
+        return error_from_status(409, '结单陪玩或原业务周期待核对')
     with transaction.atomic():
         try:
             lock(accounts)
@@ -36,7 +36,7 @@ def _run(fn, view, request, order_id, args, kwargs, replay):
             result = replay()
             if result is not None:
                 return result
-            return Response({'code': 409, 'msg': '结单陪玩或原业务周期待核对'}, status=409)
+            return error_from_status(409, '结单陪玩或原业务周期待核对')
         return fn(view, request, *args, **kwargs)
 
 

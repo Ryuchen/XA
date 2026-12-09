@@ -11,7 +11,7 @@ from wallet.book_snapshot import read_wallet_book
 from wallet.book_write_gate import WalletBookGateUnavailable
 from wallet.models import Transaction
 from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .customer_wallet_cancellation import current_owner, original_source_rows, wallet_credit
 from .grab_round_facts import current_round, latest_round_state
 from .models import Order, OrderGrabReceiptProbe, OrderGrabRound, OrderRefund
@@ -155,7 +155,7 @@ def recover_wallet_refund(request, order_id, key, reason):
             if not order:
                 return None
             if not current_owner(request.account, order):
-                return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+                return error_from_status(404, '订单不存在')
             state = latest_round_state(order_id, seats=order.required_provider_count)
             pointer = _round_refund_pointer(state)
             refunds = list(order.refund_records.select_related('customer_transaction__wallet')[:2])
@@ -195,5 +195,5 @@ def recover_wallet_refund(request, order_id, key, reason):
     except (ValidationError, ValueError) as exc:
         raise TimedGrabRefundReview() from exc
     if not current_owner(request.account, order):
-        return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+        return error_from_status(404, '订单不存在')
     return Response({'code': 0, 'msg': '订单已取消，已核对原钱包返款', 'data': data})

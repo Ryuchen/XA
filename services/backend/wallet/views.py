@@ -386,8 +386,7 @@ def _withdraw_quote(amount, tax_rate, units):
 
 
 def _withdraw_unit_changed():
-    return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED',
-                     'msg': '提现店币单位已变化，请更新页面并重新试算'})
+    return error_response(400, 'WITHDRAW_QUOTE_CHANGED', '提现店币单位已变化，请更新页面并重新试算')
 
 
 class WithdrawView(APIView):
@@ -547,7 +546,7 @@ class WithdrawView(APIView):
 
         expected_version = request.data.get('expected_config_version')
         if submitted_units == COIN_HUNDREDTHS and expected_version is None:
-            return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': '请重新试算后提交提现'})
+            return error_response(400, 'WITHDRAW_QUOTE_CHANGED', '请重新试算后提交提现')
         if expected_version is not None and (not isinstance(expected_version, str) or len(expected_version) != 64):
             return error_from_status(400, '提现规则版本无效，请重新试算')
         with transaction.atomic():
@@ -578,7 +577,7 @@ class WithdrawView(APIView):
             except ValueError:
                 return error_from_status(503, '本店提现金额规则待核对')
             if expected_version is not None and expected_version != rules['version']:
-                return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': '提现规则已更新，请重新确认试算金额'})
+                return error_response(400, 'WITHDRAW_QUOTE_CHANGED', '提现规则已更新，请重新确认试算金额')
             threshold = rules['balance_threshold']
             if threshold is not None and wallet.balance <= threshold:
                 message = ('可用余额未超过本店提现门槛' if threshold % units else
@@ -591,8 +590,7 @@ class WithdrawView(APIView):
                 saved = WithdrawalAccount.objects.select_for_update().filter(pk=saved_id, account=request.account,
                     business_cycle=request.account.business_cycle).first()
                 if saved is None or saved.version != saved_version:
-                    return Response({'code': 400, 'errorCode': 'PAYEE_CHANGED',
-                                     'msg': '收款账户已修改或解绑，请重新选择并核对'})
+                    return error_response(400, 'PAYEE_CHANGED', '收款账户已修改或解绑，请重新选择并核对')
                 payee_method, payee_account, payee_name = saved.payee_method, saved.payee_account, saved.payee_name
 
             # 与用户看到的试算不一致时不占幂等键、不冻结余额。
@@ -600,17 +598,16 @@ class WithdrawView(APIView):
             if amount < min_amount:
                 message = ('申请金额低于本店单笔最低提现额，请重新试算' if min_amount % units else
                            f'最低提现为 {min_amount // units} {current_currency_name()}，请重新确认')
-                return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': message})
+                return error_response(400, 'WITHDRAW_QUOTE_CHANGED', message)
             tax_rate = rules['tax_rate']
             quote = _withdraw_quote(amount, tax_rate, units)
             tax_amount, actual_amount, payout_fen = quote['tax_amount'], quote['actual_amount'], quote['payout_fen']
             if expected_quote is not None and expected_quote != (tax_rate, tax_amount, actual_amount):
-                return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': '提现规则已更新，请重新确认试算金额'})
+                return error_response(400, 'WITHDRAW_QUOTE_CHANGED', '提现规则已更新，请重新确认试算金额')
             if expected_cash is not None and expected_cash != (payout_fen, quote['retained_hundredths']):
                 return _withdraw_unit_changed()
             if payout_fen == 0:
-                return Response({'code': 400, 'errorCode': 'WITHDRAW_ZERO_PAYOUT',
-                                 'msg': '预计实际打款为零，请调整金额或核对费率'})
+                return error_response(400, 'WITHDRAW_ZERO_PAYOUT', '预计实际打款为零，请调整金额或核对费率')
 
             # 幂等闸门放在「全部校验通过之后、第一次动钱之前」。
             #

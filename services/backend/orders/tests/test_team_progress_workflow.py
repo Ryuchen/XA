@@ -50,7 +50,7 @@ class TeamProgressWorkflowTest(APITransactionTestCase):
 
                 response = self.client.post(f'/api/admin/orders/{order.pk}/{action}/')
 
-                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(response.status_code, 400, response.data)
                 self.assertEqual(response.data['code'], 400, response.data)
                 self.assertIn(message, response.data['msg'])
                 order.refresh_from_db()

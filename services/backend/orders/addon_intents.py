@@ -10,7 +10,7 @@ from console.permissions import IsConsoleUser, get_account_permissions
 from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from common.canonical_json import digest
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .addon_offers import AddonSelectionError, _owner_order, quote_coin_units, validate_selection
 from .models import (Order, OrderAddonIntent, OrderSegmentFinancialCoverage,
                      OrderSegmentFinancialSnapshot, ServiceAddonConfiguration)
@@ -111,7 +111,7 @@ def _list(request, order):
     before = request.query_params.get('before_id')
     if before is not None and (not before.isascii() or not before.isdigit() or len(before) > 19
                                or not 0 < int(before) <= 9223372036854775807):
-        return Response({'code': 400, 'msg': '分页参数无效'}, status=400)
+        return error_from_status(400, '分页参数无效')
     query = order.addon_intents.select_related('segment').order_by('-pk')
     if before:
         query = query.filter(pk__lt=int(before))
@@ -132,19 +132,19 @@ def _create(request, order, *, staff):
                                                    lock_provider_operation)
     provider_id = request.data.get('provider_account_id')
     if type(provider_id) is not int or provider_id <= 0:
-        return Response({'code': 400, 'msg': '请选择有效陪玩'}, status=400)
+        return error_from_status(400, '请选择有效陪玩')
     account = ClubAccount.objects.filter(pk=provider_id, account_type=ClubAccount.AccountType.PROVIDER).first()
     if not account:
-        return Response({'code': 400, 'msg': '陪玩账号待核对'}, status=400)
+        return error_from_status(400, '陪玩账号待核对')
     try:
         ensure_provider_lifecycle(account)
     except ProviderLifecycleError:
-        return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验'}, status=503)
+        return error_from_status(503, '陪玩账号状态暂不可核验')
     with transaction.atomic():
         try:
             lock_provider_operation(account)
         except ProviderLifecycleError:
-            return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验'}, status=503)
+            return error_from_status(503, '陪玩账号状态暂不可核验')
         return _create_scoped(request, order, staff=staff, lifecycle=account)
 
 
@@ -159,7 +159,7 @@ def _create_scoped(request, order, *, staff, lifecycle=None):
             with after_transfer(order.pk, phase='refund', allow_addon_completion=True):
                 return _create_locked(request, order, staff=staff, lifecycle=lifecycle)
     except ValidationError:
-        return Response({'code': 409, 'msg': '当前订单资金或履约状态待核对'}, status=409)
+        return error_from_status(409, '当前订单资金或履约状态待核对')
 
 
 def _create_locked(request, order, *, staff, lifecycle=None):
@@ -236,9 +236,9 @@ def _create_locked(request, order, *, staff, lifecycle=None):
                 request._request._business_audit_recorded = True
             return Response({'code': 0, 'data': _data(row, actor=request.account, payment_table_known=available)})
     except Order.DoesNotExist:
-        return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+        return error_from_status(404, '订单不存在')
     except AddonSelectionError as exc:
-        return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+        return error_from_status(exc.status, str(exc))
 
 
 class OrderAddonIntentView(APIView):
@@ -247,13 +247,13 @@ class OrderAddonIntentView(APIView):
     def post(self, request, order_id):
         order = _owner_order(request.account, order_id)
         if not order:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         return _create(request, order, staff=False)
 
     def get(self, request, order_id):
         order = _owner_order(request.account, order_id)
         if not order:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         return _list(request, order)
 
 
@@ -262,22 +262,22 @@ class StaffOrderAddonIntentView(APIView):
 
     def get(self, request, order_id):
         if not {'order:view', 'order:dispatch'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看加购申请'}, status=403)
+            return error_from_status(403, '无权查看加购申请')
         if not 0 < order_id <= 9223372036854775807:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         order = Order.objects.filter(pk=order_id).first()
         if not order:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         return _list(request, order)
 
     def post(self, request, order_id):
         if 'order:dispatch' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权代老板发起加购'}, status=403)
+            return error_from_status(403, '无权代老板发起加购')
         if not 0 < order_id <= 9223372036854775807:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         order = Order.objects.select_related('customer_account').filter(pk=order_id).first()
         if not order or not order.customer_account_id or order.business_cycle != order.customer_account.business_cycle:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         return _create(request, order, staff=True)
 
 
@@ -287,7 +287,7 @@ class OrderAddonPaymentView(APIView):
     def post(self, request, order_id, intent_id):
         order = _owner_order(request.account, order_id)
         if not order or not OrderAddonIntent.objects.filter(pk=intent_id, order=order).exists():
-            return Response({'code': 404, 'msg': '加购申请不存在'}, status=404)
+            return error_from_status(404, '加购申请不存在')
         from .addon_payment import pay
         payment = pay(intent_id, actor=request.account)
         return Response({'code': 0, 'data': _data(payment.intent, actor=request.account, verified_payment=payment)})
@@ -298,9 +298,9 @@ class StaffOrderAddonPaymentView(APIView):
 
     def post(self, request, order_id, intent_id):
         if 'order:dispatch' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权代老板支付加购'}, status=403)
+            return error_from_status(403, '无权代老板支付加购')
         if not OrderAddonIntent.objects.filter(pk=intent_id, order_id=order_id).exists():
-            return Response({'code': 404, 'msg': '加购申请不存在'}, status=404)
+            return error_from_status(404, '加购申请不存在')
         from .addon_payment import pay
         payment = pay(intent_id, actor=request.account)
         if getattr(payment, '_wallet_book_payment_replay', False):

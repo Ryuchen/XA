@@ -42,20 +42,15 @@ def _replay(request, scope):
         return None
     if scope == 'order.create' and receipt.scope == 'order.create.sealed':
         if receipt.request_fingerprint != _fingerprint(request):
-            return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT',
-                             'msg': '交易编号已用于其他操作，请核对原交易记录'})
-        return Response({'code': 409, 'errorCode': 'FUND_REQUEST_SEALED',
-                         'msg': '该下单请求已封止，不能再次扣款'})
+            return error_response(409, 'REQUEST_ID_CONFLICT', '交易编号已用于其他操作，请核对原交易记录')
+        return error_response(409, 'FUND_REQUEST_SEALED', '该下单请求已封止，不能再次扣款')
     if receipt.scope != scope or (
         receipt.request_fingerprint and receipt.request_fingerprint != _fingerprint(request)
     ):
-        return Response({'code': 409, 'errorCode': 'REQUEST_ID_CONFLICT',
-                         'msg': '交易编号已用于其他操作，请核对原交易记录'})
+        return error_response(409, 'REQUEST_ID_CONFLICT', '交易编号已用于其他操作，请核对原交易记录')
     if not receipt.request_fingerprint or receipt.response is None:
-        return Response({'code': 409, 'errorCode': 'FUND_RESULT_UNAVAILABLE',
-                         'msg': '该请求已处理，请在订单或资金记录中核对结果'})
-    return Response({'code': 409, 'errorCode': 'FUND_ALREADY_PROCESSED',
-                     'msg': '已恢复上次操作结果，本次未重复扣款', 'fundResult': receipt.response})
+        return error_response(409, 'FUND_RESULT_UNAVAILABLE', '该请求已处理，请在订单或资金记录中核对结果')
+    return error_response(409, 'FUND_ALREADY_PROCESSED', '已恢复上次操作结果，本次未重复扣款', fundResult=receipt.response)
 
 
 def recover_fund_result(scope):

@@ -4,7 +4,7 @@ from rest_framework.views import APIView
 
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import Order, OrderRoom, OrderRoomMessage
 from .reservation_permissions import staff_can
 from .rooms import message_role
@@ -42,7 +42,7 @@ class OrderRoomMessageView(APIView):
     def get(self, request, order_id):
         _, room, role = self._access(request.account, order_id, lock=True)
         if not room or not role:
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         queryset = room.messages.select_related('image_attachment').order_by('-pk')
         if role == 'FORMER_PROVIDER':
             queryset = queryset.filter(author=request.account)
@@ -57,13 +57,13 @@ class OrderRoomMessageView(APIView):
     def post(self, request, order_id):
         order, room, role = self._access(request.account, order_id, lock=True)
         if not room or not role:
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         if (not isinstance(request.data, dict) or set(request.data) != {'content', 'client_request_id'}
                 or not isinstance(request.data['content'], str) or not 0 < len(request.data['content']) <= 1000
                 or not request.data['content'].strip() or not isinstance(request.data['client_request_id'], str)
                 or not 0 < len(request.data['client_request_id']) <= 64
                 or request.data['client_request_id'] != request.data['client_request_id'].strip()):
-            return Response({'code': 400, 'msg': '请填写消息内容及有效请求编号'}, status=400)
+            return error_from_status(400, '请填写消息内容及有效请求编号')
         content, key = request.data['content'], request.data['client_request_id']
         existing = room.messages.filter(author=request.account, request_id=key).first()
         if existing:
@@ -71,9 +71,9 @@ class OrderRoomMessageView(APIView):
                 return error_response(409, 'REQUEST_CONFLICT', '请求编号已用于其他消息')
             return Response({'code': 0, 'data': _message(existing, request)})
         if role == 'FORMER_PROVIDER' or (role == 'STAFF' and not staff_can(request.account, 'support:edit')):
-            return Response({'code': 403, 'msg': '当前身份不能发送房间消息'}, status=403)
+            return error_from_status(403, '当前身份不能发送房间消息')
         if order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE):
-            return Response({'code': 400, 'msg': '订单已结束，不能发送房间消息'}, status=400)
+            return error_from_status(400, '订单已结束，不能发送房间消息')
         row = OrderRoomMessage.objects.create(room=room, author=request.account, author_role=role,
                                               content=content, request_id=key)
         from .room_message_notifier import schedule_room_message_update

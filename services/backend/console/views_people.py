@@ -769,7 +769,7 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
         dispose_type = request.data.get("dispose_type")
         dispose_type = dispose_type.strip().upper() if isinstance(dispose_type, str) else ""
         if dispose_type not in DisposeRecord.DisposeType.values:
-            return Response({"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": "请选择奖励或罚款"})
+            return error_response(400, "DISPOSE_REFUSED", "请选择奖励或罚款")
         try:
             units = submitted_coin_units(request.data.get("coin_units_per_coin", LEGACY_COIN_UNITS))
             raw = request.data.get("amount")
@@ -781,12 +781,10 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
                 raise ValueError("百分位金额须为整数")
             amount = rest_serializers.IntegerField(min_value=1, max_value=coin_amount_limit(units)).run_validation(raw)
         except (rest_serializers.ValidationError, ValueError):
-            return Response(
-                {"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": f"请输入合法的{current_currency_name()}金额"}
-            )
+            return error_response(400, "DISPOSE_REFUSED", f"请输入合法的{current_currency_name()}金额")
         reason = request.data.get("reason", "")
         if not isinstance(reason, str) or len(reason.strip()) > 255:
-            return Response({"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": "原因须为255字以内的文本"})
+            return error_response(400, "DISPOSE_REFUSED", "原因须为255字以内的文本")
         reason = reason.strip()
 
         is_reward = dispose_type == DisposeRecord.DisposeType.REWARD
@@ -865,17 +863,17 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
                 return error_response(409, "WALLET_UNIT_CHANGED", "钱包记账单位已变化，请刷新后重新确认")
             if wallet.balance + signed < 0:
                 transaction.set_rollback(True)
-                return Response({"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": "罚款后余额不能为负"})
+                return error_response(400, "DISPOSE_REFUSED", "罚款后余额不能为负")
             if wallet.balance + signed > coin_amount_limit(units):
                 transaction.set_rollback(True)
-                return Response({"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": "奖励后余额超过系统范围"})
+                return error_response(400, "DISPOSE_REFUSED", "奖励后余额超过系统范围")
             total_field = "total_reward" if is_reward else "total_penalty"
             tail_field = f"{total_field}_tail_hundredths"
             total = convert_coin_units(getattr(locked_profile, total_field), LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
             total += getattr(locked_profile, tail_field) + convert_coin_units(amount, units, COIN_HUNDREDTHS)
             if total > coin_amount_limit(COIN_HUNDREDTHS):
                 transaction.set_rollback(True)
-                return Response({"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": "奖罚累计超过系统范围"})
+                return error_response(400, "DISPOSE_REFUSED", "奖罚累计超过系统范围")
             allowed, duplicate_reason = claim_fund_write(
                 account=request.account,
                 request_id=request.data.get("client_request_id"),

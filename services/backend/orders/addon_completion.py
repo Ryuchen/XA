@@ -21,6 +21,7 @@ from common.canonical_json import digest
 from .addon_handover import _payment_locked, assert_no_pending_handover, current_responsibilities
 from .models import OrderAddonCompletion
 from .points_checkout_test import require_isolated_checkout
+from common.api_envelope import error_from_status
 
 
 def _points_completion_scope(method):
@@ -480,7 +481,7 @@ class StaffAddonCompletionView(APIView):
     @_points_completion_scope
     def get(self, request, order_id, payment_id):
         if not {'order:view', 'order:dispatch'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看加购完成确认'}, status=403)
+            return error_from_status(403, '无权查看加购完成确认')
         from .models import Order
         _enabled(Order.objects.filter(pk=order_id).first())
         rows = (OrderAddonCompletion.objects.filter(payment_id=payment_id, payment__intent__order_id=order_id)
@@ -492,7 +493,7 @@ class StaffAddonCompletionView(APIView):
     @_points_completion_scope
     def post(self, request, order_id, payment_id):
         if 'order:dispatch' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权发起加购完成确认'}, status=403)
+            return error_from_status(403, '无权发起加购完成确认')
         key, work = _creation_inputs(request.data)
         order, payment = _completion_payment_locked(order_id, payment_id)
         _enabled(order)
@@ -564,7 +565,7 @@ class UserAddonCompletionView(APIView):
         item = OrderAddonCompletion.objects.select_for_update().filter(pk=completion_id, payment=payment).filter(
             Q(buyer=request.account) | Q(provider=request.account)).first()
         if not item:
-            return Response({'code': 404, 'msg': '确认记录不存在'}, status=404)
+            return error_from_status(404, '确认记录不存在')
         buyer = item.buyer_id == request.account.pk
         from club_accounts.models import ClubAccount
         account = ClubAccount.objects.select_for_update().get(pk=request.account.pk)

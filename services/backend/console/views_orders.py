@@ -1151,9 +1151,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 old_provider_id = participant_id(item.get("old_provider_id"))
                 new_provider_id = participant_id(item.get("new_provider_id"))
             except ValueError:
-                return Response(
-                    {"code": 400, "errorCode": "TRANSFER_PENALTY_REFUSED", "msg": "请完整选择转出与转入打手"}
-                )
+                return error_response(400, "TRANSFER_PENALTY_REFUSED", "请完整选择转出与转入打手")
             if old_provider_id in seen_old:
                 return error_from_status(400, "同一打手不能重复转出")
             if old_provider_id == new_provider_id:
@@ -1161,9 +1159,9 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             split_type = item.get("split_type") or OrderProvider.CommissionType.PERCENT
             item_reason = item.get("reason") or ""
             if not isinstance(split_type, str) or split_type.upper() not in OrderProvider.CommissionType.values:
-                return Response({"code": 400, "errorCode": "TRANSFER_PENALTY_REFUSED", "msg": "分钱方式不合法"})
+                return error_response(400, "TRANSFER_PENALTY_REFUSED", "分钱方式不合法")
             if not isinstance(item_reason, str):
-                return Response({"code": 400, "errorCode": "TRANSFER_PENALTY_REFUSED", "msg": "罚款原因须为文本"})
+                return error_response(400, "TRANSFER_PENALTY_REFUSED", "罚款原因须为文本")
             split_type = split_type.upper()
             try:
                 split_value = int(item.get("split_value", 0))
@@ -1178,9 +1176,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if penalty > coin_amount_limit(penalty_units):
                     raise ValueError("罚款金额超出范围")
             except (TypeError, ValueError):
-                return Response(
-                    {"code": 400, "errorCode": "TRANSFER_PENALTY_REFUSED", "msg": "请输入合法的分钱比例和罚款金额"}
-                )
+                return error_response(400, "TRANSFER_PENALTY_REFUSED", "请输入合法的分钱比例和罚款金额")
             if split_value < 0 or penalty < 0:
                 return error_from_status(400, "分钱与罚款金额不能为负")
             if split_type == OrderProvider.CommissionType.PERCENT and split_value > 100:
@@ -1224,7 +1220,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
         reason = request.data.get("reason") or "转单"
         if not isinstance(reason, str):
-            return Response({"code": 400, "errorCode": "TRANSFER_PENALTY_REFUSED", "msg": "转单原因须为文本"})
+            return error_response(400, "TRANSFER_PENALTY_REFUSED", "转单原因须为文本")
         reason = reason.strip()[:255]
         precise_penalty = penalty_units == COIN_HUNDREDTHS and any(cmd["penalty"] for cmd in parsed)
         if precise_penalty and not request_key__transfer_penalties(original_id):
@@ -2675,9 +2671,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     request.data["expected_amount"]
                 )
                 if expected_amount != wallet_amount:
-                    return Response(
-                        {"code": 409, "errorCode": "PRICE_CHANGED", "msg": "价格或优惠已变化，请确认最新报价后重新派单"}
-                    )
+                    return error_response(409, "PRICE_CHANGED", "价格或优惠已变化，请确认最新报价后重新派单")
             principal_required = None
             staff_shortfall = 0
             if (
@@ -3259,10 +3253,12 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if exc.code in ("GRAB_ROUND_REVIEW", "GRAB_CANCEL_REVIEW_PENDING", "REFUND_RECEIPT_REVIEW"):
                 return error_response(409, exc.code, str(exc))
             conflict = exc.code in ("REFUND_PLAN_CHANGED", "REFUND_REQUEST_CONFLICT")
-            return Response(
-                {"code": 409 if conflict else 400, "errorCode": exc.code, "msg": str(exc), "data": exc.data},
-                status=409 if conflict and is_card_principal_order(order) else 200,
-            )
+            return error_response(
+                       409 if conflict and is_card_principal_order(order) else 200,
+                       exc.code,
+                       str(exc),
+                       data=exc.data,
+                   )
         except (IllegalTransitionError, SettlementError, WalletAddressingError) as exc:
             return error_from_status(400, str(exc) or "当前状态不允许退款")
         return Response({"code": 0, "data": self.get_serializer(order).data, "msg": "已退款"})
@@ -3281,7 +3277,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 order, request.query_params.get("refund_amount"), request.query_params.get("coin_units_per_coin")
             )
         except RefundError as exc:
-            return Response({"code": 400, "errorCode": exc.code, "msg": str(exc), "data": exc.data})
+            return error_response(400, exc.code, str(exc), data=exc.data)
         if (
             needs_integrated_processing(order)
             and Reservation.objects.filter(order=order, status=Reservation.Status.CONVERTED).exists()
@@ -3299,7 +3295,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     raise RefundError("预约未开始时仅支持按原支付构成全额退款")
                 return Response({"code": 0, "data": preview(order.pk, operator_account=request.account)})
             except RefundError as exc:
-                return Response({"code": 400, "errorCode": exc.code, "msg": str(exc), "data": exc.data})
+                return error_response(400, exc.code, str(exc), data=exc.data)
         if (
             needs_integrated_processing(order)
             and order.status == Order.Status.GRABBED
@@ -3314,7 +3310,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     raise RefundError("未开始的积分订单仅支持按原支付构成全额退款")
                 return Response({"code": 0, "data": preview(order.pk, operator_account=request.account)})
             except RefundError as exc:
-                return Response({"code": 400, "errorCode": exc.code, "msg": str(exc), "data": exc.data})
+                return error_response(400, exc.code, str(exc), data=exc.data)
         if (
             getattr(settings, "VIP_SAFE_BOX_SUBSIDY_ENABLED", False)
             and order.status in (Order.Status.IN_SERVICE, Order.Status.COMPLETED)
@@ -3323,9 +3319,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             from orders.models import OrderPlatformSubsidy
 
             if OrderPlatformSubsidy.objects.filter(order=order).exists():
-                return Response(
-                    {"code": 400, "errorCode": "SUBSIDY_NEGOTIATION_REQUIRED", "msg": "安全箱订单须核对协商报酬"}
-                )
+                return error_response(400, "SUBSIDY_NEGOTIATION_REQUIRED", "安全箱订单须核对协商报酬")
         try:
             preview, _ = build_refund_plan(order, refund_amount=requested_amount)
             return Response({"code": 0, "data": project_refund_preview(preview)})
@@ -3336,33 +3330,33 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     **data,
                     "segment_refund_preview": {"kind": "ORDINARY", "coin_units_per_coin": order_amount_units()},
                 }
-            return Response({"code": 400, "errorCode": exc.code, "msg": str(exc), "data": data})
+            return error_response(400, exc.code, str(exc), data=data)
 
     @action(detail=True, methods=["get"], url_path="negotiated-refund-options")
     def negotiated_refund_options(self, request, pk=None):
         try:
             return Response({"code": 0, "data": options__negotiated_refunds(self.get_object())})
         except RefundError as exc:
-            return Response({"code": 400, "errorCode": exc.code, "msg": str(exc), "data": exc.data})
+            return error_response(400, exc.code, str(exc), data=exc.data)
 
     @action(detail=True, methods=["get"], url_path="subsidy-negotiation-options")
     def subsidy_negotiation_options(self, request, pk=None):
         try:
             return Response({"code": 0, "data": options__subsidy_negotiation(self.get_object())})
         except RefundError as exc:
-            return Response({"code": 400, "errorCode": exc.code, "msg": str(exc), "data": exc.data})
+            return error_response(400, exc.code, str(exc), data=exc.data)
 
     @action(detail=True, methods=["post"], url_path="subsidy-negotiation-preview")
     def subsidy_negotiation_preview(self, request, pk=None):
         try:
             return Response({"code": 0, "data": preview(self.get_object(), request.data.get("allocations"))})
         except RefundError as exc:
-            return Response({"code": 400, "errorCode": exc.code, "msg": str(exc), "data": exc.data})
+            return error_response(400, exc.code, str(exc), data=exc.data)
 
     @action(detail=True, methods=["post"], url_path="subsidy-negotiation-confirm")
     def subsidy_negotiation_confirm(self, request, pk=None):
         if request.data.get("reviewed") is not True:
-            return Response({"code": 400, "errorCode": "REFUND_REVIEW_REQUIRED", "msg": "请先核对协商结果"})
+            return error_response(400, "REFUND_REVIEW_REQUIRED", "请先核对协商结果")
         try:
             order = apply__subsidy_negotiation(
                 self.get_object().pk,
@@ -3375,14 +3369,12 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             )
             return Response({"code": 0, "data": self.get_serializer(order).data, "msg": "订单已协商终止"})
         except RefundError as exc:
-            return Response(
-                {
-                    "code": 409 if exc.code in ("REFUND_PLAN_CHANGED", "REFUND_REQUEST_CONFLICT") else 400,
-                    "errorCode": exc.code,
-                    "msg": str(exc),
-                    "data": exc.data,
-                }
-            )
+            return error_response(
+                       409 if exc.code in ("REFUND_PLAN_CHANGED", "REFUND_REQUEST_CONFLICT") else 400,
+                       exc.code,
+                       str(exc),
+                       data=exc.data,
+                   )
 
     @action(detail=True, methods=["post"], url_path="negotiated-refund-preview")
     def negotiated_refund_preview(self, request, pk=None):
@@ -3390,7 +3382,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             preview, _ = plan(self.get_object(), request.data.get("refund_amount"), request.data.get("allocations"))
             return Response({"code": 0, "data": preview})
         except RefundError as exc:
-            return Response({"code": 400, "errorCode": exc.code, "msg": str(exc), "data": exc.data})
+            return error_response(400, exc.code, str(exc), data=exc.data)
 
     @action(detail=True, methods=["post"], url_path="negotiated-refund")
     def negotiated_refund(self, request, pk=None):
@@ -3398,9 +3390,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         if not reason:
             return error_from_status(400, "请填写退款原因")
         if request.data.get("reviewed") is not True:
-            return Response(
-                {"code": 400, "errorCode": "REFUND_REVIEW_REQUIRED", "msg": "请先核对协商资料和各方承担金额"}
-            )
+            return error_response(400, "REFUND_REVIEW_REQUIRED", "请先核对协商资料和各方承担金额")
         try:
             order = apply__negotiated_refunds(
                 self.get_object().pk,
@@ -3414,14 +3404,12 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             )
             return Response({"code": 0, "data": self.get_serializer(order).data, "msg": "协商退款已完成"})
         except RefundError as exc:
-            return Response(
-                {
-                    "code": 409 if exc.code in ("REFUND_PLAN_CHANGED", "REFUND_REQUEST_CONFLICT") else 400,
-                    "errorCode": exc.code,
-                    "msg": str(exc),
-                    "data": exc.data,
-                }
-            )
+            return error_response(
+                       409 if exc.code in ("REFUND_PLAN_CHANGED", "REFUND_REQUEST_CONFLICT") else 400,
+                       exc.code,
+                       str(exc),
+                       data=exc.data,
+                   )
         except (IllegalTransitionError, SettlementError, WalletAddressingError) as exc:
             return error_from_status(400, str(exc))
 
@@ -3466,7 +3454,7 @@ class OrderViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     request._request._business_audit_recorded = True
                     return response
         except DirectPaymentCancellationUnconfirmed as exc:
-            return Response({"code": 409, "errorCode": "DIRECT_PAYMENT_CANCELLATION_UNCONFIRMED", "msg": str(exc)})
+            return error_response(409, "DIRECT_PAYMENT_CANCELLATION_UNCONFIRMED", str(exc))
         except GrabRoundReviewRequired as exc:
             return error_response(409, "GRAB_ROUND_REVIEW", str(exc))
         except PendingGrabCancellationReview as exc:
