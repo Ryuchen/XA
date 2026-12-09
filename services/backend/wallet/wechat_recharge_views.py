@@ -37,6 +37,7 @@ from .wechat_recharge_posting import (
     register_verified_receipt, verified_refund_observation,
 )
 from .wechat_recharge_termination import LEASE, expired_submission, record_channel_closure, verified_channel_closure
+from common.api_envelope import error_from_status
 
 
 PAYMENT_WINDOW = timedelta(minutes=15)
@@ -318,11 +319,11 @@ class WeChatRechargeCheckoutView(APIView):
         except (WeChatPayOutcomeUnknown, WeChatPayResponseError, WeChatPayInputError):
             return _reply(intent, 'PENDING')
         except ClosureError as error:
-            return Response({'code': error.status, 'msg': str(error)}, status=error.status)
+            return error_from_status(error.status, str(error))
         except MerchantUnavailable as error:
-            return Response({'code': 503, 'msg': str(error)}, status=503)
+            return error_from_status(503, str(error))
         except RechargeIntentConflict as error:
-            return Response({'code': 409, 'msg': str(error)}, status=409)
+            return error_from_status(409, str(error))
 
 
 def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_unposted=False, verify_funding_lot=False):
@@ -390,7 +391,7 @@ def reconcile_wechat_recharge(intent, store, *, authorize_close=None, refresh_un
     except (MerchantUnavailable, WeChatPayOutcomeUnknown, WeChatPayResponseError, WeChatPayInputError):
         return _reply(intent, 'PENDING')
     except RechargeIntentConflict as error:
-        return Response({'code': 409, 'msg': str(error)}, status=409)
+        return error_from_status(409, str(error))
 
 
 class WeChatRechargeStatusView(APIView):

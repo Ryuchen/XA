@@ -15,6 +15,7 @@ from stores.db import transaction
 from wallet.book_snapshot import read_addressed_wallet, wallet_book_read
 from wallet.models import SystemConfig
 from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+from common.api_envelope import error_from_status
 
 SALT = 'users.pass-points.v1'
 
@@ -102,30 +103,30 @@ class ProviderPassPointsQuoteView(APIView):
     @wallet_book_read
     def post(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩本人可查看通行证报价'}, status=403)
+            return error_from_status(403, '仅陪玩本人可查看通行证报价')
         from .pass_license import status as pass_license_status, refusal
         denied = refusal(pass_license_status())
         if denied is not None:
             return denied
         if not isinstance(request.data, Mapping):
-            return Response({'code': 400, 'msg': '请选择有效通行证及积分数量'}, status=400)
+            return error_from_status(400, '请选择有效通行证及积分数量')
         tier = request.data.get('tier')
         selected = request.data.get('selected_point_hundredths')
         if (not isinstance(tier, str) or tier not in dict(EscortProfile.PassTier.choices)
                 or type(selected) is not int or not 0 <= selected <= 2147483647):
-            return Response({'code': 400, 'msg': '请选择有效通行证及积分数量'}, status=400)
+            return error_from_status(400, '请选择有效通行证及积分数量')
         profile = EscortProfile.objects.filter(account=request.account).first()
         if not profile:
-            return Response({'code': 403, 'msg': '陪玩资料不完整，请联系客服核对'}, status=403)
+            return error_from_status(403, '陪玩资料不完整，请联系客服核对')
         reason = pass_purchase_block_reason(profile)
         if reason:
-            return Response({'code': 400, 'msg': reason}, status=400)
+            return error_from_status(400, reason)
         price = get_pass_daily_price(tier)
         try:
             terms, token = preview(request.account, tier, price, selected)
         except (ValidationError, ValueError) as exc:
             message = str(exc.detail[0]) if isinstance(exc, ValidationError) else str(exc)
-            return Response({'code': 400, 'msg': message}, status=400)
+            return error_from_status(400, message)
         lookup = read_addressed_wallet if settings.WALLET_BOOK_WRITE_GATE_ENABLED else get_wallet
         wallet = lookup(account=request.account, user=request.legacy_user)
         units = wallet.coin_units_per_coin

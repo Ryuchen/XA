@@ -18,7 +18,7 @@ from club_accounts.otp import consume_bound_otp
 from stores.context import current_store
 from stores.db import transaction
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .password_login import password_fingerprint, valid_boss_password, valid_sms_phone
 from .sms_transport import SmsUnavailable, send_verification_code
 from .web_login_models import BossPasswordRecoveryChallenge
@@ -162,7 +162,7 @@ class BossRecoverySmsView(APIView):
         data = request.data
         phone = data.get('phone') if isinstance(data, Mapping) and set(data) == {'phone'} else None
         if not valid_sms_phone(phone):
-            return Response({'code': 400, 'msg': '请填写有效的手机号'}, status=400)
+            return error_from_status(400, '请填写有效的手机号')
         nonce = request_sms(phone)
         return Response({'code': 0, 'msg': '请留意本机短信，稍后可重新申请。', 'data': {
             'smsChallenge': str(nonce), 'retryAfter': 60, 'expiresIn': 300,
@@ -181,7 +181,7 @@ class BossRecoveryView(APIView):
             return invalid
         password = data.get('password')
         if not valid_boss_password(password):
-            return Response({'code': 400, 'msg': '登录密码须为 8–128 位'}, status=400)
+            return error_from_status(400, '登录密码须为 8–128 位')
         raw = data.get('smsChallenge')
         if not isinstance(raw, str) or len(raw) != 36:
             return invalid

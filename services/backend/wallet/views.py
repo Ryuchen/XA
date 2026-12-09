@@ -17,7 +17,7 @@ from orders.models import Order, OrderProvider
 from orders.points_business_access import scoped_report_action
 from users.models import EscortProfile
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .book_snapshot import read_addressed_wallet, wallet_book_read
 from .book_write_gate import admit_wallet_write
 from .models import (
@@ -102,10 +102,7 @@ class TopupView(APIView):
     def post(self, request):
         # 客户端不再允许直接修改余额。企微客服确认收款后，
         # 再由管理端按 1:10 兑换规则确认浪花入账。
-        return Response({
-            'code': 403,
-            'msg': f'请联系企业微信客服充值，确认收款后按 1:10 兑换规则入账{current_currency_name()}',
-        })
+        return error_from_status(403, f'请联系企业微信客服充值，确认收款后按 1:10 兑换规则入账{current_currency_name()}')
 
 
 class IncomeRecordsView(APIView):
@@ -149,7 +146,7 @@ class ProviderBenefitRecordsView(APIView):
 
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可查看此记录'})
+            return error_from_status(403, '仅陪玩可查看此记录')
         return self._benefits(request)
 
     @wallet_book_read
@@ -159,7 +156,7 @@ class ProviderBenefitRecordsView(APIView):
             dispose_page = _withdraw_integer(request.query_params.get('dispose_page', 1), maximum=1000000)
             gift_page = _withdraw_integer(request.query_params.get('gift_page', 1), maximum=1000000)
         except ValueError:
-            return Response({'code': 400, 'msg': '分页参数非法'})
+            return error_from_status(400, '分页参数非法')
 
         dispose_owner = Q(account=request.account) | Q(account__isnull=True, user__wallet__account=request.account)
         if request.legacy_user is not None:
@@ -411,7 +408,7 @@ class WithdrawView(APIView):
         试算搬到服务端，与 POST 落库**调用同一个** ``compute_withdraw_tax``。
         """
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可查看提现信息'})
+            return error_from_status(403, '仅陪玩可查看提现信息')
         wallet, _ = _wallet_for_overview(request)
         requests_qs = WithdrawRequest.objects.filter(account=request.account).order_by('-created_at', '-id')
         page_info = None
@@ -420,7 +417,7 @@ class WithdrawView(APIView):
                 page = _withdraw_integer(request.query_params['requests_page'], maximum=1000000)
                 page_size = _withdraw_integer(request.query_params.get('requests_page_size', 20), maximum=100)
             except ValueError:
-                return Response({'code': 400, 'msg': '分页参数非法'})
+                return error_from_status(400, '分页参数非法')
             total = requests_qs.count()
             start = (page - 1) * page_size
             requests_qs = requests_qs[start:start + page_size]
@@ -431,7 +428,7 @@ class WithdrawView(APIView):
         try:
             rules = withdraw_rules_in_units(withdraw_rule_snapshot(), units)
         except ValueError:
-            return Response({'code': 503, 'msg': '本店提现金额规则待核对'}, status=503)
+            return error_from_status(503, '本店提现金额规则待核对')
         tax_rate = rules['tax_rate']
         data = {
             'balance': wallet.balance,
@@ -447,7 +444,7 @@ class WithdrawView(APIView):
             try:
                 request_id = _withdraw_integer(request.query_params['request_id'])
             except ValueError:
-                return Response({'code': 400, 'msg': '提现申请编号无效'})
+                return error_from_status(400, '提现申请编号无效')
             selected = WithdrawRequest.objects.filter(account=request.account, pk=request_id).first()
             data['requested_withdrawal'] = WithdrawRequestSerializer(selected).data if selected else None
         if page_info is not None:
@@ -472,7 +469,7 @@ class WithdrawView(APIView):
                 # 与订单状态白名单同口径：参数不合法就明确拒绝，不做静默兜底。
                 # 静默返回一个「不带试算的正常响应」会让前端以为拿到了估值，
                 # 实际展示的是上一次的旧数字。
-                return Response({'code': 400, 'msg': '金额非法'})
+                return error_from_status(400, '金额非法')
             # 关键：必须复用 POST 落库那一个实现，不许在此另写一遍算法，
             # 否则只是把「前后端两份」换成了「同后端两份」，问题原样保留。
             data.update(_withdraw_quote(amount, tax_rate, units))
@@ -482,7 +479,7 @@ class WithdrawView(APIView):
     @recover_withdrawal_result('withdraw')
     def post(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可申请提现'})
+            return error_from_status(403, '仅陪玩可申请提现')
 
         submitted_units = request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS)
         if type(submitted_units) is not int or submitted_units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
@@ -491,25 +488,25 @@ class WithdrawView(APIView):
         try:
             amount = _withdraw_integer(request.data.get('amount'), maximum=maximum)
         except (TypeError, ValueError):
-            return Response({'code': 400, 'msg': '金额非法'})
+            return error_from_status(400, '金额非法')
         if amount <= 0:
-            return Response({'code': 400, 'msg': '金额非法'})
+            return error_from_status(400, '金额非法')
 
         saved_id = request.data.get('withdrawal_account_id')
         saved_version = request.data.get('expected_payee_version')
         if 'withdrawal_account_id' in request.data:
             if type(saved_id) is not int or saved_id <= 0 or type(saved_version) is not int or saved_version <= 0:
-                return Response({'code': 400, 'msg': '请选择已绑定的收款账户'})
+                return error_from_status(400, '请选择已绑定的收款账户')
             if any(field in request.data for field in ('payee_method', 'payee_account', 'payee_name')):
-                return Response({'code': 400, 'msg': '绑定账户与手填收款资料不能同时提交'})
+                return error_from_status(400, '绑定账户与手填收款资料不能同时提交')
         else:
             try:
                 payee_method, payee_account, payee_name = validate_payee(request.data)
             except ValueError as error:
-                return Response({'code': 400, 'msg': str(error)})
+                return error_from_status(400, str(error))
         remark = request.data.get('remark', '')
         if not isinstance(remark, str) or len(remark.strip()) > 255:
-            return Response({'code': 400, 'msg': '备注须为255字以内的文本'})
+            return error_from_status(400, '备注须为255字以内的文本')
         remark = remark.strip()
 
         quote_fields = ('expected_tax_rate', 'expected_tax_amount', 'expected_actual_amount')
@@ -519,7 +516,7 @@ class WithdrawView(APIView):
                 expected_quote = tuple(_withdraw_integer(request.data.get(field), minimum=0, maximum=maximum)
                                        for field in quote_fields)
             except (TypeError, ValueError):
-                return Response({'code': 400, 'msg': '提现试算参数不完整或无效，请重新试算'})
+                return error_from_status(400, '提现试算参数不完整或无效，请重新试算')
         expected_cash = None
         if 'expected_payout_fen' in request.data or 'expected_retained_hundredths' in request.data:
             try:
@@ -528,7 +525,7 @@ class WithdrawView(APIView):
                     _withdraw_integer(request.data.get('expected_retained_hundredths'), minimum=0, maximum=9),
                 )
             except (TypeError, ValueError):
-                return Response({'code': 400, 'msg': '提现实付或尾额试算参数无效，请重新试算'})
+                return error_from_status(400, '提现实付或尾额试算参数无效，请重新试算')
 
         trace_id = new_trace_id()
         # 先只读探测重放：上一笔已成功时，余额已被扣走，重放会先撞上
@@ -546,13 +543,13 @@ class WithdrawView(APIView):
                 idempotent_hit=True,
                 reason=replay_reason,
             )
-            return Response({'code': 409, 'msg': replay_reason})
+            return error_from_status(409, replay_reason)
 
         expected_version = request.data.get('expected_config_version')
         if submitted_units == COIN_HUNDREDTHS and expected_version is None:
             return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': '请重新试算后提交提现'})
         if expected_version is not None and (not isinstance(expected_version, str) or len(expected_version) != 64):
-            return Response({'code': 400, 'msg': '提现规则版本无效，请重新试算'})
+            return error_from_status(400, '提现规则版本无效，请重新试算')
         with transaction.atomic():
             admit_wallet_write()
             if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
@@ -560,15 +557,15 @@ class WithdrawView(APIView):
                 try:
                     active = lock_active_provider_operation(request.account)
                 except ProviderLifecycleError:
-                    return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请联系客服'}, status=503)
+                    return error_from_status(503, '陪玩账号状态暂不可核验，请联系客服')
                 if not active:
-                    return Response({'code': 409, 'msg': '陪玩账号状态已变化，请重新登录'}, status=409)
+                    return error_from_status(409, '陪玩账号状态已变化，请重新登录')
             from .withdraw_rules import lock_withdraw_rules, withdraw_rule_snapshot, withdraw_rules_in_units
             lock_withdraw_rules()
             try:
                 rules = withdraw_rule_snapshot(lock=True)
             except ValueError:
-                return Response({'code': 503, 'msg': '本店提现金额规则待核对'}, status=503)
+                return error_from_status(503, '本店提现金额规则待核对')
             wallet, _ = _get_wallet(request, for_update=True)
             from orders.aftersale_withdrawal_hold import ERROR_CODE, MESSAGE, withdrawal_held
             if withdrawal_held(request.account.pk, request.account.business_cycle):
@@ -579,16 +576,16 @@ class WithdrawView(APIView):
             try:
                 rules = withdraw_rules_in_units(rules, units)
             except ValueError:
-                return Response({'code': 503, 'msg': '本店提现金额规则待核对'}, status=503)
+                return error_from_status(503, '本店提现金额规则待核对')
             if expected_version is not None and expected_version != rules['version']:
                 return Response({'code': 400, 'errorCode': 'WITHDRAW_QUOTE_CHANGED', 'msg': '提现规则已更新，请重新确认试算金额'})
             threshold = rules['balance_threshold']
             if threshold is not None and wallet.balance <= threshold:
                 message = ('可用余额未超过本店提现门槛' if threshold % units else
                            f'可用余额须大于 {threshold // units} {current_currency_name()}才可提现')
-                return Response({'code': 400, 'msg': message})
+                return error_from_status(400, message)
             if wallet.balance < amount:
-                return Response({'code': 400, 'msg': f'{current_currency_name()}余额不足'})
+                return error_from_status(400, f'{current_currency_name()}余额不足')
 
             if saved_id is not None:
                 saved = WithdrawalAccount.objects.select_for_update().filter(pk=saved_id, account=request.account,
@@ -636,7 +633,7 @@ class WithdrawView(APIView):
                     idempotent_hit=True,
                     reason=reason,
                 )
-                return Response({'code': 409, 'msg': reason})
+                return error_from_status(409, reason)
 
             # 快照当前税率并按提现金额扣税：冻结/扣款仍是全额 amount，
             # 税额只影响实际打款给陪玩的 actual_amount，账务可追溯。
@@ -797,12 +794,12 @@ class ReportOrderChoicesView(APIView):
 
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可提交报单'})
+            return error_from_status(403, '仅陪玩可提交报单')
         try:
             page = max(1, int(request.query_params.get('page', 1)))
             size = max(1, min(100, int(request.query_params.get('page_size', 20))))
         except (TypeError, ValueError):
-            return Response({'code': 400, 'msg': '分页参数无效'})
+            return error_from_status(400, '分页参数无效')
         from orders.models import Order, OrderProvider
         owner = _report_owner_q(request)
         shares = OrderProvider.objects.filter(owner, order_id=OuterRef('pk')).order_by('id')
@@ -916,7 +913,7 @@ class ReportListCreateView(APIView):
         order_id = request.query_params.get('order_id')
         if order_id:
             if not order_id.isascii() or not order_id.isdigit() or int(order_id) < 1:
-                return Response({'code':400, 'msg':'订单编号无效'})
+                return error_from_status(400, '订单编号无效')
             reports = reports.filter(order_id=int(order_id))
         reports = reports.select_related('order').prefetch_related('result_images').order_by('-created_at', '-id')
         if 'page' not in request.query_params:
@@ -925,7 +922,7 @@ class ReportListCreateView(APIView):
             page = max(1, int(request.query_params.get('page', 1)))
             size = max(1, min(100, int(request.query_params.get('page_size', 20))))
         except (TypeError, ValueError):
-            return Response({'code':400, 'msg':'分页参数无效'})
+            return error_from_status(400, '分页参数无效')
         total = reports.count()
         start = (page - 1) * size
         rows = ReportSerializer(reports[start:start + size], many=True, context={'request': request}).data
@@ -935,20 +932,20 @@ class ReportListCreateView(APIView):
     @transaction.atomic
     def post(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可提交报单'})
+            return error_from_status(403, '仅陪玩可提交报单')
         from orders.models import Order
         try:
             order_id = int(request.data.get('order_id', 0))
         except (TypeError, ValueError):
-            return Response({'code': 400, 'msg': '请选择已完成订单'})
+            return error_from_status(400, '请选择已完成订单')
         # 客服切换双陪流程也先锁订单、再检查草稿；创建草稿必须遵循同一顺序，
         # 避免切换时漏掉正在创建的草稿，并以锁内的最新状态判断归属和资格。
         order = Order.objects.select_for_update().filter(pk=order_id).first()
         if not order:
-            return Response({'code': 400, 'msg': '订单不存在、未完成或不属于当前陪玩'})
+            return error_from_status(400, '订单不存在、未完成或不属于当前陪玩')
         from .report_lifecycle import report_order_cycle_matches
         if not report_order_cycle_matches(order, request.account):
-            return Response({'code': 409, 'msg': '订单陪玩来源周期待核对'}, status=409)
+            return error_from_status(409, '订单陪玩来源周期待核对')
         # 与开始/完成服务入口统一用 provider + order 唯一键，兼容历史未回填账户的草稿。
         share_owner = Q(provider_account=request.account)
         if request.legacy_user is not None:
@@ -957,7 +954,7 @@ class ReportListCreateView(APIView):
         from orders.report_eligibility import report_entry_error
         error = report_entry_error(order, request.account, share, legacy_user=request.legacy_user)
         if error:
-            return Response({'code': 400, 'msg': error})
+            return error_from_status(400, error)
         from orders.points_service_payment import needs_integrated_processing
         snapshot = None
         if needs_integrated_processing(order):
@@ -966,7 +963,7 @@ class ReportListCreateView(APIView):
             try:
                 snapshot = verified_report_snapshot(order, request.account.pk, getattr(request.legacy_user, 'pk', None))
             except PointsFundingPlanError:
-                return Response({'code': 400, 'msg': '积分订单报单或收益快照待核对'})
+                return error_from_status(400, '积分订单报单或收益快照待核对')
         report, created = ProviderReport.objects.get_or_create(
             provider=request.legacy_user,
             order=order,
@@ -979,9 +976,9 @@ class ReportListCreateView(APIView):
             },
         )
         if report.provider_account_id and report.provider_account_id != request.account.pk:
-            return Response({'code': 409, 'msg': '报单归属需客服核对'}, status=409)
+            return error_from_status(409, '报单归属需客服核对')
         if snapshot and (report.amount != snapshot.incoming_basis or report.commission_rate != snapshot.commission_rate):
-            return Response({'code': 409, 'msg': '积分订单报单金额或抽成快照待核对'}, status=409)
+            return error_from_status(409, '积分订单报单金额或抽成快照待核对')
         if not report.provider_account_id:
             report.provider_account = request.account
             report.save(update_fields=['provider_account'])
@@ -1019,14 +1016,14 @@ class ReportImageUploadView(APIView):
         from orders.services import report_edit_error
         report = _locked_report(request, pk)
         if not report:
-            return Response({'code': 400, 'msg': '当前报单不可上传凭证'})
+            return error_from_status(400, '当前报单不可上传凭证')
         image = request.FILES.get('image')
         kind = (request.data.get('kind') or '').upper()
         if not image or kind not in ('ENTRY', 'COMPLETION', 'RESULT'):
-            return Response({'code': 400, 'msg': '截图类型或文件无效'})
+            return error_from_status(400, '截图类型或文件无效')
         request_id = request.data.get('client_request_id', '') if kind == 'RESULT' else ''
         if request_id and (not isinstance(request_id, str) or len(request_id) > 64):
-            return Response({'code': 400, 'msg': '截图请求编号无效'})
+            return error_from_status(400, '截图请求编号无效')
         fingerprint = ''
         if request_id:
             digest = hashlib.sha256()
@@ -1037,10 +1034,10 @@ class ReportImageUploadView(APIView):
 
         def replay(receipt):
             if receipt.scope != 'report.image' or receipt.request_fingerprint != fingerprint:
-                return Response({'code': 409, 'msg': '截图请求编号已用于其他操作，请重新选择图片'}, status=409)
+                return error_from_status(409, '截图请求编号已用于其他操作，请重新选择图片')
             image_id = (receipt.response or {}).get('image_id')
             if not image_id or not report.result_images.filter(pk=image_id).exists():
-                return Response({'code': 409, 'msg': '此前上传的截图已删除，请重新选择图片'}, status=409)
+                return error_from_status(409, '此前上传的截图已删除，请重新选择图片')
             return Response({'code': 0, 'data': ReportSerializer(report, context={'request': request}).data})
 
         if request_id:
@@ -1049,23 +1046,23 @@ class ReportImageUploadView(APIView):
                 return replay(receipt)
         error = report_edit_error(report)
         if error:
-            return Response({'code': 400, 'msg': error})
+            return error_from_status(400, error)
         if kind == 'COMPLETION' and report.order_id and report.order.room_required_snapshot is True:
             from orders.models import OrderRoomCompletionRequest
             if OrderRoomCompletionRequest.objects.filter(room__order_id=report.order_id, status='VERIFIED',
                     confirmation__status__in=['RUNNING', 'PAUSED']).exists():
-                return Response({'code': 409, 'msg': '结单申请已核实，凭证不能再修改'}, status=409)
+                return error_from_status(409, '结单申请已核实，凭证不能再修改')
         # 双陪的首次入队/结单截图同时是履约动作，必须由订单入口提交，
         # 否则报单草稿会显示已提交，但订单不会触发两人齐备后的状态流转。
         from orders.team_fulfillment import team_report_evidence_error
         evidence_error = team_report_evidence_error(report, kind)
         if evidence_error:
-            return Response({'code': 400, 'msg': evidence_error})
+            return error_from_status(400, evidence_error)
         from rest_framework import serializers
         try:
             serializers.ImageField().run_validation(image)
         except (serializers.ValidationError, DjangoValidationError):
-            return Response({'code': 400, 'msg': '请上传有效的截图文件'})
+            return error_from_status(400, '请上传有效的截图文件')
         if kind == 'ENTRY':
             report.entry_image = image
             report.save(update_fields=['entry_image', 'updated_at'])
@@ -1074,7 +1071,7 @@ class ReportImageUploadView(APIView):
             report.save(update_fields=['completion_image', 'updated_at'])
         else:
             if report.result_images.count() >= 9:
-                return Response({'code': 400, 'msg': '战绩截图最多上传9张'})
+                return error_from_status(400, '战绩截图最多上传9张')
             if request_id:
                 receipt, created = IdempotencyKey.objects.get_or_create(account=request.account, request_id=request_id,
                     defaults={'scope': 'report.image', 'request_fingerprint': fingerprint})
@@ -1101,10 +1098,10 @@ class ReportImageDeleteView(APIView):
         report = _locked_report(request, pk)
         error = report_edit_error(report) if report else '当前报单不可修改凭证'
         if error:
-            return Response({'code': 400, 'msg': error})
+            return error_from_status(400, error)
         picture = report.result_images.filter(pk=image_id).first()
         if not picture:
-            return Response({'code': 404, 'msg': '截图不存在'})
+            return error_from_status(404, '截图不存在')
         # 只移除草稿引用，原文件留给媒体保留策略统一清理。
         picture.delete()
         from orders.notifier import notify_report_update
@@ -1123,16 +1120,16 @@ class ReportSubmitView(APIView):
         report = _locked_report(request, pk)
         error = report_edit_error(report) if report else '当前报单不可提交'
         if error:
-            return Response({'code': 400, 'msg': error})
+            return error_from_status(400, error)
         from orders.models import Order
         # report_edit_error already verifies the special negotiated refund;
         # completing the whole order remains mandatory before submission.
         if report.order_id and report.order.status != Order.Status.COMPLETED:
-            return Response({'code': 400, 'msg': '服务完成后才能提交报单，已退款订单不可提交'})
+            return error_from_status(400, '服务完成后才能提交报单，已退款订单不可提交')
         if report.order_id:
             from orders.segment_reports import supports as segment_reports_support
             if segment_reports_support(report.order):
-                return Response({'code':400, 'msg':'请按各次履约记录分别提交报单'})
+                return error_from_status(400, '请按各次履约记录分别提交报单')
         raw_commission_rate = request.data.get('commission_rate')
         if raw_commission_rate in (None, ''):
             commission_rate = (
@@ -1144,14 +1141,14 @@ class ReportSubmitView(APIView):
             try:
                 commission_rate = int(raw_commission_rate)
             except (TypeError, ValueError):
-                return Response({'code': 400, 'msg': '请填写平台抽成比例'})
+                return error_from_status(400, '请填写平台抽成比例')
         if not 0 <= commission_rate <= 100:
-            return Response({'code': 400, 'msg': '平台抽成比例需在 0 到 100 之间'})
+            return error_from_status(400, '平台抽成比例需在 0 到 100 之间')
         if report.order_id:
             share = report.order.providers.filter(provider_id=report.provider_id).first()
             from orders.services import required_report_providers
             if share and share.released_at and report.provider_id not in required_report_providers(report.order):
-                return Response({'code': 400, 'msg': '本人无结算份额，无需提交报单'})
+                return error_from_status(400, '本人无结算份额，无需提交报单')
             from orders.points_service_payment import needs_integrated_processing
             if needs_integrated_processing(report.order):
                 from orders.points_funding_plan import PointsFundingPlanError
@@ -1159,7 +1156,7 @@ class ReportSubmitView(APIView):
                 try:
                     snapshot = verified_report_snapshot(report.order, report.provider_account_id, report.provider_id)
                 except PointsFundingPlanError:
-                    return Response({'code': 400, 'msg': '积分订单报单或收益快照待核对'})
+                    return error_from_status(400, '积分订单报单或收益快照待核对')
                 commission_rate, report.amount = snapshot.commission_rate, snapshot.incoming_basis
             else:
                 commission_rate = share.commission_rate if share else report.order.commission_rate
@@ -1169,7 +1166,7 @@ class ReportSubmitView(APIView):
         if not report.completion_image: missing.append('结单截图')
         if not report.result_images.exists(): missing.append('战绩截图')
         if missing:
-            return Response({'code': 400, 'msg': f"请上传：{'、'.join(missing)}"})
+            return error_from_status(400, f"请上传：{'、'.join(missing)}")
         clock = None
         subject_id = None
         if report.order_id:
@@ -1182,9 +1179,9 @@ class ReportSubmitView(APIView):
                     clock = require_clock()
                     subject_id = legacy_report_next_subject_id(report.order, report.pk)
                 except ClockUnavailable:
-                    return Response({'code': 503, 'msg': '门店数据库时钟不可用，报单未提交'}, status=503)
+                    return error_from_status(503, '门店数据库时钟不可用，报单未提交')
                 except ClockConflict as exc:
-                    return Response({'code': 409, 'msg': str(exc)}, status=409)
+                    return error_from_status(409, str(exc))
         report.commission_rate = commission_rate
         report.status = ProviderReport.Status.PENDING
         report.audit_remark = ''
@@ -1216,9 +1213,9 @@ class ReportWithdrawView(APIView):
     def post(self, request, pk):
         report = _locked_report(request, pk)
         if not report:
-            return Response({'code': 400, 'msg': '当前报单不可撤回'})
+            return error_from_status(400, '当前报单不可撤回')
         if report.status != ProviderReport.Status.PENDING:
-            return Response({'code': 400, 'msg': '仅待审核报单可撤回，请刷新核对审核结果'})
+            return error_from_status(400, '仅待审核报单可撤回，请刷新核对审核结果')
         report.status = ProviderReport.Status.DRAFT
         report.submitted_at = None
         report.save(update_fields=['status', 'submitted_at', 'updated_at'])
@@ -1266,10 +1263,10 @@ class DepositView(APIView):
     @wallet_book_read
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可查看押金'})
+            return error_from_status(403, '仅陪玩可查看押金')
         profile = EscortProfile.objects.filter(account=request.account).first()
         if profile is None:
-            return Response({'code': 403, 'msg': '当前账号未创建大神资料'})
+            return error_from_status(403, '当前账号未创建大神资料')
         wallet, _ = _wallet_for_overview(request)
         from console.deposit_refund import preview_deposit_refund
         data = self._overview(profile, wallet)
@@ -1279,14 +1276,14 @@ class DepositView(APIView):
     @recover_fund_result('deposit')
     def post(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可缴纳押金'})
+            return error_from_status(403, '仅陪玩可缴纳押金')
 
         try:
             amount = int(request.data.get('amount', 0))
         except (TypeError, ValueError):
-            return Response({'code': 400, 'msg': '金额非法'})
+            return error_from_status(400, '金额非法')
         if amount <= 0:
-            return Response({'code': 400, 'msg': '金额非法'})
+            return error_from_status(400, '金额非法')
 
         trace_id = new_trace_id()
         # 同上：首次缴纳成功后应缴差额变小，重放会先撞「超过应缴差额」的 400，
@@ -1304,11 +1301,11 @@ class DepositView(APIView):
                 idempotent_hit=True,
                 reason=replay_reason,
             )
-            return Response({'code': 409, 'msg': replay_reason})
+            return error_from_status(409, replay_reason)
 
         from .deposit_payment import snapshot_storage_available
         if not snapshot_storage_available():
-            return Response({'code': 503, 'msg': '押金缴纳记录尚未就绪，请联系门店处理'}, status=503)
+            return error_from_status(503, '押金缴纳记录尚未就绪，请联系门店处理')
 
         with transaction.atomic():
             admit_wallet_write()
@@ -1317,43 +1314,43 @@ class DepositView(APIView):
                 try:
                     active = lock_active_provider_operation(request.account)
                 except ProviderLifecycleError:
-                    return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请联系客服'}, status=503)
+                    return error_from_status(503, '陪玩账号状态暂不可核验，请联系客服')
                 if not active:
-                    return Response({'code': 409, 'msg': '陪玩账号状态已变化，请重新登录'}, status=409)
+                    return error_from_status(409, '陪玩账号状态已变化，请重新登录')
             profile = (
                 EscortProfile.objects.select_for_update()
                 .filter(account=request.account)
                 .first()
             )
             if profile is None:
-                return Response({'code': 403, 'msg': '当前账号未创建大神资料'})
+                return error_from_status(403, '当前账号未创建大神资料')
 
             if profile.deposit_mode == 'EARNINGS':
-                return Response({'code': 400, 'msg': '打单抵扣模式由订单净收益自动抵扣押金'})
+                return error_from_status(400, '打单抵扣模式由订单净收益自动抵扣押金')
             if new_wallet_coin_units() != LEGACY_COIN_UNITS:
                 return _cash_deposit_offline_required()
             target = profile.effective_deposit_required
             paid_before = profile.deposit_paid
             remaining = target - paid_before
             if remaining <= 0:
-                return Response({'code': 400, 'msg': '押金已缴清，无需再缴'})
+                return error_from_status(400, '押金已缴清，无需再缴')
             if amount > remaining:
-                return Response({'code': 400, 'msg': f'缴纳金额超过应缴差额 {remaining // 10} {current_currency_name()}'})
+                return error_from_status(400, f'缴纳金额超过应缴差额 {remaining // 10} {current_currency_name()}')
 
             from .deposit_cycle import deposit_cycle
             try:
                 cycle = deposit_cycle(profile, increase=True)
             except ValueError as exc:
-                return Response({'code': 409, 'msg': str(exc)}, status=409)
+                return error_from_status(409, str(exc))
 
             wallet, _ = _get_wallet(request, for_update=True)
             if wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
                 return _cash_deposit_offline_required()
             platform_wallet = get_platform_wallet(for_update=True)
             if platform_wallet.coin_units_per_coin != LEGACY_COIN_UNITS:
-                return Response({'code': 409, 'msg': '现金押金钱包缴纳的记账单位待核对'}, status=409)
+                return error_from_status(409, '现金押金钱包缴纳的记账单位待核对')
             if wallet.balance < amount:
-                return Response({'code': 400, 'msg': f'钱包{current_currency_name()}不足'})
+                return error_from_status(400, f'钱包{current_currency_name()}不足')
 
             # 全部校验通过后再占幂等键：校验失败的 `return` 会正常提交事务，
             # 提前占键会让用户补足余额后无法用同一个 client_request_id 重试。
@@ -1372,7 +1369,7 @@ class DepositView(APIView):
                     idempotent_hit=True,
                     reason=reason,
                 )
-                return Response({'code': 409, 'msg': reason})
+                return error_from_status(409, reason)
 
             balance_before = wallet.balance
             wallet.balance -= amount

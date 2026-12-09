@@ -241,7 +241,7 @@ class WithdrawIdempotencyApiTest(APITestCase):
     def test_missing_request_id_rejects_both_attempts_without_freezing(self):
         for _ in range(2):
             response = self._post()
-            self.assertEqual((response.status_code, response.data['code']), (200, 409), response.data)
+            self.assertEqual((response.status_code, response.data['code']), (409, 409), response.data)
             self.assertEqual(response.data['msg'], '缺少 client_request_id')
         wallet = Wallet.objects.get(user=self.provider)
         self.assertEqual((wallet.balance, wallet.frozen_amount), (50000, 0))

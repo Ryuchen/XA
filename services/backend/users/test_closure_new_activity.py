@@ -248,19 +248,19 @@ class ClosureProviderPassEntryTests(APITestCase):
                 HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(boss_account)[0],
             )
         insufficient = self.buy(fixture, 'closure-pass-insufficient')
-        self.assertEqual(insufficient.status_code, 200, insufficient.content)
+        self.assertEqual(insufficient.status_code, 400, insufficient.content)
         self.assertEqual(insufficient.data['code'], 400)
         denied = boss_client.post(self.url, {
             'tier': 'BRONZE', 'days': 1, 'client_request_id': 'closure-pass-boss-before',
         }, format='json')
-        self.assertEqual(denied.status_code, 200, denied.content)
+        self.assertEqual(denied.status_code, 403, denied.content)
         self.assertEqual(denied.data['code'], 403)
         self.close(self.first)
         # 角色校验仍在闭店守卫之前，不能借闭店响应绕过原权限语义。
         denied = boss_client.post(self.url, {
             'tier': 'BRONZE', 'days': 1, 'client_request_id': 'closure-pass-boss-after',
         }, format='json')
-        self.assertEqual(denied.status_code, 200, denied.content)
+        self.assertEqual(denied.status_code, 403, denied.content)
         self.assertEqual(denied.data['code'], 403)
         with store_context(self.first):
             self.assertFalse(ProviderPassPurchase.objects.exists())

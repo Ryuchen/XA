@@ -2,10 +2,10 @@
 from functools import wraps
 
 from django.conf import settings
-from rest_framework.response import Response
 
 from club_accounts.models import ClubAccount
 from stores.db import transaction
+from common.api_envelope import error_from_status
 
 
 def report_order_cycle_matches(order, account):
@@ -33,22 +33,22 @@ def provider_report_operation(method, *, before_lock=None):
             return method(self, request, *args, **kwargs)
         account = getattr(request, 'account', None)
         if not account or account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可操作本人报单'}, status=403)
+            return error_from_status(403, '仅陪玩可操作本人报单')
         from club_accounts.provider_lifecycle import (ProviderLifecycleError,
             ensure_provider_lifecycle, lock_provider_operation)
         try:
             ensure_provider_lifecycle(account)
         except ProviderLifecycleError:
-            return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
+            return error_from_status(503, '陪玩账号状态暂不可核验，请稍后重试')
         with transaction.atomic():
             if before_lock is not None:
                 before_lock()
             try:
                 lock_provider_operation(account)
             except ProviderLifecycleError:
-                return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
+                return error_from_status(503, '陪玩账号状态暂不可核验，请稍后重试')
             if not ClubAccount.objects.filter(pk=account.pk, account_type=ClubAccount.AccountType.PROVIDER,
                     business_cycle=account.business_cycle, license_membership_active=True).exists():
-                return Response({'code': 409, 'msg': '陪玩门店身份已变化，请重新登录'}, status=409)
+                return error_from_status(409, '陪玩门店身份已变化，请重新登录')
             return method(self, request, *args, **kwargs)
     return wrapped
