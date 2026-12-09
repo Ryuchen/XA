@@ -11,6 +11,7 @@ from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePau
 from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .models import (Order, OrderContinuation, OrderContinuationReward, OrderOriginalShareTransfer,
                      OrderPointsRedemption, OrderPrestartHandoff)
+from common.api_envelope import error_from_status
 
 
 def enabled():
@@ -38,11 +39,11 @@ def _protect_participants(view):
         members = list(OrderProvider.objects.filter(order_id=order_id, released_at__isnull=True)
                        .order_by('provider_account_id').values_list('provider_account_id', 'provider_business_cycle'))
         if any(not account_id or not cycle for account_id, cycle in members):
-            return Response({'code': 409, 'msg': '续单陪玩所属周期待核对'}, status=409)
+            return error_from_status(409, '续单陪玩所属周期待核对')
         ids = {account_id for account_id, _ in members}
         accounts = list(ClubAccount.objects.filter(pk__in=ids, account_type='PROVIDER').order_by('pk'))
         if len(accounts) != len(ids):
-            return Response({'code': 409, 'msg': '续单陪玩账号待核对'}, status=409)
+            return error_from_status(409, '续单陪玩账号待核对')
         try:
             for account in accounts:
                 ensure_provider_lifecycle(account)
@@ -51,7 +52,7 @@ def _protect_participants(view):
                 request._continuation_participants = (order_id, members)
                 return view(self, request, *args, **kwargs)
         except ProviderLifecycleError:
-            return Response({'code': 503, 'msg': '续单陪玩账号状态暂不可核验'}, status=503)
+            return error_from_status(503, '续单陪玩账号状态暂不可核验')
     return wrapped
 
 
@@ -128,33 +129,33 @@ class ContinuationClaimView(APIView):
     @transaction.atomic
     def post(self, request, order_id):
         if not enabled():
-            return Response({'code': 503, 'msg': '续单核实暂未开放'}, status=503)
+            return error_from_status(503, '续单核实暂未开放')
         account = request.account
         if account.account_type != 'BOSS':
-            return Response({'code': 403, 'msg': '仅老板可提交续单关联'}, status=403)
+            return error_from_status(403, '仅老板可提交续单关联')
         data = request.data
         if (not isinstance(data, dict) or set(data) != {'original_order_id', 'client_request_id'}
                 or type(data['original_order_id']) is not int or data['original_order_id'] <= 0
                 or not _text(data['client_request_id'], 64)):
-            return Response({'code': 400, 'msg': '请选择原订单并填写有效请求编号'}, status=400)
+            return error_from_status(400, '请选择原订单并填写有效请求编号')
         from club_accounts.models import ClubAccount
         orders = {o.pk: o for o in Order.objects.select_for_update().filter(
             pk__in=[order_id, data['original_order_id']]).order_by('pk')}
         account = ClubAccount.objects.select_for_update().get(pk=account.pk)
         original, current = orders.get(data['original_order_id']), orders.get(order_id)
         if not _orders_valid(original, current, account):
-            return Response({'code': 404, 'msg': '原订单或续单不属于当前账号周期'}, status=404)
+            return error_from_status(404, '原订单或续单不属于当前账号周期')
         if not _participants_current(request, current):
-            return Response({'code': 409, 'msg': '续单陪玩账号或参与人已变化，请刷新后重试'}, status=409)
+            return error_from_status(409, '续单陪玩账号或参与人已变化，请刷新后重试')
         key = data['client_request_id']
         prior = OrderContinuation.objects.filter(customer=account, business_cycle=account.business_cycle,
                                                   request_id=key).first()
         if prior:
             if prior.original_order_id != original.pk or prior.continuation_order_id != current.pk:
-                return Response({'code': 409, 'msg': '请求编号已用于其他续单'}, status=409)
+                return error_from_status(409, '请求编号已用于其他续单')
             return Response({'code': 0, 'data': _public_result(prior, account)})
         if OrderContinuation.objects.filter(continuation_order=current).exists():
-            return Response({'code': 409, 'msg': '该续单已有核实申请'}, status=409)
+            return error_from_status(409, '该续单已有核实申请')
         row = OrderContinuation.objects.create(original_order=original, continuation_order=current,
             customer=account, business_cycle=account.business_cycle, request_id=key)
         return Response({'code': 0, 'data': _public_result(row, account), 'msg': '已提交客服核实'})
@@ -168,7 +169,7 @@ class ContinuationClaimView(APIView):
             rows = rows.filter(continuation_order__providers__provider_account=account,
                                continuation_order__providers__provider_business_cycle=account.business_cycle).distinct()
         else:
-            return Response({'code': 403, 'msg': '无权查看'}, status=403)
+            return error_from_status(403, '无权查看')
         row = rows.first()
         result = _public_result(row, account) if row else None
         return Response({'code': 0, 'data': result})
@@ -180,17 +181,17 @@ class ContinuationReviewView(APIView):
     def get(self, request, claim_id=None):
         from .room_objections import _authorized
         if not enabled():
-            return Response({'code': 503, 'msg': '续单核实暂未开放'}, status=503)
+            return error_from_status(503, '续单核实暂未开放')
         if not _authorized(request.account):
-            return Response({'code': 403, 'msg': '无权查看续单'}, status=403)
+            return error_from_status(403, '无权查看续单')
         rows = OrderContinuation.objects.all().order_by('-pk')
         if claim_id is not None:
             row = rows.filter(pk=claim_id).first()
-            return Response({'code': 0, 'data': _serialize(row)}) if row else Response({'code': 404, 'msg': '续单申请不存在'}, status=404)
+            return Response({'code': 0, 'data': _serialize(row)}) if row else error_from_status(404, '续单申请不存在')
         status = request.query_params.get('status')
         if status is not None:
             if status not in ('PENDING', 'VERIFIED', 'REJECTED'):
-                return Response({'code': 400, 'msg': '续单申请状态筛选无效'}, status=400)
+                return error_from_status(400, '续单申请状态筛选无效')
             rows = rows.filter(status=status)
         from console.pagination import ConsolePagination
         paginator = ConsolePagination()
@@ -202,35 +203,35 @@ class ContinuationReviewView(APIView):
     def post(self, request, claim_id):
         from .room_objections import _authorized
         if not enabled():
-            return Response({'code': 503, 'msg': '续单核实暂未开放'}, status=503)
+            return error_from_status(503, '续单核实暂未开放')
         if not _authorized(request.account):
-            return Response({'code': 403, 'msg': '无权核实续单'}, status=403)
+            return error_from_status(403, '无权核实续单')
         data = request.data
         if (not isinstance(data, dict) or set(data) != {'decision', 'note', 'client_request_id'}
                 or data['decision'] not in ('VERIFIED', 'REJECTED') or not _text(data['note'], 1000)
                 or not _text(data['client_request_id'], 64)):
-            return Response({'code': 400, 'msg': '请填写核实结果和说明'}, status=400)
+            return error_from_status(400, '请填写核实结果和说明')
         hint = OrderContinuation.objects.filter(pk=claim_id).values('original_order_id', 'continuation_order_id').first()
         if not hint:
-            return Response({'code': 404, 'msg': '续单申请不存在'}, status=404)
+            return error_from_status(404, '续单申请不存在')
         orders = {o.pk: o for o in Order.objects.select_for_update().filter(pk__in=hint.values()).order_by('pk')}
         row = OrderContinuation.objects.select_for_update().select_related('customer').get(pk=claim_id)
         if row.status != 'PENDING':
             if (row.status == data['decision'] and row.verified_by_id == request.account.pk
                     and row.verification_note == data['note'] and row.verification_request_id == data['client_request_id']):
                 return Response({'code': 0, 'data': _serialize(row)})
-            return Response({'code': 409, 'msg': '该申请已核实'}, status=409)
+            return error_from_status(409, '该申请已核实')
         original, current = orders.get(row.original_order_id), orders.get(row.continuation_order_id)
         if not _orders_valid(original, current, row.customer):
-            return Response({'code': 409, 'msg': '续单账号或订单事实已变化'}, status=409)
+            return error_from_status(409, '续单账号或订单事实已变化')
         if not _participants_current(request, current):
-            return Response({'code': 409, 'msg': '续单陪玩账号或参与人已变化，请刷新后重试'}, status=409)
+            return error_from_status(409, '续单陪玩账号或参与人已变化，请刷新后重试')
         people = list(current.providers.filter(released_at__isnull=True).order_by('provider_account_id')
                       .values('provider_account_id', 'provider_id', 'provider_business_cycle'))
         if data['decision'] == 'VERIFIED' and (len(people) != current.required_provider_count
                 or any(not p['provider_account_id'] or not p['provider_id'] or not p['provider_business_cycle'] for p in people)
                 or len({p['provider_account_id'] for p in people}) != len(people)):
-            return Response({'code': 409, 'msg': '续单陪玩或所属周期待核对'}, status=409)
+            return error_from_status(409, '续单陪玩或所属周期待核对')
         row.status, row.verified_by, row.verified_at = data['decision'], request.account, timezone.now()
         row.verification_note, row.verification_request_id = data['note'], data['client_request_id']
         row.participants = people if row.status == 'VERIFIED' else None
@@ -466,15 +467,15 @@ class ContinuationRetryView(APIView):
     def post(self, request, claim_id):
         from .room_objections import _authorized
         if not enabled():
-            return Response({'code': 503, 'msg': '续单核实暂未开放'}, status=503)
+            return error_from_status(503, '续单核实暂未开放')
         if not _authorized(request.account):
-            return Response({'code': 403, 'msg': '无权核对续单奖励'}, status=403)
+            return error_from_status(403, '无权核对续单奖励')
         data = request.data
         if (not isinstance(data, dict) or set(data) != {'reason'} or not _text(data['reason'], 1000)):
-            return Response({'code': 400, 'msg': '请填写重新核对原因'}, status=400)
+            return error_from_status(400, '请填写重新核对原因')
         row = OrderContinuation.objects.filter(pk=claim_id, status='VERIFIED').first()
         if not row:
-            return Response({'code': 404, 'msg': '已核实续单不存在'}, status=404)
+            return error_from_status(404, '已核实续单不存在')
         if row.reward_state != 'PAID':
             try:
                 award_one(claim_id)
@@ -497,6 +498,6 @@ class ContinuationRetryView(APIView):
             path=f'/api/admin/continuations/{claim_id}/retry/', resource='continuation-reward-review',
             object_id=str(claim_id), request_body={'reason': data['reason']}, status_code=status)
         if status == 409:
-            return Response({'code': 409, 'data': result, 'msg': '原续单奖励流水待核对'}, status=409)
+            return error_from_status(409, '原续单奖励流水待核对', data=result)
         return Response({'code': 0, 'data': result,
                          'msg': '奖励已发放' if result['reward_state'] == 'PAID' else '已重新核对，请查看当前状态'})

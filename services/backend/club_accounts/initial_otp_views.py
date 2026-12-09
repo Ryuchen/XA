@@ -20,9 +20,10 @@ from stores.platform_initial_otp import SALT, eligible, fingerprint
 from console.models import AdminAuditLog
 from .models import ClubAccount, InitialAdminOtpGrant, OtpCredential
 from .otp import encrypt_secret, decrypt_secret, matching_counter, recovery_hash
+from common.api_envelope import error_from_status
 
 def failure(message='引导凭据或账号信息无效，请联系平台重新签发', status=400):
-    response = Response({'code': status, 'msg': message}, status=status)
+    response = error_from_status(status, message)
     response['Cache-Control'] = 'no-store'
     return response
 

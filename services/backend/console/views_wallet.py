@@ -11,7 +11,7 @@ from club_accounts.provider_lifecycle import (
     lock_provider_operation,
     provider_membership_current,
 )
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from console.catalog_write_lock import lock_catalog
 from console.models import AdminAuditLog
 from console.payroll_event_barrier import lock_payment_refund_events
@@ -241,7 +241,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
         try:
             record = post_verified_recharge(intent_id, actor=request.account)
         except RechargeIntentConflict as exc:
-            return Response({"code": 409, "msg": str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         return Response(
             {"code": 0, "data": {"record": AdminRechargeRecordSerializer(record).data}},
             headers={"Cache-Control": "no-store"},
@@ -263,7 +263,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
         )
         raw_page = request.query_params.get("pending_page", "1")
         if not raw_page.isascii() or not raw_page.isdigit() or len(raw_page) > 9 or int(raw_page) < 1:
-            return Response({"code": 400, "msg": "待结算页码无效"}, status=400)
+            return error_from_status(400, "待结算页码无效")
         pages = max(1, (totals["orders"] + 9) // 10)
         page = min(int(raw_page), pages)
         pending = {
@@ -343,17 +343,17 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             limit = coin_amount_limit(units)
             amount = serializers.IntegerField(min_value=1, max_value=limit).run_validation(request.data.get("amount"))
         except (serializers.ValidationError, ValueError):
-            return Response({"code": 400, "msg": "请输入合法的补入金额"})
+            return error_from_status(400, "请输入合法的补入金额")
         _, tail = coin_cash_parts(amount, units)
         if tail:
-            return Response({"code": 400, "msg": "线下实收人民币须精确到分"}, status=400)
+            return error_from_status(400, "线下实收人民币须精确到分")
         reference = request.data.get("reference")
         if not isinstance(reference, str) or not 1 <= len(reference.strip()) <= 64:
-            return Response({"code": 400, "msg": "请填写1至64字线下资金凭据编号"})
+            return error_from_status(400, "请填写1至64字线下资金凭据编号")
         reference = reference.strip()
         request_id = request.data.get("client_request_id")
         if not isinstance(request_id, str) or not 1 <= len(request_id) <= 64:
-            return Response({"code": 400, "msg": "缺少入账操作凭证"})
+            return error_from_status(400, "缺少入账操作凭证")
         scope = "admin.platform_topup"
         fingerprint = f"{units}:{amount}:{reference}"
 
@@ -364,9 +364,9 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 return None
             result = prior.response
             if prior.scope == scope and result is None:
-                return Response({"code": 409, "msg": "原补入未保存可核对回执，请核查线下凭据和流水"}, status=409)
+                return error_from_status(409, "原补入未保存可核对回执，请核查线下凭据和流水")
             if prior.scope != scope or prior.request_fingerprint != fingerprint:
-                return Response({"code": 409, "msg": "该请求编号已使用或原补入内容不同"}, status=409)
+                return error_from_status(409, "该请求编号已使用或原补入内容不同")
             if (
                 not isinstance(result, dict)
                 or result.get("coin_units_per_coin") != units
@@ -377,7 +377,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 or type(result.get("balance")) is not int
                 or not 0 <= result["balance"] <= limit
             ):
-                return Response({"code": 409, "msg": "原补入回执待核对"}, status=409)
+                return error_from_status(409, "原补入回执待核对")
             credit = Transaction.objects.filter(
                 pk=result["transaction_id"],
                 wallet_id=result["wallet_id"],
@@ -398,14 +398,14 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 or credit.reversals.exists()
                 or credit.balance_before + credit.amount != credit.balance_after
             ):
-                return Response({"code": 409, "msg": "原补入流水待核对"}, status=409)
+                return error_from_status(409, "原补入流水待核对")
             return Response({"code": 0, "data": result, "msg": "平台资金已登记入账"})
 
         restored = replay()
         if restored is not None:
             return restored
         if not getattr(settings, "VIP_SAFE_BOX_SUBSIDY_ENABLED", False):
-            return Response({"code": 400, "msg": "平台补贴功能尚未开放"})
+            return error_from_status(400, "平台补贴功能尚未开放")
         with transaction.atomic():
             try:
                 admit_wallet_write()
@@ -427,14 +427,14 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 external_tx_id=reference,
                 status=Transaction.Status.SUCCESS,
             ).exists():
-                return Response({"code": 409, "msg": "该线下凭据已登记，请核对平台流水"}, status=409)
+                return error_from_status(409, "该线下凭据已登记，请核对平台流水")
             if not wallet.is_active or wallet.balance + amount > limit:
-                return Response({"code": 400, "msg": "入账后平台余额超过系统范围"})
+                return error_from_status(400, "入账后平台余额超过系统范围")
             allowed, reason = claim_fund_write(
                 account=request.account, request_id=request_id, scope=scope, fingerprint=fingerprint
             )
             if not allowed:
-                return Response({"code": 409, "msg": reason}, status=409)
+                return error_from_status(409, reason)
             before = wallet.balance
             wallet.balance += amount
             wallet.save(update_fields=["balance"])
@@ -495,7 +495,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             )
             quote = recharge_quote(amount, units)
         except (serializers.ValidationError, ValueError):
-            return Response({"code": 400, "msg": "充值金额或门店预存档位无效，请核对"}, status=400)
+            return error_from_status(400, "充值金额或门店预存档位无效，请核对")
         return Response({"code": 0, "data": quote})
 
     def get_queryset(self):
@@ -552,16 +552,16 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 request.data.get("amount")
             )
         except (serializers.ValidationError, ValueError):
-            return Response({"code": 400, "msg": f"请输入合法的{current_currency_name()}调账金额"})
+            return error_from_status(400, f"请输入合法的{current_currency_name()}调账金额")
         if amount == 0:
-            return Response({"code": 400, "msg": "调账金额不能为 0"})
+            return error_from_status(400, "调账金额不能为 0")
         remark = (request.data.get("remark") or "").strip()[:255]
         if not remark:
-            return Response({"code": 400, "msg": "请填写调账原因"}, status=400)
+            return error_from_status(400, "请填写调账原因")
         balance_kind = request.data.get("balance_kind") or PointFundingLot.Kind.PREPAID
         valid_kinds = {PointFundingLot.Kind.PREPAID, PointFundingLot.Kind.GIFT, PointFundingLot.Kind.COMPENSATION}
         if balance_kind not in valid_kinds:
-            return Response({"code": 400, "msg": "请选择有效的资金类型"}, status=400)
+            return error_from_status(400, "请选择有效的资金类型")
 
         key = request.data.get("client_request_id")
         fingerprint = adjustment_fingerprint(pk, amount, balance_kind, remark, units)
@@ -572,7 +572,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                     request.account, key, fingerprint, pk, amount, remark, units, lock=lock
                 )
             except AdjustmentReceiptError as exc:
-                return Response({"code": 409, "msg": str(exc)}, status=409)
+                return error_from_status(409, str(exc))
             if result is not None:
                 return Response({"code": 0, "data": result, "replayed": True, "msg": "已恢复原调账回执"})
             return None
@@ -594,11 +594,11 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                     pk=wallet_identity["account_id"], account_type=ClubAccount.AccountType.PROVIDER
                 ).first()
                 if not lifecycle_provider:
-                    return Response({"code": 409, "msg": "陪玩钱包账号归属待核对"}, status=409)
+                    return error_from_status(409, "陪玩钱包账号归属待核对")
                 try:
                     ensure_provider_lifecycle(lifecycle_provider)
                 except ProviderLifecycleError:
-                    return Response({"code": 503, "msg": "陪玩账号状态暂不可核验，请稍后重试"}, status=503)
+                    return error_from_status(503, "陪玩账号状态暂不可核验，请稍后重试")
         try:
             with transaction.atomic():
                 admit_wallet_write()
@@ -606,7 +606,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                     try:
                         lock_provider_operation(lifecycle_provider)
                     except ProviderLifecycleError:
-                        return Response({"code": 503, "msg": "陪玩账号状态暂不可核验，请稍后重试"}, status=503)
+                        return error_from_status(503, "陪玩账号状态暂不可核验，请稍后重试")
                 wallet = get_object_or_404(
                     Wallet.objects.select_for_update().filter(
                         Q(account__account_type__in=(ClubAccount.AccountType.BOSS, ClubAccount.AccountType.PROVIDER))
@@ -627,9 +627,9 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                         or (not wallet_identity["account_id"] and wallet_identity["user__role"] == User.Role.PROVIDER)
                     )
                 ):
-                    return Response({"code": 409, "msg": "钱包归属已变化，请刷新后重试"}, status=409)
+                    return error_from_status(409, "钱包归属已变化，请刷新后重试")
                 if is_provider and balance_kind != PointFundingLot.Kind.PREPAID:
-                    return Response({"code": 400, "msg": "陪玩钱包调账不支持老板资金类型"}, status=400)
+                    return error_from_status(400, "陪玩钱包调账不支持老板资金类型")
                 recovered = replay(lock=True)
                 if recovered is not None:
                     return recovered
@@ -638,22 +638,22 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 if lifecycle_provider and (
                     wallet.account_id != lifecycle_provider.pk or not provider_membership_current(lifecycle_provider)
                 ):
-                    return Response({"code": 409, "msg": "陪玩账号或钱包归属已变化，请刷新后重试"}, status=409)
+                    return error_from_status(409, "陪玩账号或钱包归属已变化，请刷新后重试")
                 if not wallet.is_active:
-                    return Response({"code": 403, "msg": "该钱包已停用，无法调账"}, status=403)
+                    return error_from_status(403, "该钱包已停用，无法调账")
                 if wallet.balance + amount < 0:
-                    return Response({"code": 400, "msg": "调账后余额不能为负"})
+                    return error_from_status(400, "调账后余额不能为负")
                 if wallet.balance + amount > limit:
-                    return Response({"code": 400, "msg": "调账后余额超过系统范围"}, status=400)
+                    return error_from_status(400, "调账后余额超过系统范围")
                 if amount > 0 and not wallet.account_id and balance_kind != PointFundingLot.Kind.PREPAID:
-                    return Response({"code": 400, "msg": "该旧账号尚未关联门店账户，暂不能登记赠送或赔款"}, status=400)
+                    return error_from_status(400, "该旧账号尚未关联门店账户，暂不能登记赠送或赔款")
                 allowed, reason = claim_fund_write(
                     account=request.account,
                     request_id=key,
                     scope=SCOPE,
                 )
                 if not allowed:
-                    return Response({"code": 409, "msg": reason}, status=409)
+                    return error_from_status(409, reason)
                 balance_before = wallet.balance
                 wallet.balance += amount
                 wallet.save(update_fields=["balance"])
@@ -692,7 +692,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
         try:
             units = submitted_coin_units(request.data.get("coin_units_per_coin", LEGACY_COIN_UNITS))
         except ValueError as exc:
-            return Response({"code": 400, "msg": str(exc)}, status=400)
+            return error_from_status(400, str(exc))
         limit = coin_amount_limit(units)
         key = request.data.get("client_request_id")
         trade_no = str(request.data.get("trade_no") or "").strip()
@@ -724,7 +724,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             if prior is None:
                 prior = restore_by_receipt(request.account, key, trade_no, signatures)
         except RechargeReplayError as exc:
-            return Response({"code": 409, "msg": str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         if prior:
             return replay_response(prior)
 
@@ -739,18 +739,18 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
         if account_id not in (None, ""):
             raw = str(account_id)
             if not raw.isascii() or not raw.isdigit() or len(raw) > 19 or not 0 < int(raw) <= 9223372036854775807:
-                return Response({"code": 400, "msg": "非法的用户标识"})
+                return error_from_status(400, "非法的用户标识")
             target_account = ClubAccount.objects.filter(pk=int(raw)).first()
             if target_account is None:
-                return Response({"code": 404, "msg": "用户不存在"})
+                return error_from_status(404, "用户不存在")
             if target_account.account_type != ClubAccount.AccountType.BOSS:
-                return Response({"code": 403, "msg": "仅老板可充值；陪玩钱包请按权限调账"}, status=403)
+                return error_from_status(403, "仅老板可充值；陪玩钱包请按权限调账")
             if not target_account.is_active:
-                return Response({"code": 403, "msg": "该账号已停用，无法充值"}, status=403)
+                return error_from_status(403, "该账号已停用，无法充值")
             mapping = LegacyAccountMap.objects.filter(account=target_account).first()
             linked_wallet = Wallet.objects.filter(account=target_account).first()
             if mapping and linked_wallet and linked_wallet.user_id and mapping.legacy_user_id != linked_wallet.user_id:
-                return Response({"code": 409, "msg": "账号与钱包归属不一致，请先核对"}, status=409)
+                return error_from_status(409, "账号与钱包归属不一致，请先核对")
             legacy_user_id = (linked_wallet.user_id if linked_wallet else None) or (
                 mapping.legacy_user_id if mapping else None
             )
@@ -758,18 +758,18 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             try:
                 legacy_user_id = int(user_id)
             except (TypeError, ValueError):
-                return Response({"code": 400, "msg": "非法的用户标识"})
+                return error_from_status(400, "非法的用户标识")
             target = User.objects.filter(pk=legacy_user_id).first()
             if not target:
                 legacy_user_id = None
             elif target.role != User.Role.CUSTOMER:
-                return Response({"code": 403, "msg": "仅老板可充值；陪玩钱包请按权限调账"}, status=403)
+                return error_from_status(403, "仅老板可充值；陪玩钱包请按权限调账")
             elif not target.is_active:
-                return Response({"code": 403, "msg": "该账号已停用，无法充值"}, status=403)
+                return error_from_status(403, "该账号已停用，无法充值")
         else:
-            return Response({"code": 400, "msg": "请指定充值用户"})
+            return error_from_status(400, "请指定充值用户")
         if legacy_user_id is None and target_account is None:
-            return Response({"code": 404, "msg": "账号尚未关联钱包，请联系客服核对"})
+            return error_from_status(404, "账号尚未关联钱包，请联系客服核对")
 
         try:
             amount = serializers.IntegerField(min_value=1, max_value=limit).run_validation(
@@ -781,20 +781,20 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 else None
             )
         except serializers.ValidationError:
-            return Response({"code": 400, "msg": f"请输入合法的{current_currency_name()}金额"})
+            return error_from_status(400, f"请输入合法的{current_currency_name()}金额")
         if amount <= 0:
-            return Response({"code": 400, "msg": "实充金额必须大于 0"})
+            return error_from_status(400, "实充金额必须大于 0")
         remark = (request.data.get("remark") or "").strip()[:255]
         if len(trade_no) > 64:
-            return Response({"code": 400, "msg": "收款流水号不能超过64位"})
+            return error_from_status(400, "收款流水号不能超过64位")
         proof_image = request.FILES.get("proof_image")
         if getattr(settings, "REQUIRE_RECHARGE_PROOF", True) and (not trade_no or not proof_image):
-            return Response({"code": 400, "msg": "请填写收款流水号并上传收款凭证，核实收款后再充值"})
+            return error_from_status(400, "请填写收款流水号并上传收款凭证，核实收款后再充值")
         if proof_image:
             try:
                 serializers.ImageField(max_length=None).run_validation(proof_image)
             except (serializers.ValidationError, DjangoValidationError):
-                return Response({"code": 400, "msg": "收款凭证必须为有效图片"})
+                return error_from_status(400, "收款凭证必须为有效图片")
 
         with transaction.atomic():
             try:
@@ -803,7 +803,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 try:
                     prior = find_recharge(request.account, key, signatures)
                 except RechargeReplayError as exc:
-                    return Response({"code": 409, "msg": str(exc)}, status=409)
+                    return error_from_status(409, str(exc))
                 if prior:
                     return replay_response(prior)
                 raise
@@ -815,7 +815,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 if prior is None:
                     prior = restore_by_receipt(request.account, key, trade_no, signatures, write_gate_held=True)
             except RechargeReplayError as exc:
-                return Response({"code": 409, "msg": str(exc)}, status=409)
+                return error_from_status(409, str(exc))
             if prior:
                 return replay_response(prior)
             if (
@@ -838,7 +838,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             try:
                 bonus = recharge_quote(amount, units)
             except ValueError as exc:
-                return Response({"code": 409, "msg": str(exc)}, status=409)
+                return error_from_status(409, str(exc))
             expected_bonus_version = request.data.get("bonus_version")
             if expected_bonus_version and expected_bonus_version != bonus["version"]:
                 return error_response(409, "RECHARGE_BONUS_CHANGED", "预存档位已变化，请重新核对赠送金额")
@@ -851,19 +851,19 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                     else get_wallet(user_id=legacy_user_id, for_update=True)
                 )
             except WalletAddressingError:
-                return Response({"code": 409, "msg": "账号与钱包归属不一致，请先核对"}, status=409)
+                return error_from_status(409, "账号与钱包归属不一致，请先核对")
             if wallet.coin_units_per_coin != units:
                 transaction.set_rollback(True)
                 return error_response(409, "RECHARGE_COIN_UNITS_CHANGED", "钱包记账单位已变化，请重新确认充值金额")
             # 旧 user_id 可能映射到陪玩的业务账户；不得借旧身份绕过限制。
             if wallet.account_id and wallet.account.account_type != ClubAccount.AccountType.BOSS:
                 transaction.set_rollback(True)
-                return Response({"code": 403, "msg": "仅老板可充值；陪玩钱包请按权限调账"}, status=403)
+                return error_from_status(403, "仅老板可充值；陪玩钱包请按权限调账")
             if not wallet.account_id and (gift_amount or pending_gift):
                 transaction.set_rollback(True)
-                return Response({"code": 409, "msg": "该历史钱包尚未关联老板账号，请先核对后再登记赠送"}, status=409)
+                return error_from_status(409, "该历史钱包尚未关联老板账号，请先核对后再登记赠送")
             if not wallet.is_active:
-                return Response({"code": 403, "msg": "该钱包已停用，无法充值"})
+                return error_from_status(403, "该钱包已停用，无法充值")
             recharge_cycle = None
             if wallet.account_id:
                 # Retirement uses the same wallet -> account lock order.  A
@@ -880,7 +880,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                     or not recharge_account.license_membership_active
                 ):
                     transaction.set_rollback(True)
-                    return Response({"code": 409, "msg": "老板已退店或账号停用，请先恢复本店身份后充值"}, status=409)
+                    return error_from_status(409, "老板已退店或账号停用，请先恢复本店身份后充值")
                 recharge_cycle = recharge_account.business_cycle
             if (
                 max(
@@ -890,7 +890,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 )
                 > limit
             ):
-                return Response({"code": 400, "msg": "充值后余额或累计金额超过系统范围，请核对金额"})
+                return error_from_status(400, "充值后余额或累计金额超过系统范围，请核对金额")
             allowed, reason = claim_fund_write(
                 account=request.account,
                 request_id=key,
@@ -898,7 +898,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 fingerprint=f"{legacy_user_id if legacy_user_id is not None else 'account:' + str(wallet.account_id)}:{amount}:{requested_gift}:{trade_no}",
             )
             if not allowed:
-                return Response({"code": 409, "msg": reason}, status=409)
+                return error_from_status(409, reason)
             if trade_no:
                 try:
                     if not claim_store_receipt(trade_no, purpose="WALLET"):
@@ -925,7 +925,7 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                     )
             except IntegrityError:
                 transaction.set_rollback(True)
-                return Response({"code": 409, "msg": "该收款流水已入账，请勿重复充值"})
+                return error_from_status(409, "该收款流水已入账，请勿重复充值")
             post_recharge_assets(
                 record,
                 wallet,
@@ -988,13 +988,13 @@ class RechargeRecordViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         decision = request.data.get("decision")
         reason = request.data.get("reason", "")
         if not isinstance(reason, str) or len(reason.strip()) > 255:
-            return Response({"code": 400, "msg": "审批说明不能超过 255 字"}, status=400)
+            return error_from_status(400, "审批说明不能超过 255 字")
         try:
             resolve_recharge_gift(pk, decision, reason.strip(), request.account, request.legacy_user)
         except RechargeGiftApproval.DoesNotExist:
-            return Response({"code": 404, "msg": "充值赠送审批不存在"}, status=404)
+            return error_from_status(404, "充值赠送审批不存在")
         except RechargeApprovalError as exc:
-            return Response({"code": 409, "msg": str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         record = self.get_queryset().get(pk=pk)
         message = "审批完成，赠送已按结果入账" if record.gift_amount else "审批完成，本次无赠送金额"
         return Response({"code": 0, "msg": message, "data": self.get_serializer(record).data})
@@ -1282,11 +1282,11 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     operator_account=request.account,
                 )
             except ClockUnavailable as exc:
-                return Response({"code": 503, "msg": str(exc)}, status=503)
+                return error_from_status(503, str(exc))
             except ClockConflict as exc:
-                return Response({"code": 409, "msg": str(exc)}, status=409)
+                return error_from_status(409, str(exc))
             except (SettlementError, WalletAddressingError) as exc:
-                return Response({"code": 400, "msg": str(exc)})
+                return error_from_status(400, str(exc))
             return Response({"code": 0, "data": self.get_serializer(report).data, "msg": "凭证审核通过"})
         book_enabled = settings.WALLET_BOOK_WRITE_GATE_ENABLED
         original_approval = book_enabled and initial.status == ProviderReport.Status.APPROVED
@@ -1296,11 +1296,11 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 pk=initial.provider_account_id, account_type=ClubAccount.AccountType.PROVIDER
             ).first()
             if not lifecycle_provider:
-                return Response({"code": 409, "msg": "报单陪玩账号归属待核对"}, status=409)
+                return error_from_status(409, "报单陪玩账号归属待核对")
             try:
                 ensure_provider_lifecycle(lifecycle_provider)
             except ProviderLifecycleError:
-                return Response({"code": 503, "msg": "报单陪玩账号状态暂不可核验"}, status=503)
+                return error_from_status(503, "报单陪玩账号状态暂不可核验")
         with transaction.atomic():
             paused = None
             if not original_approval:
@@ -1312,12 +1312,12 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 try:
                     lock_provider_operation(lifecycle_provider)
                 except ProviderLifecycleError:
-                    return Response({"code": 503, "msg": "报单陪玩账号状态暂不可核验"}, status=503)
+                    return error_from_status(503, "报单陪玩账号状态暂不可核验")
             report = ProviderReport.objects.select_for_update().get(pk=pk)
             auditor = request.account
             if book_enabled:
                 if report.order_id is not None:
-                    return Response({"code": 409, "msg": "报单已关联订单，请重新核对审核入口"}, status=409)
+                    return error_from_status(409, "报单已关联订单，请重新核对审核入口")
                 auditor = ClubAccount.objects.filter(
                     pk=auditor.pk, business_cycle=auditor.business_cycle, account_type=ClubAccount.AccountType.STAFF
                 ).first()
@@ -1325,7 +1325,7 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     raise PermissionDenied("报单审核权限已变化，请重新登录核对")
                 if report.status == ProviderReport.Status.APPROVED:
                     if report.auditor_account_id != auditor.pk:
-                        return Response({"code": 409, "msg": "请使用原审核账号核对报单入账"}, status=409)
+                        return error_from_status(409, "请使用原审核账号核对报单入账")
                     credit = manual_report_credit(report, require_audit=True)
                     if not credit:
                         return error_response(409, "REPORT_PAYMENT_REVIEW", "原报单入账待核对")
@@ -1333,9 +1333,9 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             if paused is not None:
                 raise paused
             if original_approval or report.status != ProviderReport.Status.PENDING:
-                return Response({"code": 400, "msg": "该报单已审核，无法重复操作"})
+                return error_from_status(400, "该报单已审核，无法重复操作")
             if report.transaction_id:
-                return Response({"code": 409, "msg": "历史报单已有入账关联，请先核对"}, status=409)
+                return error_from_status(409, "历史报单已有入账关联，请先核对")
             if book_enabled:
                 if (
                     not request.legacy_user
@@ -1359,7 +1359,7 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     business_cycle=lifecycle_provider.business_cycle,
                 ).exists()
             ):
-                return Response({"code": 409, "msg": "报单陪玩归属或账号周期已变化，请刷新后核对"}, status=409)
+                return error_from_status(409, "报单陪玩归属或账号周期已变化，请刷新后核对")
 
             rate, source_label = legacy_report_commission(report)
 
@@ -1375,7 +1375,7 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             wallet_income = convert_coin_units(payout, LEGACY_COIN_UNITS, units)
             balance_before = wallet.balance
             if balance_before + wallet_income > coin_amount_limit(units):
-                return Response({"code": 409, "msg": "报单入账超出钱包余额范围，请先核对"}, status=409)
+                return error_from_status(409, "报单入账超出钱包余额范围，请先核对")
             wallet.balance += wallet_income
             wallet.save(update_fields=["balance"])
             tx = Transaction.objects.create(
@@ -1398,10 +1398,10 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 hold_provider_income(tx, profile=profile, hold_hours=order_hold_hours())
             except ClockUnavailable as exc:
                 transaction.set_rollback(True)
-                return Response({"code": 503, "msg": str(exc)}, status=503)
+                return error_from_status(503, str(exc))
             except (ClockConflict, ValueError) as exc:
                 transaction.set_rollback(True)
-                return Response({"code": 409, "msg": str(exc)}, status=409)
+                return error_from_status(409, str(exc))
             report.commission_rate = rate
             report.payout_amount = payout
             report.auditor = request.legacy_user
@@ -1446,7 +1446,7 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def reject(self, request, pk=None):
         audit_remark = (request.data.get("audit_remark") or "").strip()[:255]
         if not audit_remark:
-            return Response({"code": 400, "msg": "请填写驳回原因"})
+            return error_from_status(400, "请填写驳回原因")
         initial = self.get_object()
         lifecycle_provider = None
         if getattr(settings, "PROVIDER_LIFECYCLE_INTEGRATION_ENABLED", False):
@@ -1454,22 +1454,22 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 pk=initial.provider_account_id, account_type=ClubAccount.AccountType.PROVIDER
             ).first()
             if lifecycle_provider is None:
-                return Response({"code": 409, "msg": "报单陪玩账号归属待核对"}, status=409)
+                return error_from_status(409, "报单陪玩账号归属待核对")
             try:
                 ensure_provider_lifecycle(lifecycle_provider)
             except ProviderLifecycleError:
-                return Response({"code": 503, "msg": "报单陪玩账号状态暂不可核验"}, status=503)
+                return error_from_status(503, "报单陪玩账号状态暂不可核验")
         with transaction.atomic():
             if lifecycle_provider:
                 try:
                     lock_provider_operation(lifecycle_provider)
                 except ProviderLifecycleError:
-                    return Response({"code": 503, "msg": "报单陪玩账号状态暂不可核验"}, status=503)
+                    return error_from_status(503, "报单陪玩账号状态暂不可核验")
             if initial.order_id:
                 report_order = Order.objects.select_for_update().get(pk=initial.order_id)
                 if lifecycle_provider:
                     if not report_order_cycle_matches(report_order, lifecycle_provider):
-                        return Response({"code": 409, "msg": "订单陪玩来源周期待核对"}, status=409)
+                        return error_from_status(409, "订单陪玩来源周期待核对")
             report = ProviderReport.objects.select_for_update().get(pk=pk)
             if lifecycle_provider and (
                 report.order_id != initial.order_id
@@ -1481,9 +1481,9 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     business_cycle=lifecycle_provider.business_cycle,
                 ).exists()
             ):
-                return Response({"code": 409, "msg": "报单陪玩归属或账号周期已变化，请刷新后核对"}, status=409)
+                return error_from_status(409, "报单陪玩归属或账号周期已变化，请刷新后核对")
             if report.status != ProviderReport.Status.PENDING:
-                return Response({"code": 400, "msg": "该报单已审核，无法重复操作"})
+                return error_from_status(400, "该报单已审核，无法重复操作")
             clock = None
             review_subject_id = None
             if initial.order_id:
@@ -1497,9 +1497,9 @@ class ProviderReportViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                             approved=False,
                         )
                     except ClockUnavailable as exc:
-                        return Response({"code": 503, "msg": str(exc)}, status=503)
+                        return error_from_status(503, str(exc))
                     except ClockConflict as exc:
-                        return Response({"code": 409, "msg": str(exc)}, status=409)
+                        return error_from_status(409, str(exc))
             report.status = ProviderReport.Status.REJECTED
             report.audit_remark = audit_remark
             report.auditor = request.legacy_user
@@ -1565,7 +1565,7 @@ class CommissionConfigView(APIView):
 
     def put(self, request):
         if "report:audit" not in get_user_permissions(request.account):
-            return Response({"code": 403, "msg": "无操作权限"}, status=403)
+            return error_from_status(403, "无操作权限")
         mode = request.data.get("commission_type", "PERCENT")
         try:
             if mode not in ("PERCENT", "FIXED"):
@@ -1574,7 +1574,7 @@ class CommissionConfigView(APIView):
             rate_value = request.data.get("rate", request.data.get("commission_rate"))
             rate = integer(rate_value, "抽成率", 100) if mode == "PERCENT" or rate_value is not None else None
         except PricingError as exc:
-            return Response({"code": 400, "msg": str(exc)})
+            return error_from_status(400, str(exc))
         with transaction.atomic():
             lock_catalog()
             SystemConfig.objects.update_or_create(
@@ -1594,7 +1594,7 @@ class CommissionConfigView(APIView):
 
     def get(self, request):
         if not {"report:view", "report:audit"}.intersection(get_account_permissions(request.account)):
-            return Response({"code": 403, "msg": "无操作权限"}, status=403)
+            return error_from_status(403, "无操作权限")
         data = global_config()
         data["rate"] = data["commission_rate"]
         return Response({"code": 0, "data": data})
@@ -1714,13 +1714,13 @@ class WithdrawRequestViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 .first()
             )
             if not withdraw:
-                return Response({"code": 404, "msg": "提现申请不存在"}, status=404)
+                return error_from_status(404, "提现申请不存在")
             if withdraw.workflow_version != 2:
-                return Response({"code": 409, "msg": "历史提现须先人工核实付款状态"}, status=409)
+                return error_from_status(409, "历史提现须先人工核实付款状态")
             if withdraw.status != WithdrawRequest.Status.PENDING:
-                return Response({"code": 409, "msg": "该提现已审核，请刷新列表"}, status=409)
+                return error_from_status(409, "该提现已审核，请刷新列表")
             if withdraw.claimed_by_account_id != request.account.pk:
-                return Response({"code": 409, "msg": "该申请已由其他客服领取，请刷新列表"}, status=409)
+                return error_from_status(409, "该申请已由其他客服领取，请刷新列表")
             if updated:
                 transaction.on_commit(lambda: notify_withdraw_update(withdraw))
         return Response({"code": 0, "data": self.get_serializer(withdraw).data, "msg": "已领取"})
@@ -1732,31 +1732,31 @@ class WithdrawRequestViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         expected_account = request.data.get("expected_claimed_by_account")
         expected_time = request.data.get("expected_claimed_at")
         if request.data.get("confirmed_unpaid") is not True:
-            return Response({"code": 400, "msg": "请确认已核实该申请尚未打款"}, status=400)
+            return error_from_status(400, "请确认已核实该申请尚未打款")
         if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 255:
-            return Response({"code": 400, "msg": "请填写 255 字以内的释放原因"}, status=400)
+            return error_from_status(400, "请填写 255 字以内的释放原因")
         if type(expected_account) is not int or expected_account < 1 or not isinstance(expected_time, str):
-            return Response({"code": 400, "msg": "领取信息已变化，请刷新后重新核实"}, status=400)
+            return error_from_status(400, "领取信息已变化，请刷新后重新核实")
         try:
             expected_time_value = parse_datetime(expected_time)
         except (TypeError, ValueError):
             expected_time_value = None
         if not expected_time_value or timezone.is_naive(expected_time_value):
-            return Response({"code": 400, "msg": "领取时间无效，请刷新后重新核实"}, status=400)
+            return error_from_status(400, "领取时间无效，请刷新后重新核实")
 
         with transaction.atomic():
             withdraw = WithdrawRequest.objects.select_for_update().filter(pk=pk).first()
             if not withdraw:
-                return Response({"code": 404, "msg": "提现申请不存在"}, status=404)
+                return error_from_status(404, "提现申请不存在")
             if withdraw.workflow_version != 2:
-                return Response({"code": 409, "msg": "历史提现须先人工核实付款状态"}, status=409)
+                return error_from_status(409, "历史提现须先人工核实付款状态")
             if (
                 withdraw.status != WithdrawRequest.Status.PENDING
                 or not withdraw.claimed_by_account_id
                 or withdraw.claimed_by_account_id != expected_account
                 or withdraw.claimed_at != expected_time_value
             ):
-                return Response({"code": 409, "msg": "申请状态或领取人已变化，请刷新后重新核实"}, status=409)
+                return error_from_status(409, "申请状态或领取人已变化，请刷新后重新核实")
 
             old_claimed_at = withdraw.claimed_at.isoformat()
             withdraw.claimed_by_account = None
@@ -1792,7 +1792,7 @@ class WithdrawRequestViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
 
         audit_remark = (request.data.get("audit_remark") or "").strip()[:255]
         if not audit_remark:
-            return Response({"code": 400, "msg": "请填写驳回原因"})
+            return error_from_status(400, "请填写驳回原因")
         with transaction.atomic():
             try:
                 admit_wallet_write()
@@ -1806,27 +1806,27 @@ class WithdrawRequestViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 provider_id = WithdrawRequest.objects.filter(pk=pk).values_list("account_id", flat=True).first()
                 provider = ClubAccount.objects.filter(pk=provider_id, account_type="PROVIDER").first()
                 if provider is None:
-                    return Response({"code": 409, "msg": "提现所属陪玩待核对"}, status=409)
+                    return error_from_status(409, "提现所属陪玩待核对")
                 try:
                     lock_provider_operation(provider)
                 except ProviderLifecycleError:
-                    return Response({"code": 503, "msg": "陪玩账号状态暂不可核验，请联系平台"}, status=503)
+                    return error_from_status(503, "陪玩账号状态暂不可核验，请联系平台")
             withdraw = WithdrawRequest.objects.select_for_update().get(pk=pk)
             if provider is not None and withdraw.account_id != provider.pk:
-                return Response({"code": 409, "msg": "提现所属陪玩已变化，请重新核对"}, status=409)
+                return error_from_status(409, "提现所属陪玩已变化，请重新核对")
             if withdraw.workflow_version != 2:
-                return Response({"code": 409, "msg": "历史提现须先人工核实付款状态，不能直接驳回"}, status=409)
+                return error_from_status(409, "历史提现须先人工核实付款状态，不能直接驳回")
             replay = rejection_replay(self, request, withdraw, audit_remark)
             if replay is not None:
                 return replay
             if not matches_cycle(withdraw):
-                return Response({"code": 409, "msg": "提现申请账号周期待核对"}, status=409)
+                return error_from_status(409, "提现申请账号周期待核对")
             if withdraw.status != WithdrawRequest.Status.PENDING:
-                return Response({"code": 400, "msg": "该提现已审核，无法重复操作"})
+                return error_from_status(400, "该提现已审核，无法重复操作")
             if withdraw.claimed_by_account_id != request.account.pk:
-                return Response({"code": 409, "msg": "请先领取该申请；已由其他客服领取的申请不能审核"}, status=409)
+                return error_from_status(409, "请先领取该申请；已由其他客服领取的申请不能审核")
             if not _withdraw_claim_is_current(withdraw, request.data.get("expected_claimed_at")):
-                return Response({"code": 409, "msg": "领取状态已变化，请刷新后重新核对打款和申请信息"}, status=409)
+                return error_from_status(409, "领取状态已变化，请刷新后重新核对打款和申请信息")
 
             wallet = get_wallet(
                 user_id=withdraw.user_id,
@@ -1835,12 +1835,12 @@ class WithdrawRequestViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 create=False,
             )
             if wallet is None:
-                return Response({"code": 400, "msg": "申请人钱包不存在，无法驳回"})
+                return error_from_status(400, "申请人钱包不存在，无法驳回")
             try:
                 release_locked(withdraw, wallet, actor_kind="STORE", actor_account=request.account, reason=audit_remark)
             except ValueError:
                 transaction.set_rollback(True)
-                return Response({"code": 400, "msg": "冻结金额异常，无法驳回"})
+                return error_from_status(400, "冻结金额异常，无法驳回")
 
             withdraw.status = WithdrawRequest.Status.REJECTED
             withdraw.audit_remark = audit_remark
@@ -1871,7 +1871,7 @@ class WithdrawConfigView(APIView):
     @transaction.atomic
     def put(self, request):
         if "withdraw:config" not in get_user_permissions(request.account):
-            return Response({"code": 403, "msg": "无操作权限"}, status=403)
+            return error_from_status(403, "无操作权限")
 
         def whole(value, maximum):
             if isinstance(value, bool) or not isinstance(value, (int, str)):
@@ -1890,16 +1890,16 @@ class WithdrawConfigView(APIView):
                 whole(request.data["balance_threshold"], maximum) if "balance_threshold" in request.data else None
             )
         except (TypeError, ValueError):
-            return Response({"code": 400, "msg": "请填写有效的最低金额、余额门槛和 0–100 的整数费率"})
+            return error_from_status(400, "请填写有效的最低金额、余额门槛和 0–100 的整数费率")
         version = request.data.get("expected_version")
         if version is not None and (not isinstance(version, str) or len(version) != 64):
-            return Response({"code": 400, "msg": "配置版本无效，请刷新"})
+            return error_from_status(400, "配置版本无效，请刷新")
         try:
             current = save_withdraw_rules(min_amount, tax_rate, threshold, version=version, coin_units_per_coin=units)
         except WithdrawConfigChanged as exc:
             return error_response(409, "WITHDRAW_CONFIG_CHANGED", str(exc))
         except ValueError:
-            return Response({"code": 503, "msg": "本店提现金额规则待核对"}, status=503)
+            return error_from_status(503, "本店提现金额规则待核对")
         return Response(
             {
                 "code": 0,
@@ -1912,9 +1912,9 @@ class WithdrawConfigView(APIView):
         if not {"withdraw:view", "withdraw:audit", "withdraw:config"}.intersection(
             get_account_permissions(request.account)
         ):
-            return Response({"code": 403, "msg": "无操作权限"}, status=403)
+            return error_from_status(403, "无操作权限")
         try:
             rules = withdrawal_setup_snapshot()["rules"]
         except ValueError:
-            return Response({"code": 503, "msg": "本店提现金额规则待核对"}, status=503)
+            return error_from_status(503, "本店提现金额规则待核对")
         return Response({"code": 0, "data": rules})

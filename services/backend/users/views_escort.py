@@ -11,7 +11,7 @@ from club_accounts.provider_lifecycle import (
     lock_active_provider_operation,
     lock_provider_accounts_for_read,
 )
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from datetime import timedelta
 from django.conf import settings as django_settings
 from django.db.models import BigIntegerField, Case, F, Q, Sum, When
@@ -49,16 +49,16 @@ class UpdateEscortStatusView(APIView):
 
     def post(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({"code": 403, "msg": "仅陪玩可操作"})
+            return error_from_status(403, "仅陪玩可操作")
 
         try:
             profile = request.account.escort_profile
         except EscortProfile.DoesNotExist:
-            return Response({"code": 403, "msg": "未创建大神资料"})
+            return error_from_status(403, "未创建大神资料")
 
         status = request.data.get("status", "").upper()
         if status not in ("AVAILABLE", "BUSY", "OFFLINE"):
-            return Response({"code": 400, "msg": "状态非法"})
+            return error_from_status(400, "状态非法")
 
         profile.status = getattr(EscortProfile.Status, status)
         profile.save(update_fields=["status"])
@@ -119,7 +119,7 @@ class ProviderStatsView(APIView):
 
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({"code": 403, "msg": "仅陪玩可查看"})
+            return error_from_status(403, "仅陪玩可查看")
         return self._stats(request)
 
     @wallet_book_read
@@ -282,7 +282,7 @@ class ProviderPassView(APIView):
     def get(self, request):
         profile = self._profile(request)
         if profile is None:
-            return Response({"code": 403, "msg": "仅陪玩可购买通行证"})
+            return error_from_status(403, "仅陪玩可购买通行证")
         try:
             wallet = read_addressed_wallet(account=request.account, user=request.legacy_user)
         except WalletAddressingError:
@@ -293,7 +293,7 @@ class ProviderPassView(APIView):
     def post(self, request):
         profile = self._profile(request)
         if profile is None:
-            return Response({"code": 403, "msg": "仅陪玩可购买通行证"})
+            return error_from_status(403, "仅陪玩可购买通行证")
         # 装饰器已先核对持久资金回执；这里只守卫真正的新购买。
         denied = provider_pass_closure_refusal()
         if denied is not None:
@@ -302,22 +302,22 @@ class ProviderPassView(APIView):
         points_token = request.data.get("points_quote_token")
         if points_requested:
             if not available():
-                return Response({"code": 400, "msg": "通行证积分抵扣暂未开放"}, status=400)
+                return error_from_status(400, "通行证积分抵扣暂未开放")
             if not isinstance(points_token, str) or not points_token:
-                return Response({"code": 400, "msg": "积分报价无效，请重新核对"}, status=400)
+                return error_from_status(400, "积分报价无效，请重新核对")
         tier = str(request.data.get("tier") or "").upper()
         if tier not in dict(EscortProfile.PassTier.choices):
-            return Response({"code": 400, "msg": "请选择有效通行证"})
+            return error_from_status(400, "请选择有效通行证")
         try:
             days = serializers.IntegerField(min_value=1, max_value=1).run_validation(request.data.get("days", 1))
         except serializers.ValidationError:
-            return Response({"code": 400, "msg": "购买天数非法"})
+            return error_from_status(400, "购买天数非法")
         if days != 1:
-            return Response({"code": 400, "msg": "通行证按日采购，每次有效期 1 天"})
+            return error_from_status(400, "通行证按日采购，每次有效期 1 天")
         try:
             requested_units = submitted_coin_units(request.data.get("coin_units_per_coin", LEGACY_COIN_UNITS))
         except ValueError as exc:
-            return Response({"code": 400, "msg": str(exc)}, status=400)
+            return error_from_status(400, str(exc))
 
         with transaction.atomic():
             admit_wallet_write()
@@ -328,9 +328,9 @@ class ProviderPassView(APIView):
                 try:
                     active = lock_active_provider_operation(request.account)
                 except ProviderLifecycleError:
-                    return Response({"code": 503, "msg": "陪玩账号状态暂不可核验，请联系客服"}, status=503)
+                    return error_from_status(503, "陪玩账号状态暂不可核验，请联系客服")
                 if not active:
-                    return Response({"code": 409, "msg": "陪玩账号状态已变化，请重新登录"}, status=409)
+                    return error_from_status(409, "陪玩账号状态已变化，请重新登录")
             lock_pass_config()
             # Serialize the final sale decision with the store's switch.
             denied = refusal(pass_license_status(lock=True))
@@ -338,11 +338,11 @@ class ProviderPassView(APIView):
                 return denied
             daily_price = get_pass_daily_price(tier, lock=True)
             if daily_price < 1 or daily_price > 2147483647:
-                return Response({"code": 400, "msg": "通行证价格配置异常，请联系客服"})
+                return error_from_status(400, "通行证价格配置异常，请联系客服")
             if "expected_daily_price" in request.data and request.data["expected_daily_price"] != convert_coin_units(
                 daily_price, LEGACY_COIN_UNITS, requested_units
             ):
-                return Response({"code": 400, "msg": "通行证价格已更新，请刷新后确认购买"})
+                return error_from_status(400, "通行证价格已更新，请刷新后确认购买")
             original_amount = daily_price * days
             paid_amount = original_amount
             locked_profile = EscortProfile.objects.select_for_update().get(pk=profile.pk)
@@ -350,21 +350,21 @@ class ProviderPassView(APIView):
                 account=request.account, request_id=request.data.get("client_request_id")
             )
             if replayed:
-                return Response({"code": 409, "msg": reason})
+                return error_from_status(409, reason)
             # 等待价格/档案锁期间可能开始闭店；持久回执之后再次守住新写。
             denied = provider_pass_closure_refusal()
             if denied is not None:
                 return denied
             reason = pass_purchase_block_reason(locked_profile)
             if reason:
-                return Response({"code": 400, "msg": reason})
+                return error_from_status(400, reason)
             wallet = get_wallet(
                 account=request.account,
                 user=request.legacy_user,
                 for_update=True,
             )
             if not wallet.is_active:
-                return Response({"code": 403, "msg": "钱包不可用"})
+                return error_from_status(403, "钱包不可用")
             units = wallet.coin_units_per_coin
             if requested_units != units and (
                 "expected_daily_price" in request.data or "coin_units_per_coin" in request.data
@@ -388,18 +388,18 @@ class ProviderPassView(APIView):
             if wallet.balance < wallet_amount:
                 if points_token is not None:
                     transaction.set_rollback(True)
-                return Response({"code": 400, "msg": f"{current_currency_name()}余额不足，请联系客服核对"})
+                return error_from_status(400, f"{current_currency_name()}余额不足，请联系客服核对")
             platform_wallet = get_platform_wallet(for_update=True)
             if platform_wallet.coin_units_per_coin != units or (
                 units != LEGACY_COIN_UNITS and not platform_wallet.is_active
             ):
                 if points_token is not None:
                     transaction.set_rollback(True)
-                return Response({"code": 409, "msg": "陪玩和门店钱包单位待核对"}, status=409)
+                return error_from_status(409, "陪玩和门店钱包单位待核对")
             if platform_wallet.balance + wallet_amount > coin_amount_limit(units):
                 if points_token is not None:
                     transaction.set_rollback(True)
-                return Response({"code": 400, "msg": "平台入账金额超过系统范围，请联系客服"})
+                return error_from_status(400, "平台入账金额超过系统范围，请联系客服")
             if certificate_enforcement_enabled():
                 denied = refusal(pass_license_status(lock=True))
                 if denied is not None:
@@ -414,7 +414,7 @@ class ProviderPassView(APIView):
             if not allowed:
                 if points_token is not None:
                     transaction.set_rollback(True)
-                return Response({"code": 409, "msg": reason})
+                return error_from_status(409, reason)
             starts_at = timezone.now()
             expires_at = starts_at + timedelta(days=days)
             before = wallet.balance
@@ -513,16 +513,16 @@ class EscortScheduleView(APIView):
 
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({"code": 403, "msg": "仅陪玩可查看档期"})
+            return error_from_status(403, "仅陪玩可查看档期")
         return Response({"code": 0, "data": self._serialize(request.account)})
 
     def put(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({"code": 403, "msg": "仅陪玩可设置档期"})
+            return error_from_status(403, "仅陪玩可设置档期")
 
         slots = request.data.get("slots")
         if not isinstance(slots, list):
-            return Response({"code": 400, "msg": "档期数据格式非法"})
+            return error_from_status(400, "档期数据格式非法")
 
         def integer(value):
             if type(value) is int:
@@ -543,17 +543,17 @@ class EscortScheduleView(APIView):
                 start_minute = integer(slot["start_minute"])
                 end_minute = integer(slot["end_minute"])
             except (KeyError, TypeError, ValueError):
-                return Response({"code": 400, "msg": "档期数据格式非法"})
+                return error_from_status(400, "档期数据格式非法")
             if weekday < 0 or weekday > 6:
-                return Response({"code": 400, "msg": "星期取值非法"})
+                return error_from_status(400, "星期取值非法")
             if not 0 <= start_minute < 1440 or not 0 <= end_minute <= 1440 or start_minute == end_minute:
-                return Response({"code": 400, "msg": "开始或结束时间无效，请选择不同的起止时间"})
+                return error_from_status(400, "开始或结束时间无效，请选择不同的起止时间")
             cleaned.add((weekday, start_minute, end_minute))
 
         with transaction.atomic():
             profile = EscortProfile.objects.select_for_update().filter(account=request.account).first()
             if not profile:
-                return Response({"code": 403, "msg": "未创建陪玩资料"})
+                return error_from_status(403, "未创建陪玩资料")
             owned = Q(account=request.account) | Q(account__isnull=True, provider_id=profile.user_id)
             EscortSchedule.objects.filter(owned).delete()
             EscortSchedule.objects.bulk_create(

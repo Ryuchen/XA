@@ -7,7 +7,6 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import Throttled, ValidationError
 from rest_framework.permissions import BasePermission
-from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
@@ -19,6 +18,7 @@ from .serializers import AdminOrderWithIdentitySerializer
 from .views import OrderViewSet
 from stores.context import current_database, current_store
 from stores.models import StoreOrderExportAudit
+from common.api_envelope import error_from_status
 
 
 logger = logging.getLogger(__name__)
@@ -122,7 +122,7 @@ class StaffOrderExportView(APIView):
     def get(self, request):
         store = current_store()
         if store is None:
-            return Response({'code': 404, 'msg': '缺少所属门店，无法导出订单'}, status=404)
+            return error_from_status(404, '缺少所属门店，无法导出订单')
         filters = audit_filters(request.query_params)
         filter_digest = filters_digest(export_filter_facts(request.query_params))
         export_id = str(uuid4())
@@ -138,17 +138,17 @@ class StaffOrderExportView(APIView):
                 request, export_id=export_id, filters=filters, filter_digest=filter_digest,
                 status_code=status.HTTP_400_BAD_REQUEST, result='INVALID_FILTERS',
             )
-            return Response({'code': 400, 'msg': '订单筛选条件无效，请核对后重试'}, status=400)
+            return error_from_status(400, '订单筛选条件无效，请核对后重试')
         if len(orders) > MAX_ORDER_EXPORT_ROWS:
             _record_export_audit(
                 request, export_id=export_id, filters=filters, filter_digest=filter_digest,
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, result='ROW_LIMIT_EXCEEDED',
                 row_count=MAX_ORDER_EXPORT_ROWS + 1,
             )
-            return Response(
-                {'code': 413, 'msg': f'导出结果超过 {MAX_ORDER_EXPORT_ROWS} 条，请缩小筛选范围后重试'},
-                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            )
+            return error_from_status(
+                       status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                       f'导出结果超过 {MAX_ORDER_EXPORT_ROWS} 条，请缩小筛选范围后重试',
+                   )
         rows = AdminOrderWithIdentitySerializer(
             orders, many=True, context={'request': request},
         ).data
@@ -166,7 +166,7 @@ class StaffOrderExportView(APIView):
                 request, export_id=export_id, filters=filters, filter_digest=filter_digest,
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, result='EXPORT_FAILED',
             )
-            return Response({'code': 500, 'msg': '导出文件生成失败，请稍后重试'}, status=500)
+            return error_from_status(500, '导出文件生成失败，请稍后重试')
         try:
             _record_export_audit(
                 request, export_id=export_id, filters=filters, filter_digest=filter_digest,
@@ -174,7 +174,7 @@ class StaffOrderExportView(APIView):
             )
         except Exception:
             logger.exception('订单导出审计写入失败，已阻止文件返回: export_id=%s', export_id)
-            return Response({'code': 500, 'msg': '导出审计写入失败，文件未生成'}, status=500)
+            return error_from_status(500, '导出审计写入失败，文件未生成')
         filename = f'XA-orders-{timezone.localtime(exported_at).strftime("%Y%m%d-%H%M%S")}-{export_id[:8]}.csv'
         response = HttpResponse(content, content_type='text/csv; charset=utf-8')
         response['Content-Disposition'] = f'attachment; filename="{filename}"'

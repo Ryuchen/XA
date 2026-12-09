@@ -295,7 +295,7 @@ class BusinessClosureTest(APITestCase):
         payload = {'tier': 'BLACK', 'days': 1}
         for _ in range(2):
             response = self.provider_client.post('/api/users/provider-pass/', payload)
-            self.assertEqual((response.status_code, response.data['code']), (200, 409), response.data)
+            self.assertEqual((response.status_code, response.data['code']), (409, 409), response.data)
             self.assertEqual(response.data['msg'], '缺少 client_request_id')
         wallet.refresh_from_db()
         self.assertEqual(wallet.balance, 20000)

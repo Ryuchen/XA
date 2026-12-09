@@ -16,7 +16,7 @@ from console.mixins import EnvelopeViewSetMixin, WalletBookReadViewSetMixin
 from console.permissions import HasConsolePerm, get_account_permissions
 from club_accounts.models import ClubAccount
 from wallet.config_amounts import config_coin_units
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import (Broadcast, BroadcastRule, ClubContent, LotteryCampaign, LotteryPrize,
     RechargePackage, RewardClaim, RewardItem, VipTier, GiftBenefitRule)
 from .serializers import (AdminRewardSerializer, BroadcastSerializer, BroadcastRuleSerializer, CampaignSerializer,
@@ -247,7 +247,7 @@ class ClaimViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         candidate = str(claim.details.get('tag', '')).strip() if tag.suspended_at else tag.title
         candidate = candidate or tag.title
         if request.data.get('expected_tag') != candidate:
-            return Response({'code': 409, 'msg': '标签内容已变化，请重新打开后审核'}, status=409)
+            return error_from_status(409, '标签内容已变化，请重新打开后审核')
         if not tag.reviewed_at or tag.suspended_at:
             tag.title = candidate
             tag.reviewed_at, tag.reviewed_by = timezone.now(), request.account
@@ -279,10 +279,10 @@ class ClaimViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             raise serializers.ValidationError('标签已到期，无需暂停展示')
         reason = serializers.CharField(min_length=2, max_length=255, trim_whitespace=True).run_validation(request.data.get('reason'))
         if request.data.get('expected_tag') != tag.title:
-            return Response({'code': 409, 'msg': '标签内容已变化，请重新打开后处理'}, status=409)
+            return error_from_status(409, '标签内容已变化，请重新打开后处理')
         if tag.suspended_at:
             if tag.suspension_reason != reason:
-                return Response({'code': 409, 'msg': '标签已暂停展示，请刷新后核对处理说明'}, status=409)
+                return error_from_status(409, '标签已暂停展示，请刷新后核对处理说明')
             return Response({'code': 0, 'data': ClaimSerializer(claim).data})
         if not tag.reviewed_at:
             raise serializers.ValidationError('标签尚未审核，无需暂停展示')
@@ -831,7 +831,7 @@ class TierViewSet(WalletBookReadViewSetMixin, ModelViewSet):
         from orders.models import ServiceItem
         kind = request.query_params.get('benefit_kind', '')
         if kind and kind not in ('COMPANION_HOUR', 'SAFEBOX_33'):
-            return Response({'code': 400, 'msg': '无效的权益分类'}, status=400)
+            return error_from_status(400, '无效的权益分类')
         if kind:
             from .serializers import eligible_benefit_services
             rows = eligible_benefit_services(kind)
@@ -848,7 +848,7 @@ class TierViewSet(WalletBookReadViewSetMixin, ModelViewSet):
         selected = request.query_params.get('selected_ids', '').strip()
         selected_ids = selected.split(',') if selected else []
         if len(selected_ids) > 100 or any(not value.isascii() or not value.isdigit() or int(value) < 1 for value in selected_ids):
-            return Response({'code': 400, 'msg': '无效的已选套餐编号'}, status=400)
+            return error_from_status(400, '无效的已选套餐编号')
         # Keep eligible pre-existing selections visible even when they fall beyond
         # the initial 500 results; missing selections are genuinely ineligible.
         first = list(rows[:500])

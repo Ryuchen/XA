@@ -68,6 +68,7 @@ from wallet.models import RefundDepositDeficit, SystemConfig
 from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
 from wallet.refund_deposit import protection_enabled
 from wallet.refund_recovery_order import RecoveryOfferRead, annotate_recovery_offer, enabled as recovery_order_enabled
+from common.api_envelope import error_from_status, error_response
 
 
 ROLE_REVERSE_MAP = {
@@ -154,15 +155,9 @@ class MeView(APIView):
         if "phone" in request.data:
             phone = request.data.get("phone") or ""
             if not isinstance(phone, str):
-                return Response({"code": 400, "errorCode": "INVALID_INPUT", "msg": "手机号格式错误"})
+                return error_response(400, "INVALID_INPUT", "手机号格式错误")
             if account.account_type == ClubAccount.AccountType.BOSS and phone.strip() != (account.phone or ""):
-                return Response(
-                    {
-                        "code": 400,
-                        "errorCode": "PHONE_VERIFICATION_REQUIRED",
-                        "msg": "请通过微信手机号授权修改绑定手机号",
-                    }
-                )
+                return error_response(400, "PHONE_VERIFICATION_REQUIRED", "请通过微信手机号授权修改绑定手机号")
         # Validate every scalar before game profile writes, so malformed mixed
         # updates cannot save one part and then report a validation failure.
         editable = {"nickname": 50, "phone": 20, "game_region": 50, "game_nickname": 50, "game_uid": 50}
@@ -171,23 +166,23 @@ class MeView(APIView):
                 continue
             value = request.data.get(field) or ""
             if not isinstance(value, str) or len(value.strip()) > max_len:
-                return Response({"code": 400, "msg": f"{field} 格式或长度无效"})
+                return error_from_status(400, f"{field} 格式或长度无效")
         game_profiles = request.data.get("game_profiles")
         if game_profiles is not None:
             if account.account_type != ClubAccount.AccountType.BOSS:
-                return Response({"code": 403, "msg": "仅老板可维护常用游戏资料"})
+                return error_from_status(403, "仅老板可维护常用游戏资料")
             if not isinstance(game_profiles, list):
-                return Response({"code": 400, "msg": "game_profiles 必须为数组"})
+                return error_from_status(400, "game_profiles 必须为数组")
             category_ids = [item.get("game_category") for item in game_profiles if isinstance(item, dict)]
             if len(category_ids) != len(game_profiles) or any(not isinstance(item, int) for item in category_ids):
-                return Response({"code": 400, "msg": "请选择有效的游戏类目"})
+                return error_from_status(400, "请选择有效的游戏类目")
             if len(set(category_ids)) != len(category_ids):
-                return Response({"code": 400, "msg": "游戏类目不能重复"})
+                return error_from_status(400, "游戏类目不能重复")
             active_categories = set(
                 GameCategory.objects.filter(id__in=category_ids, is_active=True).values_list("id", flat=True)
             )
             if active_categories != set(category_ids):
-                return Response({"code": 400, "msg": "包含不存在或已停用的游戏类目"})
+                return error_from_status(400, "包含不存在或已停用的游戏类目")
 
             normalized = []
             for item in game_profiles:
@@ -195,10 +190,10 @@ class MeView(APIView):
                 for source, target in (("region", "region"), ("nickname", "nickname"), ("uid", "uid")):
                     raw_value = item.get(source) or ""
                     if not isinstance(raw_value, str):
-                        return Response({"code": 400, "msg": f"{source} 格式无效"})
+                        return error_from_status(400, f"{source} 格式无效")
                     value = raw_value.strip()
                     if len(value) > 50:
-                        return Response({"code": 400, "msg": f"{source} 长度不能超过 50"})
+                        return error_from_status(400, f"{source} 长度不能超过 50")
                     values[target] = value
                 values["game_category_id"] = item["game_category"]
                 values["is_default"] = bool(item.get("is_default"))
@@ -213,7 +208,7 @@ class MeView(APIView):
                     or not locked_account.license_membership_active
                     or locked_account.business_cycle != account.business_cycle
                 ):
-                    return Response({"code": 409, "msg": "老板账号状态已变化，请重新登录"}, status=409)
+                    return error_from_status(409, "老板账号状态已变化，请重新登录")
                 account = locked_account
                 default_assigned = False
                 saved_profiles = []
@@ -278,7 +273,7 @@ class MeView(APIView):
                 continue
             value = (request.data.get(field) or "").strip()
             if len(value) > max_len:
-                return Response({"code": 400, "msg": f"{field} 长度不能超过 {max_len}"})
+                return error_from_status(400, f"{field} 长度不能超过 {max_len}")
             if field == "phone" and value != (account.phone or ""):
                 account.is_phone_verified = False
                 updated_fields.append("is_phone_verified")
@@ -303,14 +298,14 @@ class MeAvatarView(APIView):
 
     def post(self, request):
         if request.account.account_type != ClubAccount.AccountType.BOSS:
-            return Response({"code": 403, "msg": "仅老板可通过此入口修改头像"})
+            return error_from_status(403, "仅老板可通过此入口修改头像")
         avatar = request.FILES.get("avatar")
         if not avatar:
-            return Response({"code": 400, "msg": "请选择头像"})
+            return error_from_status(400, "请选择头像")
         try:
             _validate_avatar(avatar)
         except ValueError as exc:
-            return Response({"code": 400, "errorCode": "INVALID_AVATAR", "msg": str(exc)})
+            return error_response(400, "INVALID_AVATAR", str(exc))
         with transaction.atomic():
             account = ClubAccount.objects.select_for_update().get(pk=request.account.pk)
             account.avatar = avatar
@@ -382,7 +377,7 @@ class EscortProfileListView(APIView):
         service_item_id = request.query_params.get("service_item", "").strip()
         gender = request.query_params.get("gender", "ANY")
         if gender not in ("ANY", "MALE", "FEMALE"):
-            return Response({"code": 400, "msg": "陪玩性别参数无效"}, status=400)
+            return error_from_status(400, "陪玩性别参数无效")
         detail = provider_id is not None
         shortcuts = not detail and request.query_params.get("shortcuts") == "1"
         picker = not detail and request.query_params.get("picker") == "1" and not shortcuts
@@ -390,7 +385,7 @@ class EscortProfileListView(APIView):
         service = None
         if service_item_id:
             if not service_item_id.isascii() or not service_item_id.isdigit() or len(service_item_id) > 18:
-                return Response({"code": 400, "msg": "服务项目参数无效"}, status=400)
+                return error_from_status(400, "服务项目参数无效")
             service = (
                 ServiceItem.objects.filter(visible_service_q(), pk=int(service_item_id))
                 .select_related(
@@ -402,12 +397,12 @@ class EscortProfileListView(APIView):
             )
             if service is None:
                 if detail:
-                    return Response({"code": 404, "msg": "服务已下架，请返回重新选择"}, status=404)
+                    return error_from_status(404, "服务已下架，请返回重新选择")
                 return Response({"code": 0, "data": []})
         if game_category_id and (
             not game_category_id.isascii() or not game_category_id.isdigit() or len(game_category_id) > 18
         ):
-            return Response({"code": 400, "msg": "游戏类目参数无效"}, status=400)
+            return error_from_status(400, "游戏类目参数无效")
         profiles = (
             EscortProfile.objects.filter(
                 is_verified=True,
@@ -437,7 +432,7 @@ class EscortProfileListView(APIView):
         recent_ids = []
         if shortcuts:
             if account is None:
-                return Response({"code": 401, "msg": "登录后可查看最近选择的陪玩"}, status=401)
+                return error_from_status(401, "登录后可查看最近选择的陪玩")
             recent_ids = recent_provider_ids(account)
             profiles = profiles.filter(Q(account_id__in=recent_ids) | Q(recommendation_slot__isnull=False))
         if gender != "ANY" and not detail:
@@ -681,7 +676,7 @@ class EscortProfileListView(APIView):
 
         if detail:
             if not data:
-                return Response({"code": 404, "msg": "陪玩资料暂不可查看，请返回列表重新选择"}, status=404)
+                return error_from_status(404, "陪玩资料暂不可查看，请返回列表重新选择")
             return Response({"code": 0, "data": data[0]})
         if shortcuts:
             by_id = {row["id"]: row for row in data}
@@ -782,16 +777,16 @@ class EscortMeView(APIView):
     def get(self, request):
         profile = self._get_profile(request)
         if profile is None:
-            return Response({"code": 403, "msg": "当前账号未创建大神资料"})
+            return error_from_status(403, "当前账号未创建大神资料")
         return Response({"code": 0, "data": self._serialize(profile, request)})
 
     def patch(self, request):
         profile = self._get_profile(request)
         if profile is None:
-            return Response({"code": 403, "msg": "当前账号未创建大神资料"})
+            return error_from_status(403, "当前账号未创建大神资料")
 
         if "qualifications" in request.data:
-            return Response({"code": 403, "msg": "接单资格只能由管理后台配置"}, status=403)
+            return error_from_status(403, "接单资格只能由管理后台配置")
         # 可编辑文本字段及最大长度
         editable = {
             "display_name": 50,
@@ -804,36 +799,36 @@ class EscortMeView(APIView):
             raw = request.data["dispatch_notification_preferences"]
             allowed = {row["key"]: row["eligible"] for row in notification_options(profile)}
             if not isinstance(raw, dict) or any(k not in allowed or type(v) is not bool for k, v in raw.items()):
-                return Response({"code": 400, "msg": "派单通知设置无效"}, status=400)
+                return error_from_status(400, "派单通知设置无效")
             if any(value and not allowed[key] for key, value in raw.items()):
-                return Response({"code": 400, "msg": "只能开启已认证的护航类型通知"}, status=400)
+                return error_from_status(400, "只能开启已认证的护航类型通知")
             changes["dispatch_notification_preferences"] = raw
         for field, max_len in editable.items():
             if field not in request.data:
                 continue
             value = request.data.get(field)
             if not isinstance(value, str):
-                return Response({"code": 400, "msg": f"{field} 必须为文本"})
+                return error_from_status(400, f"{field} 必须为文本")
             value = value.strip()
             if len(value) > max_len:
-                return Response({"code": 400, "msg": f"{field} 长度不能超过 {max_len}"})
+                return error_from_status(400, f"{field} 长度不能超过 {max_len}")
             if field == "display_name" and not value:
-                return Response({"code": 400, "msg": "昵称不能为空"})
+                return error_from_status(400, "昵称不能为空")
             changes[field] = value
 
         if "gender" in request.data:
             gender = request.data.get("gender")
             if not isinstance(gender, str) or gender.strip().upper() not in self.GENDER_VALUES:
-                return Response({"code": 400, "msg": "性别取值非法"})
+                return error_from_status(400, "性别取值非法")
             changes["gender"] = gender.strip().upper()
 
         try:
             remove_voice = serializers.BooleanField().run_validation(request.data.get("remove_voice_card", False))
         except serializers.ValidationError:
-            return Response({"code": 400, "msg": "移除语音卡参数无效"})
+            return error_from_status(400, "移除语音卡参数无效")
         if remove_voice:
             if "voice_card" in request.FILES:
-                return Response({"code": 400, "msg": "更换和移除语音卡不能同时操作"})
+                return error_from_status(400, "更换和移除语音卡不能同时操作")
             changes["voice_card"] = None
 
         upload_rules = {
@@ -847,7 +842,7 @@ class EscortMeView(APIView):
             if upload is None:
                 continue
             if upload.size > max_size:
-                return Response({"code": 400, "msg": error_message})
+                return error_from_status(400, error_message)
             try:
                 if field == "avatar":
                     _validate_avatar(upload)
@@ -856,16 +851,12 @@ class EscortMeView(APIView):
                     validator.run_validation(upload)
                 EscortProfile._meta.get_field(field).run_validators(upload)
             except (ValueError, serializers.ValidationError, DjangoValidationError):
-                return Response(
-                    {
-                        "code": 400,
-                        "msg": (
-                            "语音卡请使用 MP3、M4A、WAV、AAC 或 OGG 文件"
+                return error_from_status(
+                           400,
+                           "语音卡请使用 MP3、M4A、WAV、AAC 或 OGG 文件"
                             if field == "voice_card"
-                            else "请上传有效的图片或文件"
-                        ),
-                    }
-                )
+                            else "请上传有效的图片或文件",
+                       )
             changes[field] = upload
 
         # 可接服务项：陪玩自助勾选。传入服务项 ID 列表后覆盖设置，
@@ -886,7 +877,7 @@ class EscortMeView(APIView):
                 or int(v) > 9223372036854775807
                 for v in raw
             ):
-                return Response({"code": 400, "msg": "请选择有效的服务项目"})
+                return error_from_status(400, "请选择有效的服务项目")
             item_ids = {int(v) for v in raw}
 
         if "avatar" in changes:
@@ -907,7 +898,7 @@ class EscortMeView(APIView):
             profile = EscortProfile.objects.select_for_update().get(pk=profile.pk)
             if "avatar" in changes:
                 if profile.account_id != request.account.pk:
-                    return Response({"code": 409, "msg": "陪玩资料已变化，请刷新后重试"}, status=409)
+                    return error_from_status(409, "陪玩资料已变化，请刷新后重试")
                 account = ClubAccount.objects.select_for_update().get(pk=request.account.pk)
                 if (
                     account.account_type != ClubAccount.AccountType.PROVIDER
@@ -916,16 +907,16 @@ class EscortMeView(APIView):
                     or not account.license_membership_active
                     or account.business_cycle != request.account.business_cycle
                 ):
-                    return Response({"code": 409, "msg": "账号状态已变化，请重新登录后修改头像"}, status=409)
+                    return error_from_status(409, "账号状态已变化，请重新登录后修改头像")
             display_name_result = None
             if "display_name" in changes and changes["display_name"] != profile.display_name:
                 display_name_result = check_content("PROVIDER_DISPLAY_NAME", changes["display_name"])
             if item_ids is not None:
                 previous = set(profile.service_items.values_list("pk", flat=True))
                 if any(item.pk not in previous and not profile.can_take_service(item) for item in items):
-                    return Response({"code": 400, "msg": "所选服务超出当前接单资格，请联系运营认证"})
+                    return error_from_status(400, "所选服务超出当前接单资格，请联系运营认证")
                 if len(items) != len(item_ids):
-                    return Response({"code": 400, "msg": "部分服务已下架或不存在，请刷新后重选"})
+                    return error_from_status(400, "部分服务已下架或不存在，请刷新后重选")
             if "avatar" in changes:
                 changes["avatar_source"] = "UPLOAD"
             for field, value in changes.items():

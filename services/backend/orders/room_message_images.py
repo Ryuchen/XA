@@ -11,7 +11,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 
 from stores.db import transaction
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import Order, OrderRoomMessage, OrderRoomMessageImage, OrderRoomImageUploadIntent
 from .reservation_permissions import staff_can
 from .room_message_notifier import schedule_room_message_update
@@ -36,12 +36,12 @@ class OrderRoomMessageImageView(OrderRoomMessageView):
     def post(self, request, order_id):
         if (set(request.data) != {'image', 'client_request_id'} or len(request.FILES.getlist('image')) != 1
                 or len(request.data.getlist('client_request_id')) != 1):
-            return Response({'code': 400, 'msg': '请选择图片并填写有效请求编号'}, status=400)
+            return error_from_status(400, '请选择图片并填写有效请求编号')
         key = request.data.get('client_request_id')
         upload = request.FILES['image']
         if (not isinstance(key, str) or not 0 < len(key) <= 64 or key != key.strip()
                 or not 0 < upload.size <= MAX_IMAGE_BYTES):
-            return Response({'code': 400, 'msg': '请求编号无效或图片超过 5MB'}, status=400)
+            return error_from_status(400, '请求编号无效或图片超过 5MB')
         try:
             picture = Image.open(upload)
             extension = EXTENSIONS.get(picture.format)
@@ -50,7 +50,7 @@ class OrderRoomMessageImageView(OrderRoomMessageView):
             picture.verify()
             upload.seek(0)
         except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-            return Response({'code': 400, 'msg': '请上传有效的 JPG、PNG 或 WebP 图片'}, status=400)
+            return error_from_status(400, '请上传有效的 JPG、PNG 或 WebP 图片')
         digest = hashlib.sha256()
         for chunk in upload.chunks():
             digest.update(chunk)
@@ -60,11 +60,11 @@ class OrderRoomMessageImageView(OrderRoomMessageView):
         # order/file transaction. An enclosing request transaction cannot
         # provide that guarantee.
         if transaction.get_connection().in_atomic_block or not transaction.get_connection().get_autocommit():
-            return Response({'code': 503, 'msg': '图片上传事务环境不可用，请稍后重试'}, status=503)
+            return error_from_status(503, '图片上传事务环境不可用，请稍后重试')
         with transaction.atomic():
             order, room, role = self._access(request.account, order_id, lock=True)
             if not room or not role:
-                return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+                return error_from_status(404, '房间不存在')
             existing = OrderRoomMessage.objects.filter(room=room, author=request.account, request_id=key).first()
             if existing:
                 image = getattr(existing, 'image_attachment', None)
@@ -74,9 +74,9 @@ class OrderRoomMessageImageView(OrderRoomMessageView):
                     return error_response(409, 'IMAGE_REVIEW', '原图片异常，请联系客服核对')
                 return Response({'code': 0, 'data': _message(existing, request)})
             if role == 'FORMER_PROVIDER' or (role == 'STAFF' and not staff_can(request.account, 'support:edit')):
-                return Response({'code': 403, 'msg': '当前身份不能发送房间图片'}, status=403)
+                return error_from_status(403, '当前身份不能发送房间图片')
             if order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE):
-                return Response({'code': 400, 'msg': '订单已结束，不能发送房间图片'}, status=400)
+                return error_from_status(400, '订单已结束，不能发送房间图片')
         filename = f'{uuid4().hex}.{extension}'
         intended_path = f'order_rooms/messages/{filename}'
         with transaction.atomic(durable=True):
@@ -88,13 +88,13 @@ class OrderRoomMessageImageView(OrderRoomMessageView):
                 order, room, role = self._access(request.account, order_id, lock=True)
                 intent = OrderRoomImageUploadIntent.objects.select_for_update().get(pk=intent.pk)
                 if intent.status != 'PENDING':
-                    return Response({'code': 409, 'msg': '上传记录已过期，请重新发送'}, status=409)
+                    return error_from_status(409, '上传记录已过期，请重新发送')
                 def unused():
                     intent.status, intent.resolved_at = 'CLEANED', timezone.now()
                     intent.save(update_fields=['status', 'resolved_at'])
                 if not room or not role:
                     unused()
-                    return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+                    return error_from_status(404, '房间不存在')
                 existing = OrderRoomMessage.objects.filter(room=room, author=request.account, request_id=key).first()
                 if existing:
                     image = getattr(existing, 'image_attachment', None)
@@ -106,14 +106,14 @@ class OrderRoomMessageImageView(OrderRoomMessageView):
                     return Response({'code': 0, 'data': _message(existing, request)})
                 if role == 'FORMER_PROVIDER' or (role == 'STAFF' and not staff_can(request.account, 'support:edit')):
                     unused()
-                    return Response({'code': 403, 'msg': '当前身份不能发送房间图片'}, status=403)
+                    return error_from_status(403, '当前身份不能发送房间图片')
                 if order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE):
                     unused()
-                    return Response({'code': 400, 'msg': '订单已结束，不能发送房间图片'}, status=400)
+                    return error_from_status(400, '订单已结束，不能发送房间图片')
                 if default_storage.exists(intended_path):
                     intent.status, intent.resolved_at = 'REVIEW', timezone.now()
                     intent.save(update_fields=['status', 'resolved_at'])
-                    return Response({'code': 409, 'msg': '上传文件名异常，请重新发送'}, status=409)
+                    return error_from_status(409, '上传文件名异常，请重新发送')
                 message = OrderRoomMessage.objects.create(room=room, author=request.account, author_role=role,
                                                           content='[图片]', request_id=key)
                 attachment = OrderRoomMessageImage(message=message, content_sha256=fingerprint)

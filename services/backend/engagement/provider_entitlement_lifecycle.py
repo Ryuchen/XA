@@ -2,8 +2,8 @@
 from functools import wraps
 
 from django.conf import settings
-from rest_framework.response import Response
 from stores.db import transaction
+from common.api_envelope import error_from_status
 
 
 def provider_claim_source_current(claim, account):
@@ -28,15 +28,15 @@ def provider_entitlement_edit(fn):
                 lock_provider_operation(account)
                 if not ClubAccount.objects.filter(pk=account.pk, account_type=ClubAccount.AccountType.PROVIDER,
                         license_membership_active=True, business_cycle=account.business_cycle).exists():
-                    return Response({'code': 409, 'msg': '陪玩账号周期已变化，请重新登录核对'}, status=409)
+                    return error_from_status(409, '陪玩账号周期已变化，请重新登录核对')
                 from .models import RewardClaim
                 claim_id = kwargs.get('pk') if 'pk' in kwargs else (args[0] if args else None)
                 claim = RewardClaim.objects.select_for_update().filter(pk=claim_id, account=account).first()
                 if claim and not provider_claim_source_current(claim, account):
-                    return Response({'code': 409, 'msg': '权益来源周期待核对'}, status=409)
+                    return error_from_status(409, '权益来源周期待核对')
                 return fn(view, request, *args, **kwargs)
         except ProviderLifecycleError:
-            return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
+            return error_from_status(503, '陪玩账号状态暂不可核验，请稍后重试')
     return wrapped
 
 
@@ -61,14 +61,14 @@ def staff_provider_claim_edit(fn):
                 lock_provider_operation(account)
                 if not ClubAccount.objects.filter(pk=account.pk, account_type=ClubAccount.AccountType.PROVIDER,
                         license_membership_active=True, business_cycle=account.business_cycle).exists():
-                    return Response({'code': 409, 'msg': '陪玩账号周期已变化，请重新核对'}, status=409)
+                    return error_from_status(409, '陪玩账号周期已变化，请重新核对')
                 claim = RewardClaim.objects.select_for_update().filter(pk=claim_id, account_id=account.pk,
                         reward_id=initial.reward_id, event_key=initial.event_key, source=initial.source).first()
                 if not claim or not provider_claim_source_current(claim, account):
-                    return Response({'code': 409, 'msg': '权益归属已变化，请重新核对'}, status=409)
+                    return error_from_status(409, '权益归属已变化，请重新核对')
                 return fn(view, request, *args, **kwargs)
         except ProviderLifecycleError:
-            return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
+            return error_from_status(503, '陪玩账号状态暂不可核验，请稍后重试')
     return wrapped
 
 
@@ -93,11 +93,11 @@ def staff_provider_naming_edit(fn):
                 lock_provider_operation(account)
                 if not ClubAccount.objects.filter(pk=account.pk, account_type=ClubAccount.AccountType.PROVIDER,
                         license_membership_active=True, business_cycle=account.business_cycle).exists():
-                    return Response({'code': 409, 'msg': '陪玩账号周期已变化，请重新核对'}, status=409)
+                    return error_from_status(409, '陪玩账号周期已变化，请重新核对')
                 if not ProviderNaming.objects.select_for_update().filter(pk=naming_id, provider_id=account.pk,
                         sponsor_id=initial.sponsor_id, provider_business_cycle=account.business_cycle).exists():
-                    return Response({'code': 409, 'msg': '冠名权益归属已变化，请重新核对'}, status=409)
+                    return error_from_status(409, '冠名权益归属已变化，请重新核对')
                 return fn(view, request, *args, **kwargs)
         except ProviderLifecycleError:
-            return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
+            return error_from_status(503, '陪玩账号状态暂不可核验，请稍后重试')
     return wrapped

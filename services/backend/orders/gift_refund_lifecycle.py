@@ -2,11 +2,11 @@
 from functools import wraps
 
 from django.conf import settings
-from rest_framework.response import Response
 
 from stores.db import transaction
 from wallet import book_write_gate
 from .models import Order, OrderRefund
+from common.api_envelope import error_from_status
 
 
 def protect_gift_refund(kind, *, protect_book=False):
@@ -83,7 +83,7 @@ def protect_gift_refund(kind, *, protect_book=False):
                 try:
                     accounts = capture(order_id, include_inviter=False) if preserve_referral else capture(order_id)
                 except (ProviderLifecycleError, ValueError):
-                    return Response({'code': 409, 'msg': '退款陪玩或推荐人来源周期待核对'}, status=409)
+                    return error_from_status(409, '退款陪玩或推荐人来源周期待核对')
             with transaction.atomic():
                 if book_enabled:
                     try:
@@ -149,7 +149,7 @@ def protect_gift_refund(kind, *, protect_book=False):
                             'wallet__account_id', flat=True)):
                         raise ValueError('退款原入账陪玩归属待核对')
                 except (ProviderLifecycleError, ValueError):
-                    return Response({'code': 409, 'msg': '退款陪玩或推荐人来源周期待核对'}, status=409)
+                    return error_from_status(409, '退款陪玩或推荐人来源周期待核对')
                 return method(self, request, *args, **kwargs)
         return wrapped
     return decorate

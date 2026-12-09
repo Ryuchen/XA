@@ -18,6 +18,7 @@ from .notifier import notify_order_update
 from .team_rules import required_team_size, team_size_error
 from .capacity import current_capacity_limit
 from django.conf import settings
+from common.api_envelope import error_from_status
 
 class ApplicationError(ValueError):
     pass
@@ -446,13 +447,13 @@ class MyApplicationDetailView(APIView):
 
     def get(self, request, order_id, application_id):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可查看报名'}, status=403)
+            return error_from_status(403, '仅陪玩可查看报名')
         row = (OrderApplication.objects.select_related('order', 'applicant', 'partner')
                .filter(order_id=order_id, pk=application_id, status__in=['PENDING', 'SELECTED', 'NOT_SELECTED', 'WITHDRAWN'])
                .filter(Q(applicant=request.account) | Q(partner=request.account))
                .order_by('-pk').first())
         if row is None:
-            return Response({'code': 404, 'msg': '报名不存在或已处理'}, status=404)
+            return error_from_status(404, '报名不存在或已处理')
         order = row.order
         if row.status == 'WITHDRAWN':
             from .serializers import OrderSerializer
@@ -509,7 +510,7 @@ class MyApplicationDetailView(APIView):
         try:
             public_order(order)
         except ApplicationError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         confirm_reason = ''
         if row.partner_id != request.account.pk:
             confirm_reason = '等待队友确认' if row.partner_id and not row.partner_confirmed else ''
@@ -538,7 +539,7 @@ class MyApplicationListView(APIView):
 
     def get(self, request, order_id):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可查看报名'}, status=403)
+            return error_from_status(403, '仅陪玩可查看报名')
         rows = list(OrderApplication.objects.select_related('order', 'applicant', 'partner')
                     .filter(order_id=order_id, status='PENDING')
                     .filter(Q(applicant=request.account) | Q(partner=request.account)).order_by('pk'))
@@ -546,7 +547,7 @@ class MyApplicationListView(APIView):
             try:
                 public_order(rows[0].order)
             except ApplicationError as exc:
-                return Response({'code': 409, 'msg': str(exc)}, status=409)
+                return error_from_status(409, str(exc))
         return Response({'code': 0, 'data': {'applications': [
             dict(application_data(row, row.order, request=request), is_partner=row.partner_id == request.account.pk)
             for row in rows
@@ -559,10 +560,10 @@ class ProviderApplicationHistoryView(APIView):
 
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可查看报名'}, status=403)
+            return error_from_status(403, '仅陪玩可查看报名')
         page_value = request.query_params.get('page', '1')
         if not page_value.isascii() or not page_value.isdigit() or int(page_value) < 1:
-            return Response({'code': 400, 'msg': '页码须为正整数'}, status=400)
+            return error_from_status(400, '页码须为正整数')
         rows = (OrderApplication.objects.filter(Q(applicant=request.account) | Q(partner=request.account))
                 .select_related('order', 'applicant__escort_profile', 'partner__escort_profile')
                 .order_by('-created_at', '-pk'))
@@ -591,11 +592,11 @@ class ApplyOrderView(APIView):
     permission_classes = [IsClubAccountAuthenticated]
     def post(self, request, order_id, *, recording_id=None, team_size=None, partner_id_override=None, require_audition=False):
         if request.account.account_type != 'PROVIDER':
-            return Response({'code': 403, 'msg': '仅陪玩可报名抢单'})
+            return error_from_status(403, '仅陪玩可报名抢单')
         size = team_size if team_size is not None else request.data.get('team_size', 1)
         partner_id = partner_id_override if team_size is not None else request.data.get('partner_id')
         if type(size) is not int or size not in (1,2) or (size == 1 and partner_id is not None) or (size == 2 and (type(partner_id) is not int or partner_id == request.account.pk)):
-            return Response({'code': 400, 'msg': '请选择一人报名，或两人报名并指定另一名陪玩'})
+            return error_from_status(400, '请选择一人报名，或两人报名并指定另一名陪玩')
         try:
             partner = ClubAccount.objects.get(pk=partner_id, account_type='PROVIDER') if size == 2 else None
             lifecycle = _capture_lifecycle_accounts(
@@ -654,11 +655,11 @@ class ApplyOrderView(APIView):
                 notify_audition_boss_ready(row, changed=created_application or voice_added)
                 transaction.on_commit(lambda: notify_order_update(order))
         except (Order.DoesNotExist, ClubAccount.DoesNotExist):
-            return Response({'code': 404, 'msg': '订单或队友不存在'})
+            return error_from_status(404, '订单或队友不存在')
         except ProviderLifecycleError:
-            return Response({'code': 503, 'msg': '陪玩状态暂不可核验，请稍后重试'}, status=503)
+            return error_from_status(503, '陪玩状态暂不可核验，请稍后重试')
         except ApplicationError as exc:
-            return Response({'code': 400, 'msg': str(exc)})
+            return error_from_status(400, str(exc))
         return response_order(order, request, '报名成功，等待队友确认' if size == 2 else '报名成功，等待老板选择')
 
 class ApplicationActionView(APIView):
@@ -667,7 +668,7 @@ class ApplicationActionView(APIView):
     def post(self, request, order_id, application_id, *, recording_id=None, require_audition=False):
         action = request.data.get('action')
         if action not in ('CONFIRM_TEAM','SUBMIT_VOICE','WITHDRAW'):
-            return Response({'code': 400, 'msg': '不支持的报名操作'})
+            return error_from_status(400, '不支持的报名操作')
         try:
             participants = None
             if request.account.account_type == 'PROVIDER':
@@ -686,7 +687,7 @@ class ApplicationActionView(APIView):
                     raise ApplicationError('该订单不支持试音录音报名')
                 row = OrderApplication.objects.get(pk=application_id, order=order)
                 if request.account.pk not in (row.applicant_id,row.partner_id) or request.account.account_type != 'PROVIDER':
-                    return Response({'code': 403, 'msg': '只能处理自己的抢单报名'})
+                    return error_from_status(403, '只能处理自己的抢单报名')
                 _validate_lifecycle_accounts(lifecycle, [row.applicant_id, row.partner_id],
                                              active=action == 'CONFIRM_TEAM')
                 _validate_application_cycles(row, lifecycle)
@@ -760,11 +761,11 @@ class ApplicationActionView(APIView):
                 notify_audition_boss_ready(row, changed=ready_changed)
                 transaction.on_commit(lambda: notify_order_update(order))
         except (Order.DoesNotExist, OrderApplication.DoesNotExist):
-            return Response({'code': 404, 'msg': '报名不存在'})
+            return error_from_status(404, '报名不存在')
         except ProviderLifecycleError:
-            return Response({'code': 503, 'msg': '陪玩状态暂不可核验，请稍后重试'}, status=503)
+            return error_from_status(503, '陪玩状态暂不可核验，请稍后重试')
         except ApplicationError as exc:
-            return Response({'code': 400, 'msg': str(exc)})
+            return error_from_status(400, str(exc))
         return response_order(order, request, {'CONFIRM_TEAM': '队伍已确认，等待老板选择',
             'SUBMIT_VOICE': '试音录音已提交', 'WITHDRAW': '报名已撤回'}[action])
 
@@ -781,9 +782,9 @@ class ApplicationRecordingSubmitView(APIView):
     def post(self, request, order_id, application_id=None):
         action = request.data.get('action') if application_id is not None else None
         if application_id is not None and action not in ('CONFIRM_TEAM', 'SUBMIT_VOICE'):
-            return Response({'code': 400, 'msg': '请选择确认组队或提交录音'}, status=400)
+            return error_from_status(400, '请选择确认组队或提交录音')
         if request.data.get('recording_id'):
-            return Response({'code': 400, 'msg': '新录音和已有录音只能选择一种'}, status=400)
+            return error_from_status(400, '新录音和已有录音只能选择一种')
         size = None
         partner = None
         if application_id is None:
@@ -792,11 +793,11 @@ class ApplicationRecordingSubmitView(APIView):
             if (str(raw_size) not in ('1', '2') or (raw_partner and
                     (not str(raw_partner).isascii() or not str(raw_partner).isdigit()
                      or len(str(raw_partner)) > 19 or int(raw_partner) > 9223372036854775807))):
-                return Response({'code': 400, 'msg': '报名人数或队友无效'}, status=400)
+                return error_from_status(400, '报名人数或队友无效')
             size = int(raw_size)
             partner = int(raw_partner) if raw_partner else None
             if (size == 1 and partner is not None) or (size == 2 and (not partner or partner == request.account.pk)):
-                return Response({'code': 400, 'msg': '请选择一人报名，或两人报名并指定另一名陪玩'}, status=400)
+                return error_from_status(400, '请选择一人报名，或两人报名并指定另一名陪玩')
         from users.voice_views import upload_recording
         uploaded = upload_recording(request)
         if uploaded.data.get('code') != 0:
@@ -830,7 +831,7 @@ class SelectApplicationView(APIView):
                 order = Order.objects.select_for_update().get(pk=order_id)
                 _enter_assignment_scope(stack, order)
                 if request.account.account_type != 'BOSS' or order.customer_account_id != request.account.pk:
-                    return Response({'code': 403, 'msg': '仅下单老板可以选择陪玩'})
+                    return error_from_status(403, '仅下单老板可以选择陪玩')
                 row = OrderApplication.objects.get(pk=application_id, order=order)
                 if row.status == 'SELECTED' and order.status in ('GRABBED','IN_SERVICE','COMPLETED'):
                     # Earlier rounds remain SELECTED for history. A replay is
@@ -964,11 +965,11 @@ class SelectApplicationView(APIView):
                             preview=f'你已被选中服务「{current.service_name_snapshot}」，{hint}',
                             msg_type='ORDER', related_order_id=current.pk, assignment_alert=True))
         except (Order.DoesNotExist, OrderApplication.DoesNotExist):
-            return Response({'code': 404, 'msg': '订单或报名不存在'})
+            return error_from_status(404, '订单或报名不存在')
         except ProviderLifecycleError:
-            return Response({'code': 503, 'msg': '陪玩状态暂不可核验，请稍后重试'}, status=503)
+            return error_from_status(503, '陪玩状态暂不可核验，请稍后重试')
         except (ApplicationError, IllegalTransitionError) as exc:
-            return Response({'code': 400, 'msg': str(exc)})
+            return error_from_status(400, str(exc))
         return response_order(order, request, '已选择陪玩，请等待开始服务')
 
 class TeammateListView(APIView):
@@ -976,7 +977,7 @@ class TeammateListView(APIView):
 
     def get(self, request, order_id):
         if request.account.account_type != 'PROVIDER':
-            return Response({'code': 403, 'msg': '仅陪玩可选择队友'})
+            return error_from_status(403, '仅陪玩可选择队友')
         try:
             from .paid_service_scope import enabled as paid_scope_enabled
             orders = Order.objects.select_related('service__game_category', 'service__required_level')
@@ -988,7 +989,7 @@ class TeammateListView(APIView):
                 raise ApplicationError('单陪套餐不支持选择队友')
             eligible(order, request.account)
         except (Order.DoesNotExist, ApplicationError):
-            return Response({'code': 404, 'msg': '订单不可报名'})
+            return error_from_status(404, '订单不可报名')
         from .services import capacity_orders_for
         from wallet.club_rules import club_income_rules_enabled, deposit_target
         from wallet.models import get_pass_delay_seconds

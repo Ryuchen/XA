@@ -3,10 +3,9 @@ from collections.abc import Mapping
 
 from django.db import DatabaseError
 from rest_framework.exceptions import APIException, ValidationError
-from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .platform_gate import PlatformAdminGateMixin
 from .models import PlatformAuditEvent
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
@@ -22,7 +21,7 @@ class PlatformStoreManagementBase(PlatformAdminGateMixin, APIView):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping):
-            return Response({'code': 400, 'msg': '门店请求格式无效'}, status=400)
+            return error_from_status(400, '门店请求格式无效')
         # Never put request bodies, credentials, database connection details or
         # arbitrary error strings into the platform audit record.
         field_names = sorted(set(request.data).intersection({
@@ -35,7 +34,7 @@ class PlatformStoreManagementBase(PlatformAdminGateMixin, APIView):
                 target_store_slug=slug[:48], target_type='store', target_id=str(target_id)[:100],
                 detail={'fields': field_names})
         except DatabaseError:
-            return Response({'code': 503, 'msg': '平台审计不可用，未执行操作'}, status=503)
+            return error_from_status(503, '平台审计不可用，未执行操作')
         try:
             response = callback()
         except ValidationError as exc:
@@ -57,8 +56,8 @@ class PlatformStoreManagementBase(PlatformAdminGateMixin, APIView):
                 if isinstance(detail, (tuple, list)) and detail:
                     detail = detail[0]
                 if key in labels and isinstance(detail, str):
-                    return Response({'code': 400, 'msg': f'{labels[key]}：{detail}'}, status=400)
-            return Response({'code': 400, 'msg': '请检查门店信息后重试'}, status=400)
+                    return error_from_status(400, f'{labels[key]}：{detail}')
+            return error_from_status(400, '请检查门店信息后重试')
         except APIException:
             raise
         result = response.data if isinstance(response.data, dict) else {}
@@ -90,7 +89,7 @@ class PlatformStoreManagementDetailView(PlatformStoreManagementBase):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or not isinstance(request.data.get('expected_updated_at'), str):
-            return Response({'code': 400, 'msg': '请刷新门店信息后重试'}, status=400)
+            return error_from_status(400, '请刷新门店信息后重试')
         return self.perform(request, 'update', lambda: StoreDetailView().patch(request, pk), target_id=pk)
 
 

@@ -270,7 +270,7 @@ class ClosureConsoleNewActivityTests(APITestCase):
         fixture = self.f(self.first)
         # 未闭店时原有金额和充值对象校验照常执行。
         zero_amount = self.recharge(fixture, 'zero', amount=0)
-        self.assertEqual(zero_amount.status_code, 200, zero_amount.content)
+        self.assertEqual(zero_amount.status_code, 400, zero_amount.content)
         self.assertEqual(zero_amount.data['code'], 400)
         original_target = self.recharge_payload(fixture, 'provider-target', account_id=fixture.provider_account.pk)
         self.assertEqual(fixture.client.post(

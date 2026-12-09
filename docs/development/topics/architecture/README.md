@@ -938,6 +938,37 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 
 **验证**：`orders` 3647 用例 619F+199E，与基线逐条相同；架构守卫 23 项通过；`ruff check`、`manage check` 无问题。
 
+### 第 21 轮：旧错误体 2047 处清零，状态码与业务码一致
+
+**改了什么**：`Response({'code': N, 'msg': ...})` 和 `json_response(..., status)` 这类手写错误体，
+全部改走 `common.api_envelope`：需要前端按业务码分支的用 `error_response(status, 'CODE', msg)`，
+其余用 `error_from_status(status, msg)`（业务码按 HTTP 状态给缺省名）。成功体 `code: 0` 不动。
+
+**顺手修掉的错误**：原先大量接口返回 HTTP 200 + body 4xx（或状态与 body 对不上），
+网关、监控和第三方 SDK 看到的状态是错的；迁移后两者一致。前端 `shared/src/client.ts`
+本来就按 `!response.ok || body.code !== 0` 判错，行为不变，对外状态变正确。
+
+**分五批**：
+
+| 提交 | 范围 | 处数 |
+| --- | --- | --- |
+| `749a0927` | announcements、audition、chat、club_accounts、common、coupons、engagement、site_messages、support | 114 |
+| `7fc649c8` | users、wallet | 281 |
+| `c8a093ae` | stores | 334 |
+| `4e463e56` | console | 482 |
+| `7034b482` | orders（含 17 处带 errorCode 但漏 status 的外壳）+ 其余漏 status 外壳 | 836 |
+
+**守卫**：`scripts/check_canonical_envelope.py` 增加「`code`+`msg` 缺 `errorCode`」检查
+（成功体除外），基线从 60 处降到 0；以后再手写旧错误体直接失败。
+
+**踩到的坑**：AST 的 `col_offset` 是按 UTF-8 字节算的，迁移脚本按字符切会让含中文的行错位；
+`console.exceptions` 的 DRF 统一异常处理不能给普通校验错误自动补 `errorCode`——仓库里有用例
+明确断言「非业务异常不带 errorCode」，否则前端会把通用 `CONFLICT` 当成业务码分支。
+
+**验证**：每批跑该应用用例并对比 `scripts/known-failing-tests.txt`；orders 全量 784 项失败/错误里，
+775 项在基线内，9 项是旧契约断言（状态 200→409/400、整字典比对缺 errorCode），已改断言并重跑通过。
+`ruff check`、`manage.py check`、守卫报告（0 处）通过。
+
 ## 8. 决策记录
 
 每个收口掉的「唯一权威实现」配一份 ADR，写清背景、决策、被否决的方案和一致性规则，避免后人重新长出一套平行实现。
@@ -947,22 +978,23 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 | [0001](decisions/0001-canonical-digest.md) | 结构化摘要只走 `common/canonical_json` | 已采纳 |
 | [0002](decisions/0002-api-envelope.md) | JSON 响应外壳只走 `common/api_envelope` | 已采纳 |
 | [0003](decisions/0003-domain-errors.md) | 领域异常只保留一份构造（`common/errors.DomainError`） | 已采纳 |
+| [0013](decisions/0013-legacy-error-envelope-migration.md) | 旧错误体迁移：状态码与业务码一致，缺省码按 HTTP 状态 | 已采纳 |
 
 ### 待确认与下一轮候选（第 7 轮结束时盘点）
 
-需要先定口径才能动，不擅自开工：
+需要先定口径才能动，不擅自开工。2026-12-09 用户已就第 2、3、4 项拍板，记录如下。
 
-1. **A-0 三份订单快照解析器**（`orders/fee_engine.py`、`console/settlement_rules.py`、`wallet/closure_statements.py`）：
-   同一份价格快照三种写法，字段兜底不同。归一需要跨语言 parity 测试（`packages/money` 与后端对齐）
-   与历史订单复算证据，属产品/财务口径。
-2. **遗留 1728 处 `{'code': N, 'msg': ...}` 错误体**：已用基线冻结。要真正迁移，得先定「哪些接口前端需要
-   `errorCode` 分支、业务码怎么命名」，否则等于给 1728 个接口临时编名字。
-3. **疑似死代码**（全库零调用）：`orders/ordinary_transfer_referral_refund.py::required_for_refund`、
-   `users/login_sessions.py::session_for`。两者看着像「没接线的契约」而不是写完不要的代码，
-   删之前要确认需求是否还留着。
-4. **`common/` 依赖业务应用 39 处、跨应用导入环约 170 组**：真实存在，是 Django 单体常见形态。
-   拆解需要单独立项（先定分层规则再动），不适合放在「小步可验证」的轮次里。
-5. **全量用例数 7407 vs 基线 7388（+19）**：失败向量一致，多出的 19 项未定位，记录在案。
+1. **A-0 三份订单快照解析器**：第 7 轮记录写的是 `orders/fee_engine.py`、`console/settlement_rules.py`、
+   `wallet/closure_statements.py`，但当前代码里查不到这三个文件（全库搜索与提交历史都没有）。
+   先重新定位到现在的实现，再谈是否归一；归一是财务口径，仍待确认。
+2. **遗留的 `{'code': N, 'msg': ...}` 错误体**：**用户已定：迁移**，迁移时把发现的错误（
+   含 `code` 与 HTTP 状态不一致等）一并修掉，不只为凑格式做机械替换。**2026-12-09 已完成**：
+   2047 处旧错误体全部迁移，守卫基线清零，口径见 [ADR 0013](decisions/0013-legacy-error-envelope-migration.md)。
+3. **疑似零调用函数**（`orders/ordinary_transfer_referral_refund.py::required_for_refund`、
+   `users/login_sessions.py::session_for`）：**用户已定：留存**。两者是需要保留的契约，暂不接线、不删。
+4. **`common/` 依赖业务应用、应用间依赖环**（守卫基线：18 个应用、127 条依赖边、97 处函数内延迟导入）：
+   **用户已定：保留现状，不整改**。守卫只拦新增，不再申报专项。
+5. **全量用例数比基线多出的一批用例**：失败向量一致，多出的用例尚未逐条定位；由架构治理侧查清，不需要用户决定。
 
 已完成轮次（每轮独立 commit、逐 app 对比基线；本轮次的正文见上文各节）：
 
@@ -973,6 +1005,11 @@ import 的当前上限（如 `console/views_orders.py: 258`），只许减少不
 | `dd3988d3` | 领域异常统一 `DomainError` + 修掉 4 个真实回归 |
 | `f7941761` | 中间件/路由兜底错误体统一走 `api_envelope` |
 | `7f5732c8` | `fail` 归一 + 旧错误体只减不增基线守卫 |
+| `749a0927` | 旧错误体迁移：7 个小应用（announcements、audition、chat、club_accounts、common、coupons、engagement、site_messages、support），114 处 |
+| `7fc649c8` | 旧错误体迁移：users、wallet（281 处），顺带修掉 HTTP 200 配 body 4xx |
+| `c8a093ae` | 旧错误体迁移：stores（334 处） |
+| `4e463e56` | 旧错误体迁移：console（482 处），DRF 统一异常处理默认带 errorCode |
+| 本批 | 旧错误体迁移：orders（635 处）+ 已带 errorCode 的 61 处漏 status 外壳 |
 | `ae9e346f` | 开关写法收口（`common/booleans` + `common/params`）+ 薪酬闸门三层兜底合并 |
 | `cc3f4e96` | 记账本节的盘点与待确认项 |
 | `95dffb3c` | 轮次索引补记 |

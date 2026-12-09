@@ -8,7 +8,7 @@ from stores.db import transaction
 
 from orders.capacity import CONFIG_KEY, MAX_CAPACITY, current_capacity_rules, parse_rules
 from wallet.models import SystemConfig
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from common.errors import DomainError
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
@@ -53,16 +53,16 @@ class CapacityConfigView(APIView):
 
     def get(self, request):
         if not {'order:view', 'dictionary:view', 'dictionary:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看接单名额'}, status=403)
+            return error_from_status(403, '无权查看接单名额')
         try:
             rules = current_capacity_rules()
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         return Response({'code': 0, 'data': rules})
 
     def put(self, request):
         if 'dictionary:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权修改接单名额'}, status=403)
+            return error_from_status(403, '无权修改接单名额')
         try:
             def audit(row, old, new):
                 AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,
@@ -73,6 +73,6 @@ class CapacityConfigView(APIView):
         except CapacityConfigError as exc:
             return error_response(exc.status, exc.code, str(exc))
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         request._request._business_audit_recorded = True
         return Response({'code': 0, 'data': new, 'msg': '接单名额已保存'})

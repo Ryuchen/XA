@@ -3,6 +3,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import Announcement
 from .serializers import AnnouncementDetailSerializer, AnnouncementSerializer
+from common.api_envelope import error_from_status
 
 DEFAULT_LIMIT = 5
 MAX_LIMIT = 20
@@ -30,5 +31,5 @@ class AnnouncementDetailView(APIView):
         try:
             announcement = Announcement.objects.get(id=pk, is_active=True)
         except Announcement.DoesNotExist:
-            return Response({'code': 404, 'msg': '公告不存在'})
+            return error_from_status(404, '公告不存在')
         return Response({'code': 0, 'data': AnnouncementDetailSerializer(announcement).data})

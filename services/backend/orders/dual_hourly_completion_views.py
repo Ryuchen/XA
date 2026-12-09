@@ -5,7 +5,6 @@ from django.conf import settings
 from django.db.models import Exists, OuterRef, Q, Subquery
 from django.shortcuts import get_object_or_404
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
-from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from club_accounts.permissions import IsClubAccountAuthenticated
@@ -25,6 +24,7 @@ from .financial_lock import lock_existing_order_money
 from .models import Order, OrderOriginalShareTransfer, ReservationSeat
 from .settlement import SettlementError
 from .state_machine import IllegalTransitionError
+from common.api_envelope import error_response
 
 
 CONFIRM_SCOPE = 'order.dual-hours.confirm'
@@ -223,10 +223,12 @@ class DualHourlyConfirmationView(APIView):
             raise EarlyCompletionConflict('原付款钱包待核对') from exc
         except transferred.NewConfirmationDurationOutOfRange as exc:
             transaction.set_rollback(True)
-            return Response({
-                'code': 409, 'msg': str(exc), 'errorCode': 'EARLY_COMPLETION_DURATION_OUT_OF_RANGE',
-                'data': {'client_request_id': key},
-            }, status=409, headers={'Cache-Control': 'no-store'})
+            return error_response(
+                       409,
+                       'EARLY_COMPLETION_DURATION_OUT_OF_RANGE',
+                       str(exc),
+                       data={'client_request_id': key},
+                   )
         except SettlementError as exc:
             raise EarlyCompletionConflict(str(exc)) from exc
 

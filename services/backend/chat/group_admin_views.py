@@ -24,6 +24,7 @@ from .group_models import StoreUserGroup, StoreUserGroupMember
 from .group_platform_access import GroupAccessUnavailable, change_store_access, read_store_access
 from .store_user_groups import (add_group_member, create_group, current_group_members, group_member_target,
                                 remove_group_member, stage_activity_campaign)
+from common.api_envelope import error_from_status
 
 
 class GroupRequest(serializers.Serializer):
@@ -94,7 +95,7 @@ class PlatformGroupAccessView(APIView):
         try:
             data = read_store_access(request.auth, pk)
         except AccountChangeError as exc:
-            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+            return error_from_status(exc.status, str(exc))
         except (DatabaseError, InterfaceError, ValueError) as exc:
             raise GroupAccessUnavailable('暂时无法核验门店用户群开通状态，请稍后重试') from exc
         return Response({'code': 0, 'data': data}, headers={'Cache-Control': 'private, no-store'})
@@ -106,7 +107,7 @@ class PlatformGroupAccessView(APIView):
         try:
             result = change_store_access(request.auth, pk, **data)
         except AccountChangeError as exc:
-            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+            return error_from_status(exc.status, str(exc))
         except (DatabaseError, InterfaceError, ValueError) as exc:
             raise GroupAccessUnavailable() from exc
         return Response({'code': 0, 'data': {'id': result.pk, 'enabled': result.enabled,

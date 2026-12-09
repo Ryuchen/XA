@@ -10,6 +10,7 @@ from wallet.models import SystemConfig
 from wallet.settlement_clocks import CONFIG_KEY, DEFAULT_RULES, MAX_HOURS, current_rules, parse_rules
 from common.errors import DomainError
 from .permissions import IsConsoleUser, get_account_permissions
+from common.api_envelope import error_from_status
 
 
 class ClockInput(serializers.Serializer):
@@ -52,18 +53,18 @@ class SettlementClocksView(APIView):
 
     def get(self, request):
         if not {'deposit_rule:view', 'deposit_rule:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code':403, 'msg':'无操作权限'}, status=403)
+            return error_from_status(403, '无操作权限')
         return Response({'code':0, 'data':current_rules()})
 
     def put(self, request):
         if 'deposit_rule:edit' not in get_account_permissions(request.account):
-            return Response({'code':403, 'msg':'无操作权限'}, status=403)
+            return error_from_status(403, '无操作权限')
         serializer = ClockInput(data=request.data)
         if not serializer.is_valid():
-            return Response({'code':400, 'msg':'请填写有效的整小时时限及配置版本', 'data':serializer.errors}, status=400)
+            return error_from_status(400, '请填写有效的整小时时限及配置版本', data=serializer.errors)
         value = serializer.validated_data
         try:
             new = save_clocks(value)
         except ClockConfigError as exc:
-            return Response({'code':exc.status, 'msg':str(exc)}, status=exc.status)
+            return error_from_status(exc.status, str(exc))
         return Response({'code':0, 'data':new, 'msg':'时限已保存，新订单按适用规则保存快照'})

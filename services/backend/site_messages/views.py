@@ -7,6 +7,7 @@ from rest_framework.views import APIView
 from club_accounts.permissions import IsClubAccountAuthenticated
 from .models import Message
 from .serializers import MessageDetailSerializer, MessageListItemSerializer
+from common.api_envelope import error_from_status
 
 
 def _lock_current_account(request):
@@ -27,7 +28,7 @@ def _lock_current_account(request):
 
 
 def _changed_account_response():
-    return Response({'code': 409, 'msg': '账号身份已变化，请重新登录后查看消息'}, status=409)
+    return error_from_status(409, '账号身份已变化，请重新登录后查看消息')
 
 
 class MessageListView(APIView):
@@ -59,7 +60,7 @@ class MessageListView(APIView):
             try:
                 anchor = qs.only('id', 'created_at').get(pk=int(before))
             except (ValueError, TypeError, Message.DoesNotExist):
-                return Response({'code': 400, 'msg': '消息列表已变化，请刷新后重试'}, status=400)
+                return error_from_status(400, '消息列表已变化，请刷新后重试')
             qs = qs.filter(Q(created_at__lt=anchor.created_at) | Q(created_at=anchor.created_at, pk__lt=anchor.pk))
             start = 0
         else:
@@ -95,7 +96,7 @@ class MessageDetailView(APIView):
                 recipient_account=request.account,
             )
         except Message.DoesNotExist:
-            return Response({'code': 404, 'msg': '消息不存在'})
+            return error_from_status(404, '消息不存在')
 
         if not msg.is_read:
             msg.is_read = True
@@ -148,10 +149,10 @@ class AssignmentAlertCursorView(APIView):
         from club_accounts.models import ClubAccount
         from orders.models import Order
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩账号可查看派单提醒'}, status=403)
+            return error_from_status(403, '仅陪玩账号可查看派单提醒')
         raw = request.query_params.get('after')
         if raw is not None and (not raw.isascii() or not raw.isdigit()):
-            return Response({'code': 400, 'msg': '提醒位置无效'}, status=400)
+            return error_from_status(400, '提醒位置无效')
         after = int(raw) if raw is not None else None
         messages = Message.objects.filter(recipient_account=request.account, assignment_alert=True)
         # Historical notices remain readable, but must not trigger a new-cycle

@@ -12,6 +12,7 @@ from common.errors import DomainError
 from .catalog import visible_service_q
 from .models import (Order, OrderParticipationSegment, OrderProvider,
                      ServiceAddonConfiguration, ServiceAddonPriceOption)
+from common.api_envelope import error_from_status
 
 
 def _owner_order(account, order_id):
@@ -145,7 +146,7 @@ class OrderAddonOffersView(APIView):
     def get(self, request, order_id):
         order = _owner_order(request.account, order_id)
         if order is None:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         if not _service_in_progress(order):
             return Response({'code': 0, 'data': {'order_id': order.pk, 'items': [],
                 'purchase_available': False, 'reason': 'ORDER_NOT_ELIGIBLE'}})
@@ -153,7 +154,7 @@ class OrderAddonOffersView(APIView):
         try:
             units = quote_coin_units(order)
         except AddonSelectionError as exc:
-            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+            return error_from_status(exc.status, str(exc))
         rows = (_configurations(order).select_related('addon').prefetch_related('price_options')
                 .order_by('addon__sort_order', 'pk'))
         items = []
@@ -180,12 +181,12 @@ class OrderAddonQuoteView(APIView):
     def post(self, request, order_id):
         order = _owner_order(request.account, order_id)
         if order is None:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         try:
             config, option, segment, amount = validate_selection(order, request.data)
             units = quote_coin_units(order)
         except AddonSelectionError as exc:
-            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+            return error_from_status(exc.status, str(exc))
         # A quote can tell the buyer whether the selected facts support an
         # application, but it cannot promise payment before an intent fixes
         # wallet sources and the payment transaction rechecks the funding.

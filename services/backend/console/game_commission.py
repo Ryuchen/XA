@@ -7,7 +7,7 @@ from stores.db import transaction
 
 from orders.game_commission import preview_rate, validate_rules
 from orders.models import GameCategory, GameCommissionProfile, Gameplay, ServiceItem
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import AdminAuditLog
 from .pagination import ConsolePagination
 from .permissions import IsConsoleUser, get_account_permissions
@@ -45,7 +45,7 @@ class GameCommissionCatalogView(APIView):
 
     def get(self, request):
         if not {'dictionary:view', 'dictionary:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看游戏抽成配置'}, status=403)
+            return error_from_status(403, '无权查看游戏抽成配置')
         profiles = {p.game_category_id: p for p in GameCommissionProfile.objects.all()}
         return Response({'code': 0, 'data': {'capability': 'GAME_COMMISSION_DRAFT_V1',
             'payment_enforced': _payment_enabled(),
@@ -61,14 +61,14 @@ class GameCommissionCoverageView(APIView):
 
     def get(self, request):
         if not {'dictionary:view', 'dictionary:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看游戏抽成配置'}, status=403)
+            return error_from_status(403, '无权查看游戏抽成配置')
         category_filter = request.query_params.get('result', 'all')
         if category_filter not in ('all', 'matched', 'issues', 'special'):
-            return Response({'code': 400, 'msg': '请选择有效的核对结果'}, status=400)
+            return error_from_status(400, '请选择有效的核对结果')
         game_id = request.query_params.get('game_category_id', '')
         if game_id and (not game_id.isascii() or not game_id.isdigit() or len(game_id) > 19
                         or not 1 <= int(game_id) <= 9223372036854775807):
-            return Response({'code': 400, 'msg': '请选择有效的游戏类目'}, status=400)
+            return error_from_status(400, '请选择有效的游戏类目')
         from orders.catalog import visible_service_q
         profiles = {row.game_category_id: row for row in GameCommissionProfile.objects.all()}
         checked = {}
@@ -139,10 +139,10 @@ class GameCommissionConfigView(APIView):
 
     def get(self, request, game_id):
         if not {'dictionary:view', 'dictionary:edit', 'service:view'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看游戏抽成配置'}, status=403)
+            return error_from_status(403, '无权查看游戏抽成配置')
         game = GameCategory.objects.filter(pk=game_id).first()
         if game is None:
-            return Response({'code': 404, 'msg': '游戏类目不存在'}, status=404)
+            return error_from_status(404, '游戏类目不存在')
         profile = GameCommissionProfile.objects.filter(game_category_id=game_id).first()
         return Response({'code': 0, 'data': {'game_category_id': game.pk, 'name': game.name,
             'active': game.is_active, 'configuration': _serialized(profile),
@@ -150,19 +150,19 @@ class GameCommissionConfigView(APIView):
 
     def put(self, request, game_id):
         if 'dictionary:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权修改游戏抽成配置'}, status=403)
+            return error_from_status(403, '无权修改游戏抽成配置')
         game, version = request.data.get('game'), request.data.get('version')
         if type(version) is not int or version < 0:
-            return Response({'code': 400, 'msg': '配置版本须为非负整数'}, status=400)
+            return error_from_status(400, '配置版本须为非负整数')
         try:
             rules = validate_rules(game, request.data.get('rules'))
         except (ValueError, TypeError) as exc:
-            return Response({'code': 400, 'msg': str(exc)}, status=400)
+            return error_from_status(400, str(exc))
         try:
             with transaction.atomic():
                 category = GameCategory.objects.select_for_update().filter(pk=game_id).first()
                 if category is None:
-                    return Response({'code': 404, 'msg': '游戏类目不存在'}, status=404)
+                    return error_from_status(404, '游戏类目不存在')
                 row = GameCommissionProfile.objects.select_for_update().filter(game_category=category).first()
                 old = _serialized(row)
                 if (row.version if row else 0) != version:
@@ -178,7 +178,7 @@ class GameCommissionConfigView(APIView):
                     path=request.path[:255], resource='game-commission-draft', object_id=str(category.pk),
                     request_body={'before': old, 'after': new}, status_code=200)
         except IntegrityError:
-            return Response({'code': 409, 'msg': '该游戏分类已绑定其他类目或配置发生变化'}, status=409)
+            return error_from_status(409, '该游戏分类已绑定其他类目或配置发生变化')
         request._request._business_audit_recorded = True
         return Response({'code': 0, 'data': {'configuration': new, 'status': _configuration_status()},
                          'msg': '配置已保存；普通服务新订单使用新规则' if _payment_enabled() else '草稿已保存；尚未接入订单计算'})
@@ -189,13 +189,13 @@ class GameCommissionPreviewView(APIView):
 
     def get(self, request, game_id, service_id):
         if not {'dictionary:view', 'dictionary:edit', 'service:view'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看游戏抽成配置'}, status=403)
+            return error_from_status(403, '无权查看游戏抽成配置')
         profile = GameCommissionProfile.objects.filter(game_category_id=game_id).first()
         service = ServiceItem.objects.filter(pk=service_id, game_category_id=game_id).first()
         if profile is None or service is None:
-            return Response({'code': 404, 'msg': '草稿或本游戏服务不存在'}, status=404)
+            return error_from_status(404, '草稿或本游戏服务不存在')
         try:
             data = _preview(profile, service)
         except (ValueError, TypeError) as exc:
-            return Response({'code': 400, 'msg': str(exc)}, status=400)
+            return error_from_status(400, str(exc))
         return Response({'code': 0, 'data': {**data, 'status': _configuration_status()}})

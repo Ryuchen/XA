@@ -7,7 +7,7 @@ from django.utils import timezone
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from stores.db import transaction
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import Order, OrderRoom, OrderRoomObjection, OrderRoomConfirmation
 from .reservation_permissions import staff_can
 
@@ -109,7 +109,7 @@ class RoomObjectionView(APIView):
     def get(self, request, order_id):
         _, room = self._room(request.account, order_id)
         if not room:
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         from console.pagination import ConsolePagination
         paginator = ConsolePagination()
         page = paginator.paginate_queryset(room.objections.select_related('room').order_by('-pk'), request)
@@ -119,10 +119,10 @@ class RoomObjectionView(APIView):
     def post(self, request, order_id):
         order, room = self._room(request.account, order_id, lock=True)
         if not room:
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         if (not isinstance(request.data, dict) or set(request.data) != {'reason', 'client_request_id'}
                 or not _valid_text(request.data['reason'], 1000) or not _valid_text(request.data['client_request_id'], 64)):
-            return Response({'code': 400, 'msg': '请填写异议内容及有效请求编号'}, status=400)
+            return error_from_status(400, '请填写异议内容及有效请求编号')
         reason, key = request.data['reason'], request.data['client_request_id']
         existing = room.objections.filter(request_id=key).first()
         if existing:
@@ -130,7 +130,7 @@ class RoomObjectionView(APIView):
                 return error_response(409, 'REQUEST_CONFLICT', '请求编号已用于其他内容')
             return Response({'code': 0, 'data': _data(existing)})
         if order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE):
-            return Response({'code': 400, 'msg': '订单当前不能提出房间异议'}, status=400)
+            return error_from_status(400, '订单当前不能提出房间异议')
         if room.objections.filter(status=OrderRoomObjection.Status.OPEN).exists():
             return error_response(409, 'OBJECTION_OPEN', '已有异议待客服处理')
         wait = OrderRoomConfirmation.objects.select_for_update().filter(request__room=room, status='RUNNING').first()
@@ -161,7 +161,7 @@ class RoomObjectionQueueView(APIView):
 
     def get(self, request):
         if not _authorized(request.account):
-            return Response({'code': 403, 'msg': '无权查看房间异议'}, status=403)
+            return error_from_status(403, '无权查看房间异议')
         from console.pagination import ConsolePagination
         queryset = OrderRoomObjection.objects.filter(status=OrderRoomObjection.Status.OPEN).select_related('room').order_by('created_at', 'pk')
         paginator = ConsolePagination()
@@ -175,18 +175,18 @@ class RoomObjectionResolveView(APIView):
     @transaction.atomic
     def post(self, request, objection_id):
         if not _authorized(request.account):
-            return Response({'code': 403, 'msg': '无权处理房间异议'}, status=403)
+            return error_from_status(403, '无权处理房间异议')
         if not 0 < objection_id <= 9223372036854775807:
-            return Response({'code': 404, 'msg': '异议不存在'}, status=404)
+            return error_from_status(404, '异议不存在')
         if (not isinstance(request.data, dict) or set(request.data) not in (
                 {'resolution', 'client_request_id'}, {'resolution', 'client_request_id', 'confirmation_ready'})
                 or not _valid_text(request.data['resolution'], 1000)
                 or not _valid_text(request.data['client_request_id'], 64)
                 or ('confirmation_ready' in request.data and type(request.data['confirmation_ready']) is not bool)):
-            return Response({'code': 400, 'msg': '请填写处理结果及有效请求编号'}, status=400)
+            return error_from_status(400, '请填写处理结果及有效请求编号')
         initial = OrderRoomObjection.objects.filter(pk=objection_id).values('room__order_id').first()
         if not initial:
-            return Response({'code': 404, 'msg': '异议不存在'}, status=404)
+            return error_from_status(404, '异议不存在')
         order = Order.objects.select_for_update().get(pk=initial['room__order_id'])
         room = OrderRoom.objects.select_for_update().get(order=order)
         row = OrderRoomObjection.objects.select_for_update().select_related('room').get(pk=objection_id, room=room)
@@ -200,25 +200,25 @@ class RoomObjectionResolveView(APIView):
             return error_response(409, 'OBJECTION_RESOLVED', '异议已处理，请查看原记录')
         if row.confirmation_id:
             if 'confirmation_ready' not in request.data:
-                return Response({'code': 400, 'msg': '请确认房间是否仍满足结单条件'}, status=400)
+                return error_from_status(400, '请确认房间是否仍满足结单条件')
             wait = OrderRoomConfirmation.objects.select_for_update().select_related('request').get(pk=row.confirmation_id)
             if wait.request.room_id != room.pk:
-                return Response({'code': 409, 'msg': '房间确认计时待核对'}, status=409)
+                return error_from_status(409, '房间确认计时待核对')
             if wait.status == 'INVALIDATED' and wait.invalidation_reason in ('TRANSFER', 'NEGOTIATED_TERMINATION'):
                 if request.data['confirmation_ready']:
-                    return Response({'code': 409, 'msg': '订单履约人员已变化，请由当前陪玩重新申请核实'}, status=409)
+                    return error_from_status(409, '订单履约人员已变化，请由当前陪玩重新申请核实')
             elif (wait.status != 'PAUSED' or wait.remaining_microseconds != row.remaining_microseconds
                   or wait.remaining_microseconds is None):
-                return Response({'code': 409, 'msg': '房间确认计时待核对'}, status=409)
+                return error_from_status(409, '房间确认计时待核对')
             elif request.data['confirmation_ready']:
                 from .room_completion_review import _completion_evidence_ready, _participants, _payment_eligible
                 from .refunds import negotiated_aftersale_blocks_completion
                 participants = _participants(order)
                 if (order.status != Order.Status.IN_SERVICE or not _payment_eligible(order, participants)
                         or participants != wait.request.participants or negotiated_aftersale_blocks_completion(order)):
-                    return Response({'code': 409, 'msg': '订单状态或参与人已变化，请核对结单条件'}, status=409)
+                    return error_from_status(409, '订单状态或参与人已变化，请核对结单条件')
                 if not _completion_evidence_ready(order, participants):
-                    return Response({'code': 409, 'msg': '结单凭证待核对，请当前陪玩重新提交所需凭证'}, status=409)
+                    return error_from_status(409, '结单凭证待核对，请当前陪玩重新提交所需凭证')
                 wait.status, wait.deadline = 'RUNNING', timezone.now() + timedelta(microseconds=wait.remaining_microseconds)
             else:
                 wait.status, wait.deadline = 'INVALIDATED', None
@@ -229,7 +229,7 @@ class RoomObjectionResolveView(APIView):
                                          'invalidated_at', 'invalidated_by', 'invalidation_reason'])
             row.confirmation_ready = request.data['confirmation_ready']
         elif 'confirmation_ready' in request.data:
-            return Response({'code': 400, 'msg': '该异议未暂停房间确认'}, status=400)
+            return error_from_status(400, '该异议未暂停房间确认')
         row.status, row.resolution, row.resolution_request_id = row.Status.RESOLVED, resolution, key
         row.resolved_at, row.resolved_by = timezone.now(), request.account
         row.save(update_fields=['status', 'resolution', 'resolution_request_id', 'resolved_at', 'resolved_by', 'confirmation_ready'])

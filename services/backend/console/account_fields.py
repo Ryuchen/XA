@@ -8,7 +8,7 @@ from stores.db import transaction
 from wallet.models import SystemConfig
 from orders.account_fields import FIELDS, current, key, lock_guard, parse
 from orders.models import GameCategory, ServiceItem
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -18,17 +18,17 @@ class OrderAccountFieldsTargetsView(APIView):
 
     def get(self, request):
         if not {'dictionary:view', 'dictionary:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看资料规则'}, status=403)
+            return error_from_status(403, '无权查看资料规则')
         scope = request.query_params.get('scope')
         if scope not in ('game', 'service'):
-            return Response({'code': 400, 'msg': '请选择游戏或服务'}, status=400)
+            return error_from_status(400, '请选择游戏或服务')
         try:
             page = int(request.query_params.get('page', 1))
             size = int(request.query_params.get('page_size', 50))
             if not 1 <= page <= 100000 or not 1 <= size <= 100:
                 raise ValueError()
         except (TypeError, ValueError):
-            return Response({'code': 400, 'msg': '分页参数无效'}, status=400)
+            return error_from_status(400, '分页参数无效')
         model = GameCategory if scope == 'game' else ServiceItem
         keyword = request.query_params.get('keyword', '').strip()[:100]
         query = model.objects.filter(name__icontains=keyword).order_by('id')
@@ -47,19 +47,19 @@ class OrderAccountFieldsView(APIView):
 
     def get(self, request, scope, pk):
         if not {'dictionary:view', 'dictionary:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看资料规则'}, status=403)
+            return error_from_status(403, '无权查看资料规则')
         target = self._target(scope, pk)
         if not target:
-            return Response({'code': 404, 'msg': '游戏或服务不存在'}, status=404)
+            return error_from_status(404, '游戏或服务不存在')
         try:
             data = current(scope, pk)
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         return Response({'code': 0, 'data': {**data, 'target': target, 'scope': scope}})
 
     def put(self, request, scope, pk):
         if 'dictionary:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权修改资料规则'}, status=403)
+            return error_from_status(403, '无权修改资料规则')
         data = request.data
         if (scope not in ('game', 'service') or not isinstance(data, Mapping) or set(data) != {'version', 'fields'}
                 or type(data['version']) is not int or not 0 <= data['version'] < 2147483647
@@ -67,18 +67,18 @@ class OrderAccountFieldsView(APIView):
                 or (data['fields'] is not None and (not isinstance(data['fields'], list)
                     or any(not isinstance(item, str) or item not in FIELDS for item in data['fields'])
                     or len(data['fields']) != len(set(data['fields']))))):
-            return Response({'code': 400, 'msg': '资料规则格式无效'}, status=400)
+            return error_from_status(400, '资料规则格式无效')
         with transaction.atomic():
             lock_guard()
             target = self._target(scope, pk)
             if not target:
-                return Response({'code': 404, 'msg': '游戏或服务不存在'}, status=404)
+                return error_from_status(404, '游戏或服务不存在')
             config_key = key(scope, pk)
             row = SystemConfig.objects.select_for_update().filter(key=config_key).first()
             try:
                 old = parse(row.value if row else None, scope)
             except ValueError as exc:
-                return Response({'code': 409, 'msg': str(exc)}, status=409)
+                return error_from_status(409, str(exc))
             if old['version'] != data['version']:
                 return error_response(409, 'CONFIG_CHANGED', '资料规则已变化，请刷新后重新核对')
             fields = None if data['fields'] is None else [field for field in FIELDS if field in data['fields']]

@@ -5,6 +5,7 @@ from rest_framework.views import APIView
 
 from .h5_publishing import render_html
 from .models import H5Page
+from common.api_envelope import error_from_status
 
 
 def published_page(token):
@@ -13,7 +14,7 @@ def published_page(token):
 
 
 def not_found():
-    response = Response({'code': 404, 'msg': 'H5 页面不存在或已撤回'}, status=404)
+    response = error_from_status(404, 'H5 页面不存在或已撤回')
     response['Cache-Control'] = 'no-store'
     return response
 

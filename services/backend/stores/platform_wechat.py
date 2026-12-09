@@ -22,6 +22,7 @@ from .models import (
 from .platform_auth import (
     IsPlatformAuthenticated, PlatformAuthentication, PlatformAuthError, _active_grant, account_for_token,
 )
+from common.api_envelope import error_from_status
 
 BIND_PURPOSE = 'platform_bind'
 
@@ -33,7 +34,7 @@ class PlatformWechatBindingView(APIView):
 
     def get(self, request):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从统一管理后台访问'}, status=403)
+            return error_from_status(403, '请从统一管理后台访问')
         bound = PlatformWechatIdentity.objects.filter(account=request.platform_account).exists()
         return _result({'isWechatBound': bound})
 

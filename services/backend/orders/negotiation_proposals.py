@@ -13,6 +13,7 @@ from common.canonical_json import digest
 from .points_business_access import scoped_refund_case_operation
 from .models import AfterSale, NegotiationDecision, NegotiationProposal, Order
 from .notifier import notify_order_update
+from common.api_envelope import error_from_status
 
 
 class NegotiationProposalConflict(APIException):
@@ -829,10 +830,10 @@ class UserNegotiationProposalView(APIView):
 
     def get(self, request, order_id):
         if not enabled():
-            return Response({'code':404, 'msg':'协商方案暂未开放'}, status=404)
+            return error_from_status(404, '协商方案暂未开放')
         case = self._visible_case(request, order_id)
         if not case:
-            return Response({'code':404, 'msg':'协商方案不存在'}, status=404)
+            return error_from_status(404, '协商方案不存在')
         _, proposal = latest_for_case(case)
         if not proposal:
             return Response({'code':0, 'data':None})
@@ -840,10 +841,10 @@ class UserNegotiationProposalView(APIView):
 
     def post(self, request, order_id):
         if not enabled():
-            return Response({'code':404, 'msg':'协商方案暂未开放'}, status=404)
+            return error_from_status(404, '协商方案暂未开放')
         case = self._visible_case(request, order_id)
         if not case:
-            return Response({'code':404, 'msg':'协商方案不存在'}, status=404)
+            return error_from_status(404, '协商方案不存在')
         if not isinstance(request.data, Mapping) or set(request.data) != {'proposal_id', 'accepted'}:
             raise ValidationError('确认请求无效')
         proposal = decide(case.pk, actor=request.account, proposal_id=request.data['proposal_id'], accepted=request.data['accepted'])

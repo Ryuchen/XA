@@ -7,7 +7,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .context import current_store
 from .models import Store
 from .permissions import IsPlatformStoreManager, may_manage_stores
@@ -128,7 +128,7 @@ class StoreManageView(APIView):
     def post(self, request):
         unknown = set(request.data) - set(StoreCreateSerializer.Meta.fields)
         if unknown:
-            return Response({'code': 400, 'msg': '包含不支持的门店字段'}, status=400)
+            return error_from_status(400, '包含不支持的门店字段')
         serializer = StoreCreateSerializer(data=request.data, context={'request': request})
         try:
             with transaction.atomic(using='default'):
@@ -145,9 +145,9 @@ class StoreManageView(APIView):
                     from .provision_claim import reserve_claim
                     reserve_claim(store, admin_username=admin['admin_username'])
         except IntegrityError:
-            return Response({'code': 409, 'msg': '门店标识或数据库已被使用，请刷新后重试'}, status=409)
+            return error_from_status(409, '门店标识或数据库已被使用，请刷新后重试')
         except (CommandError, ValueError, DatabaseError, InterfaceError):
-            return Response({'code': 503, 'msg': '平台门店目录暂不可用，无法安全登记'}, status=503)
+            return error_from_status(503, '平台门店目录暂不可用，无法安全登记')
         if admin['admin_username']:
             from .provisioning import create_database, initialize_store
             try:
@@ -174,7 +174,7 @@ class StoreDetailView(APIView):
 
     def patch(self, request, pk):
         if not isinstance(request.data, Mapping):
-            return Response({'code': 400, 'msg': '门店请求格式无效'}, status=400)
+            return error_from_status(400, '门店请求格式无效')
         expected = request.data.get('expected_updated_at')
         data = request.data.copy()
         data.pop('expected_updated_at', None)
@@ -185,10 +185,10 @@ class StoreDetailView(APIView):
             except ValueError:
                 expected = None
             if expected is None or timezone.is_naive(expected):
-                return Response({'code': 400, 'msg': '请刷新门店信息后重试'}, status=400)
+                return error_from_status(400, '请刷新门店信息后重试')
         unknown = set(data) - set(StoreUpdateSerializer.Meta.fields)
         if unknown:
-            return Response({'code': 400, 'msg': '门店标识和数据库不允许修改'}, status=400)
+            return error_from_status(400, '门店标识和数据库不允许修改')
         try:
             with transaction.atomic(using='default'):
                 store = get_object_or_404(Store.objects.select_for_update(), pk=pk)
@@ -226,10 +226,10 @@ class StoreResumeProvisionView(APIView):
 
     def post(self, request, pk):
         if not isinstance(request.data, Mapping):
-            return Response({'code': 400, 'msg': '初始化请求格式无效'}, status=400)
+            return error_from_status(400, '初始化请求格式无效')
         unknown = set(request.data) - set(StoreResumeSerializer().fields)
         if unknown:
-            return Response({'code': 400, 'msg': '包含不支持的初始化字段'}, status=400)
+            return error_from_status(400, '包含不支持的初始化字段')
         serializer = StoreResumeSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         store = get_object_or_404(Store, pk=pk)
@@ -240,13 +240,13 @@ class StoreResumeProvisionView(APIView):
             try:
                 discover_store_connection(store)
             except ValueError:
-                return Response({'code': 409, 'msg': '门店数据库配置不可用，请联系平台运维'}, status=409)
+                return error_from_status(409, '门店数据库配置不可用，请联系平台运维')
         if store.status != Store.Status.PROVISIONING or store.database_alias not in configured_database_aliases():
-            return Response({'code': 409, 'msg': '门店状态或数据库配置不允许恢复初始化'}, status=409)
+            return error_from_status(409, '门店状态或数据库配置不允许恢复初始化')
         from .models import StoreProvisioningClaim
         claim = StoreProvisioningClaim.objects.filter(store=store).first()
         if not serializer.validated_data.get('admin_username') and not (claim and claim.admin_username):
-            return Response({'code': 400, 'msg': '请填写首次管理员账号、密码和手机号'}, status=400)
+            return error_from_status(400, '请填写首次管理员账号、密码和手机号')
         from .provisioning import create_database, initialize_store
         try:
             create_database(store.database_alias, admin_username=serializer.validated_data.get('admin_username'))

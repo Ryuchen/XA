@@ -6,6 +6,7 @@ from .state_machine import transition, IllegalTransitionError
 from .services import complete_fulfillment
 from .notifier import notify_order_update
 from .settlement import SettlementError
+from common.api_envelope import error_from_status
 
 def require_staff_team_evidence(order, evidence_name):
     """Use the active team's evidence while the state transition holds the order lock."""
@@ -76,17 +77,17 @@ def dual_hourly_other_completion_matches(order, account_id):
 
 def submit_team_evidence(request, order_id, field, image):
     if not image:
-        return Response({'code':400,'msg':'双人服务请分别上传自己的入队或结单截图'})
+        return error_from_status(400, '双人服务请分别上传自己的入队或结单截图')
     try:
         from contextlib import ExitStack
         with transaction.atomic(), ExitStack() as scopes:
             order=Order.objects.select_for_update().get(pk=order_id)
             assignment=OrderProvider.objects.filter(order=order,provider_account=request.account,released_at__isnull=True).first()
             if not assignment or request.account.account_type != 'PROVIDER':
-                return Response({'code':403,'msg':'仅本单参与陪玩可提交截图'})
+                return error_from_status(403, '仅本单参与陪玩可提交截图')
             from wallet.report_lifecycle import report_order_cycle_matches
             if not report_order_cycle_matches(order, request.account):
-                return Response({'code':409,'msg':'订单陪玩所属周期待核对，请联系客服'}, status=409)
+                return error_from_status(409, '订单陪玩所属周期待核对，请联系客服')
             from .points_service_payment import needs_integrated_processing
             from .segment_reports import enter_points_report_scope
             snapshot = None
@@ -124,17 +125,17 @@ def submit_team_evidence(request, order_id, field, image):
                             from .points_transfer_refund_continuation import verify_locked
                             verify_locked(order)
                 except (PointsFundingPlanError, ValidationError):
-                    return Response({'code':400,'msg':'积分转单履约及资金凭证待核对'})
+                    return error_from_status(400, '积分转单履约及资金凭证待核对')
                 if not request.legacy_user or not LegacyAccountMap.objects.filter(
                         account_id=request.account.pk, legacy_user_id=request.legacy_user.pk).exists():
-                    return Response({'code':403,'msg':'陪玩账号归属待核对'}, status=403)
+                    return error_from_status(403, '陪玩账号归属待核对')
             elif points_order:
                 from .points_funding_plan import PointsFundingPlanError
                 from .points_report_test import verified_report_snapshot
                 try:
                     snapshot = verified_report_snapshot(order, request.account.pk, getattr(request.legacy_user, 'pk', None))
                 except PointsFundingPlanError:
-                    return Response({'code':400,'msg':'积分订单报单或收益快照待核对'})
+                    return error_from_status(400, '积分订单报单或收益快照待核对')
             expected = Order.Status.GRABBED if field == 'entry_image' else Order.Status.IN_SERVICE
             continuation = None
             dual_hourly = None
@@ -155,7 +156,7 @@ def submit_team_evidence(request, order_id, field, image):
                             provider_account=request.account).exists():
                         raise IllegalTransitionError('本席结单截图已提交，请继续办理房间结单')
                     if assignment.provider_business_cycle != request.account.business_cycle:
-                        return Response({'code':409,'msg':'订单陪玩所属周期待核对，请联系客服'}, status=409)
+                        return error_from_status(409, '订单陪玩所属周期待核对，请联系客服')
                 else:
                     from .dual_hourly_transfer_refund import transferred_refund, verify_transferred_refund
 
@@ -191,7 +192,7 @@ def submit_team_evidence(request, order_id, field, image):
                     raise IllegalTransitionError('协商退款凭证待核对，暂不能完成订单') from exc
             if order.status != expected or (order.payment_status != 'PAID'
                                             and not (continuation or dual_hourly or sa08_remaining)):
-                return Response({'code':400,'msg':'当前订单状态不能提交该截图，请刷新订单'})
+                return error_from_status(400, '当前订单状态不能提交该截图，请刷新订单')
             waits_for_refund = field == 'completion_image' and waits_for_dual_hourly_refund(order)
             if waits_for_refund and order.provider_completion_facts.filter(provider_account=request.account).exists():
                 raise IllegalTransitionError('本席结单截图已提交，待核对提前完成退款')
@@ -206,31 +207,31 @@ def submit_team_evidence(request, order_id, field, image):
                         raise IllegalTransitionError('本席本人结单凭证已保存，请使用原请求编号')
                 if (order.room_required_snapshot is True and order.room.completion_requests.filter(status='VERIFIED',
                         confirmation__status__in=['RUNNING', 'PAUSED']).exists()):
-                    return Response({'code':409,'msg':'结单申请已核实，凭证不能再修改'}, status=409)
+                    return error_from_status(409, '结单申请已核实，凭证不能再修改')
                 from .participation_entry import pending_transfer_segments
                 if pending_transfer_segments(order, account_id=request.account.pk).exists():
-                    return Response({'code':400,'msg':'请先确认本次转入并提交入队凭证'})
+                    return error_from_status(400, '请先确认本次转入并提交入队凭证')
                 from .refunds import negotiated_aftersale_blocks_completion
                 if negotiated_aftersale_blocks_completion(order):
-                    return Response({'code':400,'msg':'售后处理中，暂不能结单，请等待客服处理'})
+                    return error_from_status(400, '售后处理中，暂不能结单，请等待客服处理')
             if points_transferred:
                 from .original_attribution import completion_evidence
                 completion_evidence(order, request.account.pk, image)
             else:
                 existing_account_report = ProviderReport.objects.filter(order=order, provider_account=request.account).first()
                 if existing_account_report and existing_account_report.provider_id != getattr(request.legacy_user, 'pk', None):
-                    return Response({'code':409,'msg':'报单归属需客服核对'}, status=409)
+                    return error_from_status(409, '报单归属需客服核对')
                 if (field == 'completion_image' and order.room_required_snapshot is True and existing_account_report
                         and existing_account_report.status not in (ProviderReport.Status.DRAFT, ProviderReport.Status.REJECTED)):
-                    return Response({'code':409,'msg':'当前报单不可修改结单凭证'}, status=409)
+                    return error_from_status(409, '当前报单不可修改结单凭证')
                 report,_=ProviderReport.objects.get_or_create(order=order,provider=request.legacy_user,
                     defaults={'provider_account':request.account,'game_name':order.service_name_snapshot,'description':order.remark,
                               'amount':snapshot.incoming_basis if snapshot else assignment.settlement_base,
                               'commission_rate':snapshot.commission_rate if snapshot else assignment.commission_rate,'status':'DRAFT'})
                 if snapshot and (report.amount != snapshot.incoming_basis or report.commission_rate != snapshot.commission_rate):
-                    return Response({'code':409,'msg':'积分订单报单金额或抽成快照待核对'}, status=409)
+                    return error_from_status(409, '积分订单报单金额或抽成快照待核对')
                 if report.provider_account_id and report.provider_account_id != request.account.pk:
-                    return Response({'code':409,'msg':'报单归属需客服核对'}, status=409)
+                    return error_from_status(409, '报单归属需客服核对')
                 fields = [field, 'updated_at']
                 if not report.provider_account_id:
                     report.provider_account = request.account
@@ -293,6 +294,6 @@ def submit_team_evidence(request, order_id, field, image):
                    else '两人截图已齐，服务状态已更新' if ready else '截图已提交，等待队友提交')
         return Response({'code':0,'msg':message, 'data':OrderSerializer(order,context={'request':request}).data})
     except Order.DoesNotExist:
-        return Response({'code':404,'msg':'订单不存在'})
+        return error_from_status(404, '订单不存在')
     except (IllegalTransitionError, SettlementError) as exc:
-        return Response({'code':400,'msg':str(exc)})
+        return error_from_status(400, str(exc))

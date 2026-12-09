@@ -9,7 +9,7 @@ from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import get_account_permissions, is_console_account
 from stores.db import transaction
 from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .grab_round_facts import (GrabRoundReviewRequired, current_round, latest_round_state, latest_status_for_pool,
                                paid_pending_grab_order, pool_exists)
 from .grab_review_refund import (GrabReviewReceiptReview, current_review_staff, recover_original,
@@ -73,7 +73,7 @@ class GrabReviewView(APIView):
 
     def get(self, request, order_id=None):
         if not _allowed(request.account, 'order:view'):
-            return Response({'code': 403, 'msg': '无权查看抢单核对'}, status=403)
+            return error_from_status(403, '无权查看抢单核对')
         if order_id is not None:
             order = Order.objects.filter(pk=order_id).first()
             state = _state(order) if order else None
@@ -83,7 +83,7 @@ class GrabReviewView(APIView):
                         'customer_cancellation': _customer_cancellation(order)}})
                 opening = OrderGrabPoolOpeningIntent.objects.filter(order=order).first() if order else None
                 if not opening:
-                    return Response({'code': 404, 'msg': '抢单订单不存在'}, status=404)
+                    return error_from_status(404, '抢单订单不存在')
                 return Response({'code': 0, 'data': {'order_id': order.pk, 'status': 'OPENING_' + opening.state,
                     'reason': opening.reason, 'payment_observed_at': opening.commit_observed_at,
                     'database_identity': opening.database_identity, 'receipts': [],
@@ -160,16 +160,16 @@ class GrabReviewActionView(APIView):
 
     def post(self, request, order_id):
         if not _allowed(request.account, 'order:dispatch'):
-            return Response({'code': 403, 'msg': '无权处理抢单核对'}, status=403)
+            return error_from_status(403, '无权处理抢单核对')
         data = request.data
         if (not isinstance(data, dict) or set(data) != {'action', 'reason', 'client_request_id'}
                 or data['action'] not in ('RESUME', 'CANCEL')
                 or any(not isinstance(data[key], str) or data[key] != data[key].strip()
                        or not data[key] or len(data[key]) > limit
                        for key, limit in (('reason', 255), ('client_request_id', 64)))):
-            return Response({'code': 400, 'msg': '请填写处理方式、原因和请求编号'}, status=400)
+            return error_from_status(400, '请填写处理方式、原因和请求编号')
         if data['action'] == 'CANCEL' and not _allowed(request.account, 'order:refund'):
-            return Response({'code': 403, 'msg': '无权执行订单退款'}, status=403)
+            return error_from_status(403, '无权执行订单退款')
         from .points_grab_review_refund import recover_original as recover_points_refund
         if data['action'] == 'CANCEL':
             recovered = recover_points_refund(request, order_id)
@@ -209,13 +209,13 @@ class GrabReviewActionView(APIView):
                     lock_payment_refund_events()
             order = Order.objects.select_for_update().filter(pk=order_id).first()
             if not order:
-                return Response({'code': 404, 'msg': '抢单订单不存在'}, status=404)
+                return error_from_status(404, '抢单订单不存在')
             audit_rows = AdminAuditLog.objects.filter(resource='grab-review', object_id=str(order.pk)).order_by('-pk')
             for audit in audit_rows:
                 body = audit.request_body
                 if isinstance(body, dict) and body.get('client_request_id') == data['client_request_id']:
                     if audit.operator_account_id != request.account.pk or body != dict(data):
-                        return Response({'code': 409, 'msg': '请求编号已用于其他处理'}, status=409)
+                        return error_from_status(409, '请求编号已用于其他处理')
                     if data['action'] == 'CANCEL':
                         from .points_grab_review_refund import recover_original as recover_points_refund
                         recovered = recover_points_refund(request, order_id)
@@ -232,19 +232,19 @@ class GrabReviewActionView(APIView):
                         from .points_service_refund import verify_refund_history_locked
                         refunds = list(order.refund_records.order_by('pk')[:2])
                         if len(refunds) != 1:
-                            return Response({'code': 409, 'msg': '积分退款结果待核对'}, status=409)
+                            return error_from_status(409, '积分退款结果待核对')
                         try:
                             verify_replay_locked(refunds[0])
                             verify_refund_history_locked(refunds[0].pk)
                         except (ValidationError, DjangoValidationError):
-                            return Response({'code': 409, 'msg': '积分退款或到账释放待核对'}, status=409)
+                            return error_from_status(409, '积分退款或到账释放待核对')
                     return Response({'code': 0, 'data': {'order_id': order.pk, 'action': data['action']}})
             if data['action'] == 'CANCEL':
                 from .applications import ApplicationError, _enter_assignment_scope
                 try:
                     _enter_assignment_scope(stack, order)
                 except ApplicationError:
-                    return Response({'code': 409, 'msg': '积分订单资金凭证待核对，暂不能取消'}, status=409)
+                    return error_from_status(409, '积分订单资金凭证待核对，暂不能取消')
             try:
                 state = _state(order, lock=True)
             except GrabRoundReviewRequired:
@@ -254,18 +254,18 @@ class GrabReviewActionView(APIView):
             if (order.status != Order.Status.PENDING
                     or (state and state.status not in ('OPEN', 'PARKED', 'REVIEW'))
                     or (not state and not opening)):
-                return Response({'code': 409, 'msg': '订单状态已变化，请刷新核对'}, status=409)
+                return error_from_status(409, '订单状态已变化，请刷新核对')
             lock_order_money()
             rows = list(OrderGrabReceiptProbe.objects.select_for_update().filter(round=state.round).order_by('pk')) if state else []
             application = None
             if data['action'] == 'RESUME':
                 if OrderGrabReviewCancellation.objects.filter(order=order, status='PENDING').exists():
-                    return Response({'code': 409, 'msg': '老板已申请取消，请先处理退款'}, status=409)
+                    return error_from_status(409, '老板已申请取消，请先处理退款')
                 if not state:
                     if opening.state == 'REVIEW':
-                        return Response({'code': 409, 'msg': '开池时间或数据库身份待核对，不能直接恢复'}, status=409)
+                        return error_from_status(409, '开池时间或数据库身份待核对，不能直接恢复')
                     if not getattr(settings, 'GRAB_COMMITTED_OPENING_ENABLED', False):
-                        return Response({'code': 409, 'msg': '付款后开池尚未开放，暂不能恢复'}, status=409)
+                        return error_from_status(409, '付款后开池尚未开放，暂不能恢复')
                     from .tasks import open_committed_grab_order
                     transaction.on_commit(lambda: open_committed_grab_order.delay(order.pk), robust=True)
                 else:
@@ -275,12 +275,12 @@ class GrabReviewActionView(APIView):
                         try:
                             opening_bounds(state.round)
                         except ValueError:
-                            return Response({'code': 409, 'msg': '开池提交证据待核对，不能直接恢复'}, status=409)
+                            return error_from_status(409, '开池提交证据待核对，不能直接恢复')
                     snapshot = state.ranking_snapshot
                     phase = (snapshot.get('review_phase') if state.status == 'REVIEW' and isinstance(snapshot, dict)
                              else state.status)
                     if phase not in ('OPEN', 'PARKED'):
-                        return Response({'code': 409, 'msg': '抢单核对前阶段缺少真实记录，暂不能恢复'}, status=409)
+                        return error_from_status(409, '抢单核对前阶段缺少真实记录，暂不能恢复')
                     # Match the resolver's actual candidate scope. A parked
                     # candidate can be recorded after OPEN is sealed, without
                     # becoming part of the original first-window decision.
@@ -289,12 +289,12 @@ class GrabReviewActionView(APIView):
                             and row.kind in ('BOSS_CANCEL', 'WITHDRAW'))]
                     if any(_effective_state(row, getattr(row, 'pass_evidence', None)) in ('PENDING', 'REVIEW')
                            for row in relevant):
-                        return Response({'code': 409, 'msg': '仍有登记时间或身份无法核实，请继续人工处理'}, status=409)
+                        return error_from_status(409, '仍有登记时间或身份无法核实，请继续人工处理')
                     from .grab_single_flow import enabled as single_enabled, enqueue as single_enqueue
                     from .grab_team_flow import enabled as team_enabled, enqueue as team_enqueue
                     team = order.required_provider_count == 2
                     if not (team_enabled() if team else single_enabled()):
-                        return Response({'code': 409, 'msg': '抢单仲裁尚未开放，暂不能恢复'}, status=409)
+                        return error_from_status(409, '抢单仲裁尚未开放，暂不能恢复')
                     if state.status == 'REVIEW':
                         state.status = phase
                         state.reason = ''
@@ -347,7 +347,7 @@ class GrabReviewActionView(APIView):
                             reason=data['reason'], side_effect=refund,
                             update_fields=['cancel_reason', 'payment_status', 'refunded_at'])
                 except (SettlementError, ValidationError):
-                    return Response({'code': 409, 'msg': '订单原付款或退款凭证待核对，暂不能取消'}, status=409)
+                    return error_from_status(409, '订单原付款或退款凭证待核对，暂不能取消')
                 if state:
                     state.status, state.reason = 'CANCELLED', data['reason'][:255]
                     state.save(update_fields=['status', 'reason', 'updated_at'])

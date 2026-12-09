@@ -25,7 +25,7 @@ from .serializers import (
 )
 from club_accounts.models import ClubAccount, LegacyAccountMap
 from collections.abc import Mapping
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from common.media import build_media_url
 from common.params import parse_flag, truthy
 from console.models import AdminAuditLog, AdminMembership, AdminRole
@@ -198,17 +198,14 @@ def _do_ban(request, account, *, role):
 
     reason = (payload.validated_data.get("reason") or "").strip()
     if not reason:
-        return Response({"code": 400, "msg": "封禁原因必填"}, status=400)
+        return error_from_status(400, "封禁原因必填")
     expires_at = payload.validated_data.get("expires_at")
     if expires_at is not None and expires_at <= timezone.now():
-        return Response({"code": 400, "msg": "自动解封时间必须晚于当前时间"}, status=400)
+        return error_from_status(400, "自动解封时间必须晚于当前时间")
 
     force = truthy(request.data.get("force", False))
     if force and not _actor_has_perm(request, "user:ban_force"):
-        return Response(
-            {"code": 403, "msg": "无强制封禁权限（user:ban_force）"},
-            status=403,
-        )
+        return error_from_status(403, "无强制封禁权限（user:ban_force）")
 
     if role == "provider":
         ensure_provider_dispatch_locks([account.pk])
@@ -228,19 +225,16 @@ def _do_ban(request, account, *, role):
                 active_count, active_sample = _customer_active_orders(account)
 
             if role == "provider" and not force and active_count:
-                return Response(
-                    {
-                        "code": 409,
-                        "msg": f"该账户还有 {active_count} 笔在途订单，请先处理完再封禁",
-                        "data": {
+                return error_from_status(
+                           409,
+                           f"该账户还有 {active_count} 笔在途订单，请先处理完再封禁",
+                           data={
                             "active_order_count": active_count,
                             "active_order_ids": [row[0] for row in active_sample],
                             "active_order_nos": [row[1] for row in active_sample],
                             "truncated": active_count > len(active_sample),
                         },
-                    },
-                    status=409,
-                )
+                       )
 
             ban = apply_ban(
                 account,
@@ -250,7 +244,7 @@ def _do_ban(request, account, *, role):
                 expires_at=expires_at,
             )
     except ValueError as exc:
-        return Response({"code": 400, "msg": str(exc)}, status=400)
+        return error_from_status(400, str(exc))
 
     data = BanRecordSerializer(ban).data
     if active_count:
@@ -386,7 +380,7 @@ class UserViewSet(EnvelopeViewSetMixin, ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         """显式关闭建号入口：老板账户由老板端注册产生，后台不许凭空造。"""
-        return Response({"code": 405, "msg": "不支持在后台创建老板账户"}, status=405)
+        return error_from_status(405, "不支持在后台创建老板账户")
 
     def get_queryset(self):
         # 老板信息管理：仅业务账户中的老板，不含陪玩和后台人员。
@@ -515,7 +509,7 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
     def ban_history(self, request, pk=None):
         profile = self.get_object()
         if not profile.account_id:
-            return Response({"code": 400, "msg": "该陪玩尚未绑定业务账户"}, status=400)
+            return error_from_status(400, "该陪玩尚未绑定业务账户")
         return _ban_history(self, profile.account)
 
     @action(detail=True, methods=["get", "post"], url_path="deposit-refund")
@@ -528,9 +522,9 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
         try:
             profile = self.get_object()
         except Http404:
-            return Response({"code": 404, "msg": "陪玩不存在"})
+            return error_from_status(404, "陪玩不存在")
         if profile.account_id is None:
-            return Response({"code": 403, "msg": "该陪玩未绑定业务账户"})
+            return error_from_status(403, "该陪玩未绑定业务账户")
 
         if request.method == "GET":
             return Response({"code": 0, "data": preview_deposit_refund(profile)})
@@ -590,10 +584,7 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
         """封禁陪玩：作用于其绑定的业务账户。"""
         profile = self.get_object()
         if profile.account_id is None:
-            return Response(
-                {"code": 400, "msg": "该陪玩尚未绑定业务账户，无法封禁"},
-                status=400,
-            )
+            return error_from_status(400, "该陪玩尚未绑定业务账户，无法封禁")
         return _do_ban(request, profile.account, role="provider")
 
     @action(detail=True, methods=["post"])
@@ -601,10 +592,7 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
         """解封陪玩：幂等，按封禁前快照回滚开关。"""
         profile = self.get_object()
         if profile.account_id is None:
-            return Response(
-                {"code": 400, "msg": "该陪玩尚未绑定业务账户，无法解封"},
-                status=400,
-            )
+            return error_from_status(400, "该陪玩尚未绑定业务账户，无法解封")
         return _do_unban(request, profile.account)
 
     def get_queryset(self):
@@ -767,7 +755,7 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
                 user_id=profile.user_id, account_id=profile.account_id, create=False, bind_missing=False
             )
         except WalletAddressingError:
-            return Response({"code": 409, "msg": "陪玩钱包归属待核对"}, status=409)
+            return error_from_status(409, "陪玩钱包归属待核对")
         units = (
             wallet.coin_units_per_coin
             if wallet
@@ -781,7 +769,7 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
         dispose_type = request.data.get("dispose_type")
         dispose_type = dispose_type.strip().upper() if isinstance(dispose_type, str) else ""
         if dispose_type not in DisposeRecord.DisposeType.values:
-            return Response({"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": "请选择奖励或罚款"})
+            return error_response(400, "DISPOSE_REFUSED", "请选择奖励或罚款")
         try:
             units = submitted_coin_units(request.data.get("coin_units_per_coin", LEGACY_COIN_UNITS))
             raw = request.data.get("amount")
@@ -793,12 +781,10 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
                 raise ValueError("百分位金额须为整数")
             amount = rest_serializers.IntegerField(min_value=1, max_value=coin_amount_limit(units)).run_validation(raw)
         except (rest_serializers.ValidationError, ValueError):
-            return Response(
-                {"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": f"请输入合法的{current_currency_name()}金额"}
-            )
+            return error_response(400, "DISPOSE_REFUSED", f"请输入合法的{current_currency_name()}金额")
         reason = request.data.get("reason", "")
         if not isinstance(reason, str) or len(reason.strip()) > 255:
-            return Response({"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": "原因须为255字以内的文本"})
+            return error_response(400, "DISPOSE_REFUSED", "原因须为255字以内的文本")
         reason = reason.strip()
 
         is_reward = dispose_type == DisposeRecord.DisposeType.REWARD
@@ -812,11 +798,11 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
                 pk=profile.account_id, account_type=ClubAccount.AccountType.PROVIDER
             ).first()
             if not lifecycle_provider:
-                return Response({"code": 409, "msg": "陪玩账号归属待核对"}, status=409)
+                return error_from_status(409, "陪玩账号归属待核对")
             try:
                 ensure_provider_lifecycle(lifecycle_provider)
             except ProviderLifecycleError:
-                return Response({"code": 503, "msg": "陪玩账号状态暂不可核验，请联系客服"}, status=503)
+                return error_from_status(503, "陪玩账号状态暂不可核验，请联系客服")
 
         with transaction.atomic():
             admit_wallet_write()
@@ -824,17 +810,17 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
                 try:
                     lock_provider_operation(lifecycle_provider)
                 except ProviderLifecycleError:
-                    return Response({"code": 503, "msg": "陪玩账号状态暂不可核验，请联系客服"}, status=503)
+                    return error_from_status(503, "陪玩账号状态暂不可核验，请联系客服")
                 if not ClubAccount.objects.filter(
                     pk=lifecycle_provider.pk,
                     account_type=ClubAccount.AccountType.PROVIDER,
                     license_membership_active=True,
                     business_cycle=lifecycle_provider.business_cycle,
                 ).exists():
-                    return Response({"code": 409, "msg": "陪玩账号周期已变化，请重新核对"}, status=409)
+                    return error_from_status(409, "陪玩账号周期已变化，请重新核对")
             locked_profile = EscortProfile.objects.select_for_update().get(pk=profile.pk)
             if (locked_profile.account_id, locked_profile.user_id) != (profile.account_id, profile.user_id):
-                return Response({"code": 409, "msg": "陪玩档案归属已变化，请重新核对"}, status=409)
+                return error_from_status(409, "陪玩档案归属已变化，请重新核对")
             if book_enabled:
                 require_dispose_operator(request)
                 current_provider = ClubAccount.objects.filter(
@@ -849,7 +835,7 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
                 account=request.account, request_id=request.data.get("client_request_id")
             )
             if replayed:
-                return Response({"code": 409, "msg": duplicate_reason}, status=409)
+                return error_from_status(409, duplicate_reason)
             wallet = get_wallet(
                 user_id=locked_profile.user_id,
                 account_id=locked_profile.account_id,
@@ -877,17 +863,17 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
                 return error_response(409, "WALLET_UNIT_CHANGED", "钱包记账单位已变化，请刷新后重新确认")
             if wallet.balance + signed < 0:
                 transaction.set_rollback(True)
-                return Response({"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": "罚款后余额不能为负"})
+                return error_response(400, "DISPOSE_REFUSED", "罚款后余额不能为负")
             if wallet.balance + signed > coin_amount_limit(units):
                 transaction.set_rollback(True)
-                return Response({"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": "奖励后余额超过系统范围"})
+                return error_response(400, "DISPOSE_REFUSED", "奖励后余额超过系统范围")
             total_field = "total_reward" if is_reward else "total_penalty"
             tail_field = f"{total_field}_tail_hundredths"
             total = convert_coin_units(getattr(locked_profile, total_field), LEGACY_COIN_UNITS, COIN_HUNDREDTHS)
             total += getattr(locked_profile, tail_field) + convert_coin_units(amount, units, COIN_HUNDREDTHS)
             if total > coin_amount_limit(COIN_HUNDREDTHS):
                 transaction.set_rollback(True)
-                return Response({"code": 400, "errorCode": "DISPOSE_REFUSED", "msg": "奖罚累计超过系统范围"})
+                return error_response(400, "DISPOSE_REFUSED", "奖罚累计超过系统范围")
             allowed, duplicate_reason = claim_fund_write(
                 account=request.account,
                 request_id=request.data.get("client_request_id"),
@@ -896,7 +882,7 @@ class EscortViewSet(WalletBookReadViewSetMixin, ModelViewSet):
             )
             if not allowed:
                 transaction.set_rollback(True)
-                return Response({"code": 409, "msg": duplicate_reason}, status=409)
+                return error_from_status(409, duplicate_reason)
             balance_before = wallet.balance
             wallet.balance += signed
             wallet.save(update_fields=["balance"])
@@ -1025,14 +1011,14 @@ class EvaluationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def reply(self, request, pk=None):
         content = request.data.get("reply_content", "")
         if not isinstance(content, str) or len(content.strip()) > 1000:
-            return Response({"code": 400, "msg": "回复内容须为1000字以内的文本"})
+            return error_from_status(400, "回复内容须为1000字以内的文本")
         content = content.strip()
         if not content:
-            return Response({"code": 400, "msg": "回复内容不能为空"})
+            return error_from_status(400, "回复内容不能为空")
         evaluation = self.get_object()
         version = request.data.get("reply_version")
         if not valid_reply_version(version):
-            return Response({"code": 400, "msg": "请刷新评价后再回复"}, status=400)
+            return error_from_status(400, "请刷新评价后再回复")
         with transaction.atomic():
             reply_order = Order.objects.select_for_update().get(pk=evaluation.order_id)
             if not write_reply_if_current(evaluation, content, version, "STAFF"):
@@ -1055,10 +1041,10 @@ class EvaluationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def destroy(self, request, *args, **kwargs):
         version = request.data.get("reply_version")
         if not valid_reply_version(version):
-            return Response({"code": 400, "msg": "请刷新评价后再作废"}, status=400)
+            return error_from_status(400, "请刷新评价后再作废")
         reason = request.data.get("void_reason")
         if not isinstance(reason, str) or not 2 <= len(reason.strip()) <= 1000:
-            return Response({"code": 400, "msg": "请填写 2 至 1000 字作废原因"}, status=400)
+            return error_from_status(400, "请填写 2 至 1000 字作废原因")
         with transaction.atomic():
             evaluation = get_object_or_404(Evaluation.objects.select_for_update(), pk=kwargs["pk"])
             if evaluation.reply_version != version or evaluation.voided_at is not None:

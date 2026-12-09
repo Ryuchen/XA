@@ -11,6 +11,7 @@ from wallet.book_snapshot import read_wallet_book
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 from .refunds import current_refund_staff
+from common.api_envelope import error_from_status
 
 
 def _recover_precise_refund(request, order_id, payment_id, proposal_id):
@@ -127,7 +128,7 @@ def protect_addon_refund(fn):
         try:
             accounts = capture(order_id)
         except (ProviderLifecycleError, ValueError):
-            return Response({'code': 409, 'msg': '加购退款参与陪玩账号待核对'}, status=409)
+            return error_from_status(409, '加购退款参与陪玩账号待核对')
         with transaction.atomic():
             admit_wallet_write()
             try:
@@ -149,6 +150,6 @@ def protect_addon_refund(fn):
                         or cycles.get(payment.intent.provider_id) != payment.intent.segment.provider_business_cycle):
                     raise ValueError('加购来源履约段周期待核对')
             except (ProviderLifecycleError, ValueError, Order.DoesNotExist):
-                return Response({'code': 409, 'msg': '加购退款来源周期待核对'}, status=409)
+                return error_from_status(409, '加购退款来源周期待核对')
             return fn(view, request, order_id, payment_id, proposal_id)
     return wrapped

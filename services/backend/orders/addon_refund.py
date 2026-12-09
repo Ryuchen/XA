@@ -19,6 +19,7 @@ from .addon_refund_lifecycle import protect_addon_refund
 from .refunds import current_refund_staff
 from .models import (AfterSale, Order, OrderAddonPayment, OrderAddonRefundDecision, OrderAddonRefundParticipant,
                      OrderAddonRefundProposal, OrderParticipationSegment)
+from common.api_envelope import error_from_status
 
 
 class AddonRefundProposalConflict(APIException):
@@ -552,7 +553,7 @@ class StaffAddonRefundProposalView(APIView):
     @scoped_addon_refund_action
     def get(self, request, order_id, payment_id):
         if 'order:view' not in get_account_permissions(request.account) and 'order:refund' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权查看售后方案'}, status=403)
+            return error_from_status(403, '无权查看售后方案')
         rows = OrderAddonRefundProposal.objects.select_related(
             'case', 'payment__intent__order', 'payment__buyer_transaction__wallet',
             'refund__buyer_transaction__wallet').filter(
@@ -565,7 +566,7 @@ class StaffAddonRefundProposalView(APIView):
     @scoped_addon_refund_action
     def post(self, request, order_id, payment_id):
         if 'order:refund' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权登记退款方案'}, status=403)
+            return error_from_status(403, '无权登记退款方案')
         body = request.data
         if not isinstance(body, Mapping):
             raise ValidationError('请填写退款方案')
@@ -771,9 +772,9 @@ def _proposal_read_response(account, data):
     if account._state.db != current_database() or not ClubAccount.objects.filter(
             pk=account.pk, account_type=account.account_type, business_cycle=account.business_cycle,
             is_active=True, can_login=True, license_membership_active=True).exists():
-        return Response({'code': 403, 'msg': '账号状态已变化，请重新登录'}, status=403)
+        return error_from_status(403, '账号状态已变化，请重新登录')
     if data is None:
-        return Response({'code': 404, 'msg': '方案不存在'}, status=404)
+        return error_from_status(404, '方案不存在')
     return Response({'code': 0, 'data': data})
 
 
@@ -844,7 +845,7 @@ class UserAddonRefundProposalView(APIView):
                 or type(request.data.get('accepted')) is not bool):
             raise ValidationError('请选择同意或拒绝')
         if not self._visible(request, order_id, payment_id, proposal_id):
-            return Response({'code': 404, 'msg': '方案不存在'}, status=404)
+            return error_from_status(404, '方案不存在')
         visible = self._visible(request, order_id, payment_id, proposal_id)
         order, case, payment = _locked(order_id, payment_id, case_id=visible.case_id)
         proposal = OrderAddonRefundProposal.objects.select_for_update().get(pk=proposal_id, payment=payment, case=case)
@@ -934,7 +935,7 @@ class StaffAddonRefundExecutionReceiptView(APIView):
         if not is_console_account(account) or read_permissions.isdisjoint(get_account_permissions(account)):
             return Response(denied, status=403)
         if data is None:
-            return Response({'code': 404, 'msg': '加购退款方案不存在'}, status=404)
+            return error_from_status(404, '加购退款方案不存在')
         return Response({'code': 0, 'data': data})
 
 
@@ -945,7 +946,7 @@ class StaffAddonRefundExecuteView(APIView):
     @transaction.atomic
     def post(self, request, order_id, payment_id, proposal_id):
         if 'order:refund' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权执行退款'}, status=403)
+            return error_from_status(403, '无权执行退款')
         actor = current_refund_staff(request.account) if settings.WALLET_BOOK_WRITE_GATE_ENABLED else request.account
         from .addon_refund_execution import execute
         refund, execution_income = execute(order_id, payment_id, proposal_id, operator=actor,

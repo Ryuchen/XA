@@ -20,6 +20,7 @@ from common.canonical_json import digest
 from .models import AdminAuditLog
 from .pagination import ConsolePagination
 from .permissions import HasConsolePerm, IsConsoleUser, get_account_permissions, is_console_account
+from common.api_envelope import error_from_status
 SCOPE = 'recruitment.result'
 READ_PERMISSIONS = ('recruitment:view', 'registration:view')
 WRITE_PERMISSIONS = (*READ_PERMISSIONS, 'recruitment:assess')
@@ -46,7 +47,7 @@ def _data(result):
         data['reentry_application_id'] = result.reentry_application_id
     return data
 def _conflict(message):
-    return Response({'code': 409, 'msg': message}, status=409)
+    return error_from_status(409, message)
 def _require_store(request):
     store = current_store()
     if not store or request.account._state.db != store.database_alias:

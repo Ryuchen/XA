@@ -9,6 +9,7 @@ from stores.db import transaction
 from .models import Order, OrderRoom, OrderParticipationSegment
 from .reservation_permissions import staff_can
 from .state_machine import IllegalTransitionError
+from common.api_envelope import error_from_status
 
 
 def create_assigned_room_locked(order):
@@ -38,9 +39,9 @@ class OrderRoomView(APIView):
     @transaction.atomic
     def get(self, request, order_id):
         if not 0 < order_id <= 9223372036854775807:
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         if not Order.objects.select_for_update().filter(pk=order_id).exists():
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         account = request.account
         if account.account_type == ClubAccount.AccountType.BOSS:
             scope = Q(order__customer_account_id=account.pk)
@@ -54,14 +55,14 @@ class OrderRoomView(APIView):
             scope = Q()
             role = 'STAFF'
         else:
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         room = OrderRoom.objects.select_related('order').filter(scope, order_id=order_id).first()
         if not room and account.account_type == ClubAccount.AccountType.PROVIDER:
             candidate = OrderRoom.objects.select_related('order').filter(order_id=order_id).first()
             if candidate and former_provider(candidate.order, account.pk):
                 room, role = candidate, 'FORMER_PROVIDER'
         if not room:
-            return Response({'code': 404, 'msg': '房间不存在'}, status=404)
+            return error_from_status(404, '房间不存在')
         data = {'id': room.pk, 'order_id': room.order_id, 'order_status': room.order.status,
                 'role': role, 'created_at': room.created_at,
                 'capabilities': ['OWN_MESSAGE_HISTORY'] if role == 'FORMER_PROVIDER' else ['ENTER']}

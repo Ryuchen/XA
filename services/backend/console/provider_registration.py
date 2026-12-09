@@ -28,7 +28,7 @@ from wallet.models import CashDepositTopup, Transaction, get_platform_wallet
 from wallet.services import get_wallet
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .recruitment_admission import PERMISSIONS as ADMISSION_PERMISSIONS
 from .recruitment_admission import admission_response, prepare_admission, record_admission
 from .permissions import get_account_permissions
@@ -168,7 +168,7 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def _review(self, request, input_class, *, approve, admit=False):
         serializer = input_class(data=request.data)
         if not serializer.is_valid():
-            return Response({'code': 400, 'msg': '请检查审核信息', 'data': serializer.errors}, status=400)
+            return error_from_status(400, '请检查审核信息', data=serializer.errors)
         data = serializer.validated_data
         try:
             with transaction.atomic():
@@ -197,24 +197,24 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         return _approval_response(request, row, attempt)
                     level = EscortLevel.objects.filter(pk=data['level_id'], is_active=True).first()
                     if level is None:
-                        return Response({'code': 409, 'msg': '录取档位已停用或不存在'}, status=409)
+                        return error_from_status(409, '录取档位已停用或不存在')
                     data['level_id'] = level
                 if row.revision != data['revision']:
-                    return Response({'code': 409, 'msg': '申请资料已更新，请重新打开后审核'}, status=409)
+                    return error_from_status(409, '申请资料已更新，请重新打开后审核')
                 if approve and row.recruitment_rule_id and not admit:
-                    return Response({'code': 409, 'msg': '岗位申请须通过本店招聘考核和录取后开户'}, status=409)
+                    return error_from_status(409, '岗位申请须通过本店招聘考核和录取后开户')
                 if row.status == 'APPROVED' and approve:
                     return _approval_response(request, row)
                 if row.status != 'PENDING':
-                    return Response({'code': 409, 'msg': '该申请已处理，请刷新列表'}, status=409)
+                    return error_from_status(409, '该申请已处理，请刷新列表')
                 if approve:
                     if row.deposit_mode == 'CASH' and (not data['deposit_confirmed'] or data['deposit_paid'] < row.deposit_required):
-                        return Response({'code': 400, 'msg': '请核实现金押金实际到账，金额不得低于应缴金额'}, status=400)
+                        return error_from_status(400, '请核实现金押金实际到账，金额不得低于应缴金额')
                     if row.deposit_mode == 'EARNINGS' and (data['deposit_paid'] != 0 or data['deposit_confirmed']):
-                        return Response({'code': 400, 'msg': '单抵方式由后续净收益抵扣，本次不得登记现金押金'}, status=400)
+                        return error_from_status(400, '单抵方式由后续净收益抵扣，本次不得登记现金押金')
                     if (ClubAccount.objects.filter(username__iexact=row.username).exists()
                             or CustomUser.objects.filter(username__iexact=row.username).exists()):
-                        return Response({'code': 409, 'msg': '登录账号已被占用，请联系管理员处理账号冲突'}, status=409)
+                        return error_from_status(409, '登录账号已被占用，请联系管理员处理账号冲突')
                     # Submission only checked PROVIDER_REGISTRATION_DISPLAY_NAME;
                     # approval must validate the profile name against the current rules.
                     display_name_result = check_content(PROVIDER_DISPLAY_NAME, row.display_name)
@@ -230,7 +230,7 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         from club_accounts.license_quota import lock_category
                         lock_category(ClubAccount.AccountType.PROVIDER)
                         if ClubAccount.objects.filter(account_type=ClubAccount.AccountType.PROVIDER, phone=row.phone).exists():
-                            return Response({'code': 409, 'msg': '该手机号已有本店陪玩账号，请核对开户或重入资料'}, status=409)
+                            return error_from_status(409, '该手机号已有本店陪玩账号，请核对开户或重入资料')
                     account = ClubAccount.objects.create(
                         username=row.username, password=row.password_hash, account_type='PROVIDER',
                         nickname=row.display_name, real_name=row.real_name, phone=row.phone,
@@ -267,7 +267,7 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                         before = platform.balance
                         if before + platform_amount > coin_amount_limit(units):
                             transaction.set_rollback(True)
-                            return Response({'code': 400, 'msg': '门店押金账户余额超过系统范围'}, status=400)
+                            return error_from_status(400, '门店押金账户余额超过系统范围')
                         if units == COIN_HUNDREDTHS and wallet.coin_units_per_coin != units:
                             wallet.coin_units_per_coin = units
                             wallet.save(update_fields=['coin_units_per_coin'])
@@ -301,7 +301,7 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if attempt:
                     return record_admission(request, row, row.account, attempt)
         except IntegrityError:
-            return Response({'code': 409, 'msg': '申请或账号已被其他操作处理，请刷新后重试'}, status=409)
+            return error_from_status(409, '申请或账号已被其他操作处理，请刷新后重试')
         return Response({'code': 0, 'data': {'id': row.pk, 'account_id': row.account_id, 'status': row.status}})
 
     @action(detail=True, methods=['post'])
@@ -335,13 +335,13 @@ class ProviderRegistrationViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 if denied is not None:
                     return denied
                 if profile is None:
-                    return Response({'code': 409, 'msg': '原陪玩资料待核对'}, status=409)
+                    return error_from_status(409, '原陪玩资料待核对')
                 if profile.status != EscortProfile.Status.OFFLINE:
                     profile.status = EscortProfile.Status.OFFLINE
                     profile.save(update_fields=['status'])
                 return record_admission(request, application, account, attempt)
         except IntegrityError:
-            return Response({'code': 409, 'msg': '本期录取已变化，请查询当前进度'}, status=409)
+            return error_from_status(409, '本期录取已变化，请查询当前进度')
 
     @action(detail=True, methods=['get'])
     def reentry(self, request, pk=None):

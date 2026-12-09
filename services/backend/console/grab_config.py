@@ -9,7 +9,7 @@ from stores.db import transaction
 
 from orders.grab_config import CONFIG_KEY, MAX_WINDOW_SECONDS, current_rules, parse_rules
 from wallet.models import SystemConfig
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from common.errors import DomainError
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
@@ -54,18 +54,18 @@ class GrabConfigView(APIView):
 
     def get(self, request):
         if not {'order:view', 'dictionary:view', 'dictionary:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code':403, 'msg':'无权查看抢单窗口'}, status=403)
+            return error_from_status(403, '无权查看抢单窗口')
         try:
             data = current_rules()
         except ValueError as exc:
-            return Response({'code':409, 'msg':str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         return Response({'code':0, 'data':{**data, 'automatic_dispatch_available':False}})
 
     def put(self, request):
         if 'dictionary:edit' not in get_account_permissions(request.account):
-            return Response({'code':403, 'msg':'无权修改抢单窗口'}, status=403)
+            return error_from_status(403, '无权修改抢单窗口')
         if not isinstance(request.data, Mapping) or set(request.data) != {'window_seconds', 'version'}:
-            return Response({'code':400, 'msg':'请填写抢单窗口和配置版本'}, status=400)
+            return error_from_status(400, '请填写抢单窗口和配置版本')
         try:
             def audit(row, old, new):
                 AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,
@@ -76,6 +76,6 @@ class GrabConfigView(APIView):
         except GrabConfigError as exc:
             return error_response(exc.status, exc.code, str(exc))
         except ValueError as exc:
-            return Response({'code':409, 'msg':str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         request._request._business_audit_recorded = True
         return Response({'code':0, 'data':{**data, 'automatic_dispatch_available':False}, 'msg':'抢单窗口已保存'})

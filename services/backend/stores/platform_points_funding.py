@@ -21,7 +21,7 @@ from stores.context import store_context
 from stores.db import transaction as tenant_transaction
 from wallet.book_write_gate import admit_wallet_write
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .hosts import is_admin_host
 from .models import (PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation,
                      PlatformPointsFundingOperation)
@@ -416,17 +416,17 @@ class PlatformPointsFundingRecoveryView(APIView):
 
     def post(self, request, slug, operation_id, action):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if not _funding_available():
-            return Response({'code': 503, 'msg': '订单补资暂未开放'}, status=503)
+            return error_from_status(503, '订单补资暂未开放')
         if action == 'recover' and request.data in ({}, None):
             reason = None
         elif action == 'void' and isinstance(request.data, Mapping) and set(request.data) == {'reason'}:
             reason = request.data['reason']
             if reason is None:
-                return Response({'code': 400, 'msg': '请填写核实及作废原因'}, status=400)
+                return error_from_status(400, '请填写核实及作废原因')
         else:
-            return Response({'code': 400, 'msg': '核对请求格式不正确'}, status=400)
+            return error_from_status(400, '核对请求格式不正确')
         try:
             result = recover_or_void(request.auth, slug, operation_id, reason=reason)
         except RepaymentError as error:
@@ -443,9 +443,9 @@ class PlatformOrderFundingStatusView(APIView):
 
     def get(self, request, slug, order_id):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if not _funding_available():
-            return Response({'code': 503, 'msg': '订单补资查询暂未开放'}, status=503)
+            return error_from_status(503, '订单补资查询暂未开放')
         try:
             with transaction.atomic(using='default'):
                 _, store = _locked_finance(request.auth, slug)
@@ -487,16 +487,16 @@ class PlatformOrderFundingQueueView(APIView):
 
     def get(self, request, slug):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if not _funding_available():
-            return Response({'code': 503, 'msg': '订单补资查询暂未开放'}, status=503)
+            return error_from_status(503, '订单补资查询暂未开放')
         try:
             after = int(request.query_params.get('after_id', '0'))
             limit = int(request.query_params.get('limit', '20'))
             if not 0 <= after <= 9223372036854775807 or not 1 <= limit <= 50:
                 raise ValueError
         except (TypeError, ValueError):
-            return Response({'code': 400, 'msg': '分页参数无效'}, status=400)
+            return error_from_status(400, '分页参数无效')
         try:
             with transaction.atomic(using='default'):
                 _, store = _locked_finance(request.auth, slug)
@@ -569,9 +569,9 @@ class PlatformPointsFundingActionView(APIView):
 
     def post(self, request, slug, claim_id):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if not _funding_available():
-            return Response({'code': 503, 'msg': '订单补资暂未开放'}, status=503)
+            return error_from_status(503, '订单补资暂未开放')
         try:
             result = act(request.auth, slug, claim_id, request.data)
         except RepaymentError as error:

@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from stores.context import store_context
 from stores.db import transaction as tenant_transaction
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .hosts import is_admin_host
 from .models import (PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation,
                      PlatformPointsFundingOperation, PlatformReferralFundingOperation,
@@ -95,7 +95,7 @@ class PlatformReferralFundingView(APIView):
 
     def post(self, request, slug, claim_id):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         try:
             result = reserve(request.auth, slug, claim_id, request.data)
         except RepaymentError as exc:
@@ -111,10 +111,10 @@ class PlatformReferralFundingQuoteView(APIView):
 
     def get(self, request, slug, order_id):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         raw = request.query_params.get('refund_amount', '')
         if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit() or not 0 < int(raw) <= 2147483647:
-            return Response({'code': 400, 'msg': '请填写有效的本次退款金额'}, status=400)
+            return error_from_status(400, '请填写有效的本次退款金额')
         try:
             with transaction.atomic(using='default'):
                 _, store = _locked_finance(request.auth, slug)
@@ -139,7 +139,7 @@ class PlatformReferralFundingQuoteView(APIView):
         except RepaymentError as exc:
             return error_response(exc.status, exc.code, str(exc))
         except DatabaseError:
-            return Response({'code': 503, 'msg': '补资试算暂不可用'}, status=503)
+            return error_from_status(503, '补资试算暂不可用')
 
 
 class PlatformReferralFundingVoidView(APIView):
@@ -148,10 +148,10 @@ class PlatformReferralFundingVoidView(APIView):
 
     def post(self, request, slug, operation_id):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         reason = request.data.get('reason') if isinstance(request.data, Mapping) else None
         if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 200:
-            return Response({'code': 400, 'msg': '请填写不超过 200 字的核实原因'}, status=400)
+            return error_from_status(400, '请填写不超过 200 字的核实原因')
         try:
             with transaction.atomic(using='default'):
                 actor, store = _locked_finance(request.auth, slug)
@@ -203,9 +203,9 @@ class PlatformReferralFundingReleaseView(APIView):
 
     def post(self, request, slug, operation_id):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if not isinstance(request.data, Mapping) or set(request.data) != {'request_id', 'reason'}:
-            return Response({'code': 400, 'msg': '请填写请求编号和释放原因'}, status=400)
+            return error_from_status(400, '请填写请求编号和释放原因')
         try:
             request_id = UUID(str(request.data['request_id']))
             reason = request.data['reason']
@@ -213,7 +213,7 @@ class PlatformReferralFundingReleaseView(APIView):
                 raise ValueError('invalid reason')
             reason = reason.strip()
         except (TypeError, ValueError, AttributeError):
-            return Response({'code': 400, 'msg': '请求编号或释放原因无效'}, status=400)
+            return error_from_status(400, '请求编号或释放原因无效')
         try:
             with transaction.atomic(using='default'):
                 actor, store = _locked_finance(request.auth, slug)
@@ -284,10 +284,10 @@ class PlatformReferralFundingReleaseVoidView(APIView):
 
     def post(self, request, slug, release_operation_id):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         reason = request.data.get('reason') if isinstance(request.data, Mapping) else None
         if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 200:
-            return Response({'code': 400, 'msg': '请填写不超过 200 字的核实原因'}, status=400)
+            return error_from_status(400, '请填写不超过 200 字的核实原因')
         reason = reason.strip()
         try:
             with transaction.atomic(using='default'):
@@ -341,7 +341,7 @@ class PlatformReferralFundingRequestStatusView(APIView):
 
     def get(self, request, slug):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         try:
             request_id = UUID(str(request.query_params.get('request_id', '')))
             with transaction.atomic(using='default'):
@@ -361,8 +361,8 @@ class PlatformReferralFundingRequestStatusView(APIView):
             response['Cache-Control'] = 'no-store'
             return response
         except (ValueError, TypeError, AttributeError):
-            return Response({'code': 400, 'msg': '请求编号无效'}, status=400)
+            return error_from_status(400, '请求编号无效')
         except RepaymentError as exc:
             return error_response(exc.status, exc.code, str(exc))
         except DatabaseError:
-            return Response({'code': 503, 'msg': '操作状态暂不可用'}, status=503)
+            return error_from_status(503, '操作状态暂不可用')
