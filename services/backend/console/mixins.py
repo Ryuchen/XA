@@ -7,6 +7,7 @@ from wallet.book_snapshot import wallet_book_read
 
 from .pagination import ConsolePagination
 from .permissions import HasConsolePerm
+from common.api_envelope import error_from_status
 
 
 class EnvelopeViewSetMixin:
@@ -32,10 +33,7 @@ class EnvelopeViewSetMixin:
 
     @staticmethod
     def _method_not_allowed(request):
-        return Response(
-            {'code': 405, 'msg': f'不支持 {request.method} 方法'},
-            status=status.HTTP_405_METHOD_NOT_ALLOWED,
-        )
+        return error_from_status(status.HTTP_405_METHOD_NOT_ALLOWED, f'不支持 {request.method} 方法')
 
     def list(self, request, *args, **kwargs):
         queryset = self.filter_queryset(self.get_queryset())

@@ -22,7 +22,7 @@ from wallet.settlement_clocks import CONFIG_KEY as CLOCK_KEY, parse_rules as par
 from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, submitted_coin_units
 from wallet.withdraw_rules import BALANCE_THRESHOLD_KEY, MAX_AMOUNT, RULES_COIN_UNITS_KEY
 from common.canonical_json import digest as compute_digest
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -211,21 +211,21 @@ class SetupEvidenceConfirmationView(APIView):
 
     def get(self, request, key):
         if not self._permission(request, key):
-            return Response({'code': 403, 'msg': '无权确认该项配置'}, status=403)
+            return error_from_status(403, '无权确认该项配置')
         try:
             snapshot = _snapshot(key)
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         return Response({'code': 0, 'data': snapshot})
 
     def post(self, request, key):
         if not self._permission(request, key):
-            return Response({'code': 403, 'msg': '无权确认该项配置'}, status=403)
+            return error_from_status(403, '无权确认该项配置')
         if not isinstance(request.data, Mapping):
-            return Response({'code': 400, 'msg': '请先读取并核对当前配置'}, status=400)
+            return error_from_status(400, '请先读取并核对当前配置')
         expected = request.data.get('fingerprint')
         if not isinstance(expected, str) or len(expected) != 64:
-            return Response({'code': 400, 'msg': '请先读取并核对当前配置'}, status=400)
+            return error_from_status(400, '请先读取并核对当前配置')
         try:
             with transaction.atomic():
                 if key == 'withdraw':
@@ -250,7 +250,7 @@ class SetupEvidenceConfirmationView(APIView):
                         method='POST', path=request.path[:255], resource=CONFIRM_RESOURCE, object_id=key,
                         request_body=snapshot, status_code=200)
         except (ValueError, IntegrityError) as exc:
-            return Response({'code': 409, 'msg': str(exc) if isinstance(exc, ValueError) else '配置变化，请重新读取'}, status=409)
+            return error_from_status(409, str(exc) if isinstance(exc, ValueError) else '配置变化，请重新读取')
         request._request._business_audit_recorded = True
         return Response({'code': 0, 'msg': '配置已确认；修改后需要重新核对'})
 

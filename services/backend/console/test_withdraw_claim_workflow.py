@@ -92,7 +92,7 @@ class WithdrawClaimWorkflowTest(APITransactionTestCase):
         for remark in ({}, {'audit_remark': '  '}):
             invalid = first.post(self.url + 'reject/', {'expected_claimed_at': claimed['claimed_at'], **remark},
                                  format='json')
-            self.assertEqual((invalid.status_code, invalid.data['code']), (200, 400), invalid.data)
+            self.assertEqual((invalid.status_code, invalid.data['code']), (400, 400), invalid.data)
             self.assertEqual(invalid.data['msg'], '请填写驳回原因')
         row = WithdrawRequest.objects.get(pk=self.withdraw_id)
         self.assertEqual((row.status, row.transaction.status), ('PENDING', 'PENDING'))

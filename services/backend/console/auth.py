@@ -12,6 +12,7 @@ from club_accounts.tokens import refresh_account_access_token
 from .permissions import get_account_permissions, is_console_account
 from stores.context import current_store
 from stores.serializers import public_store
+from common.api_envelope import error_from_status
 
 
 def _store_payload(store):
@@ -63,7 +64,7 @@ class ConsoleRefreshView(APIView):
     def post(self, request):
         token = request.data.get('refresh')
         if not token:
-            return Response({'code': 400, 'msg': '缺少 refresh token'})
+            return error_from_status(400, '缺少 refresh token')
         try:
             access_token = refresh_account_access_token(token, require_console=True)
         except (DatabaseError, InterfaceError) as exc:
@@ -73,10 +74,7 @@ class ConsoleRefreshView(APIView):
             # 而浏览器 fetch 封装、网关、监控告警看的都是 HTTP 状态码。
             # 之前这里返回 HTTP 200，前端的「401 自动跳登录」拦截器完全不触发，
             # 用户 token 过期后只会看到一个静默失败的页面。
-            return Response(
-                {'code': 401, 'msg': '登录已过期，请重新登录'},
-                status=status.HTTP_401_UNAUTHORIZED,
-            )
+            return error_from_status(status.HTTP_401_UNAUTHORIZED, '登录已过期，请重新登录')
         return Response({'code': 0, 'data': {'token': access_token,
             **_store_payload(current_store())}})
 
@@ -86,5 +84,5 @@ class ConsoleProfileView(APIView):
 
     def get(self, request):
         if not is_console_account(request.account):
-            return Response({'code': 401, 'msg': '后台访问权限已停用，请重新登录'}, status=401)
+            return error_from_status(401, '后台访问权限已停用，请重新登录')
         return Response({'code': 0, 'data': _profile_payload(request.account)})

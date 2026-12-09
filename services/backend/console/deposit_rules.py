@@ -14,6 +14,7 @@ from common.canonical_json import digest
 from common.errors import DomainError
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
+from common.api_envelope import error_from_status
 
 
 class DepositConfigError(DomainError, ValueError):
@@ -103,15 +104,15 @@ class DepositRulesView(APIView):
 
     def get(self, request):
         if not {'deposit_rule:view', 'deposit_rule:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无操作权限'}, status=403)
+            return error_from_status(403, '无操作权限')
         return Response({'code': 0, 'data': {**deposit_rules_for_api(), 'conditional_write_supported': True}})
 
     def put(self, request):
         if 'deposit_rule:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无操作权限'}, status=403)
+            return error_from_status(403, '无操作权限')
         value = DepositRulesInput(data=request.data)
         if not value.is_valid():
-            return Response({'code': 400, 'msg': '抵押金比例须为0至100的整数', 'data': value.errors}, status=400)
+            return error_from_status(400, '抵押金比例须为0至100的整数', data=value.errors)
         percent = value.validated_data['deposit_percent']
         expected = value.validated_data.get('expected_deposit_percent')
         remark = '单抵押金占订单净收益比例(%)'
@@ -132,7 +133,7 @@ class DepositRulesView(APIView):
                     request_body={'before': {'raw_value': raw, 'effective_percent': before},
                                   'after': {'deposit_percent': percent}}, status_code=200)
         except (IntegrityError, DepositConfigError):
-            return Response({'code': 409, 'msg': '比例已被其他操作修改，请重新读取后核对'}, status=409)
+            return error_from_status(409, '比例已被其他操作修改，请重新读取后核对')
         request._request._business_audit_recorded = True
         return Response({'code': 0, 'data': {**deposit_rules_for_api(), 'conditional_write_supported': True}, 'msg': '规则已保存，对之后的收益结算生效'})
 
@@ -149,10 +150,10 @@ class DepositTargetsView(APIView):
 
     def put(self, request):
         if 'deposit_rule:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无操作权限'}, status=403)
+            return error_from_status(403, '无操作权限')
         serializer = DepositTargetsInput(data=request.data)
         if not serializer.is_valid():
-            return Response({'code': 400, 'msg': '请填写有效的押金目标及配置版本', 'data': serializer.errors}, status=400)
+            return error_from_status(400, '请填写有效的押金目标及配置版本', data=serializer.errors)
         data = serializer.validated_data
         try:
             def audit(row, before, after):
@@ -162,7 +163,7 @@ class DepositTargetsView(APIView):
                     request_body={'before': before, 'after': after}, status_code=200)
             saved = save_deposit_targets(data, audit=audit)
         except DepositConfigError as exc:
-            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+            return error_from_status(exc.status, str(exc))
         request._request._business_audit_recorded = True
         rules = deposit_rules()
         rules = {**rules, **saved, 'earnings_multiplier': saved['earnings_target'] / saved['cash_target']}

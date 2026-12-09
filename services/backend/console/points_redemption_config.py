@@ -9,7 +9,7 @@ from stores.db import transaction
 
 from orders.points_redemption_config import CONFIG_KEY, MAX_STORED_AMOUNT, current_rules, parse_rules
 from wallet.models import SystemConfig
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from common.errors import DomainError
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
@@ -108,19 +108,19 @@ class PointsRedemptionConfigView(APIView):
 
     def get(self, request):
         if not {'dictionary:view', 'dictionary:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看积分抵扣配置'}, status=403)
+            return error_from_status(403, '无权查看积分抵扣配置')
         try:
             data = current_rules()
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         return Response({'code': 0, 'data': redemption_configuration_data(data)})
 
     def put(self, request):
         if 'dictionary:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权修改积分抵扣配置'}, status=403)
+            return error_from_status(403, '无权修改积分抵扣配置')
         keys = {'group_point_hundredths', 'group_coin_units', 'max_ratio_basis_points', 'version'}
         if not isinstance(request.data, Mapping) or set(request.data) != keys:
-            return Response({'code': 400, 'msg': '请完整填写兑换组、抵扣上限和版本'}, status=400)
+            return error_from_status(400, '请完整填写兑换组、抵扣上限和版本')
         try:
             def audit(row, old, new):
                 AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,
@@ -131,7 +131,7 @@ class PointsRedemptionConfigView(APIView):
         except PointsConfigError as exc:
             return error_response(exc.status, exc.code, str(exc))
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         request._request._business_audit_recorded = True
         return Response({'code': 0, 'data': redemption_configuration_data(data),
                          'msg': '抵扣规则已保存'})

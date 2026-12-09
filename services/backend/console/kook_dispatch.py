@@ -15,6 +15,7 @@ from orders.kook_dispatch import build_card
 from orders.models import GameCategory, Gameplay
 from .models import KookDispatchConfig, KookDispatchProbe
 from .permissions import IsConsoleUser, get_account_permissions
+from common.api_envelope import error_from_status
 
 
 class ConfigConflict(APIException):
@@ -166,7 +167,7 @@ class KookChannelCheckView(APIView):
         try:
             result = KookClient(token=config.token).get_channel(route['channel_id'], guild_id=route.get('guild_id', ''))
         except KookError as exc:
-            return Response({'code': 400, 'msg': str(exc)}, status=400)
+            return error_from_status(400, str(exc))
         return Response({'code': 0, 'data': result, 'msg': '已确认文字频道 ID 与类型；实际发送权限请通过测试卡片验证'})
 
 

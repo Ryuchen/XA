@@ -12,6 +12,7 @@ from wallet.models import SystemConfig
 from common.errors import DomainError
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
+from common.api_envelope import error_from_status
 
 
 class RoomConfirmationConfigError(DomainError, ValueError):
@@ -48,17 +49,17 @@ class RoomConfirmationConfigView(APIView):
 
     def get(self, request):
         if not {'order:view', 'dictionary:view', 'dictionary:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看房间确认时限'}, status=403)
+            return error_from_status(403, '无权查看房间确认时限')
         try:
             return Response({'code': 0, 'data': current_rules()})
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
 
     def put(self, request):
         if 'dictionary:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权修改房间确认时限'}, status=403)
+            return error_from_status(403, '无权修改房间确认时限')
         if not isinstance(request.data, Mapping) or set(request.data) != {'minutes', 'version'}:
-            return Response({'code': 400, 'msg': '请填写房间确认时限和版本'}, status=400)
+            return error_from_status(400, '请填写房间确认时限和版本')
         def audit(row, old, new):
             AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,
                 operator_name=(request.account.nickname or request.account.username)[:150], method='PUT',
@@ -67,8 +68,8 @@ class RoomConfirmationConfigView(APIView):
         try:
             data = save_room_confirmation(**request.data, audit=audit)
         except RoomConfirmationConfigError as exc:
-            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+            return error_from_status(exc.status, str(exc))
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         request._request._business_audit_recorded = True
         return Response({'code': 0, 'data': data, 'msg': '房间确认时限已保存'})

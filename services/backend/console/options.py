@@ -1,7 +1,6 @@
 """跨菜单表单选项：按使用场景授权，仅返回选择所需字段。"""
 from django.db.models import Count, Exists, IntegerField, OuterRef, Q, Subquery, Value
 from django.db.models.functions import Coalesce
-from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from club_accounts.models import ClubAccount, LegacyAccountMap
@@ -14,6 +13,7 @@ from users.models import BossType, EscortLevel, EscortProfile, CustomUser
 from .models import AdminRole
 from .pagination import ConsolePagination
 from .permissions import IsConsoleUser, get_account_permissions
+from common.api_envelope import error_from_status
 
 
 OPTION_SOURCES = {
@@ -40,10 +40,10 @@ class FormOptionsView(APIView):
     def get(self, request, resource):
         source = OPTION_SOURCES.get(resource)
         if source is None:
-            return Response({'code': 404, 'msg': '选项类型不存在'}, status=404)
+            return error_from_status(404, '选项类型不存在')
         model, permissions, fields = source
         if not permissions.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无操作权限'}, status=403)
+            return error_from_status(403, '无操作权限')
         qs = model.objects.all().order_by('id')
         if resource == 'boss-types':
             from engagement.models import VipTier
@@ -87,10 +87,10 @@ class FormOptionsView(APIView):
                 qs = qs.filter(**{field + '__icontains': keyword})
         if resource=='escorts' and request.query_params.get('service_id'):
             service=ServiceItem.objects.select_related('game_category').filter(pk=request.query_params['service_id']).first()
-            if not service:return Response({'code':400,'msg':'请选择有效服务'},status=400)
+            if not service:return error_from_status(400, '请选择有效服务')
             provider_gender = request.query_params.get('provider_gender', 'ANY')
             if provider_gender not in ('ANY', 'MALE', 'FEMALE'):
-                return Response({'code': 400, 'msg': '陪玩性别筛选无效'}, status=400)
+                return error_from_status(400, '陪玩性别筛选无效')
             if service.service_type != 'COMPANION':
                 provider_gender = 'ANY'
             from orders.services import capacity_orders_for

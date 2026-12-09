@@ -12,7 +12,7 @@ from orders.amount_contract import order_amount_units
 from orders.models import ServiceItem, ServiceAddonConfiguration, ServiceAddonPriceOption
 from wallet.book_write_gate import admit_wallet_write
 from wallet.money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -35,13 +35,13 @@ class ServiceAddonConfigurationView(APIView):
     def get(self, request, service_id, addon_id=None):
         if not {'service:view', 'service:edit'}.intersection(
                 get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看加购配置'}, status=403)
+            return error_from_status(403, '无权查看加购配置')
         if not (0 < service_id <= 9223372036854775807 and
                 (addon_id is None or 0 < addon_id <= 9223372036854775807)):
-            return Response({'code': 400, 'msg': '服务编号无效'}, status=400)
+            return error_from_status(400, '服务编号无效')
         service = ServiceItem.objects.filter(pk=service_id, is_addon=False).first()
         if not service:
-            return Response({'code': 404, 'msg': '主服务不存在'}, status=404)
+            return error_from_status(404, '主服务不存在')
         rows = ServiceAddonConfiguration.objects.filter(service_id=service_id).select_related('addon').order_by('addon_id')
         if addon_id is not None:
             rows = rows.filter(addon_id=addon_id)
@@ -54,20 +54,20 @@ class ServiceAddonConfigurationView(APIView):
 
     def put(self, request, service_id, addon_id=None):
         if 'service:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权修改加购配置'}, status=403)
+            return error_from_status(403, '无权修改加购配置')
         if addon_id is None:
-            return Response({'code': 400, 'msg': '请选择加购项目'}, status=400)
+            return error_from_status(400, '请选择加购项目')
         if not (0 < service_id <= 9223372036854775807 and 0 < addon_id <= 9223372036854775807):
-            return Response({'code': 400, 'msg': '服务编号无效'}, status=400)
+            return error_from_status(400, '服务编号无效')
         if (not isinstance(request.data, dict) or not {'version', 'enabled', 'conditions'} <= set(request.data)
                 or set(request.data) - {'version', 'enabled', 'conditions', 'condition_mode'}):
-            return Response({'code': 400, 'msg': '请提供配置版本、启停状态和适用条件'}, status=400)
+            return error_from_status(400, '请提供配置版本、启停状态和适用条件')
         version, enabled, conditions = (request.data[k] for k in ('version', 'enabled', 'conditions'))
         condition_mode = request.data.get('condition_mode')
         if (type(version) is not int or not 0 <= version < 2147483647 or type(enabled) is not bool
                 or not isinstance(conditions, str) or len(conditions) > 500
                 or ('condition_mode' in request.data and condition_mode not in ServiceAddonConfiguration.ConditionMode.values)):
-            return Response({'code': 400, 'msg': '配置版本、状态或条件格式无效'}, status=400)
+            return error_from_status(400, '配置版本、状态或条件格式无效')
         conditions = conditions.strip()
         try:
             with transaction.atomic():
@@ -77,9 +77,9 @@ class ServiceAddonConfigurationView(APIView):
                     pk__in=[service_id, addon_id]).select_related('service_category').order_by('pk')}
                 main, addon = items.get(service_id), items.get(addon_id)
                 if not main or not addon:
-                    return Response({'code': 404, 'msg': '主服务或加购项目不存在'}, status=404)
+                    return error_from_status(404, '主服务或加购项目不存在')
                 if not _valid_pair(main, addon):
-                    return Response({'code': 400, 'msg': '请选择同一游戏的主服务和加购项目'}, status=400)
+                    return error_from_status(400, '请选择同一游戏的主服务和加购项目')
                 row = ServiceAddonConfiguration.objects.select_for_update().filter(service=main, addon=addon).first()
                 if (row.version if row else 0) != version:
                     return error_response(409, 'CONFIG_CHANGED', '配置已变化，请刷新后重试')
@@ -92,7 +92,7 @@ class ServiceAddonConfigurationView(APIView):
                 if condition_mode is not None:
                     row.condition_mode = condition_mode
                 if row.condition_mode == ServiceAddonConfiguration.ConditionMode.NONE and conditions:
-                    return Response({'code': 400, 'msg': '有适用条件时须选择客服核实'}, status=400)
+                    return error_from_status(400, '有适用条件时须选择客服核实')
                 row.save()
                 after = _item(row)
                 AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,
@@ -100,7 +100,7 @@ class ServiceAddonConfigurationView(APIView):
                     path=request.path[:255], resource='service-addon-configuration', object_id=str(row.pk),
                     request_body={'before': before, 'after': after}, status_code=200)
         except IntegrityError:
-            return Response({'code': 409, 'msg': '配置已变化，请刷新后重试'}, status=409)
+            return error_from_status(409, '配置已变化，请刷新后重试')
         request._request._business_audit_recorded = True
         return Response({'code': 0, 'data': {'configuration': after, 'status': 'CONFIGURATION_ONLY'},
                          'msg': '配置已保存，具体订单的加购可用性以实际报价为准'})
@@ -123,29 +123,29 @@ class ServiceAddonPriceOptionsView(APIView):
 
     def get(self, request, service_id, addon_id):
         if not {'service:view', 'service:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看加购计价配置'}, status=403)
+            return error_from_status(403, '无权查看加购计价配置')
         if not (0 < service_id <= 9223372036854775807 and 0 < addon_id <= 9223372036854775807):
-            return Response({'code': 400, 'msg': '服务编号无效'}, status=400)
+            return error_from_status(400, '服务编号无效')
         configuration = ServiceAddonConfiguration.objects.filter(service_id=service_id, addon_id=addon_id).first()
         if not configuration:
-            return Response({'code': 404, 'msg': '请先配置主服务与加购关系'}, status=404)
+            return error_from_status(404, '请先配置主服务与加购关系')
         snapshot = {'version': configuration.version, 'options': _price_options(configuration)}
         return Response({'code': 0, 'data': _price_options_response(snapshot, order_amount_units())})
 
     def put(self, request, service_id, addon_id):
         if 'service:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权修改加购计价配置'}, status=403)
+            return error_from_status(403, '无权修改加购计价配置')
         if not (0 < service_id <= 9223372036854775807 and 0 < addon_id <= 9223372036854775807):
-            return Response({'code': 400, 'msg': '服务编号无效'}, status=400)
+            return error_from_status(400, '服务编号无效')
         if not isinstance(request.data, dict) or set(request.data) - {'coin_units_per_coin'} != {'version', 'options'}:
-            return Response({'code': 400, 'msg': '请提供配置版本及计价单位列表'}, status=400)
+            return error_from_status(400, '请提供配置版本及计价单位列表')
         try:
             coin_units = submitted_coin_units(request.data.get('coin_units_per_coin', LEGACY_COIN_UNITS))
         except ValueError as exc:
-            return Response({'code': 400, 'msg': str(exc)}, status=400)
+            return error_from_status(400, str(exc))
         version, options = request.data['version'], request.data['options']
         if type(version) is not int or not 1 <= version < 2147483647 or not isinstance(options, list) or len(options) > 4:
-            return Response({'code': 400, 'msg': '配置版本或计价单位列表无效'}, status=400)
+            return error_from_status(400, '配置版本或计价单位列表无效')
         clean, option_units = [], set()
         for row in options:
             if (not isinstance(row, dict) or set(row) != {'unit', 'price', 'enabled'}
@@ -153,7 +153,7 @@ class ServiceAddonPriceOptionsView(APIView):
                     or row['unit'] in option_units or type(row['price']) is not int
                     or not 0 < row['price'] <= coin_amount_limit(coin_units)
                     or row['price'] % (10 * coin_units) or type(row['enabled']) is not bool):
-                return Response({'code': 400, 'msg': '单位不能重复，单价须为大于零的 10 店币整数倍'}, status=400)
+                return error_from_status(400, '单位不能重复，单价须为大于零的 10 店币整数倍')
             option_units.add(row['unit'])
             clean.append({'unit': row['unit'], 'price': convert_coin_units(row['price'], coin_units, LEGACY_COIN_UNITS),
                           'enabled': row['enabled']})
@@ -167,13 +167,13 @@ class ServiceAddonPriceOptionsView(APIView):
                 pk__in=[service_id, addon_id]).select_related('service_category').order_by('pk')}
             main, addon = items.get(service_id), items.get(addon_id)
             if not main or not addon:
-                return Response({'code': 404, 'msg': '主服务或加购项目不存在'}, status=404)
+                return error_from_status(404, '主服务或加购项目不存在')
             if not _valid_pair(main, addon):
-                return Response({'code': 400, 'msg': '主服务或加购项目已发生变化，请先核对'}, status=400)
+                return error_from_status(400, '主服务或加购项目已发生变化，请先核对')
             configuration = ServiceAddonConfiguration.objects.select_for_update().filter(
                 service_id=service_id, addon_id=addon_id).first()
             if not configuration:
-                return Response({'code': 404, 'msg': '请先配置主服务与加购关系'}, status=404)
+                return error_from_status(404, '请先配置主服务与加购关系')
             if configuration.version != version:
                 return error_response(409, 'CONFIG_CHANGED', '配置已变化，请刷新后重试')
             before = {'version': configuration.version, 'options': _price_options(configuration)}
