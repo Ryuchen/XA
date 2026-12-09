@@ -8,7 +8,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from wallet.models import IdempotencyKey
 from wallet.receipts import fingerprint_for
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 
 
 def valid_gift_request_id(value):
@@ -32,7 +32,7 @@ class GiftReceiptView(APIView):
 
     def post(self, request):
         if request.account.account_type != ClubAccount.AccountType.BOSS:
-            return Response({'code': 403, 'msg': '仅赠送老板可以核对'}, status=403)
+            return error_from_status(403, '仅赠送老板可以核对')
         request_id = request.data.get('client_request_id')
         path = request.data.get('path')
         payload = request.data.get('payload')
@@ -40,7 +40,7 @@ class GiftReceiptView(APIView):
                 or not isinstance(path, str) or not (path == '/orders/gifts/send/'
                     or re.fullmatch(r'/orders/orders/[0-9]+/tip/', path))
                 or not isinstance(payload, dict) or 'client_request_id' in payload):
-            return Response({'code': 400, 'msg': '请提供原赠送凭证'}, status=400)
+            return error_from_status(400, '请提供原赠送凭证')
         # Recover the deployment prefix from this URL, then reproduce the original request path.
         original_path = request.path[:-len('gifts/receipt/')] + path[len('/orders/'):]
         return original_gift_receipt(request.account, request_id, path=original_path, payload=payload, scope='order.tip')

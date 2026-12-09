@@ -12,6 +12,7 @@ from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from wallet.money import LEGACY_COIN_UNITS
 from .models import Coupon, UserCoupon
 from .serializers import CouponSerializer, UserCouponSerializer
+from common.api_envelope import error_from_status
 
 
 class CouponListView(APIView):
@@ -40,9 +41,9 @@ class CouponClaimView(APIView):
         try:
             claimed = claim(request.account, request.legacy_user, coupon_id)
         except Coupon.DoesNotExist:
-            return Response({'code': 404, 'msg': '优惠券不存在'})
+            return error_from_status(404, '优惠券不存在')
         except IntegrityError:
-            return Response({'code': 400, 'msg': '本周期或今日已领取该项资格券'})
+            return error_from_status(400, '本周期或今日已领取该项资格券')
 
         replayed = bool(getattr(claimed, '_claim_replayed', False))
         return Response({'code': 0, 'msg': '该券已领取' if replayed else '领取成功',

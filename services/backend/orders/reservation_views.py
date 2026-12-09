@@ -31,7 +31,7 @@ from club_accounts.tokens import account_for_claims
 from wallet.book_snapshot import wallet_book_read
 from wallet.receipts import fund_success, recover_fund_result
 
-from common.api_envelope import NoStoreCacheMixin, error_response
+from common.api_envelope import NoStoreCacheMixin, error_response, error_from_status
 from .h5_order_admission import h5_order_entitlement_response, require_h5_order_entitlement
 from .models import Reservation, ServiceItem
 from .notifier import notify_order_update
@@ -166,15 +166,15 @@ class ReservationAccountFieldsView(APIView):
     def get(self, request, service_id):
         account = request.account
         if not _is_staff(account) or not staff_can(account, 'order:dispatch'):
-            return Response({'code': 403, 'msg': '无代派单权限'}, status=403)
+            return error_from_status(403, '无代派单权限')
         service = ServiceItem.objects.filter(pk=service_id, is_active=True).first()
         if service is None:
-            return Response({'code': 404, 'msg': '服务不存在或不可用'}, status=404)
+            return error_from_status(404, '服务不存在或不可用')
         from .account_fields import effective
         try:
             fields = effective(service)
         except ValueError:
-            return Response({'code': 409, 'msg': '本店游戏资料配置异常，请联系管理员核对'}, status=409)
+            return error_from_status(409, '本店游戏资料配置异常，请联系管理员核对')
         return Response({'code': 0, 'data': {'service_id': service.pk, 'account_fields': fields}})
 
 
@@ -187,7 +187,7 @@ class ReservationListCreateView(APIView):
     def get(self, request):
         account = request.account
         if _is_staff(account) and not staff_can(account, 'order:view'):
-            return Response({'code': 403, 'msg': '无查看订单权限'}, status=403)
+            return error_from_status(403, '无查看订单权限')
         qs = _base_queryset()
 
         role = (request.query_params.get('role') or '').strip().lower()
@@ -209,32 +209,32 @@ class ReservationListCreateView(APIView):
         if status_param:
             internal = RESERVATION_STATUS_FILTER_MAP.get(status_param)
             if internal is None:
-                return Response({'code': 400, 'msg': '不支持的预约状态筛选'})
+                return error_from_status(400, '不支持的预约状态筛选')
             qs = qs.filter(status=internal)
 
         try:
             page = max(int(request.query_params.get('page', 1)), 1)
             page_size = int(request.query_params.get('page_size', 20))
         except (TypeError, ValueError):
-            return Response({'code': 400, 'msg': '分页参数非法'})
+            return error_from_status(400, '分页参数非法')
         page_size = min(max(page_size, 1), MAX_PAGE_SIZE)
 
         total = qs.count()
         cursor_mode = request.query_params.get('cursor') == '1'
         sort_start = request.query_params.get('sort_start', 'desc')
         if sort_start not in ('asc', 'desc') or (cursor_mode and sort_start != 'desc'):
-            return Response({'code': 400, 'msg': '预约排序方式无效'})
+            return error_from_status(400, '预约排序方式无效')
         if cursor_mode:
             before_time = request.query_params.get('before_time')
             before_id = request.query_params.get('before_id')
             if bool(before_time) != bool(before_id):
-                return Response({'code': 400, 'msg': '预约分页位置无效'})
+                return error_from_status(400, '预约分页位置无效')
             if before_time:
                 try:
                     before_time = serializers.DateTimeField().run_validation(before_time)
                     before_id = serializers.IntegerField(min_value=1).run_validation(before_id)
                 except serializers.ValidationError:
-                    return Response({'code': 400, 'msg': '预约分页位置无效'})
+                    return error_from_status(400, '预约分页位置无效')
                 from django.db.models import Q
                 qs = qs.filter(Q(start_time__lt=before_time) | Q(start_time=before_time, id__lt=before_id))
             chunk = list(qs.order_by('-start_time', '-id')[:page_size + 1])
@@ -267,9 +267,9 @@ class ReservationListCreateView(APIView):
             ClubAccount.AccountType.BOSS,
             ClubAccount.AccountType.STAFF,
         ):
-            return Response({'code': 403, 'msg': '仅玩家或客服可发起预约'})
+            return error_from_status(403, '仅玩家或客服可发起预约')
         if _is_staff(account) and not staff_can(account, 'order:dispatch'):
-            return Response({'code': 403, 'msg': '无代派单权限'})
+            return error_from_status(403, '无代派单权限')
         from stores.closure import closure_refusal_response
         from stores.context import current_store
         closure_denied = closure_refusal_response(current_store())
@@ -279,12 +279,12 @@ class ReservationListCreateView(APIView):
             data=request.data, context={'request': request},
         )
         if not serializer.is_valid():
-            return Response({'code': 400, 'msg': _first_error(serializer.errors)})
+            return error_from_status(400, _first_error(serializer.errors))
 
         data = serializer.validated_data
         provider_account = data['provider_account']
         if provider_account.pk == account.pk:
-            return Response({'code': 400, 'msg': '不能预约自己'})
+            return error_from_status(400, '不能预约自己')
 
         try:
             create = create_reservation
@@ -310,9 +310,9 @@ class ReservationListCreateView(APIView):
                 decision_key=request.data.get('decision_key'),
             )
         except ReservationConflictError as exc:
-            return Response({'code': 409, 'msg': str(exc)})
+            return error_from_status(409, str(exc))
         except ReservationError as exc:
-            return Response({'code': 400, 'msg': str(exc)})
+            return error_from_status(400, str(exc))
 
         replayed = getattr(reservation, '_decision_replayed', False)
         if not replayed:
@@ -344,10 +344,10 @@ class ReservationDetailView(APIView):
 
     def get(self, request, reservation_id: int):
         if _is_staff(request.account) and not staff_can(request.account, 'order:view'):
-            return Response({'code': 403, 'msg': '无查看订单权限'}, status=403)
+            return error_from_status(403, '无查看订单权限')
         reservation = _visible_reservation(request.account, reservation_id)
         if reservation is None:
-            return Response({'code': 404, 'msg': '预约不存在'})
+            return error_from_status(404, '预约不存在')
         return Response({
             'code': 0,
             'data': ReservationSerializer(
@@ -379,10 +379,10 @@ class _ReservationTransitionView(APIView):
         if _is_staff(account):
             permission = 'order:cancel' if self.target_status == Reservation.Status.CANCELLED else 'order:dispatch'
             if not staff_can(account, permission):
-                return Response({'code': 403, 'msg': '无预约操作权限'})
+                return error_from_status(403, '无预约操作权限')
         serializer = ReservationCancelSerializer(data=request.data)
         if not serializer.is_valid():
-            return Response({'code': 400, 'msg': _first_error(serializer.errors)})
+            return error_from_status(400, _first_error(serializer.errors))
         reason = serializer.validated_data['reason'].strip()
         timed_decision = self.target_status in (Reservation.Status.CONFIRMED, Reservation.Status.REJECTED)
         decision_key = None
@@ -412,25 +412,25 @@ class _ReservationTransitionView(APIView):
                     reservation = _visible_reservation(
                         account, reservation_id, for_action=True, check_deadline=False)
                     if reservation is None:
-                        return Response({'code': 404, 'msg': '预约不存在'})
+                        return error_from_status(404, '预约不存在')
                     if not team:
                         denied = self.check_actor(account, reservation)
                         if denied:
-                            return Response({'code': 403, 'msg': denied}, status=403)
+                            return error_from_status(403, denied)
                     return Response({'code': 0, 'msg': self.success_msg,
                                      'data': ReservationSerializer(reservation, context={'request': request}).data})
 
         reservation = _visible_reservation(account, reservation_id, for_action=True)
         if reservation is None:
-            return Response({'code': 404, 'msg': '预约不存在'})
+            return error_from_status(404, '预约不存在')
 
         if (reservation.required_provider_count == 2 and self.target_status in
                 (Reservation.Status.CONFIRMED, Reservation.Status.REJECTED)):
             if account.account_type != ClubAccount.AccountType.PROVIDER:
-                return Response({'code': 403, 'msg': '仅受邀陪玩本人可确认或拒绝'}, status=403)
+                return error_from_status(403, '仅受邀陪玩本人可确认或拒绝')
             serializer = ReservationCancelSerializer(data=request.data)
             if not serializer.is_valid():
-                return Response({'code': 400, 'msg': _first_error(serializer.errors)})
+                return error_from_status(400, _first_error(serializer.errors))
             from .reservation_team import decide
             try:
                 reservation, error = decide(reservation.id, account,
@@ -439,9 +439,9 @@ class _ReservationTransitionView(APIView):
             except ClockAfter:
                 from .reservation_expiration import expire_reservation
                 expire_reservation(reservation.id)
-                return Response({'code': 409, 'msg': '预约已到达截止时间'}, status=409)
+                return error_from_status(409, '预约已到达截止时间')
             except ReservationError as exc:
-                return Response({'code': 400, 'msg': str(exc)})
+                return error_from_status(400, str(exc))
             replayed = getattr(reservation, '_decision_replayed', False)
             if (not getattr(reservation, '_decision_notice_already_handled', False)
                     and (not replayed or getattr(reservation, '_decision_refreshed', False))):
@@ -457,17 +457,17 @@ class _ReservationTransitionView(APIView):
                 _reservation_notice(reservation, 'customer', '预约席位已超时',
                                     '已有陪玩确认，请重新选择空出的席位')
             if error:
-                return Response({'code': 409, 'msg': error})
+                return error_from_status(409, error)
             return Response({'code': 0, 'msg': self.success_msg,
                              'data': ReservationSerializer(reservation, context={'request': request}).data})
 
         denied = self.check_actor(account, reservation)
         if denied:
-            return Response({'code': 403, 'msg': denied}, status=403)
+            return error_from_status(403, denied)
 
         serializer = ReservationCancelSerializer(data=request.data)
         if not serializer.is_valid():
-            return Response({'code': 400, 'msg': _first_error(serializer.errors)})
+            return error_from_status(400, _first_error(serializer.errors))
         reason = serializer.validated_data['reason'].strip()
 
         update_fields = []
@@ -582,19 +582,16 @@ class _ReservationTransitionView(APIView):
         except ClockAfter:
             from .reservation_expiration import expire_reservation
             expire_reservation(reservation.id)
-            return Response({'code': 409, 'msg': '预约已到达截止时间'}, status=409)
+            return error_from_status(409, '预约已到达截止时间')
         except IllegalReservationTransitionError as exc:
             from .reservation_expiration import expire_reservation
             expire_reservation(reservation.id)
             # The unlocked visibility read may be older than the row seen by
             # the state machine after it acquires the reservation lock.
             current = dict(Reservation.Status.choices).get(exc.current_status, '未知')
-            return Response({
-                'code': 409,
-                'msg': f'当前状态（{current}）不允许该操作',
-            })
+            return error_from_status(409, f'当前状态（{current}）不允许该操作')
         except ReservationError as exc:
-            return Response({'code': 400, 'msg': str(exc)}, status=400)
+            return error_from_status(400, str(exc))
 
         notify_reservation_after_commit(reservation)
         if self.target_status == Reservation.Status.CONFIRMED and not status_recovery:
@@ -684,28 +681,28 @@ class ReservationReplacementCandidatesView(NoStoreCacheMixin, APIView):
             account, reservation_id, for_action=True, check_deadline=False,
         )
         if booking is None:
-            return Response({'code': 404, 'msg': '预约不存在'})
+            return error_from_status(404, '预约不存在')
         if account.account_type != ClubAccount.AccountType.BOSS or booking.customer_account_id != account.pk:
-            return Response({'code': 403, 'msg': '仅预约老板本人可读取补位候选'}, status=403)
+            return error_from_status(403, '仅预约老板本人可读取补位候选')
         if set(request.query_params) != {'seat_number'} or len(request.query_params.getlist('seat_number')) != 1:
-            return Response({'code': 400, 'msg': '请仅指定一个有效席位'})
+            return error_from_status(400, '请仅指定一个有效席位')
         try:
             number = serializers.IntegerField(min_value=1, max_value=2).run_validation(
                 request.query_params.get('seat_number'),
             )
         except serializers.ValidationError:
-            return Response({'code': 400, 'msg': '预约席位无效'})
+            return error_from_status(400, '预约席位无效')
         allowed = ReservationSerializer(booking, context={'request': request}).get_allowed_actions(booking)
         if 'replace_provider' not in allowed:
-            return Response({'code': 409, 'msg': '当前预约不允许补位'})
+            return error_from_status(409, '当前预约不允许补位')
         seat = next((row for row in booking.seats.all() if row.number == number), None)
         if seat is None or seat.status != 'VACANT':
-            return Response({'code': 409, 'msg': '只能读取空出席位的补位候选'})
+            return error_from_status(409, '只能读取空出席位的补位候选')
         from .reservation_replacement_candidates import read_candidates
         try:
             data = read_candidates(booking, number, request)
         except ReservationError as exc:
-            return Response({'code': 409, 'msg': str(exc)})
+            return error_from_status(409, str(exc))
         return Response({'code': 0, 'data': data})
 
 
@@ -717,30 +714,30 @@ class ReservationReplaceProviderView(APIView):
         account = request.account
         booking = _visible_reservation(account, reservation_id, for_action=True)
         if booking is None:
-            return Response({'code': 404, 'msg': '预约不存在'})
+            return error_from_status(404, '预约不存在')
         if account.account_type != ClubAccount.AccountType.BOSS or booking.customer_account_id != account.pk:
-            return Response({'code': 403, 'msg': '仅预约老板本人可替换陪玩'}, status=403)
+            return error_from_status(403, '仅预约老板本人可替换陪玩')
         try:
             number = serializers.IntegerField(min_value=1, max_value=2).run_validation(request.data.get('seat_number'))
             provider_id = serializers.IntegerField(min_value=1).run_validation(request.data.get('provider_account_id'))
         except serializers.ValidationError:
-            return Response({'code': 400, 'msg': '请选择有效席位和陪玩'})
+            return error_from_status(400, '请选择有效席位和陪玩')
         request_id = request.data.get('client_request_id')
         if request_id == '':
             request_id = None
         if request_id is not None and (not isinstance(request_id, str) or not request_id.strip()
                                        or request_id != request_id.strip() or len(request_id) > 64):
-            return Response({'code': 400, 'msg': '请求编号无效'})
+            return error_from_status(400, '请求编号无效')
         target = ClubAccount.objects.filter(pk=provider_id, account_type=ClubAccount.AccountType.PROVIDER).first()
         if target is None:
-            return Response({'code': 400, 'msg': '陪玩不存在'})
+            return error_from_status(400, '陪玩不存在')
         from .reservation_team import replace
         try:
             booking, error = replace(booking.pk, account, number, target, client_request_id=request_id)
         except ReservationConflictError as exc:
-            return Response({'code': 409, 'msg': str(exc)})
+            return error_from_status(409, str(exc))
         except ReservationError as exc:
-            return Response({'code': 400, 'msg': str(exc)})
+            return error_from_status(400, str(exc))
         replayed = getattr(booking, '_replacement_replayed', False)
         if not replayed or getattr(booking, '_replacement_refreshed', False):
             notify_reservation_after_commit(booking)
@@ -751,7 +748,7 @@ class ReservationReplaceProviderView(APIView):
             _reservation_notice(booking, 'customer', '预约席位已超时',
                 '已有陪玩确认，请重新选择空出的席位' if confirmed else '有陪玩确认超时，请查看预约并重新选择空出的席位')
         if error:
-            return Response({'code': 409, 'msg': error})
+            return error_from_status(409, error)
         seat = booking.seats.get(number=number)
         if (not replayed and not (getattr(settings, 'RESERVATION_NOTICE_RECOVERY_ENABLED', False)
                  and getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False))
@@ -773,18 +770,18 @@ class ReservationQuoteView(APIView):
 
     def get(self, request, reservation_id: int):
         if _is_staff(request.account) and not staff_can(request.account, 'order:dispatch'):
-            return Response({'code': 403, 'msg': '无代派单权限'})
+            return error_from_status(403, '无代派单权限')
         reservation = _visible_reservation(request.account, reservation_id, for_action=True)
         if reservation is None:
-            return Response({'code': 404, 'msg': '预约不存在'})
+            return error_from_status(404, '预约不存在')
         if not _is_staff(request.account) and reservation.customer_account_id != request.account.pk:
-            return Response({'code': 403, 'msg': '仅预约所属玩家可查看报价'})
+            return error_from_status(403, '仅预约所属玩家可查看报价')
         from .reservation_clock import assert_clock_clear
         assert_clock_clear(reservation)
         if reservation.status != Reservation.Status.CONFIRMED:
-            return Response({'code': 409, 'msg': '仅已确认的预约可转订单'})
+            return error_from_status(409, '仅已确认的预约可转订单')
         if not reservation.customer_account_id or not reservation.provider_id:
-            return Response({'code': 400, 'msg': '预约账号资料不完整，请联系客服核对'})
+            return error_from_status(400, '预约账号资料不完整，请联系客服核对')
         from wallet.book_snapshot import read_addressed_wallet, read_wallet_book
         from wallet.services import get_wallet, WalletAddressingError
         from engagement.funding_wallet import funding_quote, parse_funding_selection
@@ -793,16 +790,16 @@ class ReservationQuoteView(APIView):
         try:
             selection_units = submitted_coin_units(request.query_params.get('coin_units_per_coin', LEGACY_COIN_UNITS))
         except ValueError as exc:
-            return Response({'code': 400, 'msg': str(exc)}, status=400)
+            return error_from_status(400, str(exc))
         gift, compensation = parse_funding_selection(request.query_params, units=selection_units)
         token = request.query_params.get('discount_selection_token')
         try:
             raw_coupon = request.query_params.get('user_coupon_id')
             coupon_id = serializers.IntegerField(min_value=1).run_validation(raw_coupon) if raw_coupon not in (None, '') else None
         except serializers.ValidationError:
-            return Response({'code': 400, 'msg': '优惠券编号无效'})
+            return error_from_status(400, '优惠券编号无效')
         if token and 'user_coupon_id' in request.query_params:
-            return Response({'code': 400, 'msg': '请通过优惠组合或优惠券编号选择，不可同时提交'})
+            return error_from_status(400, '请通过优惠组合或优惠券编号选择，不可同时提交')
         explicit_no_coupon = 'user_coupon_id' in request.query_params and coupon_id is None
         options = []
         discount_enabled = False
@@ -827,7 +824,7 @@ class ReservationQuoteView(APIView):
             if coupon_id is not None:
                 match = next((item for item in options if item['coupon_id'] == coupon_id), None)
                 if not match:
-                    return Response({'code': 400, 'msg': '优惠券不适用当前预约'})
+                    return error_from_status(400, '优惠券不适用当前预约')
                 token, coupon_id = match['selection_token'], None
             elif explicit_no_coupon:
                 token = next(item['selection_token'] for item in options if item['coupon_id'] is None)
@@ -839,7 +836,7 @@ class ReservationQuoteView(APIView):
             wallet = None if book_enabled else get_wallet(
                 account=reservation.customer_account, user=reservation.customer, create=False)
         except (ReservationError, WalletAddressingError) as exc:
-            return Response({'code': 400, 'msg': str(exc)})
+            return error_from_status(400, str(exc))
         if discount_enabled:
             for option in options:
                 if option['key'] == data.get('discount_option_key'):
@@ -848,7 +845,7 @@ class ReservationQuoteView(APIView):
         points_preview = None
         if 'preview_points_hundredths' in request.query_params:
             if not getattr(settings, 'POINTS_REDEMPTION_PREVIEW_ENABLED', False):
-                return Response({'code': 400, 'msg': '积分试算尚未开放'}, status=400)
+                return error_from_status(400, '积分试算尚未开放')
             try:
                 selected = serializers.IntegerField(min_value=0, max_value=2147483647).run_validation(
                     request.query_params.get('preview_points_hundredths'))
@@ -879,7 +876,7 @@ class ReservationQuoteView(APIView):
                         points_preview['checkout_test_only'] = False
 
             except (ValueError, serializers.ValidationError) as exc:
-                return Response({'code': 400, 'msg': _first_error(getattr(exc, 'detail', str(exc)))}, status=400)
+                return error_from_status(400, _first_error(getattr(exc, 'detail', str(exc))))
         funding_amount = (points_preview['estimated_payable_units'] if points_preview and points_preview.get('applicable')
                           else data['amount'])
         try:
@@ -955,17 +952,17 @@ class ReservationConvertView(APIView):
             ClubAccount.AccountType.BOSS,
             ClubAccount.AccountType.STAFF,
         ):
-            return Response({'code': 403, 'msg': '仅玩家或客服可转单'})
+            return error_from_status(403, '仅玩家或客服可转单')
         if _is_staff(account) and not staff_can(account, 'order:dispatch'):
-            return Response({'code': 403, 'msg': '无代派单权限'})
+            return error_from_status(403, '无代派单权限')
 
         if not isinstance(request.data, Mapping):
-            return Response({'code': 400, 'msg': '请提交预约转单参数'})
+            return error_from_status(400, '请提交预约转单参数')
         reservation = _visible_reservation(account, reservation_id, for_action=True)
         if reservation is None:
-            return Response({'code': 404, 'msg': '预约不存在'})
+            return error_from_status(404, '预约不存在')
         if not _is_staff(account) and reservation.customer_account_id != account.pk:
-            return Response({'code': 403, 'msg': '仅预约所属玩家可转单'})
+            return error_from_status(403, '仅预约所属玩家可转单')
         result = self._convert(request, reservation)
         if 'fundResult' in result.data:
             # A competing conversion may have held this request at a row lock.
@@ -974,13 +971,13 @@ class ReservationConvertView(APIView):
                 try:
                     account = account_for_claims(request.auth)
                 except TokenError:
-                    return Response({'code': 403, 'msg': '账号状态已变化，请重新登录'}, status=403)
+                    return error_from_status(403, '账号状态已变化，请重新登录')
             else:
                 account = ClubAccount.objects.filter(pk=account.pk, account_type=account.account_type,
                     business_cycle=account.business_cycle, is_active=True, can_login=True).first()
             if (not account or (account.account_type == ClubAccount.AccountType.BOSS and not account.license_membership_active)
                     or (_is_staff(account) and not staff_can(account, 'order:dispatch'))):
-                return Response({'code': 403, 'msg': '无权查看预约付款回执'}, status=403)
+                return error_from_status(403, '无权查看预约付款回执')
             from wallet.money import COIN_HUNDREDTHS
             saved_result = result.data['fundResult']
             receipt = saved_result.get('data') if isinstance(saved_result, Mapping) else None
@@ -988,7 +985,7 @@ class ReservationConvertView(APIView):
                     or isinstance(receipt, Mapping) and 'payment' in receipt):
                 return self._verify_payment_replay(account, reservation_id, receipt, result)
             if not _visible_reservation(account, reservation_id, for_action=True, check_deadline=False):
-                return Response({'code': 404, 'msg': '预约不存在'})
+                return error_from_status(404, '预约不存在')
         return result
 
     def _verify_payment_replay(self, account, reservation_id, receipt, result):
@@ -1002,7 +999,7 @@ class ReservationConvertView(APIView):
             with read_wallet_book() if settings.WALLET_BOOK_WRITE_GATE_ENABLED else nullcontext():
                 booking = _visible_reservation(account, reservation_id, for_action=True, check_deadline=False)
                 if not booking:
-                    return Response({'code': 404, 'msg': '预约不存在'})
+                    return error_from_status(404, '预约不存在')
                 if not isinstance(receipt, Mapping):
                     raise serializers.ValidationError('预约原付款凭证待核对')
                 saved_order = receipt.get('order')
@@ -1040,17 +1037,17 @@ class ReservationConvertView(APIView):
         account = request.account
         require_h5_order_entitlement(account)
         if 'preview_points_hundredths' in request.data:
-            return Response({'code': 400, 'msg': '积分数量需先报价并使用报价凭据确认'})
+            return error_from_status(400, '积分数量需先报价并使用报价凭据确认')
         if 'points_checkout_test_token' in request.data and not request.data.get('points_checkout_test_token'):
-            return Response({'code': 400, 'msg': '积分报价凭据无效，请重新报价'})
+            return error_from_status(400, '积分报价凭据无效，请重新报价')
 
         try:
             raw_coupon = request.data.get('user_coupon_id')
             coupon_id = serializers.IntegerField(min_value=1).run_validation(raw_coupon) if raw_coupon not in (None, '') else None
         except serializers.ValidationError:
-            return Response({'code': 400, 'msg': '优惠券编号无效'})
+            return error_from_status(400, '优惠券编号无效')
         if 'user_coupon_id' in request.data and request.data.get('discount_selection_token'):
-            return Response({'code': 400, 'msg': '请通过优惠组合或优惠券编号选择，不可同时提交'})
+            return error_from_status(400, '请通过优惠组合或优惠券编号选择，不可同时提交')
         from .account_fields import FIELDS
         game_fields = {}
         try:
@@ -1058,13 +1055,13 @@ class ReservationConvertView(APIView):
                 if field in request.data:
                     game_fields[field] = serializers.CharField(max_length=50, allow_blank=True).run_validation(request.data[field])
         except serializers.ValidationError:
-            return Response({'code': 400, 'msg': '游戏资料格式无效，请核对'})
+            return error_from_status(400, '游戏资料格式无效，请核对')
         confirmation = request.data.get('boss_confirmation', '')
         if _is_staff(account) and (game_fields or coupon_id is not None or request.data.get('points_checkout_test_token')
                                    or getattr(settings, 'BOSS_FUNDING_SELECTION_ENABLED', False)
                                    or getattr(settings, 'DISCOUNT_COMBINATIONS_PAYMENT_ENABLED', False)):
             if not isinstance(confirmation, str) or not 2 <= len(confirmation.strip()) <= 500:
-                return Response({'code': 400, 'msg': '请记录老板明确确认的付款选择'})
+                return error_from_status(400, '请记录老板明确确认的付款选择')
             confirmation = confirmation.strip()
         else:
             confirmation = ''
@@ -1076,7 +1073,7 @@ class ReservationConvertView(APIView):
             expected_amount = (serializers.IntegerField(min_value=0).run_validation(request.data['expected_amount'])
                                if 'expected_amount' in request.data else None)
         except (serializers.ValidationError, ValueError):
-            return Response({'code': 400, 'msg': '确认金额无效，请刷新报价'})
+            return error_from_status(400, '确认金额无效，请刷新报价')
         from engagement.funding_wallet import parse_funding_selection
         gift, compensation = parse_funding_selection(request.data, units=submitted_units or LEGACY_COIN_UNITS)
         expected_service = None
@@ -1084,7 +1081,7 @@ class ReservationConvertView(APIView):
             from .serializers import ExpectedServiceSerializer
             expected_serializer = ExpectedServiceSerializer(data=request.data['expected_service'])
             if not expected_serializer.is_valid():
-                return Response({'code': 400, 'msg': '商品确认信息无效，请刷新报价'})
+                return error_from_status(400, '商品确认信息无效，请刷新报价')
             expected_service = expected_serializer.validated_data
         from .serializers import OrderSerializer
 
@@ -1110,7 +1107,7 @@ class ReservationConvertView(APIView):
         except ReservationQuoteChanged as exc:
             return error_response(409, exc.code, str(exc))
         if code != 0:
-            return Response({'code': code, 'msg': msg})
+            return error_from_status(code, msg)
         order, response = paid
 
         notify_reservation_after_commit(reservation)

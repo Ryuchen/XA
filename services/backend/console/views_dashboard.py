@@ -28,6 +28,7 @@ from .serializers_wallet import pending_report_order_block_q
 from users.models import EscortProfile
 from wallet.models import ProviderReport, Transaction, Wallet, WithdrawRequest
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+from common.api_envelope import error_from_status
 
 
 User = get_user_model()
@@ -39,7 +40,7 @@ class DashboardView(APIView):
     def get(self, request):
         permissions = get_account_permissions(request.account)
         if "dashboard:view" not in permissions:
-            return Response({"code": 403, "msg": "无操作权限"}, status=403)
+            return error_from_status(403, "无操作权限")
         if "order:view" in permissions:
             expire_due_reservations()
         # The direct-payment domain is currently simulation-only and cannot
@@ -319,7 +320,7 @@ class PlayerDashboardView(APIView):
 
     def get(self, request):
         if "player_dashboard:view" not in get_user_permissions(request.account):
-            return Response({"code": 403, "msg": "无操作权限"}, status=403)
+            return error_from_status(403, "无操作权限")
 
         snapshot_at = timezone.now()
         order_qs = Order.objects.filter(payment_status__in=PAID_STATES, direct_payment__isnull=True)

@@ -18,7 +18,7 @@ from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
 from common.private_media import private_media_url
 from stores.db import transaction
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .voice_models import VoiceRecording
 from .voice_availability import MAX_BYTES, recording_available, recording_fingerprint
 
@@ -59,7 +59,7 @@ def _locked_provider(request):
 
 
 def _membership_changed():
-    return Response({'code': 409, 'msg': '陪玩身份已变化，请重新登录后管理录音'}, status=409)
+    return error_from_status(409, '陪玩身份已变化，请重新登录后管理录音')
 
 
 class VoiceRecordingListView(APIView):
@@ -69,12 +69,12 @@ class VoiceRecordingListView(APIView):
     @transaction.atomic
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可查看本人录音库'}, status=403)
+            return error_from_status(403, '仅陪玩可查看本人录音库')
         if not _locked_provider(request):
             return _membership_changed()
         raw_page = request.query_params.get('page', '1')
         if len(raw_page) > 6 or not raw_page.isascii() or not raw_page.isdigit() or not 1 <= int(raw_page) <= 100000:
-            return Response({'code': 400, 'msg': '页码无效'}, status=400)
+            return error_from_status(400, '页码无效')
         page = int(raw_page)
         rows = list(VoiceRecording.objects.filter(owner=request.account, deleted_at__isnull=True)[(page-1)*50:page*50+1])
         return Response({'code': 0, 'data': {'list': [recording_data(row, request) for row in rows[:50]],
@@ -86,27 +86,27 @@ class VoiceRecordingListView(APIView):
 
 def upload_recording(request):
     if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-        return Response({'code': 403, 'msg': '仅陪玩可上传录音'}, status=403)
+        return error_from_status(403, '仅陪玩可上传录音')
     upload = request.FILES.get('audio')
     request_id = request.data.get('client_request_id')
     if not valid_request_id(request_id):
-        return Response({'code': 400, 'msg': '上传请求编号无效，请重新选择录音'}, status=400)
+        return error_from_status(400, '上传请求编号无效，请重新选择录音')
     title = request.data.get('title', '')
     if not isinstance(title, str) or len(title.strip()) > 80:
-        return Response({'code': 400, 'msg': '录音名称不能超过 80 字'}, status=400)
+        return error_from_status(400, '录音名称不能超过 80 字')
     if not upload or not 0 < upload.size <= MAX_BYTES:
-        return Response({'code': 400, 'msg': '请选择不超过 10MB 的音频'}, status=400)
+        return error_from_status(400, '请选择不超过 10MB 的音频')
     suffix = Path(upload.name).suffix.lower()
     audio_format = FORMATS.get(suffix)
     if not audio_format:
-        return Response({'code': 400, 'msg': '请选择 MP3、M4A、WAV 或 OGG 音频'}, status=400)
+        return error_from_status(400, '请选择 MP3、M4A、WAV 或 OGG 音频')
     try:
         parsed = read_audio(upload)
         duration = float(parsed.info.length) if parsed is not None and isinstance(parsed, audio_format[0]) else 0
         if not math.isfinite(duration) or not 0 < duration <= 24 * 60 * 60:
             raise ValueError('invalid duration')
     except Exception:
-        return Response({'code': 400, 'msg': '音频无法读取，请检查文件格式'}, status=400)
+        return error_from_status(400, '音频无法读取，请检查文件格式')
     finally:
         upload.seek(0)
     digest = hashlib.sha256()
@@ -143,12 +143,12 @@ class VoiceRecordingResolveView(APIView):
     @transaction.atomic
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可查询本人上传'}, status=403)
+            return error_from_status(403, '仅陪玩可查询本人上传')
         if not _locked_provider(request):
             return _membership_changed()
         request_id = request.query_params.get('client_request_id')
         if not valid_request_id(request_id):
-            return Response({'code': 400, 'msg': '上传请求编号无效'}, status=400)
+            return error_from_status(400, '上传请求编号无效')
         row = VoiceRecording.objects.filter(owner=request.account, client_request_id=request_id).first()
         if row is None:
             # An in-flight transaction can still commit later; this is not a
@@ -165,13 +165,13 @@ class VoiceRecordingDeleteView(APIView):
 
     def delete(self, request, recording_id):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可管理录音'}, status=403)
+            return error_from_status(403, '仅陪玩可管理录音')
         with transaction.atomic():
             if not _locked_provider(request):
                 return _membership_changed()
             row = VoiceRecording.objects.select_for_update().filter(pk=recording_id, owner=request.account).first()
             if row is None:
-                return Response({'code': 404, 'msg': '录音不存在'}, status=404)
+                return error_from_status(404, '录音不存在')
             if not row.deleted_at:
                 row.deleted_at = timezone.now()
                 row.save(update_fields=['deleted_at'])

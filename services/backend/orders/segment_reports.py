@@ -21,6 +21,7 @@ from .models import (Order, OrderParticipationSegment, OrderSegmentReport, Order
                      OrderSegmentReportSubmission, OrderSegmentSubmissionImage, OrderTransferNegotiationEvidence)
 from .order_operation_receipts import order_receipt
 from .settlement import SettlementError
+from common.api_envelope import error_from_status
 
 
 def enabled():
@@ -274,73 +275,73 @@ class SegmentReportActionView(APIView):
     @order_receipt('order.segment-report', 'report', _fingerprint)
     def post(self, request, order_id):
         if not _entry_enabled(order_id):
-            return Response({'code':404, 'msg':'当前不支持逐段报单'})
+            return error_from_status(404, '当前不支持逐段报单')
         if request.account.account_type != 'PROVIDER':
-            return Response({'code':403, 'msg':'仅本人可操作履约报单'}, status=403)
+            return error_from_status(403, '仅本人可操作履约报单')
         if not request.data.get('client_request_id'):
-            return Response({'code':400, 'msg':'请使用请求编号提交'})
+            return error_from_status(400, '请使用请求编号提交')
         try:
             segment_id = serializers.IntegerField(min_value=1).run_validation(request.data.get('segment_id'))
         except serializers.ValidationError:
-            return Response({'code':400, 'msg':'请选择本人履约记录'})
+            return error_from_status(400, '请选择本人履约记录')
         action = request.data.get('action')
         if action not in ('open', 'upload', 'delete', 'submit', 'withdraw'):
-            return Response({'code':400, 'msg':'报单操作无效'})
+            return error_from_status(400, '报单操作无效')
         from contextlib import ExitStack
         with transaction.atomic(), ExitStack() as scopes:
             order = Order.objects.select_for_update().filter(pk=order_id).first()
             if not order:
-                return Response({'code':409, 'msg':'订单当前不支持逐段报单'}, status=409)
+                return error_from_status(409, '订单当前不支持逐段报单')
             order = enter_points_report_scope(scopes, order)
             if not supports(order):
-                return Response({'code':409, 'msg':'订单当前不支持逐段报单'}, status=409)
+                return error_from_status(409, '订单当前不支持逐段报单')
             if order.settled_at:
-                return Response({'code':409, 'msg':'订单已结算，报单不可再修改'}, status=409)
+                return error_from_status(409, '订单已结算，报单不可再修改')
             segment = OrderParticipationSegment.objects.select_for_update().filter(pk=segment_id,
                 attribution__order=order, attribution__status='ACTIVE', provider_account=request.account,
                 started_at__isnull=False).first()
             if not segment or (segment.released_at and not segment.original_share):
-                return Response({'code':404, 'msg':'本人可报单的履约记录不存在'}, status=404)
+                return error_from_status(404, '本人可报单的履约记录不存在')
             if (getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False)
                     and segment.provider_business_cycle != request.account.business_cycle):
-                return Response({'code':409, 'msg':'履约记录来源周期待核对'}, status=409)
+                return error_from_status(409, '履约记录来源周期待核对')
             report = OrderSegmentReport.objects.select_for_update().filter(segment=segment).first()
             if action == 'open' and not report:
                 report = OrderSegmentReport.objects.create(segment=segment)
             if not report:
-                return Response({'code':400, 'msg':'请先创建本次履约报单'})
+                return error_from_status(400, '请先创建本次履约报单')
             latest = _latest(report)
             if ((report.version == 0 and (latest is not None or report.status != 'DRAFT'))
                     or (report.version > 0 and (not latest or latest.version != report.version
                         or (report.status == 'DRAFT' and latest.status != 'WITHDRAWN')
                         or (report.status != 'DRAFT' and latest.status != report.status)))):
-                return Response({'code':409, 'msg':'报单版本记录不完整，请联系客服核对'}, status=409)
+                return error_from_status(409, '报单版本记录不完整，请联系客服核对')
             if action in ('upload', 'delete', 'submit') and report.status not in ('DRAFT','REJECTED'):
-                return Response({'code':409, 'msg':'当前报单不可修改，请刷新核对'}, status=409)
+                return error_from_status(409, '当前报单不可修改，请刷新核对')
             if action == 'upload':
                 try:
                     image = serializers.ImageField().run_validation(request.FILES.get('image'))
                 except (serializers.ValidationError, DjangoValidationError):
-                    return Response({'code':400, 'msg':'请上传有效战绩截图'})
+                    return error_from_status(400, '请上传有效战绩截图')
                 if report.draft_images.filter(active=True).count() >= 9:
-                    return Response({'code':400, 'msg':'战绩截图最多上传 9 张'})
+                    return error_from_status(400, '战绩截图最多上传 9 张')
                 OrderSegmentReportImage.objects.create(report=report, image=image)
             elif action == 'delete':
                 try:
                     image_id = serializers.IntegerField(min_value=1).run_validation(request.data.get('image_id'))
                 except serializers.ValidationError:
-                    return Response({'code':400, 'msg':'请选择战绩截图'})
+                    return error_from_status(400, '请选择战绩截图')
                 image = report.draft_images.filter(pk=image_id, active=True).first()
                 if not image:
-                    return Response({'code':404, 'msg':'截图不存在'}, status=404)
+                    return error_from_status(404, '截图不存在')
                 image.active = False; image.save(update_fields=['active'])
             elif action == 'submit':
                 try:
                     version = serializers.IntegerField(min_value=0).run_validation(request.data.get('version'))
                 except serializers.ValidationError:
-                    return Response({'code':400, 'msg':'报单版本无效'})
+                    return error_from_status(400, '报单版本无效')
                 if version != report.version:
-                    return Response({'code':409, 'msg':'报单已更新，请刷新核对'}, status=409)
+                    return error_from_status(409, '报单已更新，请刷新核对')
                 try:
                     clock = require_clock()
                     if not segment.released_at and order.status != Order.Status.COMPLETED:
@@ -348,14 +349,14 @@ class SegmentReportActionView(APIView):
 
                         if (segment.provider_business_cycle != request.account.business_cycle
                                 or not can_review_incoming_segment(order, segment, clock.at)):
-                            return Response({'code':400, 'msg':'本次履约结束后才能提交报单'})
+                            return error_from_status(400, '本次履约结束后才能提交报单')
                 except ClockUnavailable:
-                    return Response({'code':503, 'msg':'门店数据库时钟不可用，报单未提交'}, status=503)
+                    return error_from_status(503, '门店数据库时钟不可用，报单未提交')
                 except SettlementError as exc:
-                    return Response({'code':409, 'msg':str(exc)}, status=409)
+                    return error_from_status(409, str(exc))
                 images = list(report.draft_images.filter(active=True).order_by('pk'))
                 if not segment.entry_image or not segment.completion_image or not images:
-                    return Response({'code':400, 'msg':'请补齐本次入队、结单及战绩截图'})
+                    return error_from_status(400, '请补齐本次入队、结单及战绩截图')
                 submission = OrderSegmentReportSubmission.objects.create(report=report, version=report.version + 1,
                     status='PENDING', entry_image=segment.entry_image.name, completion_image=segment.completion_image.name,
                     submitted_at=clock.at)
@@ -368,10 +369,10 @@ class SegmentReportActionView(APIView):
                 try:
                     version = serializers.IntegerField(min_value=1).run_validation(request.data.get('version'))
                 except serializers.ValidationError:
-                    return Response({'code':400, 'msg':'报单版本无效'})
+                    return error_from_status(400, '报单版本无效')
                 latest = _latest(report)
                 if report.status != 'PENDING' or not latest or latest.version != version or latest.status != 'PENDING':
-                    return Response({'code':409, 'msg':'报单状态已变化，请刷新核对'}, status=409)
+                    return error_from_status(409, '报单状态已变化，请刷新核对')
                 latest.status = 'WITHDRAWN'; latest.save(update_fields=['status'])
                 report.status = 'DRAFT'; report.save(update_fields=['status', 'updated_at'])
             from .notifier import notify_order_update
@@ -386,16 +387,16 @@ class SegmentReportReviewView(APIView):
 
     def post(self, request, order_id, segment_id):
         if not _entry_enabled(order_id):
-            return Response({'code':404, 'msg':'当前不支持逐段报单'})
+            return error_from_status(404, '当前不支持逐段报单')
         if not is_console_account(request.account) or 'report:audit' not in get_account_permissions(request.account):
-            return Response({'code':403, 'msg':'无报单审核权限'}, status=403)
+            return error_from_status(403, '无报单审核权限')
         action, remark = request.data.get('action'), request.data.get('remark', '')
         if action not in ('approve','reject') or not isinstance(remark, str) or len(remark) > 500 or (action == 'reject' and len(remark.strip()) < 2):
-            return Response({'code':400, 'msg':'请选择审核结果；驳回时须填写原因'})
+            return error_from_status(400, '请选择审核结果；驳回时须填写原因')
         try:
             version = serializers.IntegerField(min_value=1).run_validation(request.data.get('version'))
         except serializers.ValidationError:
-            return Response({'code':400, 'msg':'报单版本无效'})
+            return error_from_status(400, '报单版本无效')
         lifecycle_provider = None
         if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
             from club_accounts.models import ClubAccount
@@ -404,12 +405,12 @@ class SegmentReportReviewView(APIView):
             lifecycle_provider = ClubAccount.objects.filter(pk=owner_id,
                 account_type=ClubAccount.AccountType.PROVIDER).first()
             if lifecycle_provider is None:
-                return Response({'code':409, 'msg':'报单陪玩归属待核对'}, status=409)
+                return error_from_status(409, '报单陪玩归属待核对')
             from club_accounts.provider_lifecycle import ensure_provider_lifecycle, ProviderLifecycleError
             try:
                 ensure_provider_lifecycle(lifecycle_provider)
             except ProviderLifecycleError:
-                return Response({'code':503, 'msg':'报单陪玩账号状态暂不可核验'}, status=503)
+                return error_from_status(503, '报单陪玩账号状态暂不可核验')
         from contextlib import ExitStack
         with transaction.atomic(), ExitStack() as scopes:
             if lifecycle_provider:
@@ -417,41 +418,41 @@ class SegmentReportReviewView(APIView):
                 try:
                     lock_provider_operation(lifecycle_provider)
                 except ProviderLifecycleError:
-                    return Response({'code':503, 'msg':'报单陪玩账号状态暂不可核验'}, status=503)
+                    return error_from_status(503, '报单陪玩账号状态暂不可核验')
             order = Order.objects.select_for_update().filter(pk=order_id).first()
             if not order:
-                return Response({'code':409, 'msg':'订单当前不支持逐段审核'}, status=409)
+                return error_from_status(409, '订单当前不支持逐段审核')
             order = enter_points_report_scope(scopes, order)
             if not supports(order):
-                return Response({'code':409, 'msg':'订单当前不支持逐段审核'}, status=409)
+                return error_from_status(409, '订单当前不支持逐段审核')
             segment = OrderParticipationSegment.objects.select_for_update().filter(pk=segment_id, attribution__order=order).first()
             if lifecycle_provider and (not segment or segment.provider_account_id != lifecycle_provider.pk
                     or segment.provider_business_cycle != lifecycle_provider.business_cycle
                     or not ClubAccount.objects.filter(pk=lifecycle_provider.pk,
                         account_type=ClubAccount.AccountType.PROVIDER,
                         business_cycle=lifecycle_provider.business_cycle).exists()):
-                return Response({'code':409, 'msg':'报单陪玩归属或账号周期已变化，请重新核对'}, status=409)
+                return error_from_status(409, '报单陪玩归属或账号周期已变化，请重新核对')
             report = OrderSegmentReport.objects.select_for_update().filter(segment=segment).first() if segment else None
             latest = _latest(report)
             if (not report or report.status != 'PENDING' or report.version != version
                     or not latest or latest.version != version or latest.status != 'PENDING'):
-                return Response({'code':409, 'msg':'报单状态已变化，请刷新核对'}, status=409)
+                return error_from_status(409, '报单状态已变化，请刷新核对')
             try:
                 clock = require_clock()
                 if action == 'approve' and not segment.released_at and order.status != Order.Status.COMPLETED:
                     from .dual_hourly_transfer_plan import can_review_incoming_segment
 
                     if not can_review_incoming_segment(order, segment, clock.at):
-                        return Response({'code':409, 'msg':'本次履约结束后才能通过报单'}, status=409)
+                        return error_from_status(409, '本次履约结束后才能通过报单')
                 verify(order, 'SUBMISSION', latest.pk, 'SUBMIT', latest.submitted_at, clock)
                 if clock.at < latest.submitted_at:
                     raise ClockConflict('报单提交时间晚于当前数据库时间，需核对')
             except ClockUnavailable:
-                return Response({'code':503, 'msg':'门店数据库时钟不可用，审核未记录'}, status=503)
+                return error_from_status(503, '门店数据库时钟不可用，审核未记录')
             except ClockConflict:
-                return Response({'code':409, 'msg':'原报单时钟证据待核对，不能审核'}, status=409)
+                return error_from_status(409, '原报单时钟证据待核对，不能审核')
             except SettlementError as exc:
-                return Response({'code':409, 'msg':str(exc)}, status=409)
+                return error_from_status(409, str(exc))
             latest.status = 'APPROVED' if action == 'approve' else 'REJECTED'
             latest.reviewed_at = clock.at; latest.reviewer = request.account; latest.review_remark = remark.strip()
             latest.save(update_fields=['status','reviewed_at','reviewer','review_remark'])

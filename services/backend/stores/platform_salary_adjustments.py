@@ -13,6 +13,7 @@ from .models import (PlatformAuditEvent, PlatformSalaryAdjustment, PlatformSalar
                      PlatformSalaryConfirmation, PlatformSalaryPeriod)
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
 from .platform_salary import amount, can_access, locked_actor_and_target, month_value
+from common.api_envelope import error_from_status
 
 
 def next_month(value):
@@ -70,7 +71,7 @@ class PlatformSalaryAdjustmentView(APIView):
 
     def get(self, request):
         if not can_access(request, 'platform_salary:view'):
-            return Response({'code': 403, 'msg': '无平台薪资权限'}, status=403)
+            return error_from_status(403, '无平台薪资权限')
         from .finance_paging import descending_created
         rows = descending_created(PlatformSalaryAdjustment.objects.select_related('original'))
         response = Response({'code': 0, 'data': {'results': [serialize_adjustment(row) for row in rows]}})
@@ -79,7 +80,7 @@ class PlatformSalaryAdjustmentView(APIView):
 
     def post(self, request):
         if not can_access(request, 'platform_salary:configure'):
-            return Response({'code': 403, 'msg': '无平台薪资配置权限'}, status=403)
+            return error_from_status(403, '无平台薪资配置权限')
         try:
             if set(request.data) != {'request_id', 'account_id', 'original_month', 'kind', 'amount_fen', 'reason', 'deduction_source'}:
                 raise ValueError('调整信息不完整')
@@ -102,13 +103,13 @@ class PlatformSalaryAdjustmentView(APIView):
                     if (existing.account_id != target.pk or existing.original.month != original_month
                             or existing.kind != kind or existing.amount_fen != value or existing.reason != reason
                             or existing.deduction_source != source):
-                        return Response({'code': 409, 'msg': '请求编号已用于其他调整'}, status=409)
+                        return error_from_status(409, '请求编号已用于其他调整')
                     return Response({'code': 0, 'data': serialize_adjustment(existing)})
                 if hasattr(target, 'salary_separation'):
-                    return Response({'code': 409, 'msg': '该人员已离职结清，不能新增工资调整'}, status=409)
+                    return error_from_status(409, '该人员已离职结清，不能新增工资调整')
                 original = PlatformSalaryConfirmation.objects.filter(account=target, month=original_month).first()
                 if not original or not PlatformSalaryPeriod.objects.filter(month=original_month, closed_at__isnull=False).exists():
-                    return Response({'code': 409, 'msg': '原月份须已有该人员已关账工资快照'}, status=409)
+                    return error_from_status(409, '原月份须已有该人员已关账工资快照')
                 due = first_open_month(original_month, target)
                 row = PlatformSalaryAdjustment.objects.create(request_id=request_id, account=target, original=original,
                     kind=kind, amount_fen=value, due_month=due, reason=reason, deduction_source=source, created_by=actor)
@@ -119,6 +120,6 @@ class PlatformSalaryAdjustmentView(APIView):
                             'deduction_source': source, 'reason': reason})
             return Response({'code': 0, 'data': serialize_adjustment(row)})
         except (ValueError, TypeError, AttributeError) as exc:
-            return Response({'code': 400, 'msg': str(exc) or '调整信息无效'}, status=400)
+            return error_from_status(400, str(exc) or '调整信息无效')
         except (PermissionError, TokenError):
-            return Response({'code': 403, 'msg': '无平台薪资配置权限'}, status=403)
+            return error_from_status(403, '无平台薪资配置权限')

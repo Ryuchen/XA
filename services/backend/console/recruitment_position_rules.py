@@ -16,6 +16,7 @@ from common.canonical_json import digest
 from .models import AdminAuditLog
 from .pagination import ConsolePagination
 from .permissions import HasConsolePerm, IsConsoleUser, get_account_permissions, is_console_account
+from common.api_envelope import error_from_status
 SCOPE = 'recruitment.position'
 WRITE_PERMISSIONS = ('recruitment:view', 'recruitment:config')
 CODE = re.compile(POSITION_CODE_PATTERN)
@@ -41,7 +42,7 @@ def _require_store(request):
 def _result(rule, **extra):
     return Response({'code': 0, 'data': {**_data(rule), **extra}}, headers={'Cache-Control': 'no-store'})
 def _conflict(message):
-    return Response({'code': 409, 'msg': message}, status=409)
+    return error_from_status(409, message)
 class RecruitmentPositionRulesListView(APIView):
     permission_classes = [IsConsoleUser, HasConsolePerm]
     default_perm = 'recruitment:view'
@@ -67,7 +68,7 @@ class RecruitmentPositionRulesView(APIView):
             rules = rules.filter(version=version)
         rule = rules.order_by('-version').first()
         if rule is None:
-            return Response({'code': 404, 'msg': '岗位或规则版本不存在'}, status=404)
+            return error_from_status(404, '岗位或规则版本不存在')
         return _result(rule)
     @api_lock_conflict
     def put(self, request, code):

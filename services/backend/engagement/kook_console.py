@@ -3,6 +3,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from console.permissions import HasConsolePerm
 from .models import KookPointsConfig,KookBinding
+from common.api_envelope import error_from_status
 
 
 class KookPointsStatusView(APIView):
@@ -100,14 +101,14 @@ class KookPointsConfigView(APIView):
                         and row.checkin_channel_id == data['checkin_channel_id']
                         and row.daily_checkin_points == data.get('daily_checkin_points', row.daily_checkin_points))
                     if not same_config:
-                        return Response({'code': 409, 'msg': '草稿已发布，其他配置请刷新后修改'}, status=409)
+                        return error_from_status(409, '草稿已发布，其他配置请刷新后修改')
                     result = self.data(row)
                     result['online_rule_published'] = {'revision': published.revision,
                         'window_ms': published.window_ms, 'points': published.points,
                         'effective_at': published.effective_at}
                     return Response({'code': 0, 'data': result})
             if row.revision != data['revision']:
-                return Response({'code': 409, 'msg': '配置已变更，请刷新重试'}, status=409)
+                return error_from_status(409, '配置已变更，请刷新重试')
             if data['enabled']:
                 outcome, _ = check_new_benefits('CHECKIN')
                 if outcome == 'UNKNOWN':

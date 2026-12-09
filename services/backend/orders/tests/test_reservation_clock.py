@@ -354,7 +354,7 @@ class ReservationClockWorkflowTest(ReservationApiTestBase):
                 {'client_request_id': 'crossed-before-debit'}, format='json')
         # Conversion retains the established HTTP-200 business envelope; the
         # durable clock conflict is the non-zero business code and no funds write.
-        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.status_code, 409, response.data)
         self.assertEqual(response.data['code'], 409, response.data)
         self.assertEqual(conversion.clock_receipts.get(action='CONVERT_CHECK').review_reason,
                          'CROSSED_CUTOFF')

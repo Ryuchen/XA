@@ -21,7 +21,7 @@ from stores.db import transaction
 from wallet.book_write_gate import admit_wallet_write
 from wallet.services import WalletAddressingError, get_wallet
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import PasswordLoginChallenge, ProviderRegistration
 from .sms_transport import SmsUnavailable, send_verification_code
 
@@ -222,21 +222,21 @@ class PasswordLoginView(APIView):
 
     def post(self, request):
         if not isinstance(request.data, Mapping):
-            return Response({'code': 400, 'msg': '登录请求格式不正确'}, status=400)
+            return error_from_status(400, '登录请求格式不正确')
         audience = request.data.get('audience', 'provider')
         if audience not in ('boss', 'provider'):
-            return Response({'code': 400, 'msg': '登录端类型无效'}, status=400)
+            return error_from_status(400, '登录端类型无效')
         username = request.data.get('username') or ''
         password = request.data.get('password') or ''
         if not isinstance(username, str) or not isinstance(password, str) or len(username) > 200 or len(password) > 4096:
-            return Response({'code': 400, 'msg': '账号和密码格式不正确'}, status=400)
+            return error_from_status(400, '账号和密码格式不正确')
         username = username.strip()
         if not username or not password:
-            return Response({'code': 400, 'msg': '请输入账号和密码'})
+            return error_from_status(400, '请输入账号和密码')
         account_type = ClubAccount.AccountType.BOSS if audience == 'boss' else ClubAccount.AccountType.PROVIDER
         if audience == 'provider' and ProviderRegistration.objects.filter(
                 username__iexact=username).exclude(status='APPROVED').exists():
-            return Response({'code': 403, 'msg': '注册申请尚未通过，请查询审核结果'}, status=403)
+            return error_from_status(403, '注册申请尚未通过，请查询审核结果')
         account = authenticate_account(username, password, account_type=account_type)
         if account is None:
             legacy_user = authenticate(request=request, username=username, password=password)
@@ -245,9 +245,9 @@ class PasswordLoginView(APIView):
             except (IntegrityError, WalletAddressingError):
                 return error_response(409, 'LEGACY_WALLET_REVIEW', '原账号或钱包归属待核对')
         if account is None:
-            return Response({'code': 400, 'msg': '账号或密码错误'})
+            return error_from_status(400, '账号或密码错误')
         if not account.is_active or not account.can_login:
-            return Response({'code': 403, 'msg': '账号已被禁用'}, status=403)
+            return error_from_status(403, '账号已被禁用')
         from club_accounts.models import OtpCredential
         from club_accounts.otp import otp_login_gate
         use_sms = request.data.get('verificationMethod') == 'sms' or bool(request.data.get('smsChallenge'))
@@ -290,23 +290,23 @@ class PasswordView(APIView):
 
         account = request.account
         if account.account_type != ClubAccount.AccountType.BOSS:
-            return Response({'code': 403, 'msg': '当前端仅支持老板账号设置登录密码'}, status=403)
+            return error_from_status(403, '当前端仅支持老板账号设置登录密码')
         if not account.is_phone_verified:
-            return Response({'code': 400, 'msg': '请先完成手机号验证，再设置登录密码'}, status=400)
+            return error_from_status(400, '请先完成手机号验证，再设置登录密码')
         username = str(request.data.get('username') or account.username).strip()
         password = request.data.get('password') or ''
         if not re.fullmatch(r'[A-Za-z0-9_.-]{3,32}', username):
-            return Response({'code': 400, 'msg': '登录账号须为 3–32 位字母、数字、点、下划线或短横线'})
+            return error_from_status(400, '登录账号须为 3–32 位字母、数字、点、下划线或短横线')
         if not valid_boss_password(password):
-            return Response({'code': 400, 'msg': '登录密码须为 8–128 位'})
+            return error_from_status(400, '登录密码须为 8–128 位')
         if ClubAccount.objects.filter(username=username).exclude(pk=account.pk).exists():
-            return Response({'code': 409, 'msg': '该登录账号已被使用，请更换'}, status=409)
+            return error_from_status(409, '该登录账号已被使用，请更换')
         with transaction.atomic():
             locked = ClubAccount.objects.select_for_update().get(pk=account.pk)
             if locked.boss_session_generation != account.boss_session_generation:
-                return Response({'code': 401, 'msg': '登录已失效，请重新登录'}, status=401)
+                return error_from_status(401, '登录已失效，请重新登录')
             if not locked.is_phone_verified:
-                return Response({'code': 400, 'msg': '手机号验证状态已变化，请重新验证'}, status=400)
+                return error_from_status(400, '手机号验证状态已变化，请重新验证')
             locked.username = username
             locked.set_password(password)
             locked.save(update_fields=['username', 'password', 'updated_at'])

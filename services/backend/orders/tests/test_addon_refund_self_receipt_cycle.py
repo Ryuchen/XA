@@ -129,7 +129,7 @@ class AddonRefundSelfReceiptCycleTests(TransactionTestCase):
                     try:
                         denied = self.read_during_change(store, reader, path, original, account.pk, changes)
                         self.assertEqual(denied.status_code, 403, denied.data)
-                        self.assertEqual(denied.json(), {'code': 403, 'msg': '账号状态已变化，请重新登录'})
+                        self.assertEqual(denied.json(), {'code': 403, 'errorCode': 'FORBIDDEN', 'msg': '账号状态已变化，请重新登录'})
                         next_read = self.read_only(store, reader, path)
                         self.assertEqual(next_read.status_code, 401, next_read.data)
                         self.assertNotIn('data', next_read.json())

@@ -21,7 +21,7 @@ from wallet.models import IncomeHold, Transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
 
 from common.canonical_json import digest
-from common.api_envelope import json_response
+from common.api_envelope import json_response, error_from_status
 from .addon_funding_models import OrderAddonSettlement, OrderSegmentAddonSettlement
 from .addon_payment_models import OrderAddonPayment
 from .models import (
@@ -948,9 +948,9 @@ class SettlementBreakdownView(APIView):
     def get(self, request, order_id):
         account = request.account
         if account.account_type != ClubAccount.AccountType.PROVIDER:
-            return json_response({'code': 403, 'msg': '仅陪玩账号可查看逐段收益'}, status=403)
+            return error_from_status(403, '仅陪玩账号可查看逐段收益')
         if not _positive_id(order_id):
-            return json_response({'code': 404, 'msg': '订单不存在或无权查看'}, status=404)
+            return error_from_status(404, '订单不存在或无权查看')
         ownership = Q(provider_account=account) | Q(providers__provider_account=account) \
             | Q(original_attribution__segments__provider_account=account)
         order = Order.objects.filter(pk=order_id).filter(ownership).distinct().first()
@@ -961,11 +961,11 @@ class SettlementBreakdownView(APIView):
                 | Q(providers__provider_account__isnull=True, providers__provider=legacy_user)
             ).distinct().first()
         if order is None:
-            return json_response({'code': 404, 'msg': '订单不存在或无权查看'}, status=404)
+            return error_from_status(404, '订单不存在或无权查看')
         try:
             data = build_settlement_breakdown(order, account, legacy_user=legacy_user)
         except PermissionError as exc:
-            return json_response({'code': 403, 'msg': str(exc)}, status=403)
+            return error_from_status(403, str(exc))
         # Settlement verification may wait for other transactions before finishing the read.
         authenticator = request.successful_authenticator
         if isinstance(authenticator, ClubAccountAuthentication):

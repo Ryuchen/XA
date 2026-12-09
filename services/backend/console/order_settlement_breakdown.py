@@ -11,6 +11,7 @@ from orders.addon_payment_models import OrderAddonPayment
 from orders.models import Order, OrderProvider
 from orders.settlement_breakdown import build_settlement_breakdown
 from stores.context import current_store
+from common.api_envelope import error_from_status
 
 
 class StaffSettlementBreakdownPermission(BasePermission):
@@ -62,10 +63,10 @@ class StaffOrderSettlementBreakdownView(APIView):
 
     def get(self, request, order_id):
         if current_store() is None or type(order_id) is not int or order_id <= 0:
-            return Response({'code': 404, 'msg': '订单不存在或无权查看'}, status=404)
+            return error_from_status(404, '订单不存在或无权查看')
         order = Order.objects.filter(pk=order_id).first()
         if order is None:
-            return Response({'code': 404, 'msg': '订单不存在或无权查看'}, status=404)
+            return error_from_status(404, '订单不存在或无权查看')
         accounts, legacy_users, unresolved_legacy = _provider_scope(order)
         providers = [build_settlement_breakdown(order, account, legacy_user=legacy_users.get(account.pk))
                      for account in accounts]

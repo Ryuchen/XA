@@ -20,7 +20,7 @@ from users.models import EscortLevel
 from stores.context import store_context
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused, admit_wallet_write
 from wallet.money import LEGACY_COIN_UNITS
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import Store
 from .platform_store_setup import PlatformSetupBase, SetupError, _store
 
@@ -64,7 +64,7 @@ class PlatformSetupCatalogView(PlatformSetupBase):
         if not self.allowed(request):
             return self.denied()
         if kind not in KINDS:
-            return Response({'code': 404, 'msg': '目录类型不存在'}, status=404)
+            return error_from_status(404, '目录类型不存在')
         try:
             store = _store(pk)
             model, serializer_type = KINDS[kind]
@@ -80,7 +80,7 @@ class PlatformSetupCatalogView(PlatformSetupBase):
         except SetupError as exc:
             return error_response(exc.status, exc.code, str(exc))
         except DatabaseError:
-            return Response({'code': 503, 'msg': '门店商品目录暂不可读取'}, status=503)
+            return error_from_status(503, '门店商品目录暂不可读取')
 
     def put(self, request, pk, kind):
         if not self.allowed(request):
@@ -91,7 +91,7 @@ class PlatformSetupCatalogView(PlatformSetupBase):
                 or (request.data['id'] is not None and
                     (type(request.data['id']) is not int or request.data['id'] <= 0))
                 or not isinstance(request.data['configuration'], Mapping)):
-            return Response({'code': 400, 'msg': '请填写目录类型、版本、目标和配置'}, status=400)
+            return error_from_status(400, '请填写目录类型、版本、目标和配置')
 
         def change(store, actor, operation_id):
             if store.status != Store.Status.CONFIGURING:

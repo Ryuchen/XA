@@ -4,6 +4,7 @@ from rest_framework.response import Response
 from stores.db import transaction
 from .models import WithdrawalNoticeDelivery
 from wallet.withdraw_notifications import OWNER_REVIEW_REASON
+from common.api_envelope import error_from_status
 
 
 def _data(row):
@@ -34,7 +35,7 @@ def list_reviews(request):
         page = max(1, int(request.query_params.get('page', 1)))
         size = max(1, min(100, int(request.query_params.get('page_size', 20))))
     except (TypeError, ValueError):
-        return Response({'code': 400, 'msg': '分页参数无效'}, status=400)
+        return error_from_status(400, '分页参数无效')
     query = WithdrawalNoticeDelivery.objects.filter(
         skipped_reason=OWNER_REVIEW_REASON, message__isnull=True
     ).select_related('withdrawal', 'platform_event').order_by('-pk')
@@ -47,29 +48,29 @@ def list_reviews(request):
 def detail(notice_id):
     row = WithdrawalNoticeDelivery.objects.select_related('withdrawal', 'platform_event').filter(pk=notice_id).first()
     if not row or not _source(row):
-        return Response({'code': 404, 'msg': '提现通知不存在'}, status=404)
+        return error_from_status(404, '提现通知不存在')
     return Response({'code': 0, 'data': _data(row)})
 
 
 def act(request, notice_id):
     if set(request.data.keys()) - {'action', 'reason', 'expected_note'}:
-        return Response({'code': 400, 'msg': '不可修改原收件账号、周期或来源'}, status=400)
+        return error_from_status(400, '不可修改原收件账号、周期或来源')
     action, reason, expected = (request.data.get(name) for name in ('action', 'reason', 'expected_note'))
     if (action not in ('recheck', 'dismiss') or not isinstance(reason, str)
             or not 2 <= len(reason.strip()) <= 255 or not isinstance(expected, str)):
-        return Response({'code': 400, 'msg': '请选择处理方式并填写原因及当前待核对说明'}, status=400)
+        return error_from_status(400, '请选择处理方式并填写原因及当前待核对说明')
     if action == 'recheck' and not getattr(settings, 'WITHDRAWAL_NOTICE_RECOVERY_ENABLED', False):
-        return Response({'code': 409, 'msg': '提现通知恢复尚未启用'}, status=409)
+        return error_from_status(409, '提现通知恢复尚未启用')
     with transaction.atomic():
         row = WithdrawalNoticeDelivery.objects.select_related('withdrawal', 'platform_event').select_for_update().filter(
             pk=notice_id).first()
         source = _source(row) if row else None
         if not row or not source:
-            return Response({'code': 404, 'msg': '提现通知不存在'}, status=404)
+            return error_from_status(404, '提现通知不存在')
         if row.message_id or row.skipped_reason != OWNER_REVIEW_REASON or expected != row.skipped_reason:
-            return Response({'code': 409, 'msg': '通知状态已变化，请刷新后处理'}, status=409)
+            return error_from_status(409, '通知状态已变化，请刷新后处理')
         if action == 'recheck' and (not row.withdrawal.account_id or not row.withdrawal.account_business_cycle):
-            return Response({'code': 409, 'msg': '原收件账号或周期未记录，无法重核'}, status=409)
+            return error_from_status(409, '原收件账号或周期未记录，无法重核')
         if action == 'dismiss':
             row.skipped_reason = '经后台核对结束提醒'
             row.save(update_fields=['skipped_reason'])

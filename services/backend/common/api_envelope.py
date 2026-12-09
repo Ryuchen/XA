@@ -73,6 +73,35 @@ def fail(message, status=400, *, code):
     """
     return error_response(status, code, message)
 
+
+#: 旧接口迁移期的缺省业务码：按 HTTP 状态给一个稳定的名字。
+#: 前端真正要按业务分支的接口，仍应在调用点显式传自己的 code。
+STATUS_ERROR_CODES = {
+    400: 'BAD_REQUEST',
+    401: 'UNAUTHORIZED',
+    403: 'FORBIDDEN',
+    404: 'NOT_FOUND',
+    405: 'METHOD_NOT_ALLOWED',
+    409: 'CONFLICT',
+    410: 'GONE',
+    413: 'PAYLOAD_TOO_LARGE',
+    422: 'UNPROCESSABLE_ENTITY',
+    429: 'TOO_MANY_REQUESTS',
+    500: 'SERVER_ERROR',
+    503: 'SERVICE_UNAVAILABLE',
+}
+
+
+def error_from_status(status, message, **extra):
+    """旧接口迁移用：按 HTTP 状态给缺省业务码的错误响应。
+
+    迁移前的写法是 `Response({'code': 400, 'msg': ...})`（不少还漏了 `status`，
+    于是浏览器收到 200、只在 body 里写 400）。迁移时统一改成这个函数：`code` 与
+    HTTP 状态一致，`errorCode` 取状态对应的缺省名，前端只需按状态处理就能工作。
+    业务上需要区分「哪种 409」的接口，再在调用点改用 `error_response(status, '具体码', ...)`。
+    """
+    return error_response(status, STATUS_ERROR_CODES.get(status, 'ERROR'), message, **extra)
+
 class NoStoreCacheMixin:
     """敏感视图统一不回缓存。
 

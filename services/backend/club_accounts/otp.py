@@ -14,6 +14,7 @@ from django.utils import timezone
 from django.utils.crypto import salted_hmac
 from rest_framework.response import Response
 from .models import ClubAccount, OtpCredential, OtpLoginChallenge
+from common.api_envelope import error_response
 
 def otp_required(account):
     return settings.LOGIN_OTP_REQUIRED and account.account_type in ('STAFF','PROVIDER')
@@ -70,7 +71,7 @@ def consume_bound_otp(credential, code):
     raise ValueError('动态验证码错误、已使用或已过期')
 
 def _failure(message):
-    return Response({'code':400,'msg':message,'errorCode':'OTP_INVALID'})
+    return error_response(400, 'OTP_INVALID', message)
 
 def _challenge_fingerprint(account, *, setup_only=False):
     value = account.password

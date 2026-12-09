@@ -5,7 +5,7 @@ from rest_framework.response import Response
 from stores.db import transaction
 from wallet.book_write_gate import WalletBookWritePaused, admit_wallet_write
 from wallet.models import WithdrawalRelease, WithdrawRequest
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 
 
 def _same_review(row, request):
@@ -24,7 +24,7 @@ def _approval_replay(view, request, row):
     except ValueError:
         verified = False
     if not verified:
-        return Response({'code': 409, 'msg': '原门店初审及冻结凭证待核对'}, status=409)
+        return error_from_status(409, '原门店初审及冻结凭证待核对')
     return Response({'code': 0, 'data': view.get_serializer(row).data, 'msg': '门店初审已通过'})
 
 
@@ -38,13 +38,13 @@ def rejection_replay(view, request, row, reason):
     except ValueError:
         verified = False
     if not verified:
-        return Response({'code': 409, 'msg': '原门店驳回及解冻凭证待核对'}, status=409)
+        return error_from_status(409, '原门店驳回及解冻凭证待核对')
     return Response({'code': 0, 'data': view.get_serializer(row).data, 'msg': '提现已驳回'})
 
 
 def store_approve(view, request, pk):
     if request.data.get('payout_reference'):
-        return Response({'code': 400, 'msg': '门店仅能初审，请勿登记打款；请刷新页面'})
+        return error_from_status(400, '门店仅能初审，请勿登记打款；请刷新页面')
     provider = None
     if getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False):
         from club_accounts.models import ClubAccount
@@ -52,11 +52,11 @@ def store_approve(view, request, pk):
         provider_id = WithdrawRequest.objects.filter(pk=pk).values_list('account_id', flat=True).first()
         provider = ClubAccount.objects.filter(pk=provider_id, account_type='PROVIDER').first()
         if provider is None:
-            return Response({'code': 409, 'msg': '提现所属陪玩待核对'}, status=409)
+            return error_from_status(409, '提现所属陪玩待核对')
         try:
             ensure_provider_lifecycle(provider)
         except ProviderLifecycleError:
-            return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验'}, status=503)
+            return error_from_status(503, '陪玩账号状态暂不可核验')
     with transaction.atomic():
         try:
             admit_wallet_write()
@@ -70,24 +70,24 @@ def store_approve(view, request, pk):
             try:
                 lock_provider_operation(provider)
             except ProviderLifecycleError:
-                return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验'}, status=503)
+                return error_from_status(503, '陪玩账号状态暂不可核验')
         row = WithdrawRequest.objects.select_for_update().filter(pk=pk).first()
         if row is None:
-            return Response({'code': 404, 'msg': '提现申请不存在'}, status=404)
+            return error_from_status(404, '提现申请不存在')
         if row.workflow_version != 2:
-            return Response({'code': 409, 'msg': '历史提现须先人工核实付款状态，不能直接审核'}, status=409)
+            return error_from_status(409, '历史提现须先人工核实付款状态，不能直接审核')
         from .views_wallet import _withdraw_claim_is_current
         replay = _approval_replay(view, request, row)
         if replay is not None:
             return replay
         if row.status != WithdrawRequest.Status.PENDING:
-            return Response({'code': 409, 'msg': '提现状态已变化，请刷新'}, status=409)
+            return error_from_status(409, '提现状态已变化，请刷新')
         from wallet.withdraw_lifecycle import matches_cycle
         if ((provider is not None and (row.account_id != provider.pk
                 or row.account_business_cycle != provider.business_cycle)) or not matches_cycle(row)):
-            return Response({'code': 409, 'msg': '提现申请账号周期待核对'}, status=409)
+            return error_from_status(409, '提现申请账号周期待核对')
         if row.claimed_by_account_id != request.account.pk or not _withdraw_claim_is_current(row, request.data.get('expected_claimed_at')):
-            return Response({'code': 409, 'msg': '领取状态已变化，请刷新后重新核对'}, status=409)
+            return error_from_status(409, '领取状态已变化，请刷新后重新核对')
         # Freeze is shared by other pending withdrawals and income holds, so
         # verify this application's own pending debit while accepting a larger
         # aggregate frozen balance. Initial review never moves wallet funds.
@@ -100,10 +100,10 @@ def store_approve(view, request, pk):
         try:
             frozen_withdrawal_locked(row, wallet)
         except ValueError:
-            return Response({'code': 409, 'msg': '提现冻结或申请流水待核对，暂不能初审'}, status=409)
+            return error_from_status(409, '提现冻结或申请流水待核对，暂不能初审')
         if (not 0 <= row.tax_rate <= 100 or row.tax_amount != compute_withdraw_tax(row.amount, row.tax_rate)
                 or row.actual_amount != row.amount - row.tax_amount or row.payout_fen <= 0):
-            return Response({'code': 409, 'msg': '提现冻结或申请流水待核对，暂不能初审'}, status=409)
+            return error_from_status(409, '提现冻结或申请流水待核对，暂不能初审')
         row.status = WithdrawRequest.Status.STORE_APPROVED
         row.auditor, row.auditor_account, row.audited_at = request.legacy_user, request.account, timezone.now()
         row.save(update_fields=['status', 'auditor', 'auditor_account', 'audited_at', 'updated_at'])

@@ -7,7 +7,7 @@ import calendar
 from . import checkin_receipts
 from club_accounts.models import ClubAccount
 from club_accounts.permissions import IsClubAccountAuthenticated
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from common.logging_utils import log_money_event
 from datetime import datetime, time, timedelta
 from django.db import IntegrityError
@@ -385,7 +385,7 @@ class CheckinView(APIView):
 
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.BOSS:
-            return Response({"code": 403, "msg": "仅老板可签到"})
+            return error_from_status(403, "仅老板可签到")
         try:
             return self._update_calendar(request)
         except WalletBookWritePaused:
@@ -414,7 +414,7 @@ class CheckinView(APIView):
         if current.business_cycle != request.account.business_cycle or not current.license_membership_active:
             if allow_writes:
                 transaction.set_rollback(True)
-            return Response({"code": 409, "msg": "账号状态已变化，请重新登录后查看签到"}, status=409)
+            return error_from_status(409, "账号状态已变化，请重新登录后查看签到")
         today = timezone.localdate()
         progress_key = {"account": request.account, "year": today.year, "month": today.month}
         if allow_writes:
@@ -501,7 +501,7 @@ class CheckinView(APIView):
 
     def post(self, request):
         if request.account.account_type != ClubAccount.AccountType.BOSS:
-            return Response({"code": 403, "msg": "仅老板可签到"})
+            return error_from_status(403, "仅老板可签到")
 
         requested_day = request.data.get("day")
         is_makeup = requested_day not in (None, "")
@@ -539,7 +539,7 @@ class CheckinView(APIView):
         if not is_makeup and checkin_license == "UNKNOWN":
             return error_response(503, "LICENSE_UNAVAILABLE", "门店授权状态暂时无法核验，请稍后重试")
         if not is_makeup and not checkin_allowed:
-            return Response({"code": 403, "msg": "门店授权暂不允许发放新的签到权益，请联系平台"}, status=403)
+            return error_from_status(403, "门店授权暂不允许发放新的签到权益，请联系平台")
         full_attendance_just_awarded = False
         notice_cycle = request.account.business_cycle
         recover_notice = getattr(settings, "CHECKIN_NOTICE_RECOVERY_ENABLED", False) and getattr(
@@ -555,7 +555,7 @@ class CheckinView(APIView):
                 current = ClubAccount.objects.select_for_update().get(pk=request.account.pk)
                 if current.business_cycle != request.account.business_cycle or not current.license_membership_active:
                     transaction.set_rollback(True)
-                    return Response({"code": 409, "msg": "账号状态已变化，请重新登录后签到"}, status=409)
+                    return error_from_status(409, "账号状态已变化，请重新登录后签到")
                 recovered = replay(lock=True)
                 if recovered is not None:
                     return recovered
@@ -569,9 +569,9 @@ class CheckinView(APIView):
                     try:
                         target_date = today.replace(day=int(requested_day))
                     except (TypeError, ValueError):
-                        return Response({"code": 400, "msg": "请选择有效的补签日期"})
+                        return error_from_status(400, "请选择有效的补签日期")
                     if target_date >= today:
-                        return Response({"code": 400, "msg": "只能补签本月今日之前的日期"})
+                        return error_from_status(400, "只能补签本月今日之前的日期")
                 progress, _ = CheckinMonthProgress.objects.select_for_update().get_or_create(
                     account=request.account,
                     year=today.year,
@@ -588,13 +588,13 @@ class CheckinView(APIView):
                     transaction.set_rollback(True)
                     if checkin_license == "UNKNOWN":
                         return error_response(503, "LICENSE_UNAVAILABLE", "门店授权状态暂时无法核验，请稍后重试")
-                    return Response({"code": 403, "msg": "门店授权暂不允许发放新的签到权益，请联系平台"}, status=403)
+                    return error_from_status(403, "门店授权暂不允许发放新的签到权益，请联系平台")
                 today_spend = _daily_paid_amount(request.account, today, wallet=wallet)
                 _sync_makeup_card(progress, rule, today_spend, today, units=units, license_allows_grant=checkin_allowed)
 
                 if is_makeup:
                     if progress.makeup_cards <= 0:
-                        return Response({"code": 400, "msg": "暂无可用补签卡"})
+                        return error_from_status(400, "暂无可用补签卡")
                     if (
                         self._month_records(request.account, today)
                         .filter(
@@ -602,21 +602,17 @@ class CheckinView(APIView):
                         )
                         .exists()
                     ):
-                        return Response({"code": 400, "msg": "该日期已签到"})
+                        return error_from_status(400, "该日期已签到")
                 else:
                     daily_required = convert_coin_units(rule.daily_spend_required, LEGACY_COIN_UNITS, units)
                     if today_spend < daily_required:
                         needed = (daily_required - today_spend) // units
-                        return Response(
-                            {
-                                "code": 400,
-                                "msg": (
-                                    f"今日还需消费 {needed} {current_currency_name()}才可签到"
+                        return error_from_status(
+                                   400,
+                                   f"今日还需消费 {needed} {current_currency_name()}才可签到"
                                     if needed
-                                    else "今日消费尚未达到签到门槛"
-                                ),
-                            }
-                        )
+                                    else "今日消费尚未达到签到门槛",
+                               )
                     if (
                         self._month_records(request.account, today)
                         .filter(
@@ -624,7 +620,7 @@ class CheckinView(APIView):
                         )
                         .exists()
                     ):
-                        return Response({"code": 400, "msg": "今日已签到"})
+                        return error_from_status(400, "今日已签到")
 
                 if key:
                     allowed, reason = claim_fund_write(
@@ -632,7 +628,7 @@ class CheckinView(APIView):
                     )
                     if not allowed:
                         transaction.set_rollback(True)
-                        return Response({"code": 409, "msg": reason}, status=409)
+                        return error_from_status(409, reason)
                 if is_makeup:
                     progress.makeup_cards -= 1
                     progress.save(update_fields=["makeup_cards", "updated_at"])
@@ -693,7 +689,7 @@ class CheckinView(APIView):
                 return recovered
             return error_response(503, "WALLET_BOOK_WRITE_PAUSED", "门店钱包正在切换记账单位，请稍后刷新签到日历")
         except IntegrityError:
-            return Response({"code": 400, "msg": "该日期已签到"})
+            return error_from_status(400, "该日期已签到")
 
         if full_attendance_just_awarded:
             if recover_notice:

@@ -9,6 +9,7 @@ from stores.db import transaction
 from wallet.models import SystemConfig
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
+from common.api_envelope import error_from_status
 
 
 CONFIG_KEY = 'referral_commission_draft'
@@ -37,22 +38,22 @@ class ReferralConfigView(APIView):
 
     def get(self, request):
         if not {'dictionary:view', 'dictionary:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无操作权限'}, status=403)
+            return error_from_status(403, '无操作权限')
         raw = SystemConfig.objects.filter(key=CONFIG_KEY).values_list('value', flat=True).first()
         try:
             value = _read(raw)
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         return Response({'code': 0, 'data': _draft_payload(value)})
 
     def put(self, request):
         if 'dictionary:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无操作权限'}, status=403)
+            return error_from_status(403, '无操作权限')
         rate = request.data.get('rate')
         expected = request.data.get('expected_version')
         if (type(rate) is not int or not 0 <= rate <= 100
                 or type(expected) is not int or expected < 0):
-            return Response({'code': 400, 'msg': '请填写 0 至 100 的整数比例及有效版本'}, status=400)
+            return error_from_status(400, '请填写 0 至 100 的整数比例及有效版本')
         try:
             with transaction.atomic():
                 row, created = SystemConfig.objects.get_or_create(
@@ -69,7 +70,10 @@ class ReferralConfigView(APIView):
                     path=request.path[:255], resource='referral-commission-draft', object_id=str(row.pk),
                     request_body={'before': before, 'after': after}, status_code=200)
         except (IntegrityError, ValueError) as exc:
-            return Response({'code': 409, 'msg': str(exc) if isinstance(exc, ValueError)
-                             else '配置已变化，请刷新后重试'}, status=409)
+            return error_from_status(
+                       409,
+                       str(exc) if isinstance(exc, ValueError)
+                             else '配置已变化，请刷新后重试',
+                   )
         request._request._business_audit_recorded = True
         return Response({'code': 0, 'data': _draft_payload(after), 'msg': '草稿已保存，暂不影响订单'})

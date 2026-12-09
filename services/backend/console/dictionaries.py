@@ -16,6 +16,7 @@ from .catalog_write_lock import CatalogMutationMixin
 from .mixins import EnvelopeViewSetMixin
 from .pagination import ConsolePagination
 from .permissions import IsConsoleUser, get_account_permissions
+from common.api_envelope import error_from_status
 
 
 TYPE_DESCRIPTIONS = {
@@ -80,7 +81,7 @@ def _type(value, *, required=True):
 
 
 def _denied():
-    return Response({'code': 403, 'msg': '无字典操作权限'}, status=403)
+    return error_from_status(403, '无字典操作权限')
 
 
 class DictionaryItemSerializer(EntityNumberModelSerializer):

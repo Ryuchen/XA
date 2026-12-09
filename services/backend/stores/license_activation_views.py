@@ -8,7 +8,7 @@ from rest_framework.views import APIView
 
 from club_accounts.permissions import IsClubAccountAuthenticated
 from console.permissions import IsConsoleUser
-from common.api_envelope import json_response
+from common.api_envelope import json_response, error_from_status
 from .hosts import is_admin_host
 from .license_activation import LicenseActivationForbidden, activate_for_authenticated_staff
 from .license_codes import LicenseCodeError
@@ -22,7 +22,7 @@ class StoreLicenseActivationView(APIView):
     def get(self, request):
         store = getattr(request, 'store', None)
         if not is_admin_host(request.get_host()) or not store:
-            return json_response({'code': 403, 'msg': '无门店授权查看权限'}, 403)
+            return error_from_status(403, '无门店授权查看权限')
         from .license_snapshot import business_status
         try:
             status = business_status(store)
@@ -77,18 +77,18 @@ class StoreLicenseActivationView(APIView):
     def post(self, request):
         store = getattr(request, 'store', None)
         if not is_admin_host(request.get_host()) or not store:
-            return json_response({'code': 403, 'msg': '无门店授权激活权限'}, 403)
+            return error_from_status(403, '无门店授权激活权限')
         if not isinstance(request.data, Mapping) or set(request.data) != {'license_code'}:
-            return json_response({'code': 400, 'msg': '授权码格式无效'}, 400)
+            return error_from_status(400, '授权码格式无效')
         try:
             row, created = activate_for_authenticated_staff(store=store, claims=request.auth,
                 account_id=request.account.pk, code=request.data['license_code'])
         except LicenseActivationForbidden:
-            return json_response({'code': 403, 'msg': '无门店授权激活权限'}, 403)
+            return error_from_status(403, '无门店授权激活权限')
         except LicenseCodeError as error:
-            return json_response({'code': 400, 'msg': str(error)}, 400)
+            return error_from_status(400, str(error))
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
         # The verified store instance avoids another directory lookup while
         # formatting an activation that has already committed.
         result = _serialize(row, store_slug=store.slug)

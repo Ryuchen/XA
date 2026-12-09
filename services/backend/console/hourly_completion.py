@@ -13,6 +13,7 @@ from wallet.models import SystemConfig
 
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
+from common.api_envelope import error_from_status
 
 
 class HourlyCompletionConfigView(APIView):
@@ -20,21 +21,21 @@ class HourlyCompletionConfigView(APIView):
 
     def get(self, request):
         if not {'order:view', 'dictionary:view', 'dictionary:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看小时单取整门槛'}, status=403)
+            return error_from_status(403, '无权查看小时单取整门槛')
         try:
             return Response({'code': 0, 'data': current_rules()})
         except SettlementError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
 
     @transaction.atomic
     def put(self, request):
         if 'dictionary:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权修改小时单取整门槛'}, status=403)
+            return error_from_status(403, '无权修改小时单取整门槛')
         if not isinstance(request.data, Mapping) or set(request.data) != {'threshold_seconds', 'version'}:
-            return Response({'code': 400, 'msg': '请提交取整门槛秒数及配置版本'}, status=400)
+            return error_from_status(400, '请提交取整门槛秒数及配置版本')
         seconds, version = request.data['threshold_seconds'], request.data['version']
         if type(seconds) is not int or not 0 < seconds < HOUR_SECONDS or type(version) is not int or version < 0:
-            return Response({'code': 400, 'msg': '门槛须为一小时内的正整数秒，版本须为非负整数'}, status=400)
+            return error_from_status(400, '门槛须为一小时内的正整数秒，版本须为非负整数')
         data = {'threshold_seconds': seconds, 'version': version + 1}
         encoded = json.dumps(data, separators=(',', ':'))
         row = SystemConfig.objects.select_for_update().filter(key=CONFIG_KEY).first()
@@ -46,9 +47,9 @@ class HourlyCompletionConfigView(APIView):
         try:
             old = threshold_rules(row.value if row and not created else None)
         except SettlementError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         if old['version'] != version:
-            return Response({'code': 409, 'msg': '取整门槛已变化，请刷新后重新核对'}, status=409)
+            return error_from_status(409, '取整门槛已变化，请刷新后重新核对')
         if not created:
             row.value = encoded
             row.save(update_fields=['value', 'updated_at'])

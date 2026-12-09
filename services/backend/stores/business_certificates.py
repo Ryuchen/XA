@@ -12,7 +12,7 @@ from rest_framework import serializers
 from rest_framework.response import Response
 
 from common.catalog_images import readable_image
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .models import PlatformAuditEvent, Store, StoreBusinessCertificate
 from .platform_accounts import AccountChangeError, _locked_actor
 from .platform_store_management import PlatformStoreManagementBase
@@ -106,7 +106,7 @@ class PlatformBusinessCertificatesView(PlatformStoreManagementBase):
             return self.denied()
         serializer = CertificateUploadSerializer(data=request.data)
         if not isinstance(request.data, Mapping) or set(request.data) != set(serializer.fields):
-            return Response({'code': 400, 'msg': '请填写完整的证照登记字段'}, status=400)
+            return error_from_status(400, '请填写完整的证照登记字段')
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         document, content_type = data['document']
@@ -135,7 +135,7 @@ class PlatformBusinessCertificatesView(PlatformStoreManagementBase):
                 from .certificate_notices import collect_certificate_notice
                 collect_certificate_notice(store)
         except AccountChangeError as exc:
-            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+            return error_from_status(exc.status, str(exc))
         except DatabaseError:
             return _unavailable()
         return _private_response(Response({'code': 0, 'data': _metadata(record)}, status=201))
@@ -155,7 +155,7 @@ class PlatformBusinessCertificateDocumentView(PlatformStoreManagementBase):
                 PlatformAuditEvent.objects.create(account=actor, action='store.certificate.downloaded',
                     target_store_slug=record.store.slug, target_type='store_business_certificate', target_id=str(record.pk))
         except AccountChangeError as exc:
-            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+            return error_from_status(exc.status, str(exc))
         except DatabaseError:
             return _unavailable()
         extension = record.content_type.split('/')[1]

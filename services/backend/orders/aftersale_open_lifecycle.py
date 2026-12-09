@@ -2,8 +2,8 @@
 from functools import wraps
 from django.conf import settings
 from django.db.models import Q
-from rest_framework.response import Response
 from stores.db import transaction
+from common.api_envelope import error_from_status
 
 
 def _provider_ids(order, scope):
@@ -101,6 +101,6 @@ def protect_open(*, staff=False):
                         request._consultation_aftersale_hint = chat_id, chat_hint
                     return fn(view, request, *args, **kwargs)
             except ProviderLifecycleError:
-                return Response({'code': 409, 'msg': '售后陪玩或来源周期待核对，请联系客服'}, status=409)
+                return error_from_status(409, '售后陪玩或来源周期待核对，请联系客服')
         return wrapped
     return decorator

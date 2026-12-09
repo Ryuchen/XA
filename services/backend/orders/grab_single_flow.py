@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from stores.db import transaction
 from wallet.book_write_gate import WalletBookGateUnavailable, WalletBookWritePaused
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .grab_customer_review import PendingGrabCancellationReview
 from .grab_round_facts import (GrabRoundReviewRequired, admit_pending_grab_wallet, latest_round_state,
                                locked_latest_round_id, pool_exists)
@@ -69,14 +69,14 @@ def enqueue(order_id, *, expected_round_id, eta=None):
 def submit(request, order_id):
     from .grab_receipt_probe import GrabRequestConflict, record_intent
     if request.account.account_type != 'PROVIDER':
-        return Response({'code': 404, 'msg': '抢单订单不存在'}, status=404)
+        return error_from_status(404, '抢单订单不存在')
     if not enabled():
-        return Response({'code': 503, 'msg': '抢单暂不可用，请联系客服核对订单'}, status=503)
+        return error_from_status(503, '抢单暂不可用，请联系客服核对订单')
     request_id = request.data.get('client_request_id')
     if request_id is not None and (not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 64):
-        return Response({'code': 400, 'msg': '抢单请求编号无效'}, status=400)
+        return error_from_status(400, '抢单请求编号无效')
     if request.data.get('team_size', 1) != 1:
-        return Response({'code': 400, 'msg': '当前订单为单陪'}, status=400)
+        return error_from_status(400, '当前订单为单陪')
     state = _latest(order_id)
     if not state:
         return error_response(409, 'GRAB_ROUND_REVIEW', '当前抢单轮次待核对')
@@ -106,11 +106,11 @@ def submit(request, order_id):
     except PendingGrabCancellationReview:
         return error_response(409, 'GRAB_ROUND_REVIEW', '订单正在核对，暂时无法抢单')
     except ValueError as exc:
-        return Response({'code': 400, 'msg': str(exc)}, status=400)
+        return error_from_status(400, str(exc))
     if result.state in ('PENDING', 'REVIEW'):
-        return Response({'code': 409, 'msg': '抢单登记时间待核对，请勿重复提交'}, status=409)
+        return error_from_status(409, '抢单登记时间待核对，请勿重复提交')
     if result.state == 'AFTER':
-        return Response({'code': 409, 'msg': '本轮抢单已截止，请等待结果'}, status=409)
+        return error_from_status(409, '本轮抢单已截止，请等待结果')
     if not result.current_round:
         return Response({'code': 0, 'msg': '原抢单轮次已结束',
                          'data': {'receipt_id': result.receipt_id, 'status': 'NOT_WON'}})

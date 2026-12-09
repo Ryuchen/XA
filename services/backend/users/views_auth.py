@@ -13,6 +13,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
+from common.api_envelope import error_from_status
 
 
 WECHAT_API_TIMEOUT = 5
@@ -64,14 +65,11 @@ class AccountRefreshView(APIView):
     def post(self, request):
         raw_refresh_token = request.data.get("refresh")
         if not raw_refresh_token:
-            return Response({"code": 400, "msg": "缺少 refresh token"})
+            return error_from_status(400, "缺少 refresh token")
         try:
             access_token = refresh_account_access_token(raw_refresh_token)
         except (DatabaseError, InterfaceError) as exc:
             raise ClubAccountAuthenticationUnavailable() from exc
         except TokenError:
-            return Response(
-                {"code": 401, "msg": "登录已过期，请重新登录"},
-                status=401,
-            )
+            return error_from_status(401, "登录已过期，请重新登录")
         return Response({"code": 0, "data": {"token": access_token}})

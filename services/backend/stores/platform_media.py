@@ -5,7 +5,7 @@ from rest_framework import serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .context import store_context
 from .media import save_store_background_upload, save_store_logo_upload
 from .models import PlatformAuditEvent
@@ -31,7 +31,7 @@ class PlatformStoreLogoUploadView(APIView):
 
     def post(self, request):
         if not can_access(request):
-            return Response({'code': 403, 'msg': '需要平台超级管理员权限'}, status=403)
+            return error_from_status(403, '需要平台超级管理员权限')
         upload = _validated_image(request)
         try:
             data = save_store_logo_upload(upload)
@@ -66,5 +66,5 @@ class PlatformStoreBackgroundUploadView(PlatformSetupBase):
         except ValueError as exc:
             raise serializers.ValidationError(str(exc)) from exc
         except (DatabaseError, OSError):
-            return Response({'code': 503, 'msg': '门店背景暂不可保存，请稍后重试'}, status=503)
+            return error_from_status(503, '门店背景暂不可保存，请稍后重试')
         return Response({'code': 0, 'data': data})

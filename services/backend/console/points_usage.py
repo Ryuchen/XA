@@ -8,7 +8,7 @@ from rest_framework.views import APIView
 from stores.db import transaction
 
 from engagement.points_usage import FIELDS, current_usage, enabled, lock_usage
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from common.errors import DomainError
 from .models import AdminAuditLog
 from .permissions import IsConsoleUser, get_account_permissions
@@ -49,13 +49,13 @@ class PointsUsageConfigView(APIView):
 
     def get(self, request):
         if not {'dictionary:view', 'dictionary:edit'}.intersection(get_account_permissions(request.account)):
-            return Response({'code': 403, 'msg': '无权查看积分使用开关'}, status=403)
+            return error_from_status(403, '无权查看积分使用开关')
         if not enabled():
             return Response({'code': 0, 'data': {'enforcement_available': False}})
         try:
             issuance, rules = current_usage()
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         issuance_effective = True if issuance is None else issuance
         return Response({'code': 0, 'data': {**rules, 'issuance_enabled': issuance_effective,
                          'issuance_configured': issuance is not None,
@@ -64,9 +64,9 @@ class PointsUsageConfigView(APIView):
 
     def put(self, request):
         if 'dictionary:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权修改积分使用开关'}, status=403)
+            return error_from_status(403, '无权修改积分使用开关')
         if not enabled():
-            return Response({'code': 409, 'msg': '积分使用联动尚未开放'}, status=409)
+            return error_from_status(409, '积分使用联动尚未开放')
         try:
             def audit(row, before, after):
                 AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,
@@ -78,8 +78,8 @@ class PointsUsageConfigView(APIView):
         except PointsUsageChangeError as exc:
             return error_response(exc.status, exc.code, str(exc))
         except IntegrityError:
-            return Response({'code': 409, 'msg': '配置已变化，请刷新后核对'}, status=409)
+            return error_from_status(409, '配置已变化，请刷新后核对')
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         request._request._business_audit_recorded = True
         return Response({'code': 0, 'data': data})

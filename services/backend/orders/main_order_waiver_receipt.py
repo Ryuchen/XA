@@ -24,6 +24,7 @@ from .points_main_order_waiver import (
     FULL_EQUIVALENT, PARTIAL_EQUIVALENT, POINTS_BASIS, initial_basis, verify_case_scope, verify_equivalent,
 )
 from .refund_math import paid_coin_refund_burden
+from common.api_envelope import error_from_status, error_response
 
 
 MAX_ID = 2**63 - 1
@@ -258,13 +259,11 @@ def read_waiver_receipt(request):
                 raise WaiverConflict() from exc
     except WaiverConflict:
         current_waiver_staff(actor, legacy_user)
-        return Response({'code': 409, 'errorCode': WaiverConflict.default_code, 'msg': '免单结果待核对'},
-                        status=409, headers=headers)
+        return error_response(409, WaiverConflict.default_code, '免单结果待核对')
     except (DatabaseError, InterfaceError, ValueError):
-        return Response({'code': 503, 'errorCode': 'WALLET_BOOK_READ_UNAVAILABLE', 'msg': '免单回执暂不可核对，请稍后重试'},
-                        status=503, headers=headers)
+        return error_response(503, 'WALLET_BOOK_READ_UNAVAILABLE', '免单回执暂不可核对，请稍后重试')
     # Verify permissions again outside the receipt snapshot.
     current_waiver_staff(actor, legacy_user)
     if data is None:
-        return Response({'code': 404, 'msg': '没有找到本人可恢复的原免单审批'}, status=404, headers=headers)
+        return error_from_status(404, '没有找到本人可恢复的原免单审批')
     return Response({'code': 0, 'data': data}, headers=headers)

@@ -30,6 +30,7 @@ from users.models import CustomUser, ProviderRegistration
 from users.recruitment_models import POSITION_CODE_PATTERN, RecruitmentPosition, RecruitmentPositionRule, RecruitmentResult
 from wallet.club_rules import deposit_target, deposit_rules_for_api
 from wallet.services import DERIVED_KEY_PREFIX, normalize_request_id
+from common.api_envelope import error_from_status
 
 IMAGE_FIELDS = ('id_front', 'id_back', 'deposit_proof')
 RECRUITMENT_FIELDS = ('position_code', 'expected_position_version', 'client_request_id')
@@ -174,10 +175,8 @@ def public_recruitment_progress(row):
 
 
 def _error(message, status=400, fields=None):
-    body = {'code': status, 'msg': message}
-    if fields:
-        body['data'] = {'fields': fields}
-    return Response(body, status=status)
+    extra = {'data': {'fields': fields}} if fields else {}
+    return error_from_status(status, message, **extra)
 
 
 def _validate(serializer):

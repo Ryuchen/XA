@@ -39,6 +39,7 @@ from .serializers import (
 from site_messages.manual_push import campaign_result, existing_campaign, fingerprint, process_campaign, stage_campaign
 from site_messages.models import ManualMessageCampaign, ManualMessageRecipient, Message
 from stores.db import transaction
+from common.api_envelope import error_from_status
 
 
 User = get_user_model()
@@ -108,18 +109,18 @@ class ChatSessionViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             raise PermissionDenied("缺少查看会话权限")
         expected = request.data.get("expected_version")
         if type(expected) is not int or expected < 0:
-            return Response({"code": 400, "msg": "请刷新会话后重试"}, status=400)
+            return error_from_status(400, "请刷新会话后重试")
         reason = request.data.get("reason", "")
         if not isinstance(reason, str) or len(reason.strip()) > 500:
-            return Response({"code": 400, "msg": "接待调整原因不能超过 500 字"}, status=400)
+            return error_from_status(400, "接待调整原因不能超过 500 字")
         reason = reason.strip()
         with transaction.atomic():
             owner_snapshot = lock_owner_snapshot(pk)
             session = get_object_or_404(ChatSession.objects.select_for_update(), pk=pk)
             if owner_snapshot is not None and session.account_id != owner_snapshot[0]:
-                return Response({"code": 409, "msg": "会话归属已变化，请刷新后重试"}, status=409)
+                return error_from_status(409, "会话归属已变化，请刷新后重试")
             if session.claim_version != expected:
-                return Response({"code": 409, "msg": "会话接待状态已变化，请刷新后重试"}, status=409)
+                return error_from_status(409, "会话接待状态已变化，请刷新后重试")
             supervisor = "chat:supervise" in permissions
             previous_id = session.claimed_by_id
             # PRD 15: a supervisor changing another agent's active reception
@@ -131,31 +132,31 @@ class ChatSessionViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 and action_name in ("release", "transfer")
                 and not reason
             ):
-                return Response({"code": 400, "msg": "请填写主管调整接待的原因"}, status=400)
+                return error_from_status(400, "请填写主管调整接待的原因")
             if action_name == "claim":
                 if previous_id is not None:
-                    return Response({"code": 409, "msg": "会话已被领取"}, status=409)
+                    return error_from_status(409, "会话已被领取")
                 target = request.account
             else:
                 if not supervisor and (previous_id != request.account.pk or "chat:reply" not in permissions):
                     raise PermissionDenied("只有接待客服或主管可以调整")
                 if action_name == "release":
                     if previous_id is None:
-                        return Response({"code": 409, "msg": "会话已在共享池中"}, status=409)
+                        return error_from_status(409, "会话已在共享池中")
                     target = None
                 else:
                     target_id = request.data.get("account_id")
                     if type(target_id) is not int or target_id <= 0:
-                        return Response({"code": 400, "msg": "请选择接待客服"}, status=400)
+                        return error_from_status(400, "请选择接待客服")
                     target = ClubAccount.objects.filter(pk=target_id).first()
                     if (
                         not target
                         or not is_console_account(target)
                         or not {"chat:view", "chat:reply"} <= get_account_permissions(target)
                     ):
-                        return Response({"code": 400, "msg": "所选客服当前不可接待"}, status=400)
+                        return error_from_status(400, "所选客服当前不可接待")
                     if target.pk == previous_id:
-                        return Response({"code": 409, "msg": "该客服已在接待"}, status=409)
+                        return error_from_status(409, "该客服已在接待")
             session.claimed_by = target
             session.claimed_at = timezone.now() if target else None
             session.claim_version += 1
@@ -204,7 +205,7 @@ class ChatSessionViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         )
         if before is not None:
             if not before.isascii() or not before.isdigit() or len(before) > 19 or int(before) < 1:
-                return Response({"code": 400, "msg": "接待记录位置无效"}, status=400)
+                return error_from_status(400, "接待记录位置无效")
             events = events.filter(version__lt=int(before))
         rows = list(events[:51])
 
@@ -245,10 +246,10 @@ class ChatSessionViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             before = request.query_params.get("before_id")
             if before is not None:
                 if not before.isascii() or not before.isdigit() or len(before) > 18 or int(before) < 1:
-                    return Response({"code": 400, "msg": "聊天记录位置无效"}, status=400)
+                    return error_from_status(400, "聊天记录位置无效")
                 anchor = session.messages.filter(pk=int(before)).only("id", "created_at").first()
                 if anchor is None:
-                    return Response({"code": 400, "msg": "聊天记录位置已变化，请重新加载"}, status=400)
+                    return error_from_status(400, "聊天记录位置已变化，请重新加载")
                 messages = messages.filter(
                     Q(created_at__lt=anchor.created_at) | Q(created_at=anchor.created_at, pk__lt=anchor.pk)
                 )
@@ -294,7 +295,7 @@ class ChatSessionViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             owner_snapshot = lock_owner_snapshot(pk)
             session = get_object_or_404(ChatSession.objects.select_for_update(), pk=pk)
             if owner_snapshot is not None and session.account_id != owner_snapshot[0]:
-                return Response({"code": 409, "msg": "会话归属已变化，请刷新后重试"}, status=409)
+                return error_from_status(409, "会话归属已变化，请刷新后重试")
             self._require_content(request, session)
             if read_through_id is not None:
                 validate_read_through(session, read_through_id)
@@ -302,7 +303,7 @@ class ChatSessionViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                 existing = session.messages.filter(sender_account=request.account, client_message_id=client_id).first()
                 if existing:
                     if not existing.is_from_support or existing.message_fingerprint != fingerprint:
-                        return Response({"code": 409, "msg": "消息内容已变化，请重新发送"}, status=409)
+                        return error_from_status(409, "消息内容已变化，请重新发送")
                     return Response(
                         {
                             "code": 0,
@@ -352,7 +353,7 @@ class ChatSessionViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def message_status(self, request, pk=None):
         client_id = request.query_params.get("client_message_id")
         if not isinstance(client_id, str) or not CLIENT_MESSAGE_ID.fullmatch(client_id):
-            return Response({"code": 400, "msg": "消息编号无效"}, status=400)
+            return error_from_status(400, "消息编号无效")
         session = get_object_or_404(ChatSession.objects.select_for_update(), pk=pk)
         self._require_content(request, session)
         message = session.messages.filter(
@@ -378,7 +379,7 @@ class ChatSessionViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             owner_snapshot = lock_owner_snapshot(pk)
             session = get_object_or_404(ChatSession.objects.select_for_update(), pk=pk)
             if owner_snapshot is not None and session.account_id != owner_snapshot[0]:
-                return Response({"code": 409, "msg": "会话归属已变化，请刷新后重试"}, status=409)
+                return error_from_status(409, "会话归属已变化，请刷新后重试")
             self._require_content(request, session)
             if "message_ids" in data.validated_data:
                 unread = session.messages.filter(is_from_support=False, is_read=False)
@@ -450,23 +451,23 @@ class AuditionLinkViewSet(EnvelopeViewSetMixin, ModelViewSet):
         try:
             expected = rest_serializers.DateTimeField().run_validation(expected_raw)
         except rest_serializers.ValidationError:
-            return Response({"code": 400, "msg": "请重新读取链接后再操作"}, status=400)
+            return error_from_status(400, "请重新读取链接后再操作")
         if "account_id" not in request.data:
-            return Response({"code": 400, "msg": "请选择老板账号或明确解除绑定"}, status=400)
+            return error_from_status(400, "请选择老板账号或明确解除绑定")
         raw = request.data["account_id"]
         if raw is not None and (isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0):
-            return Response({"code": 400, "msg": "老板账号标识无效"}, status=400)
+            return error_from_status(400, "老板账号标识无效")
         with transaction.atomic():
             link = get_object_or_404(AuditionLink.objects.select_for_update(), pk=pk)
             if link.updated_at != expected:
-                return Response({"code": 409, "msg": "链接已变化，请重新读取后核对"}, status=409)
+                return error_from_status(409, "链接已变化，请重新读取后核对")
             account = None
             if raw is not None:
                 account = ClubAccount.objects.filter(
                     pk=raw, account_type=ClubAccount.AccountType.BOSS, is_active=True, can_login=True
                 ).first()
                 if not account:
-                    return Response({"code": 400, "msg": "老板账号不存在或已不可用，请重新选择"}, status=400)
+                    return error_from_status(400, "老板账号不存在或已不可用，请重新选择")
             if link.boss_account_id != raw or link.boss_user_id is not None:
                 link.boss_account = account
                 link.boss_user = None
@@ -479,23 +480,23 @@ class AuditionLinkViewSet(EnvelopeViewSetMixin, ModelViewSet):
         try:
             expected = rest_serializers.DateTimeField().run_validation(request.data.get("expected_updated_at"))
         except rest_serializers.ValidationError:
-            return Response({"code": 400, "msg": "请重新读取链接后再操作"}, status=400)
+            return error_from_status(400, "请重新读取链接后再操作")
         if "account_id" not in request.data:
-            return Response({"code": 400, "msg": "请选择陪玩账号或明确解除绑定"}, status=400)
+            return error_from_status(400, "请选择陪玩账号或明确解除绑定")
         raw = request.data["account_id"]
         if raw is not None and (isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0):
-            return Response({"code": 400, "msg": "陪玩账号标识无效"}, status=400)
+            return error_from_status(400, "陪玩账号标识无效")
         with transaction.atomic():
             link = get_object_or_404(AuditionLink.objects.select_for_update(), pk=pk)
             if link.updated_at != expected:
-                return Response({"code": 409, "msg": "链接已变化，请重新读取后核对"}, status=409)
+                return error_from_status(409, "链接已变化，请重新读取后核对")
             account = None
             if raw is not None:
                 account = ClubAccount.objects.filter(
                     pk=raw, account_type=ClubAccount.AccountType.PROVIDER, is_active=True, can_login=True
                 ).first()
                 if not account:
-                    return Response({"code": 400, "msg": "陪玩账号不存在或已不可用，请重新选择"}, status=400)
+                    return error_from_status(400, "陪玩账号不存在或已不可用，请重新选择")
             if link.provider_account_id != raw or link.provider_user_id is not None:
                 link.provider_account = account
                 link.provider_user = None
@@ -540,7 +541,7 @@ class AuditionSignupViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         with transaction.atomic():
             signup = get_object_or_404(AuditionSignup.objects.select_for_update(), pk=pk)
             if signup.status != AuditionSignup.Status.PENDING:
-                return Response({"code": 409, "msg": "该报名已审核，请刷新后核对"}, status=409)
+                return error_from_status(409, "该报名已审核，请刷新后核对")
             signup.status = AuditionSignup.Status.APPROVED
             signup.auditor = request.legacy_user
             signup.auditor_account = request.account
@@ -564,11 +565,11 @@ class AuditionSignupViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def reject(self, request, pk=None):
         audit_remark = (request.data.get("audit_remark") or "").strip()[:255]
         if not audit_remark:
-            return Response({"code": 400, "msg": "请填写驳回原因"})
+            return error_from_status(400, "请填写驳回原因")
         with transaction.atomic():
             signup = get_object_or_404(AuditionSignup.objects.select_for_update(), pk=pk)
             if signup.status != AuditionSignup.Status.PENDING:
-                return Response({"code": 409, "msg": "该报名已审核，请刷新后核对"}, status=409)
+                return error_from_status(409, "该报名已审核，请刷新后核对")
             signup.status = AuditionSignup.Status.REJECTED
             signup.audit_remark = audit_remark
             signup.auditor = request.legacy_user
@@ -622,23 +623,23 @@ class MessageViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         preview = request.data.get("preview") or ""
         detail = request.data.get("detail") or ""
         if not all(isinstance(value, str) for value in (title, preview, detail)):
-            return Response({"code": 400, "msg": "消息标题、摘要和内容必须为文字"}, status=400)
+            return error_from_status(400, "消息标题、摘要和内容必须为文字")
         title = title.strip()
         if not title:
-            return Response({"code": 400, "msg": "请填写标题"})
+            return error_from_status(400, "请填写标题")
         preview = preview.strip()
         raw_type = request.data.get("type") or "SYSTEM"
         if not isinstance(raw_type, str):
-            return Response({"code": 400, "msg": "消息类型无效"}, status=400)
+            return error_from_status(400, "消息类型无效")
         msg_type = raw_type.upper()
         if msg_type not in Message.Type.values:
-            return Response({"code": 400, "msg": "消息类型无效"}, status=400)
+            return error_from_status(400, "消息类型无效")
         if len(title) > 100 or len(preview) > 255:
-            return Response({"code": 400, "msg": "标题最多 100 字，摘要最多 255 字"}, status=400)
+            return error_from_status(400, "标题最多 100 字，摘要最多 255 字")
         broadcast = truthy(request.data.get("broadcast", False))
         raw_audience = request.data.get("audience") or ""
         if not isinstance(raw_audience, str):
-            return Response({"code": 400, "msg": "接收角色无效"}, status=400)
+            return error_from_status(400, "接收角色无效")
         audience = raw_audience.upper()
 
         def recipient_list(field):
@@ -657,14 +658,14 @@ class MessageViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             ClubAccount.AccountType.STAFF: ClubAccount.AccountType.STAFF,
         }
         if not broadcast and audience and audience not in role_map:
-            return Response({"code": 400, "msg": "接收角色无效"}, status=400)
+            return error_from_status(400, "接收角色无效")
         try:
             recipient_ids = sorted({int(value) for value in recipient_ids})
             recipient_account_ids = sorted({int(value) for value in recipient_account_ids})
         except (ValueError, TypeError, OverflowError):
-            return Response({"code": 400, "msg": "接收账号标识无效"}, status=400)
+            return error_from_status(400, "接收账号标识无效")
         if any(value < 1 for value in recipient_ids + recipient_account_ids):
-            return Response({"code": 400, "msg": "接收账号标识无效"}, status=400)
+            return error_from_status(400, "接收账号标识无效")
         supplied_request = request.data.get("client_request_id")
         request_id = supplied_request if supplied_request is not None else uuid.uuid4().hex
         if (
@@ -673,7 +674,7 @@ class MessageViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             or len(request_id) > 64
             or request_id != request_id.strip()
         ):
-            return Response({"code": 400, "msg": "请填写有效的消息请求编号"}, status=400)
+            return error_from_status(400, "请填写有效的消息请求编号")
         selector = (
             {"broadcast": True}
             if broadcast
@@ -702,7 +703,7 @@ class MessageViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             }
         else:
             if not recipient_ids and not recipient_account_ids:
-                return Response({"code": 400, "msg": "请选择接收人或勾选全员广播"})
+                return error_from_status(400, "请选择接收人或勾选全员广播")
             # Business account IDs and legacy user IDs are distinct namespaces.
             # The account is authoritative; a legacy recipient is optional.
             account_cycles = {}
@@ -716,12 +717,12 @@ class MessageViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     account_type__in=[ClubAccount.AccountType.BOSS, ClubAccount.AccountType.PROVIDER],
                 ).first()
                 if not account:
-                    return Response({"code": 400, "msg": "接收账号已不可用，请重新选择"}, status=400)
+                    return error_from_status(400, "接收账号已不可用，请重新选择")
                 account_cycles[account.pk] = (account.business_cycle, account.account_type)
             for rid in recipient_ids:
                 lid = rid
                 if not User.objects.filter(pk=lid).exists():
-                    return Response({"code": 400, "msg": "接收人不存在"}, status=400)
+                    return error_from_status(400, "接收人不存在")
                 mapped_id = (
                     LegacyAccountMap.objects.filter(legacy_user_id=lid).values_list("account_id", flat=True).first()
                 )
@@ -733,10 +734,10 @@ class MessageViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
                     else None
                 )
                 if not account:
-                    return Response({"code": 400, "msg": "接收人未关联有效门店账号"}, status=400)
+                    return error_from_status(400, "接收人未关联有效门店账号")
                 identity = (account.business_cycle, account.account_type)
                 if account.pk in account_cycles and account_cycles[account.pk] != identity:
-                    return Response({"code": 409, "msg": "接收账号状态已变化，请重新选择"}, status=409)
+                    return error_from_status(409, "接收账号状态已变化，请重新选择")
                 account_cycles[account.pk] = identity
 
         campaign, created = stage_campaign(
@@ -771,12 +772,12 @@ class MessageViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         creator_id = request.query_params.get("creator_id", "")
         if creator_id:
             if not creator_id.isascii() or not creator_id.isdigit() or int(creator_id) < 1:
-                return Response({"code": 400, "msg": "操作人标识无效"}, status=400)
+                return error_from_status(400, "操作人标识无效")
             rows = rows.filter(creator_id=int(creator_id))
         request_id = request.query_params.get("client_request_id", "")
         if request_id:
             if len(request_id) > 64 or request_id != request_id.strip():
-                return Response({"code": 400, "msg": "消息请求编号无效"}, status=400)
+                return error_from_status(400, "消息请求编号无效")
             rows = rows.filter(request_id=request_id)
         state = request.query_params.get("status", "")
         if state == "PENDING":
@@ -788,7 +789,7 @@ class MessageViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
         elif state == "COMPLETED":
             rows = rows.filter(pending_count=0)
         elif state:
-            return Response({"code": 400, "msg": "群发状态无效"}, status=400)
+            return error_from_status(400, "群发状态无效")
         paginator = self.pagination_class()
         page = paginator.paginate_queryset(rows, request)
         return paginator.get_paginated_response(
@@ -815,17 +816,17 @@ class MessageViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
     def push_status(self, request):
         raw_id = request.query_params.get("campaign_id", "")
         if not raw_id.isascii() or not raw_id.isdigit() or int(raw_id) < 1:
-            return Response({"code": 400, "msg": "群发记录编号无效"}, status=400)
+            return error_from_status(400, "群发记录编号无效")
         campaign = ManualMessageCampaign.objects.filter(pk=int(raw_id)).first()
         if not campaign:
-            return Response({"code": 404, "msg": "群发记录不存在"}, status=404)
+            return error_from_status(404, "群发记录不存在")
         rows = campaign.recipients.select_related("account").order_by("pk")
         state = request.query_params.get("status", "")
         if state:
             if state == "FAILED":
                 rows = rows.filter(status=ManualMessageRecipient.Status.PENDING).exclude(last_error="")
             elif state not in ManualMessageRecipient.Status.values:
-                return Response({"code": 400, "msg": "接收状态无效"}, status=400)
+                return error_from_status(400, "接收状态无效")
             else:
                 rows = rows.filter(status=state)
         paginator = self.pagination_class()
@@ -859,12 +860,12 @@ class MessageViewSet(EnvelopeViewSetMixin, ReadOnlyModelViewSet):
             or len(selected) > 200
             or any(type(item) is not int or item < 1 for item in selected)
         ):
-            return Response({"code": 400, "msg": "请选择群发记录及最多 200 个接收人"}, status=400)
+            return error_from_status(400, "请选择群发记录及最多 200 个接收人")
         campaign = ManualMessageCampaign.objects.filter(pk=raw_id).first()
         if not campaign:
-            return Response({"code": 404, "msg": "群发记录不存在"}, status=404)
+            return error_from_status(404, "群发记录不存在")
         selected = set(selected)
         if campaign.recipients.filter(pk__in=selected).count() != len(selected):
-            return Response({"code": 400, "msg": "所选接收人不属于该群发记录"}, status=400)
+            return error_from_status(400, "所选接收人不属于该群发记录")
         process_campaign(campaign, target_ids=selected)
         return Response({"code": 0, "msg": "已处理所选接收人", "data": campaign_result(campaign)})

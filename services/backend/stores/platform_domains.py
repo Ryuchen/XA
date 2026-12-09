@@ -8,7 +8,7 @@ from django.http.request import validate_host
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .hosts import DEFAULT_HOST_BINDINGS, is_admin_host
 from .models import PlatformAuditEvent, StoreDomain, StoreRoutingRevision
 from .platform_accounts import AccountChangeError, _locked_actor
@@ -48,7 +48,7 @@ class PlatformStoreDomainsView(APIView):
 
     def get(self, request, pk):
         if not self.allowed(request):
-            return Response({'code': 403, 'msg': '需要平台超级管理员权限'}, status=403)
+            return error_from_status(403, '需要平台超级管理员权限')
         try:
             store = _store(pk)
             from .domain_index import _directory
@@ -61,18 +61,18 @@ class PlatformStoreDomainsView(APIView):
                 'domains': list(StoreDomain.objects.filter(store=store).order_by('hostname')
                                 .values('hostname', 'active', 'revision', 'updated_at'))}})
         except SetupError as exc:
-            return Response({'code': exc.status, 'msg': str(exc)}, status=exc.status)
+            return error_from_status(exc.status, str(exc))
         except DatabaseError:
-            return Response({'code': 503, 'msg': '门店域名暂不可读取'}, status=503)
+            return error_from_status(503, '门店域名暂不可读取')
 
     def put(self, request, pk):
         if not self.allowed(request):
-            return Response({'code': 403, 'msg': '需要平台超级管理员权限'}, status=403)
+            return error_from_status(403, '需要平台超级管理员权限')
         data = request.data
         if (not isinstance(data, dict) or set(data) != {'hostname', 'active', 'revision'}
                 or type(data['active']) is not bool or type(data['revision']) is not int
                 or data['revision'] < 0):
-            return Response({'code': 400, 'msg': '请填写域名、状态和配置版本'}, status=400)
+            return error_from_status(400, '请填写域名、状态和配置版本')
         try:
             host = _hostname(data['hostname'])
             from .domain_index import read, write
@@ -113,6 +113,6 @@ class PlatformStoreDomainsView(APIView):
             return Response({'code': 0, 'data': {'hostname': host, 'active': row.active,
                 'revision': revision, 'offline_available': available}})
         except (ValueError, OSError, AccountChangeError, SetupError) as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         except DatabaseError:
             return error_response(503, 'DOMAIN_RESULT_UNCERTAIN', '域名配置结果暂不能确认，请重新读取后核对')

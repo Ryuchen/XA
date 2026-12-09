@@ -14,6 +14,7 @@ from .models import (PlatformAuditEvent, PlatformSalaryConfirmation, PlatformSal
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
 from .platform_salary import amount, can_access, locked_actor_and_target, month_value
 from .platform_salary_adjustments import next_month
+from common.api_envelope import error_from_status
 
 
 def serialize(row):
@@ -38,7 +39,7 @@ class PlatformSalarySupplementView(APIView):
 
     def get(self, request):
         if not can_access(request, 'platform_salary:view'):
-            return Response({'code': 403, 'msg': '无平台薪资权限'}, status=403)
+            return error_from_status(403, '无平台薪资权限')
         from .finance_paging import descending_created
         rows = descending_created(PlatformSalarySupplement.objects.select_related('separation', 'original_confirmation'))
         response = Response({'code': 0, 'data': {'results': [serialize(row) for row in rows]}})
@@ -47,7 +48,7 @@ class PlatformSalarySupplementView(APIView):
 
     def post(self, request):
         if not can_access(request, 'platform_salary:configure'):
-            return Response({'code': 403, 'msg': '无平台薪资配置权限'}, status=403)
+            return error_from_status(403, '无平台薪资配置权限')
         try:
             if set(request.data) != {'request_id', 'account_id', 'original_month', 'basis_reference', 'reason', 'amount_fen'}:
                 raise ValueError('补发登记信息不完整')
@@ -68,16 +69,16 @@ class PlatformSalarySupplementView(APIView):
                     old_month = prior.original_confirmation.month if prior.original_confirmation else None
                     if (prior.separation.account_id != target.pk or old_month != original_month or prior.basis_reference != basis
                             or prior.reason != reason or prior.amount_fen != value):
-                        return Response({'code': 409, 'msg': '请求编号已用于其他补发'}, status=409)
+                        return error_from_status(409, '请求编号已用于其他补发')
                     return Response({'code': 0, 'data': serialize(prior)})
                 separation = PlatformSalarySeparation.objects.filter(account=target).first()
                 if not separation:
-                    return Response({'code': 409, 'msg': '该人员尚未离职结清'}, status=409)
+                    return error_from_status(409, '该人员尚未离职结清')
                 original = None
                 if original_month is not None:
                     original = PlatformSalaryConfirmation.objects.filter(account=target, month=original_month).first()
                     if original is None or original_month > separation.ended_on:
-                        return Response({'code': 409, 'msg': '原月份工资或离职日期无法核对'}, status=409)
+                        return error_from_status(409, '原月份工资或离职日期无法核对')
                 recognition = timezone.localdate().replace(day=1)
                 while PlatformSalaryPeriod.objects.filter(month=recognition, closed_at__isnull=False).exists():
                     recognition = next_month(recognition)
@@ -92,11 +93,11 @@ class PlatformSalarySupplementView(APIView):
                         'recognition_month': recognition.isoformat()})
             return Response({'code': 0, 'data': serialize(row)})
         except (ValueError, TypeError, AttributeError) as exc:
-            return Response({'code': 400, 'msg': str(exc) or '补发登记无效'}, status=400)
+            return error_from_status(400, str(exc) or '补发登记无效')
         except (PermissionError, TokenError):
-            return Response({'code': 403, 'msg': '无平台薪资配置权限'}, status=403)
+            return error_from_status(403, '无平台薪资配置权限')
         except IntegrityError:
-            return Response({'code': 409, 'msg': '补发依据或请求编号已登记，请核对'}, status=409)
+            return error_from_status(409, '补发依据或请求编号已登记，请核对')
 
 
 class PlatformSalarySupplementPaymentView(APIView):
@@ -105,7 +106,7 @@ class PlatformSalarySupplementPaymentView(APIView):
 
     def get(self, request, supplement_id):
         if not can_access(request, 'platform_salary:view'):
-            return Response({'code': 403, 'msg': '无平台薪资权限'}, status=403)
+            return error_from_status(403, '无平台薪资权限')
         rows = PlatformSalarySupplementPayment.objects.filter(supplement_id=supplement_id).order_by('created_at')
         response = Response({'code': 0, 'data': {'results': [serialize_payment(row) for row in rows]}})
         response['Cache-Control'] = 'no-store'
@@ -113,7 +114,7 @@ class PlatformSalarySupplementPaymentView(APIView):
 
     def post(self, request, supplement_id):
         if not can_access(request, 'platform_salary:confirm'):
-            return Response({'code': 403, 'msg': '无平台薪资确认权限'}, status=403)
+            return error_from_status(403, '无平台薪资确认权限')
         try:
             if set(request.data) != {'request_id', 'amount_fen', 'reference', 'paid_on', 'payment_confirmed'}:
                 raise ValueError('付款登记信息不完整')
@@ -128,19 +129,19 @@ class PlatformSalarySupplementPaymentView(APIView):
                 lock_store_registration()
                 supplement = PlatformSalarySupplement.objects.select_related('separation').filter(pk=supplement_id).first()
                 if not supplement:
-                    return Response({'code': 404, 'msg': '补发记录不存在'}, status=404)
+                    return error_from_status(404, '补发记录不存在')
                 actor, _ = locked_actor_and_target(request, 'platform_salary:confirm', supplement.separation.account_id)
                 prior = PlatformSalarySupplementPayment.objects.filter(request_id=request_id).first()
                 if prior:
                     if (prior.supplement_id != supplement.pk or prior.amount_fen != value
                             or prior.reference != reference or prior.paid_on != paid_on):
-                        return Response({'code': 409, 'msg': '请求编号已用于其他付款'}, status=409)
+                        return error_from_status(409, '请求编号已用于其他付款')
                     return Response({'code': 0, 'data': serialize_payment(prior)})
                 if PlatformSalaryPayment.objects.filter(reference=reference).exists():
-                    return Response({'code': 409, 'msg': '付款凭证已登记，请核对'}, status=409)
+                    return error_from_status(409, '付款凭证已登记，请核对')
                 paid = supplement.payments.aggregate(total=Sum('amount_fen'))['total'] or 0
                 if paid + value > supplement.amount_fen:
-                    return Response({'code': 409, 'msg': '付款金额超过待支付补发'}, status=409)
+                    return error_from_status(409, '付款金额超过待支付补发')
                 row = PlatformSalarySupplementPayment.objects.create(request_id=request_id, supplement=supplement,
                     amount_fen=value, reference=reference, paid_on=paid_on, recorded_by=actor)
                 PlatformAuditEvent.objects.create(account=actor, action='platform_salary.supplement_payment',
@@ -149,8 +150,8 @@ class PlatformSalarySupplementPaymentView(APIView):
                         'amount_fen': value, 'reference': reference, 'paid_on': paid_on.isoformat()})
             return Response({'code': 0, 'data': serialize_payment(row)})
         except (ValueError, TypeError, AttributeError) as exc:
-            return Response({'code': 400, 'msg': str(exc) or '付款登记无效'}, status=400)
+            return error_from_status(400, str(exc) or '付款登记无效')
         except (PermissionError, TokenError):
-            return Response({'code': 403, 'msg': '无平台薪资确认权限'}, status=403)
+            return error_from_status(403, '无平台薪资确认权限')
         except IntegrityError:
-            return Response({'code': 409, 'msg': '付款凭证或请求编号已登记，请核对'}, status=409)
+            return error_from_status(409, '付款凭证或请求编号已登记，请核对')

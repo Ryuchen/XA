@@ -10,7 +10,7 @@ from rest_framework.views import APIView
 from stores.context import store_context
 from stores.db import transaction as tenant_transaction
 from users.models import PassRefundRepaymentAction, PassRefundRepaymentAllocation, PassRefundRepaymentReceipt
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .hosts import is_admin_host
 from .models import PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
@@ -86,11 +86,11 @@ class PlatformPassRepaymentRecoveryView(APIView):
 
     def post(self, request, slug, target_type, target_id):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if not getattr(settings, 'PLATFORM_PASS_REPAYMENT_ENABLED', False):
-            return Response({'code': 503, 'msg': '补款核销暂未开放'}, status=503)
+            return error_from_status(503, '补款核销暂未开放')
         if request.data not in ({}, None):
-            return Response({'code': 400, 'msg': '核对请求不接受其他参数'}, status=400)
+            return error_from_status(400, '核对请求不接受其他参数')
         try:
             result = recover(request.auth, slug, target_type, target_id)
         except RepaymentError as error:
@@ -165,11 +165,11 @@ class PlatformPassRepaymentVoidView(APIView):
     def post(self, request, slug, target_type, target_id):
         from collections.abc import Mapping
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if not getattr(settings, 'PLATFORM_PASS_REPAYMENT_ENABLED', False):
-            return Response({'code': 503, 'msg': '补款核销暂未开放'}, status=503)
+            return error_from_status(503, '补款核销暂未开放')
         if not isinstance(request.data, Mapping) or set(request.data) != {'reason'}:
-            return Response({'code': 400, 'msg': '请填写核实及作废原因'}, status=400)
+            return error_from_status(400, '请填写核实及作废原因')
         try:
             result = void_pending(request.auth, slug, target_type, target_id, request.data['reason'])
         except RepaymentError as error:

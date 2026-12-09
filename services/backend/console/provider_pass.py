@@ -21,7 +21,7 @@ from wallet.models import (
     DEFAULT_PASS_DAILY_PRICES, DEFAULT_PASS_DELAY_SECONDS, get_pass_delay_seconds, parse_int_config,
 )
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .mixins import EnvelopeViewSetMixin
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -127,12 +127,12 @@ class ProviderPassConfigView(APIView):
 
     def get(self, request):
         if not get_account_permissions(request.account).intersection({'escort:view', 'escort:edit'}):
-            return Response({'code': 403, 'msg': '无通行证查看权限'}, status=403)
+            return error_from_status(403, '无通行证查看权限')
         return Response({'code': 0, 'data': _store_pass_configuration(pass_config_snapshot())})
 
     def put(self, request):
         if 'escort:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无通行证配置权限'}, status=403)
+            return error_from_status(403, '无通行证配置权限')
         from users.pass_rules import lock_pass_config
         from wallet.book_write_gate import admit_wallet_write
 
@@ -143,7 +143,7 @@ class ProviderPassConfigView(APIView):
                 actor = ClubAccount.objects.filter(pk=request.account.pk, account_type=ClubAccount.AccountType.STAFF,
                     business_cycle=request.account.business_cycle).first()
                 if 'escort:edit' not in get_account_permissions(actor):
-                    return Response({'code': 403, 'msg': '本店通行证配置权限已变化，请重新登录核对'}, status=403)
+                    return error_from_status(403, '本店通行证配置权限已变化，请重新登录核对')
             before = pass_config_snapshot(lock=True)
             units = before['configuration'].get('coin_units_per_coin', LEGACY_COIN_UNITS)
             serializer = PassConfigInput(data=request.data, context={'coin_units_per_coin': units})
@@ -164,25 +164,25 @@ class NoPassDelayView(APIView):
 
     def get(self, request):
         if not get_account_permissions(request.account).intersection({'escort:view', 'escort:edit'}):
-            return Response({'code': 403, 'msg': '无通行证配置查看权限'}, status=403)
+            return error_from_status(403, '无通行证配置查看权限')
         key = f'{PASS_DELAY_SECONDS_KEY_PREFIX}NONE'
         return Response({'code': 0, 'data': {'delay_seconds': get_pass_delay_seconds(''),
             'configured': SystemConfig.objects.filter(key=key).exists()}})
 
     def put(self, request):
         if 'escort:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无通行证配置权限'}, status=403)
+            return error_from_status(403, '无通行证配置权限')
         if (not isinstance(request.data, dict) or set(request.data) != {'delay_seconds'}
                 or type(request.data['delay_seconds']) is not int
                 or not 0 <= request.data['delay_seconds'] <= 86400):
-            return Response({'code': 400, 'msg': '无通行证可见延迟须为 0 至 86400 秒整数'}, status=400)
+            return error_from_status(400, '无通行证可见延迟须为 0 至 86400 秒整数')
         from users.pass_rules import lock_pass_config
         from .models import AdminAuditLog
         with transaction.atomic():
             lock_pass_config()
             if any(request.data['delay_seconds'] < get_pass_delay_seconds(tier)
                    for tier, _ in EscortProfile.PassTier.choices):
-                return Response({'code': 400, 'msg': '无通行证延迟不能短于通行证档位延迟'}, status=400)
+                return error_from_status(400, '无通行证延迟不能短于通行证档位延迟')
             before = get_pass_delay_seconds('')
             key = f'{PASS_DELAY_SECONDS_KEY_PREFIX}NONE'
             SystemConfig.objects.update_or_create(key=key,
@@ -201,18 +201,18 @@ class ProviderPassAvailabilityView(APIView):
 
     def get(self, request):
         if not get_account_permissions(request.account).intersection({'escort:view', 'escort:edit'}):
-            return Response({'code': 403, 'msg': '无通行证查看权限'}, status=403)
+            return error_from_status(403, '无通行证查看权限')
         from users.pass_rules import pass_sales_enabled
         try:
             return Response({'code': 0, 'data': {'enabled': pass_sales_enabled()}})
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
 
     def put(self, request):
         if 'escort:edit' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无通行证配置权限'}, status=403)
+            return error_from_status(403, '无通行证配置权限')
         if not isinstance(request.data, dict) or set(request.data) != {'enabled'} or type(request.data['enabled']) is not bool:
-            return Response({'code': 400, 'msg': '请明确选择是否销售通行证'}, status=400)
+            return error_from_status(400, '请明确选择是否销售通行证')
         from users.pass_rules import PASS_SALES_ENABLED_KEY, lock_pass_config, pass_sales_enabled
         from .config_readiness import _last_confirmation, _snapshot
         from .models import AdminAuditLog
@@ -227,7 +227,7 @@ class ProviderPassAvailabilityView(APIView):
                             or previous.request_body.get('fingerprint') != snapshot['fingerprint']):
                         raise ValueError('请先核对并确认当前通行证价格及可见延迟')
             except ValueError as exc:
-                return Response({'code': 409, 'msg': str(exc)}, status=409)
+                return error_from_status(409, str(exc))
             SystemConfig.objects.update_or_create(key=PASS_SALES_ENABLED_KEY,
                 defaults={'value': '1' if request.data['enabled'] else '0', 'remark': '本店通行证销售开关'})
             AdminAuditLog.objects.create(operator=request.legacy_user, operator_account=request.account,

@@ -5,7 +5,7 @@ from rest_framework.exceptions import ValidationError
 
 from stores.db import transaction
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .grab_customer_review import default_timed_cancel_key, request_cancellation
 from .grab_receipt_probe import GrabRequestConflict, record_intent
 from .grab_round_facts import GrabRoundReviewRequired
@@ -57,11 +57,11 @@ def _cutover_result(order_id, account_id, result, key, state):
 
 def cancel(request, order_id, *, state, enabled, resolve, team):
     if request.account.account_type != 'BOSS':
-        return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+        return error_from_status(404, '订单不存在')
     if state is None:
         return request_cancellation(request, order_id, request_key=request.data.get('client_request_id'))
     if state.round.pool.order.customer_account_id != request.account.pk:
-        return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+        return error_from_status(404, '订单不存在')
     request_key = request.data.get('client_request_id')
     if team and not request_key:
         request_key = None
@@ -69,17 +69,17 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
     if key is None:
         key = default_timed_cancel_key(order_id, request.account.pk, team=team)
     if not isinstance(key, str) or not key.strip() or len(key) > 64:
-        return Response({'code': 400, 'msg': '取消请求编号无效'}, status=400)
+        return error_from_status(400, '取消请求编号无效')
     reason = request.data.get('reason') or ''
     if not isinstance(reason, str):
-        return Response({'code': 400, 'msg': '取消原因无效'}, status=400)
+        return error_from_status(400, '取消原因无效')
     reason = reason.strip()[:255]
     from .grab_customer_wallet_refund import recover_wallet_refund
     replay = recover_wallet_refund(request, order_id, key, reason)
     if replay is not None:
         return replay
     if not enabled and state.status != 'CANCELLED':
-        return Response({'code': 503, 'msg': '订单取消暂需客服核对，请联系客服'}, status=503)
+        return error_from_status(503, '订单取消暂需客服核对，请联系客服')
 
     active = state.status in ('OPEN', 'PARKED')
     try:
@@ -91,7 +91,7 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
     except GrabRoundReviewRequired:
         return request_cancellation(request, order_id, request_key=request_key)
     except ValueError as exc:
-        return Response({'code': 400, 'msg': str(exc)}, status=400)
+        return error_from_status(400, str(exc))
 
     if result and result.state == 'AFTER':
         return error_response(409, 'GRAB_CANCEL_CLOSED', '订单取消时限已到')
@@ -102,11 +102,11 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
         review = request_cancellation(request, order_id, request_key=request_key, replay_only=True)
         return review if review is not None else _cancelled()
     if result and not result.current_round:
-        return Response({'code': 409, 'msg': '取消登记属于旧轮，请查看原订单结果'}, status=409)
+        return error_from_status(409, '取消登记属于旧轮，请查看原订单结果')
     if state.status == 'REVIEW' or (active and (result is None or result.state != 'BEFORE')):
         return request_cancellation(request, order_id, request_key=request_key)
     if not active:
-        return Response({'code': 409, 'msg': '订单已分配或正在核对，请查看订单状态'}, status=409)
+        return error_from_status(409, '订单已分配或正在核对，请查看订单状态')
     try:
         outcome = resolve(order_id)
     except SettlementError:
@@ -116,7 +116,7 @@ def cancel(request, order_id, *, state, enabled, resolve, team):
     if outcome == 'WAIT_ROUND_REVIEW':
         return request_cancellation(request, order_id, request_key=request_key)
     if outcome != 'CANCELLED':
-        return Response({'code': 409, 'msg': '取消请求已登记，请查看订单状态'}, status=409)
+        return error_from_status(409, '取消请求已登记，请查看订单状态')
     replay = recover_wallet_refund(request, order_id, key, reason)
     if replay is not None:
         return replay

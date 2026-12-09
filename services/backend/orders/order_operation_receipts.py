@@ -14,24 +14,25 @@ from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 from common.canonical_json import digest as compute_digest
 from .amount_contract import order_amount_units
 from .models import Order
+from common.api_envelope import error_from_status
 
 
 def _receipt_response(request, order, receipt, scope, action, fingerprint, *, completion_return_only=False):
     if receipt.scope != scope or receipt.request_fingerprint != fingerprint:
-        return Response({'code': 409, 'msg': '订单操作请求编号已用于其他操作，请核对订单'}, status=409)
+        return error_from_status(409, '订单操作请求编号已用于其他操作，请核对订单')
     body = receipt.response
     if not isinstance(body, dict) or (body.get('order_id'), body.get('action')) != (order.pk, action):
-        return Response({'code': 409, 'msg': '上次提交结果待核对，请查看订单'}, status=409)
+        return error_from_status(409, '上次提交结果待核对，请查看订单')
     units = body.get('coin_units_per_coin', LEGACY_COIN_UNITS)
     if units not in (LEGACY_COIN_UNITS, COIN_HUNDREDTHS):
-        return Response({'code': 409, 'msg': '原操作金额单位待核对，请查看订单'}, status=409)
+        return error_from_status(409, '原操作金额单位待核对，请查看订单')
     if action == 'complete' and (settings.WALLET_BOOK_WRITE_GATE_ENABLED or order.price_unit_snapshot == '局'):
         from .early_completion_returns import verify_completion_receipt
         from .settlement import SettlementError
         try:
             completion_return_applied = verify_completion_receipt(order)
         except SettlementError:
-            return Response({'code': 409, 'msg': '原提前结单或退款流水待核对'}, status=409)
+            return error_from_status(409, '原提前结单或退款流水待核对')
         if completion_return_only and not completion_return_applied:
             # Other settlement verifiers may lock the order or funds. Keep
             # their original verification path outside the read-only book.
@@ -55,15 +56,15 @@ def _recover_completion(request, order_id, fingerprint_for):
         with read_wallet_book():
             actor = request.account
             if actor._state.db != transaction.get_connection().alias or not provider_membership_current(actor):
-                return Response({'code': 409, 'msg': '陪玩门店身份已变化，请重新登录'}, status=409)
+                return error_from_status(409, '陪玩门店身份已变化，请重新登录')
             receipt = IdempotencyKey.objects.filter(account=actor, request_id=key).first()
             if receipt is None:
                 return None
             order = Order.objects.filter(pk=order_id).first()
             if order is None:
-                return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+                return error_from_status(404, '订单不存在')
             if not report_order_cycle_matches(order, actor):
-                return Response({'code': 409, 'msg': '订单陪玩所属周期待核对，请联系客服'}, status=409)
+                return error_from_status(409, '订单陪玩所属周期待核对，请联系客服')
             return _receipt_response(request, order, receipt, 'order.fulfillment', 'complete', fingerprint_for(request, order_id),
                                      completion_return_only=True)
     except (DatabaseError, ValueError) as exc:
@@ -86,7 +87,7 @@ def order_receipt(scope, action, fingerprint_for, *, prepare=None, before_order=
                         return view(self, request, order_id)
                 return view(self, request, order_id)
             if not isinstance(request_id, str) or len(request_id) > 64:
-                return Response({'code': 400, 'msg': '订单操作请求编号无效'})
+                return error_from_status(400, '订单操作请求编号无效')
             fingerprint = fingerprint_for(request, order_id)
             dispatch_ids = prepare(request) if prepare is not None else ()
             class _GrabReceiptReroute(Exception):
@@ -98,7 +99,7 @@ def order_receipt(scope, action, fingerprint_for, *, prepare=None, before_order=
                         before_order(order_id)
                     order = Order.objects.select_for_update().filter(pk=order_id).first()
                     if not order:
-                        return Response({'code': 404, 'msg': '订单不存在'})
+                        return error_from_status(404, '订单不存在')
                     if scope == 'order.grab':
                         # Opening and this route check share the order row lock.
                         # Its durable receipt must own a fresh outer transaction.
@@ -108,7 +109,7 @@ def order_receipt(scope, action, fingerprint_for, *, prepare=None, before_order=
                     if scope == 'order.fulfillment' and request.account.account_type == 'PROVIDER':
                         from wallet.report_lifecycle import report_order_cycle_matches
                         if not report_order_cycle_matches(order, request.account):
-                            return Response({'code': 409, 'msg': '订单陪玩所属周期待核对，请联系客服'}, status=409)
+                            return error_from_status(409, '订单陪玩所属周期待核对，请联系客服')
                     if dispatch_ids:
                         # A new receipt also takes an FK shared lock on its
                         # provider account. Take the capacity mutex first, or a

@@ -15,6 +15,7 @@ from .notifier import schedule_chat_message
 from .serializers import ChatMessageSerializer, ChatSessionSerializer, ChatReadSerializer
 from .read_state import mark_read_through
 from .sessions import account_chat_session, lock_chat_account
+from common.api_envelope import error_from_status
 
 MESSAGE_PAGE_SIZE = 50
 CLIENT_MESSAGE_ID = re.compile(r'^[a-zA-Z0-9_-]{8,64}$')
@@ -32,12 +33,12 @@ class ChatParticipationDetailView(APIView):
 
         account = request.account
         if account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 404, 'msg': '履约记录不存在或无权查看'}, status=404)
+            return error_from_status(404, '履约记录不存在或无权查看')
         lock_chat_account(account)
         message = ChatMessage.objects.select_related('session', 'related_order').filter(pk=message_id).first()
         if (not message or not message.related_order_id or not can_read_session(account, message.session)
                 or not participated_order_queryset(account).filter(pk=message.related_order_id).exists()):
-            return Response({'code': 404, 'msg': '履约记录不存在或无权查看'}, status=404)
+            return error_from_status(404, '履约记录不存在或无权查看')
         card = serialized_order_card(request, message)
         stints = OrderWorkStint.objects.filter(order_id=message.related_order_id, account=account,
             started_at__isnull=False).order_by('started_at', 'pk')
@@ -58,7 +59,7 @@ class ChatUnreadView(APIView):
     @transaction.atomic
     def get(self, request):
         if request.account.account_type == ClubAccount.AccountType.STAFF:
-            return Response({'code': 403, 'msg': '客服请使用后台工作台'}, status=403)
+            return error_from_status(403, '客服请使用后台工作台')
         lock_chat_account(request.account)
         session = ChatSession.objects.filter(account=request.account).only('unread_user').first()
         if session is None and request.legacy_user is not None:
@@ -74,17 +75,17 @@ class ChatSessionView(APIView):
     @transaction.atomic
     def get(self, request):
         if request.account.account_type == ClubAccount.AccountType.STAFF:
-            return Response({'code': 403, 'msg': '客服请使用后台工作台'}, status=403)
+            return error_from_status(403, '客服请使用后台工作台')
 
         session = account_chat_session(request.account, request.legacy_user)
         messages = session.messages.select_related('sender_account')
         before = request.query_params.get('before_id')
         if before is not None:
             if not before.isascii() or not before.isdigit() or int(before) < 1 or len(before) > 18:
-                return Response({'code': 400, 'msg': '聊天记录位置无效'}, status=400)
+                return error_from_status(400, '聊天记录位置无效')
             anchor = session.messages.filter(pk=int(before)).only('id', 'created_at').first()
             if anchor is None:
-                return Response({'code': 400, 'msg': '聊天记录位置已变化，请重新加载'}, status=400)
+                return error_from_status(400, '聊天记录位置已变化，请重新加载')
             messages = messages.filter(Q(created_at__lt=anchor.created_at) | Q(created_at=anchor.created_at, pk__lt=anchor.pk))
         rows = list(messages.order_by('-created_at', '-id')[:MESSAGE_PAGE_SIZE + 1])
         has_more = len(rows) > MESSAGE_PAGE_SIZE
@@ -110,27 +111,27 @@ class ChatSendView(APIView):
 
     def post(self, request):
         if request.account.account_type == ClubAccount.AccountType.STAFF:
-            return Response({'code': 403, 'msg': '客服请使用后台工作台'}, status=403)
+            return error_from_status(403, '客服请使用后台工作台')
 
         client_id = request.data.get('client_message_id')
         if client_id is not None and (not isinstance(client_id, str) or not CLIENT_MESSAGE_ID.fullmatch(client_id)):
-            return Response({'code': 400, 'msg': '消息编号无效，请重新发送'}, status=400)
+            return error_from_status(400, '消息编号无效，请重新发送')
 
         content = request.data.get('content') or ''
         if not isinstance(content, str) or len(content) > 1000:
-            return Response({'code': 400, 'msg': '消息须为不超过 1000 字的文本'}, status=400)
+            return error_from_status(400, '消息须为不超过 1000 字的文本')
         content = content.strip()
         image = request.FILES.get('image')
         order_ref = request.data.get('order_ref', '')
         if not isinstance(order_ref, str) or len(order_ref) > 32:
-            return Response({'code': 400, 'msg': '订单信息无效，请重新选择'}, status=400)
+            return error_from_status(400, '订单信息无效，请重新选择')
         if not content and not image and not order_ref:
-            return Response({'code': 400, 'msg': '消息内容不能为空'}, status=400)
+            return error_from_status(400, '消息内容不能为空')
         if image:
             from .images import chat_image_error
             error = chat_image_error(image)
             if error:
-                return Response({'code': 400, 'msg': error}, status=400)
+                return error_from_status(400, error)
 
         content_type = (
             ChatMessage.ContentType.IMAGE if image else ChatMessage.ContentType.TEXT
@@ -161,15 +162,15 @@ class ChatSendView(APIView):
                 if existing:
                     from .order_context import matches_message_order
                     if not matches_message_order(order_ref, existing):
-                        return Response({'code': 409, 'msg': '消息内容已变化，请重新发送'}, status=409)
+                        return error_from_status(409, '消息内容已变化，请重新发送')
                     if existing.related_order_id:
                         digest.update(b'\x00order:')
                         digest.update(str(existing.related_order_id).encode('ascii'))
                     if existing.message_fingerprint != digest.hexdigest():
-                        return Response({'code': 409, 'msg': '消息内容已变化，请重新发送'}, status=409)
+                        return error_from_status(409, '消息内容已变化，请重新发送')
                     return Response({'code': 0, 'data': ChatMessageSerializer(existing, context={'request': request}).data})
             if order_ref and order is None:
-                return Response({'code': 404, 'msg': '订单不存在或无权关联'}, status=404)
+                return error_from_status(404, '订单不存在或无权关联')
             if digest and order:
                 digest.update(b'\x00order:')
                 digest.update(str(order.pk).encode('ascii'))
@@ -209,10 +210,10 @@ class ChatMessageStatusView(APIView):
     @transaction.atomic
     def get(self, request):
         if request.account.account_type == ClubAccount.AccountType.STAFF:
-            return Response({'code': 403, 'msg': '客服请使用后台工作台'}, status=403)
+            return error_from_status(403, '客服请使用后台工作台')
         client_id = request.query_params.get('client_message_id')
         if not isinstance(client_id, str) or not CLIENT_MESSAGE_ID.fullmatch(client_id):
-            return Response({'code': 400, 'msg': '消息编号无效'}, status=400)
+            return error_from_status(400, '消息编号无效')
         session = account_chat_session(request.account, request.legacy_user)
         message = session.messages.filter(sender_account=request.account, client_message_id=client_id).first()
         return Response({'code': 0, 'data': {'status': 'FOUND' if message else 'UNKNOWN',
@@ -226,7 +227,7 @@ class ChatReadView(APIView):
 
     def post(self, request):
         if request.account.account_type == ClubAccount.AccountType.STAFF:
-            return Response({'code': 403, 'msg': '客服请使用后台工作台'}, status=403)
+            return error_from_status(403, '客服请使用后台工作台')
         data = ChatReadSerializer(data=request.data)
         data.is_valid(raise_exception=True)
         with transaction.atomic():

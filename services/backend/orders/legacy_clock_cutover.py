@@ -18,6 +18,7 @@ from .financial_lock import lock_order_money
 from .models import LegacyClockCutover, Order, OrderRoom
 from .points_service_payment import needs_integrated_processing
 from .reservation_permissions import staff_can
+from common.api_envelope import error_from_status
 
 
 def _time(value):
@@ -192,12 +193,12 @@ class LegacyClockCutoverView(APIView):
     @transaction.atomic
     def get(self, request, order_id):
         if not self._allowed(request.account):
-            return Response({'code': 403, 'msg': '无权核对历史订单切换'}, status=403)
+            return error_from_status(403, '无权核对历史订单切换')
         if not 0 < order_id <= 9223372036854775807:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         order = Order.objects.select_for_update().filter(pk=order_id).first()
         if not order:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         record = LegacyClockCutover.objects.filter(order=order).first()
         if record:
             return Response({'code': 0, 'data': {'state': 'COMPLETED' if _record_matches(order, record) else 'REVIEW',
@@ -209,31 +210,30 @@ class LegacyClockCutoverView(APIView):
     @transaction.atomic
     def post(self, request, order_id):
         if not self._allowed(request.account):
-            return Response({'code': 403, 'msg': '无权切换历史订单'}, status=403)
+            return error_from_status(403, '无权切换历史订单')
         if not 0 < order_id <= 9223372036854775807:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         if (not isinstance(request.data, dict) or set(request.data) != {'plan_fingerprint', 'client_request_id'}
                 or not isinstance(request.data['plan_fingerprint'], str) or len(request.data['plan_fingerprint']) != 64
                 or not isinstance(request.data['client_request_id'], str)
                 or not 1 <= len(request.data['client_request_id']) <= 64
                 or request.data['client_request_id'] != request.data['client_request_id'].strip()):
-            return Response({'code': 400, 'msg': '请先核对预览并填写请求编号'}, status=400)
+            return error_from_status(400, '请先核对预览并填写请求编号')
         order = Order.objects.select_for_update().filter(pk=order_id).first()
         if not order:
-            return Response({'code': 404, 'msg': '订单不存在'}, status=404)
+            return error_from_status(404, '订单不存在')
         existing = LegacyClockCutover.objects.select_for_update().filter(order=order).first()
         if existing:
             if (existing.operator_id != request.account.pk or existing.request_id != request.data['client_request_id']
                     or existing.plan_fingerprint != request.data['plan_fingerprint']):
-                return Response({'code': 409, 'msg': '订单已有切换记录，请查看原结果'}, status=409)
+                return error_from_status(409, '订单已有切换记录，请查看原结果')
             if not _record_matches(order, existing):
-                return Response({'code': 409, 'msg': '订单时钟与原切换记录不一致，请人工核对'}, status=409)
+                return error_from_status(409, '订单时钟与原切换记录不一致，请人工核对')
             return Response({'code': 0, 'data': _record_data(existing), 'msg': '历史订单已切换'})
         lock_order_money()
         facts, fingerprint = _preview_locked(order)
         if facts['problems'] or fingerprint != request.data['plan_fingerprint']:
-            return Response({'code': 409, 'msg': '订单或门店配置已变化，请重新核对',
-                             'data': {'problems': facts['problems']}}, status=409)
+            return error_from_status(409, '订单或门店配置已变化，请重新核对', data={'problems': facts['problems']})
         clock = facts['clock_config']
         order.settlement_mode = Order.SettlementMode.REPORT_APPROVAL
         order.service_aftersale_hours, order.service_freeze_hours = facts['aftersale_hours'], clock['income_freeze_hours']

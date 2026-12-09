@@ -47,6 +47,7 @@ from users.notifier import notify_checkin_config_after_commit
 from wallet.book_snapshot import wallet_book_read
 from wallet.book_write_gate import admit_wallet_write
 from wallet.config_amounts import config_coin_units
+from common.api_envelope import error_from_status
 
 
 class CouponViewSet(WalletBookReadViewSetMixin, ModelViewSet):
@@ -259,9 +260,9 @@ class BannerViewSet(EnvelopeViewSetMixin, ModelViewSet):
     def _content_admission(self):
         outcome, _ = check_new_benefits("CONTENT_OPERATIONS")
         if outcome == "UNKNOWN":
-            return Response({"code": 503, "msg": "暂时无法核验门店授权，请联系平台后重试"}, status=503)
+            return error_from_status(503, "暂时无法核验门店授权，请联系平台后重试")
         if outcome != "ALLOW":
-            return Response({"code": 403, "msg": "门店授权暂不支持轮播配置，请联系平台"}, status=403)
+            return error_from_status(403, "门店授权暂不支持轮播配置，请联系平台")
         return None
 
     def create(self, request, *args, **kwargs):
@@ -388,7 +389,7 @@ class CheckinRuleConfigView(APIView):
     @wallet_book_read
     def get(self, request):
         if not {"checkin:view", "checkin:edit"}.intersection(get_account_permissions(request.account)):
-            return Response({"code": 403, "msg": "无操作权限"}, status=403)
+            return error_from_status(403, "无操作权限")
         units = config_coin_units()
         rule = CheckinRuleConfig.objects.filter(pk=1).first() or CheckinRuleConfig()
         return Response(
@@ -399,7 +400,7 @@ class CheckinRuleConfigView(APIView):
     def put(self, request):
 
         if "checkin:edit" not in get_user_permissions(request.account):
-            return Response({"code": 403, "msg": "无操作权限"}, status=403)
+            return error_from_status(403, "无操作权限")
         admit_wallet_write()
         units = config_coin_units()
         rule, _ = CheckinRuleConfig.objects.select_for_update().get_or_create(pk=1)

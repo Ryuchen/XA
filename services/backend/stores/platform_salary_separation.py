@@ -15,6 +15,7 @@ from .models import (PlatformAccount, PlatformAuditEvent, PlatformSalaryAdjustme
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
 from .platform_salary import amount, can_access, locked_actor_and_target, month_value
 from .platform_salary_adjustments import remaining
+from common.api_envelope import error_from_status
 
 
 def payment_row(row):
@@ -71,7 +72,7 @@ class PlatformSalaryPaymentView(APIView):
 
     def get(self, request):
         if not can_access(request, 'platform_salary:view'):
-            return Response({'code': 403, 'msg': '无平台薪资权限'}, status=403)
+            return error_from_status(403, '无平台薪资权限')
         from .finance_paging import descending_created
         rows = descending_created(PlatformSalaryPayment.objects.select_related('confirmation'))
         response = Response({'code': 0, 'data': {'results': [payment_row(row) for row in rows]}})
@@ -80,7 +81,7 @@ class PlatformSalaryPaymentView(APIView):
 
     def post(self, request):
         if not can_access(request, 'platform_salary:confirm'):
-            return Response({'code': 403, 'msg': '无平台薪资确认权限'}, status=403)
+            return error_from_status(403, '无平台薪资确认权限')
         try:
             if set(request.data) != {'request_id', 'account_id', 'month', 'amount_fen', 'reference', 'paid_on', 'payment_confirmed'}:
                 raise ValueError('付款登记信息不完整')
@@ -99,18 +100,18 @@ class PlatformSalaryPaymentView(APIView):
                 if existing:
                     if (existing.confirmation.account_id != target.pk or existing.confirmation.month != month
                             or existing.amount_fen != value or existing.reference != reference or existing.paid_on != paid_on):
-                        return Response({'code': 409, 'msg': '请求编号已用于其他付款'}, status=409)
+                        return error_from_status(409, '请求编号已用于其他付款')
                     return Response({'code': 0, 'data': payment_row(existing)})
                 if PlatformSalarySeparation.objects.filter(account=target).exists():
-                    return Response({'code': 409, 'msg': '该人员已离职结清'}, status=409)
+                    return error_from_status(409, '该人员已离职结清')
                 confirmation = PlatformSalaryConfirmation.objects.filter(account=target, month=month).first()
                 if not confirmation or not PlatformSalaryPeriod.objects.filter(month=month, closed_at__isnull=False).exists():
-                    return Response({'code': 409, 'msg': '该月工资尚未确认关账'}, status=409)
+                    return error_from_status(409, '该月工资尚未确认关账')
                 paid = confirmation.payments.aggregate(value=Sum('amount_fen'))['value'] or 0
                 if PlatformSalarySupplementPayment.objects.filter(reference=reference).exists():
-                    return Response({'code': 409, 'msg': '付款凭证已登记，请核对'}, status=409)
+                    return error_from_status(409, '付款凭证已登记，请核对')
                 if paid + value > confirmation.net_fen:
-                    return Response({'code': 409, 'msg': '付款金额超过该月未付工资'}, status=409)
+                    return error_from_status(409, '付款金额超过该月未付工资')
                 row = PlatformSalaryPayment.objects.create(request_id=request_id, confirmation=confirmation,
                     amount_fen=value, reference=reference, paid_on=paid_on, recorded_by=actor)
                 PlatformAuditEvent.objects.create(account=actor, action='platform_salary.payment_recorded',
@@ -118,11 +119,11 @@ class PlatformSalaryPaymentView(APIView):
                     'month': month.isoformat(), 'amount_fen': value, 'reference': reference, 'paid_on': paid_on.isoformat()})
             return Response({'code': 0, 'data': payment_row(row)})
         except (ValueError, TypeError, AttributeError) as exc:
-            return Response({'code': 400, 'msg': str(exc) or '付款登记无效'}, status=400)
+            return error_from_status(400, str(exc) or '付款登记无效')
         except (PermissionError, TokenError):
-            return Response({'code': 403, 'msg': '无平台薪资确认权限'}, status=403)
+            return error_from_status(403, '无平台薪资确认权限')
         except IntegrityError:
-            return Response({'code': 409, 'msg': '付款凭证或请求编号已登记，请核对'}, status=409)
+            return error_from_status(409, '付款凭证或请求编号已登记，请核对')
 
 
 class PlatformSalarySeparationView(APIView):
@@ -131,14 +132,14 @@ class PlatformSalarySeparationView(APIView):
 
     def get(self, request, account_id):
         if not can_access(request, 'platform_salary:view'):
-            return Response({'code': 403, 'msg': '无平台薪资权限'}, status=403)
+            return error_from_status(403, '无平台薪资权限')
         target = PlatformAccount.objects.filter(pk=account_id).first()
         if target is None:
-            return Response({'code': 404, 'msg': '平台账号不存在'}, status=404)
+            return error_from_status(404, '平台账号不存在')
         try:
             data = reconcile(target)
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         data['separated'] = PlatformSalarySeparation.objects.filter(account=target).exists()
         response = Response({'code': 0, 'data': data})
         response['Cache-Control'] = 'no-store'
@@ -146,7 +147,7 @@ class PlatformSalarySeparationView(APIView):
 
     def post(self, request, account_id):
         if not can_access(request, 'platform_salary:confirm'):
-            return Response({'code': 403, 'msg': '无平台薪资确认权限'}, status=403)
+            return error_from_status(403, '无平台薪资确认权限')
         try:
             if set(request.data) != {'request_id', 'ended_on', 'reason', 'scope_confirmed'}:
                 raise ValueError('离职结清信息不完整')
@@ -162,14 +163,14 @@ class PlatformSalarySeparationView(APIView):
                 existing = PlatformSalarySeparation.objects.filter(request_id=request_id).first()
                 if existing:
                     if existing.account_id != target.pk or existing.ended_on != ended_on or existing.reason != reason:
-                        return Response({'code': 409, 'msg': '请求编号已用于其他结清'}, status=409)
+                        return error_from_status(409, '请求编号已用于其他结清')
                     return Response({'code': 0, 'data': {'id': str(existing.pk), 'separated': True}})
                 if PlatformSalarySeparation.objects.filter(account=target).exists():
-                    return Response({'code': 409, 'msg': '该人员已离职结清'}, status=409)
+                    return error_from_status(409, '该人员已离职结清')
                 state = reconcile(target)
                 if (not state['account_disabled'] or not state['has_salary_evidence'] or state['missing_periods']
                         or state['unpaid_salaries'] or state['other_outstanding_adjustments']):
-                    return Response({'code': 409, 'msg': '工资或调整尚未结清，或账号尚未停用', 'data': state}, status=409)
+                    return error_from_status(409, '工资或调整尚未结清，或账号尚未停用', data=state)
                 separation = PlatformSalarySeparation.objects.create(request_id=request_id, account=target,
                     ended_on=ended_on, reason=reason, confirmed_by=actor)
                 for item in state['refund_commission_debts']:
@@ -181,8 +182,8 @@ class PlatformSalarySeparationView(APIView):
                             'scope_confirmed': True, 'refund_commission_writeoffs': state['refund_commission_debts']})
             return Response({'code': 0, 'data': {'id': str(separation.pk), 'separated': True}})
         except (ValueError, TypeError, AttributeError) as exc:
-            return Response({'code': 400, 'msg': str(exc) or '离职结清信息无效'}, status=400)
+            return error_from_status(400, str(exc) or '离职结清信息无效')
         except (PermissionError, TokenError):
-            return Response({'code': 403, 'msg': '无平台薪资确认权限'}, status=403)
+            return error_from_status(403, '无平台薪资确认权限')
         except IntegrityError:
-            return Response({'code': 409, 'msg': '结清记录已存在，请核对'}, status=409)
+            return error_from_status(409, '结清记录已存在，请核对')

@@ -16,7 +16,7 @@ from users.models import EscortProfile
 from wallet.models import DepositRefundApplication, IdempotencyKey
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units, submitted_coin_units
 from wallet.receipts import fingerprint_for
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 
 
 PROCESS_SCOPE = 'deposit_refund.application'
@@ -141,7 +141,7 @@ def _processed(row, *, actor, key, reason):
         with scope:
             row.refresh_from_db()
             if not can_process_as(actor):
-                return Response({'code': 403, 'msg': '本店退押金权限已变化，请重新登录核对'}, status=403)
+                return error_from_status(403, '本店退押金权限已变化，请重新登录核对')
             if row.status != 'REFUNDED':
                 return _process_review()
             receipt = _verify_processed_application(row)
@@ -226,30 +226,30 @@ class ProviderDepositApplicationView(APIView):
 
     def get(self, request):
         if request.account.account_type != 'PROVIDER':
-            return Response({'code': 403, 'msg': '仅陪玩可查看退押金申请'})
+            return error_from_status(403, '仅陪玩可查看退押金申请')
         try:
             rows, cursor = _page(DepositRefundApplication.objects.select_related('account', 'profile').filter(
                 account=request.account, business_cycle=request.account.business_cycle), request.query_params, default_status='ALL')
         except ValueError as exc:
-            return Response({'code': 400, 'msg': str(exc)})
+            return error_from_status(400, str(exc))
         return Response({'code': 0, 'data': {'items': [{**_data(row), 'current_eligibility': _current_eligibility(row)}
             for row in rows], 'next_before_id': cursor}})
 
     def post(self, request):
         if request.account.account_type != 'PROVIDER':
-            return Response({'code': 403, 'msg': '仅陪玩可申请退押金'})
+            return error_from_status(403, '仅陪玩可申请退押金')
         body = request.data
         if not isinstance(body, dict) or set(body) - {'request_id', 'amount', 'note', 'coin_units_per_coin'}:
-            return Response({'code': 400, 'msg': '申请内容无效'})
+            return error_from_status(400, '申请内容无效')
         key, amount, note = body.get('request_id'), body.get('amount'), body.get('note', '')
         try:
             units = submitted_coin_units(body.get('coin_units_per_coin', LEGACY_COIN_UNITS))
         except ValueError as exc:
-            return Response({'code': 400, 'msg': str(exc)})
+            return error_from_status(400, str(exc))
         if (not isinstance(key, str) or not key.strip() or key != key.strip() or len(key) > 64
                 or type(amount) is not int or amount <= 0 or amount > coin_amount_limit(units)
                 or not isinstance(note, str) or len(note.strip()) > 255):
-            return Response({'code': 400, 'msg': '请填写有效的申请编号和押金金额'})
+            return error_from_status(400, '请填写有效的申请编号和押金金额')
         from club_accounts.provider_lifecycle import ProviderLifecycleError
         from wallet.services import get_wallet, WalletAddressingError
         from console.deposit_refund import deposit_refund_eligibility
@@ -261,7 +261,7 @@ class ProviderDepositApplicationView(APIView):
                 if existing:
                     if (existing.business_cycle != request.account.business_cycle or existing.amount != amount
                             or existing.coin_units_per_coin != units or existing.note != note.strip()):
-                        return Response({'code': 409, 'msg': '申请编号已用于其他请求'})
+                        return error_from_status(409, '申请编号已用于其他请求')
                     if existing.status == 'REFUNDED':
                         try:
                             _verify_processed_application(existing)
@@ -269,15 +269,15 @@ class ProviderDepositApplicationView(APIView):
                             return _process_review(str(exc))
                     return Response({'code': 0, 'data': _data(existing)})
                 if DepositRefundApplication.objects.select_for_update().filter(profile=profile, status='PENDING').exists():
-                    return Response({'code': 409, 'msg': '已有待处理退押金申请'})
+                    return error_from_status(409, '已有待处理退押金申请')
                 wallet = get_wallet(account=profile.account, user_id=profile.user_id, for_update=True, create=False)
                 if units != (wallet.coin_units_per_coin if wallet else LEGACY_COIN_UNITS):
-                    return Response({'code': 409, 'msg': '钱包记账单位已变化，请刷新后重新申请'})
+                    return error_from_status(409, '钱包记账单位已变化，请刷新后重新申请')
                 result = deposit_refund_eligibility(profile, wallet)
                 allowed = result['can_refund'] or (result['wait_status'] == 'WAITING'
                     and result['reasons'] == ['业务结清后须等待 7 天'])
                 if not allowed or convert_coin_units(amount, units, COIN_HUNDREDTHS) > profile.deposit_paid_hundredths:
-                    return Response({'code': 409, 'msg': '；'.join(result['reasons']) or '申请金额超过已缴押金', 'data': result})
+                    return error_from_status(409, '；'.join(result['reasons']) or '申请金额超过已缴押金', data=result)
                 row = DepositRefundApplication.objects.create(account=request.account, profile=profile,
                     business_cycle=request.account.business_cycle, request_id=key, amount=amount, note=note.strip(),
                     coin_units_per_coin=units, cleared_at=result['cleared_at'], eligible_at=result['eligible_at'])
@@ -285,7 +285,7 @@ class ProviderDepositApplicationView(APIView):
                 record_all(row)
                 return Response({'code': 0, 'msg': '申请已提交，尚未退还押金', 'data': _data(row)})
         except (ProviderLifecycleError, WalletAddressingError, ValueError) as exc:
-            return Response({'code': 409, 'msg': str(exc)})
+            return error_from_status(409, str(exc))
 
 
 class ProviderDepositApplicationCancelView(APIView):
@@ -293,7 +293,7 @@ class ProviderDepositApplicationCancelView(APIView):
 
     def post(self, request, pk):
         if request.account.account_type != 'PROVIDER':
-            return Response({'code': 403, 'msg': '仅陪玩可取消申请'})
+            return error_from_status(403, '仅陪玩可取消申请')
         from club_accounts.provider_lifecycle import ProviderLifecycleError
         try:
             _prepare(request.account)
@@ -302,18 +302,18 @@ class ProviderDepositApplicationCancelView(APIView):
                 row = DepositRefundApplication.objects.select_for_update().filter(pk=pk, profile=profile,
                     account=request.account, business_cycle=request.account.business_cycle).first()
                 if not row:
-                    return Response({'code': 404, 'msg': '申请不存在'})
+                    return error_from_status(404, '申请不存在')
                 if row.status == 'CANCELLED':
                     return Response({'code': 0, 'data': _data(row)})
                 if row.status != 'PENDING':
-                    return Response({'code': 409, 'msg': '申请已处理，不能取消', 'data': _data(row)})
+                    return error_from_status(409, '申请已处理，不能取消', data=_data(row))
                 row.status, row.processed_at = 'CANCELLED', timezone.now()
                 row.save(update_fields=['status', 'processed_at'])
                 from site_messages.deposit_application_notice import refresh_delivered
                 refresh_delivered(row)
                 return Response({'code': 0, 'data': _data(row)})
         except (ProviderLifecycleError, ValueError) as exc:
-            return Response({'code': 409, 'msg': str(exc)})
+            return error_from_status(409, str(exc))
 
 
 class StaffDepositApplicationListView(APIView):
@@ -321,12 +321,12 @@ class StaffDepositApplicationListView(APIView):
 
     def get(self, request):
         if 'escort:deposit_refund' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权处理退押金申请'})
+            return error_from_status(403, '无权处理退押金申请')
         try:
             rows, cursor = _page(DepositRefundApplication.objects.select_related('account', 'profile'),
                                  request.query_params, default_status='PENDING')
         except ValueError as exc:
-            return Response({'code': 400, 'msg': str(exc)})
+            return error_from_status(400, str(exc))
         return Response({'code': 0, 'data': {'items': [{**_data(row), 'current_eligibility': _current_eligibility(row), 'account_id': row.account_id,
             'account_name': row.account.nickname or row.account.username} for row in rows], 'next_before_id': cursor}})
 
@@ -336,21 +336,21 @@ class StaffDepositApplicationProcessView(APIView):
 
     def post(self, request, pk):
         if 'escort:deposit_refund' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权处理退押金申请'})
+            return error_from_status(403, '无权处理退押金申请')
         body = request.data
         if not isinstance(body, dict) or set(body) != {'request_id', 'reason'}:
-            return Response({'code': 400, 'msg': '请填写处理编号和原因'})
+            return error_from_status(400, '请填写处理编号和原因')
         key, reason = body['request_id'], body['reason']
         if not isinstance(key, str) or not key.strip() or key != key.strip() or len(key) > 64 or not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 255:
-            return Response({'code': 400, 'msg': '处理编号或原因无效'})
+            return error_from_status(400, '处理编号或原因无效')
         reason = reason.strip()
         row = DepositRefundApplication.objects.filter(pk=pk).first()
         if not row:
-            return Response({'code': 404, 'msg': '申请不存在'})
+            return error_from_status(404, '申请不存在')
         if row.status == 'REFUNDED':
             return _processed(row, actor=request.account, key=key, reason=reason)
         if row.status != 'PENDING':
-            return Response({'code': 409, 'msg': '申请已结束', 'data': _data(row)})
+            return error_from_status(409, '申请已结束', data=_data(row))
         if row.has_processing_evidence:
             return _process_review()
         from console.deposit_refund import refund_deposit
@@ -363,7 +363,7 @@ class StaffDepositApplicationProcessView(APIView):
             return _process_review()
         if code == 409 and IdempotencyKey.objects.filter(account=request.account, request_id=key).exists():
             return _process_conflict()
-        return Response({'code': code, 'msg': msg, 'data': details})
+        return error_from_status(code, msg, data=details)
 
 
 class StaffDepositApplicationRejectView(APIView):
@@ -371,13 +371,13 @@ class StaffDepositApplicationRejectView(APIView):
 
     def post(self, request, pk):
         if 'escort:deposit_refund' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权处理退押金申请'})
+            return error_from_status(403, '无权处理退押金申请')
         reason = request.data.get('reason') if isinstance(request.data, dict) else None
         if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 255:
-            return Response({'code': 400, 'msg': '请填写拒绝原因'})
+            return error_from_status(400, '请填写拒绝原因')
         row = DepositRefundApplication.objects.select_related('account').filter(pk=pk).first()
         if not row:
-            return Response({'code': 404, 'msg': '申请不存在'})
+            return error_from_status(404, '申请不存在')
         from club_accounts.provider_lifecycle import ProviderLifecycleError
         try:
             _prepare(row.account)
@@ -385,11 +385,11 @@ class StaffDepositApplicationRejectView(APIView):
                 profile = _lock_provider(row.account)
                 row = DepositRefundApplication.objects.select_for_update().get(pk=pk, profile=profile)
                 if row.business_cycle != row.account.business_cycle:
-                    return Response({'code': 409, 'msg': '申请所属业务周期已变化'})
+                    return error_from_status(409, '申请所属业务周期已变化')
                 if row.status == 'REJECTED' and row.operator_id == request.account.pk and row.resolution == reason.strip():
                     return Response({'code': 0, 'data': _data(row)})
                 if row.status != 'PENDING':
-                    return Response({'code': 409, 'msg': '申请已结束', 'data': _data(row)})
+                    return error_from_status(409, '申请已结束', data=_data(row))
                 row.status, row.operator, row.resolution, row.processed_at = 'REJECTED', request.account, reason.strip(), timezone.now()
                 row.save(update_fields=['status', 'operator', 'resolution', 'processed_at'])
                 from site_messages.deposit_application_notice import refresh_delivered, record_rejection
@@ -397,7 +397,7 @@ class StaffDepositApplicationRejectView(APIView):
                 record_rejection(row)
                 return Response({'code': 0, 'data': _data(row)})
         except (ProviderLifecycleError, ValueError) as exc:
-            return Response({'code': 409, 'msg': str(exc)})
+            return error_from_status(409, str(exc))
 
 
 class StaffDepositApplicationRemindView(APIView):
@@ -405,10 +405,10 @@ class StaffDepositApplicationRemindView(APIView):
 
     def post(self, request, pk):
         if 'escort:deposit_refund' not in get_account_permissions(request.account):
-            return Response({'code': 403, 'msg': '无权处理退押金申请'})
+            return error_from_status(403, '无权处理退押金申请')
         initial = DepositRefundApplication.objects.select_related('account').filter(pk=pk).first()
         if not initial:
-            return Response({'code': 404, 'msg': '申请不存在'})
+            return error_from_status(404, '申请不存在')
         from club_accounts.provider_lifecycle import ProviderLifecycleError
         try:
             _prepare(initial.account)
@@ -416,7 +416,7 @@ class StaffDepositApplicationRemindView(APIView):
                 profile = _lock_provider(initial.account)
                 row = DepositRefundApplication.objects.select_for_update().filter(pk=pk, profile=profile).first()
                 if not row or row.status != 'PENDING' or row.business_cycle != initial.account.business_cycle:
-                    return Response({'code': 409, 'msg': '申请已结束或原业务周期已变化'})
+                    return error_from_status(409, '申请已结束或原业务周期已变化')
                 from site_messages.deposit_application_notice import record_all
                 result = record_all(row, retry=True)
                 from console.models import AdminAuditLog
@@ -430,4 +430,4 @@ class StaffDepositApplicationRemindView(APIView):
                        '当前没有可通知的有权客服，请从待办队列处理')
                 return Response({'code': 0, 'msg': msg, 'data': result})
         except (ProviderLifecycleError, ValueError) as exc:
-            return Response({'code': 409, 'msg': str(exc)})
+            return error_from_status(409, str(exc))

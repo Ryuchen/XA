@@ -22,7 +22,7 @@ from console.payroll_models import PayrollConfig, PayrollRun, SalaryAssignment, 
 from stores.context import store_context
 from stores.db import transaction as tenant_transaction
 from common.canonical_json import digest as compute_digest
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .database_identity import lock_store_registration
 from .hosts import is_admin_host
 from .license_payroll import require_payroll_configuration
@@ -63,12 +63,12 @@ class StorePayrollView(APIView):
 
     def get(self, request, slug, resource, plan_id=None):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         actions = {'plans': 'salary:view', 'config': 'salary:view', 'assignments': 'salary:view',
                    'employees': 'salary:view', 'runs': 'salary:view', 'preview': 'salary:calculate'}
         action = actions.get(resource)
         if not action or plan_id is not None:
-            return Response({'code': 404, 'msg': '资源不存在'}, status=404)
+            return error_from_status(404, '资源不存在')
         try:
             with directory_transaction.atomic(using='default'):
                 actor, store = _authorized(request.auth, slug, action)
@@ -106,17 +106,17 @@ class StorePayrollView(APIView):
                     detail={'resource': resource, 'month': request.query_params.get('month', '')[:7]})
             return _response(data)
         except StorePayrollError as exc:
-            return Response({'code': exc.status, 'msg': exc.message}, status=exc.status)
+            return error_from_status(exc.status, exc.message)
         except (DatabaseError, ValueError):
-            return Response({'code': 503, 'msg': '门店工资数据暂不可用'}, status=503)
+            return error_from_status(503, '门店工资数据暂不可用')
 
     def post(self, request, slug, resource, plan_id=None):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if plan_id is None and resource == 'confirm':
             return self._confirm(request, slug)
         if plan_id is not None or resource not in ('plans', 'assignments'):
-            return Response({'code': 404, 'msg': '资源不存在'}, status=404)
+            return error_from_status(404, '资源不存在')
         if not isinstance(request.data, Mapping):
             raise ValidationError('请求格式无效')
         try:
@@ -208,7 +208,7 @@ class StorePayrollView(APIView):
                     detail={'operation_id': operation, 'request_hash': digest, 'object_id': row.pk})
             return _response(result)
         except StorePayrollError as exc:
-            return Response({'code': exc.status, 'msg': exc.message}, status=exc.status)
+            return error_from_status(exc.status, exc.message)
         except (ValidationError, APIException):
             raise
         except (DatabaseError, ValueError):
@@ -216,7 +216,7 @@ class StorePayrollView(APIView):
 
     def _confirm(self, request, slug):
         if not getattr(settings, 'PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED', False) or not refund_accounting_enabled():
-            return Response({'code': 503, 'msg': '工资事件屏障或退款核算尚未启用'}, status=503)
+            return error_from_status(503, '工资事件屏障或退款核算尚未启用')
         if not isinstance(request.data, Mapping) or set(request.data) != {'request_id', 'month', 'fingerprint'}:
             raise ValidationError('工资确认参数无效')
         try:
@@ -265,7 +265,7 @@ class StorePayrollView(APIView):
                             'fingerprint': supplied})
             return _response(result)
         except StorePayrollError as exc:
-            return Response({'code': exc.status, 'msg': exc.message}, status=exc.status)
+            return error_from_status(exc.status, exc.message)
         except (ValidationError, APIException):
             raise
         except (DatabaseError, ValueError, PayrollEventBarrierError):
@@ -273,9 +273,9 @@ class StorePayrollView(APIView):
 
     def put(self, request, slug, resource, plan_id=None):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if not ((resource == 'config' and plan_id is None) or (resource == 'plans' and plan_id is not None)):
-            return Response({'code': 404, 'msg': '资源不存在'}, status=404)
+            return error_from_status(404, '资源不存在')
         operation = uuid4().hex
         try:
             with directory_transaction.atomic(using='default'):
@@ -329,7 +329,7 @@ class StorePayrollView(APIView):
                     detail={'operation_id': operation, 'plan_id': plan_id, 'revision': row.revision})
             return _response(result)
         except StorePayrollError as exc:
-            return Response({'code': exc.status, 'msg': exc.message}, status=exc.status)
+            return error_from_status(exc.status, exc.message)
         except (ValidationError, APIException):
             raise
         except (DatabaseError, ValueError):

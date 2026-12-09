@@ -2,8 +2,8 @@
 from functools import wraps
 
 from django.conf import settings
-from rest_framework.response import Response
 from stores.db import transaction
+from common.api_envelope import error_from_status
 
 
 def boss_confirmation(fn):
@@ -25,7 +25,7 @@ def boss_confirmation(fn):
             if Order.objects.filter(pk=order_id, customer_account=request.account,
                                     status=Order.Status.COMPLETED).exists():
                 return fn(view, request, order_id, completion_id)
-            return Response({'code': 409, 'msg': '结单陪玩或来源周期待核对'}, status=409)
+            return error_from_status(409, '结单陪玩或来源周期待核对')
         with transaction.atomic():
             try:
                 lock(accounts)
@@ -33,7 +33,7 @@ def boss_confirmation(fn):
                     return fn(view, request, order_id, completion_id)
                 verify(order_id, accounts)
             except (ProviderLifecycleError, ValueError):
-                return Response({'code': 409, 'msg': '结单陪玩或来源周期待核对'}, status=409)
+                return error_from_status(409, '结单陪玩或来源周期待核对')
             return fn(view, request, order_id, completion_id)
     return wrapped
 

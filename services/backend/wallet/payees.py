@@ -10,6 +10,7 @@ from club_accounts.provider_lifecycle import provider_membership_current
 from .book_write_gate import admit_wallet_write
 from .models import WithdrawalAccount, WithdrawRequest
 from .services import get_wallet
+from common.api_envelope import error_from_status, error_response
 
 
 def serialize_account(row):
@@ -36,7 +37,7 @@ class WithdrawalAccountListView(APIView):
 
     def get(self, request):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可管理提现账户'})
+            return error_from_status(403, '仅陪玩可管理提现账户')
         rows = WithdrawalAccount.objects.filter(account=request.account, business_cycle=request.account.business_cycle)
         return Response({'code': 0, 'data': [serialize_account(row) for row in rows]})
 
@@ -46,25 +47,25 @@ class WithdrawalAccountDetailView(APIView):
 
     def change(self, request, payee_method, *, delete=False):
         if request.account.account_type != ClubAccount.AccountType.PROVIDER:
-            return Response({'code': 403, 'msg': '仅陪玩可管理提现账户'})
+            return error_from_status(403, '仅陪玩可管理提现账户')
         if payee_method not in WithdrawRequest.PayeeMethod.values:
-            return Response({'code': 400, 'msg': '请选择有效的收款方式'})
+            return error_from_status(400, '请选择有效的收款方式')
         expected = request.data.get('expected_version')
         expected_id = request.data.get('expected_id')
         if type(expected) is not int or expected < 0 or type(expected_id) is not int or expected_id < 0:
-            return Response({'code': 400, 'msg': '请刷新收款账户后再操作'})
+            return error_from_status(400, '请刷新收款账户后再操作')
         if not delete:
             try:
                 _, number, name = validate_payee({**request.data, 'payee_method': payee_method})
             except ValueError as error:
-                return Response({'code': 400, 'msg': str(error)})
+                return error_from_status(400, str(error))
         lifecycle = getattr(settings, 'PROVIDER_LIFECYCLE_INTEGRATION_ENABLED', False)
         if lifecycle:
             from club_accounts.provider_lifecycle import ProviderLifecycleError, ensure_provider_lifecycle
             try:
                 ensure_provider_lifecycle(request.account)
             except ProviderLifecycleError:
-                return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
+                return error_from_status(503, '陪玩账号状态暂不可核验，请稍后重试')
         with transaction.atomic():
             admit_wallet_write()
             if lifecycle:
@@ -72,21 +73,20 @@ class WithdrawalAccountDetailView(APIView):
                 try:
                     lock_provider_operation(request.account)
                 except ProviderLifecycleError:
-                    return Response({'code': 503, 'msg': '陪玩账号状态暂不可核验，请稍后重试'}, status=503)
+                    return error_from_status(503, '陪玩账号状态暂不可核验，请稍后重试')
             # Match withdrawal's wallet -> destination lock order, including the
             # first binding (which has no destination row to lock yet). Locking
             # ClubAccount here would deadlock with the withdrawal receipt's FK.
             get_wallet(account=request.account, user=request.legacy_user, for_update=True)
             if (lifecycle or settings.WALLET_BOOK_WRITE_GATE_ENABLED) and not provider_membership_current(request.account):
                 transaction.set_rollback(True)
-                return Response({'code': 409, 'msg': '陪玩账号周期已变化，请重新登录核对'}, status=409)
+                return error_from_status(409, '陪玩账号周期已变化，请重新登录核对')
             row = WithdrawalAccount.objects.select_for_update().filter(
                 account=request.account, business_cycle=request.account.business_cycle, payee_method=payee_method,
             ).first()
             if (row.version if row else 0) != expected or (row.pk if row else 0) != expected_id:
                 transaction.set_rollback(True)
-                return Response({'code': 409, 'errorCode': 'PAYEE_CHANGED',
-                                 'msg': '收款账户已变化，请刷新后核对再操作'})
+                return error_response(409, 'PAYEE_CHANGED', '收款账户已变化，请刷新后核对再操作')
             if delete:
                 if row:
                     row.delete()
