@@ -6,7 +6,7 @@ from django.db.models import Q
 from django.utils.dateparse import parse_datetime
 from rest_framework.views import APIView
 
-from common.api_envelope import json_response
+from common.api_envelope import json_response, error_from_status
 from .platform_gate import PlatformAdminGateMixin
 from .license_codes import LicenseCodeError, issue, reissue, void
 from .models import Store, StoreLicenseActivatorGrant, StoreLicenseCode
@@ -49,7 +49,7 @@ class PlatformStoreLicensesView(_PlatformLicenseBase):
         try:
             store = Store.objects.filter(pk=pk).first()
             if not store:
-                return json_response({'code': 404, 'msg': '门店不存在'}, 404)
+                return error_from_status(404, '门店不存在')
             from uuid import UUID
             from django.core import signing
             from django.utils import timezone
@@ -65,7 +65,7 @@ class PlatformStoreLicensesView(_PlatformLicenseBase):
                     if payload['store_id'] != store.pk or not when or timezone.is_naive(when):
                         raise ValueError
                 except (signing.BadSignature, ValueError, TypeError, KeyError, AttributeError):
-                    return json_response({'code': 400, 'msg': '授权列表游标无效，请重新读取'}, 400)
+                    return error_from_status(400, '授权列表游标无效，请重新读取')
                 query = query.filter(Q(created_at__lt=when) | Q(created_at=when, id__lt=row_id))
             rows = list(query.order_by('-created_at', '-id')[:101])
             has_more = len(rows) > 100
@@ -78,16 +78,16 @@ class PlatformStoreLicensesView(_PlatformLicenseBase):
             return json_response({'code': 0, 'data': {'results': [_serialize_platform_code(row) for row in rows],
                                                    'next_cursor': next_cursor}})
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
 
     def post(self, request, pk):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping):
-            return json_response({'code': 400, 'msg': '授权信息无效'}, 400)
+            return error_from_status(400, '授权信息无效')
         required = {'tier', 'kind'}
         if not required <= set(request.data) or set(request.data) - (required | {'starts_at', 'ends_at', 'backdate_reason', 'amount_due_fen'}):
-            return json_response({'code': 400, 'msg': '授权信息无效'}, 400)
+            return error_from_status(400, '授权信息无效')
         try:
             start_value, end_value = request.data.get('starts_at'), request.data.get('ends_at')
             starts_at = parse_datetime(start_value) if isinstance(start_value, str) else None
@@ -96,23 +96,23 @@ class PlatformStoreLicensesView(_PlatformLicenseBase):
                     or ('ends_at' in request.data and ends_at is None)):
                 raise ValueError
         except ValueError:
-            return json_response({'code': 400, 'msg': '授权起止时间无效'}, 400)
+            return error_from_status(400, '授权起止时间无效')
         store = Store.objects.filter(pk=pk).first()
         if not store:
-            return json_response({'code': 404, 'msg': '门店不存在'}, 404)
+            return error_from_status(404, '门店不存在')
         try:
             row, code = issue(request.auth, store_slug=store.slug, tier=request.data['tier'], kind=request.data['kind'],
                               starts_at=starts_at, ends_at=ends_at,
                               backdate_reason=request.data.get('backdate_reason', ''),
                               amount_due_fen=request.data.get('amount_due_fen'))
         except AccountChangeError as error:
-            return json_response({'code': error.status, 'msg': str(error)}, error.status)
+            return error_from_status(error.status, str(error))
         except LicenseCodeError as error:
-            return json_response({'code': 400, 'msg': str(error)}, 400)
+            return error_from_status(400, str(error))
         except TypeError:
-            return json_response({'code': 400, 'msg': '授权信息无效'}, 400)
+            return error_from_status(400, '授权信息无效')
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
         return json_response({'code': 0, 'data': {**_serialize(row), 'license_code': code}}, 201)
 
 
@@ -121,15 +121,15 @@ class PlatformLicenseVoidView(_PlatformLicenseBase):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'reason'}:
-            return json_response({'code': 400, 'msg': '请填写作废原因'}, 400)
+            return error_from_status(400, '请填写作废原因')
         try:
             row = void(request.auth, code_id=code_id, reason=request.data['reason'])
         except AccountChangeError as error:
-            return json_response({'code': error.status, 'msg': str(error)}, error.status)
+            return error_from_status(error.status, str(error))
         except LicenseCodeError as error:
-            return json_response({'code': 400, 'msg': str(error)}, 400)
+            return error_from_status(400, str(error))
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
         return json_response({'code': 0, 'data': _serialize(row)})
 
 
@@ -138,16 +138,16 @@ class PlatformLicenseReissueView(_PlatformLicenseBase):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or request.data:
-            return json_response({'code': 400, 'msg': '重发请求格式无效'}, 400)
+            return error_from_status(400, '重发请求格式无效')
         try:
             row, code = reissue(request.auth, code_id=code_id)
             return json_response({'code': 0, 'data': {**_serialize(row), 'license_code': code}}, 201)
         except AccountChangeError as error:
-            return json_response({'code': error.status, 'msg': str(error)}, error.status)
+            return error_from_status(error.status, str(error))
         except LicenseCodeError as error:
-            return json_response({'code': 400, 'msg': str(error)}, 400)
+            return error_from_status(400, str(error))
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
 
 
 class PlatformLicenseActivatorListView(_PlatformLicenseBase):
@@ -168,7 +168,7 @@ class PlatformLicenseActivatorListView(_PlatformLicenseBase):
                     return self.denied()
                 store = Store.objects.filter(pk=pk).first()
                 if not store:
-                    return json_response({'code': 404, 'msg': '门店不存在'}, 404)
+                    return error_from_status(404, '门店不存在')
                 grants = list(StoreLicenseActivatorGrant.objects.filter(store=store).order_by('account_id'))
                 identities = None
                 try:
@@ -199,9 +199,9 @@ class PlatformLicenseActivatorListView(_PlatformLicenseBase):
                 return json_response({'code': 0, 'data': {'store_slug': store.slug,
                     'identity_available': identities is not None, 'results': results}})
         except AccountChangeError as error:
-            return json_response({'code': error.status, 'msg': str(error)}, error.status)
+            return error_from_status(error.status, str(error))
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
 
 
 class PlatformLicenseActivatorView(_PlatformLicenseBase):
@@ -225,16 +225,16 @@ class PlatformLicenseActivatorView(_PlatformLicenseBase):
                 actor = _locked_actor(request.auth)
                 store = Store.objects.select_for_update().filter(pk=pk).first()
                 if not store:
-                    return json_response({'code': 404, 'msg': '门店不存在'}, 404)
+                    return error_from_status(404, '门店不存在')
                 from .dynamic_database import store_connection_ready
                 if not store_connection_ready(store):
-                    return json_response({'code': 503, 'msg': '门店数据暂不可用'}, 503)
+                    return error_from_status(503, '门店数据暂不可用')
                 grant = StoreLicenseActivatorGrant.objects.select_for_update().filter(store=store, account_id=account_id).first()
                 if active:
                     with store_context(store):
                         staff = ClubAccount.objects.filter(pk=account_id).first()
                         if not is_console_account(staff):
-                            return json_response({'code': 400, 'msg': '目标须为本店可登录的后台管理员'}, 400)
+                            return error_from_status(400, '目标须为本店可登录的后台管理员')
                         account_no = staff.account_no
                     if grant is None:
                         grant = StoreLicenseActivatorGrant.objects.create(store=store, account_id=account_id,
@@ -243,7 +243,7 @@ class PlatformLicenseActivatorView(_PlatformLicenseBase):
                         grant.account_no, grant.is_active, grant.updated_by = account_no, True, actor
                         grant.save(update_fields=['account_no', 'is_active', 'updated_by', 'updated_at'])
                 elif grant is None:
-                    return json_response({'code': 404, 'msg': '授权记录不存在'}, 404)
+                    return error_from_status(404, '授权记录不存在')
                 else:
                     grant.is_active, grant.updated_by = False, actor
                     grant.save(update_fields=['is_active', 'updated_by', 'updated_at'])
@@ -252,9 +252,9 @@ class PlatformLicenseActivatorView(_PlatformLicenseBase):
                     detail={'account_no': grant.account_no})
                 return json_response({'code': 0, 'data': {'store_slug': store.slug, 'account_id': account_id, 'is_active': active}})
         except AccountChangeError as error:
-            return json_response({'code': error.status, 'msg': str(error)}, error.status)
+            return error_from_status(error.status, str(error))
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务或门店数据暂不可用'}, 503)
+            return error_from_status(503, '授权服务或门店数据暂不可用')
 
 
 class PlatformLicenseSettingsView(_PlatformLicenseBase):
@@ -266,22 +266,22 @@ class PlatformLicenseSettingsView(_PlatformLicenseBase):
             days = PlatformLicenseSettings.objects.filter(pk=1).values_list('default_grace_days', flat=True).first()
             return json_response({'code': 0, 'data': {'default_grace_days': 7 if days is None else days}})
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
 
     def put(self, request):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'default_grace_days'}:
-            return json_response({'code': 400, 'msg': '请填写宽限期天数'}, 400)
+            return error_from_status(400, '请填写宽限期天数')
         from .license_status import change_grace
         try:
             change_grace(request.auth, days=request.data['default_grace_days'])
         except AccountChangeError as error:
-            return json_response({'code': error.status, 'msg': str(error)}, error.status)
+            return error_from_status(error.status, str(error))
         except ValueError as error:
-            return json_response({'code': 400, 'msg': str(error)}, 400)
+            return error_from_status(400, str(error))
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
         return self.get(request)
 
 
@@ -293,25 +293,25 @@ class PlatformStoreLicenseStatusView(_PlatformLicenseBase):
         try:
             store = Store.objects.filter(pk=pk).first()
             if not store:
-                return json_response({'code': 404, 'msg': '门店不存在'}, 404)
+                return error_from_status(404, '门店不存在')
             return json_response({'code': 0, 'data': status_for_store(store)})
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
 
     def put(self, request, pk):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'grace_days_override'}:
-            return json_response({'code': 400, 'msg': '请填写门店宽限期或恢复平台默认'}, 400)
+            return error_from_status(400, '请填写门店宽限期或恢复平台默认')
         from .license_status import change_grace
         try:
             change_grace(request.auth, days=request.data['grace_days_override'], store_id=pk)
         except AccountChangeError as error:
-            return json_response({'code': error.status, 'msg': str(error)}, error.status)
+            return error_from_status(error.status, str(error))
         except ValueError as error:
-            return json_response({'code': 400, 'msg': str(error)}, 400)
+            return error_from_status(400, str(error))
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
         return self.get(request, pk)
 
 
@@ -327,9 +327,9 @@ class PlatformLicenseTierFeaturesView(_PlatformLicenseBase):
             return json_response({'code': 0, 'data': {'tier': tier, 'annual_price_fen': plan.annual_price_fen,
                 'boss_limit': plan.boss_limit, 'provider_limit': plan.provider_limit, 'features': features}})
         except ValueError:
-            return json_response({'code': 400, 'msg': '档位或功能配置无效'}, 400)
+            return error_from_status(400, '档位或功能配置无效')
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
 
 
 class PlatformLicenseTierFeatureView(_PlatformLicenseBase):
@@ -346,7 +346,7 @@ class PlatformLicenseTierFeatureView(_PlatformLicenseBase):
                     return self.denied()
                 features = tier_features(tier)
                 if feature not in features:
-                    return json_response({'code': 400, 'msg': '档位或功能配置无效'}, 400)
+                    return error_from_status(400, '档位或功能配置无效')
                 events = PlatformAuditEvent.objects.filter(action='license.tier_feature_changed',
                     target_type='license_tier_feature', target_id=f'{tier}:{feature}').select_related('account')
                 audit = []
@@ -360,27 +360,27 @@ class PlatformLicenseTierFeatureView(_PlatformLicenseBase):
                 return json_response({'code': 0, 'data': {'tier': tier, 'feature': feature,
                                                        **features[feature], 'audit_events': audit}})
         except AccountChangeError as error:
-            return json_response({'code': error.status, 'msg': str(error)}, error.status)
+            return error_from_status(error.status, str(error))
         except ValueError:
-            return json_response({'code': 400, 'msg': '档位或功能配置无效'}, 400)
+            return error_from_status(400, '档位或功能配置无效')
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
 
     def put(self, request, tier, feature):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'mode'}:
-            return json_response({'code': 400, 'msg': '请填写功能状态'}, 400)
+            return error_from_status(400, '请填写功能状态')
         from .license_features import change_feature, tier_features
         try:
             change_feature(request.auth, tier=tier, feature=feature, mode=request.data['mode'])
             return json_response({'code': 0, 'data': {'tier': tier, 'feature': feature, **tier_features(tier)[feature]}})
         except AccountChangeError as error:
-            return json_response({'code': error.status, 'msg': str(error)}, error.status)
+            return error_from_status(error.status, str(error))
         except (ValueError, TypeError):
-            return json_response({'code': 400, 'msg': '档位或功能配置无效'}, 400)
+            return error_from_status(400, '档位或功能配置无效')
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权服务暂不可用'}, 503)
+            return error_from_status(503, '授权服务暂不可用')
 
 
 class PlatformLicenseNoticesView(_PlatformLicenseBase):
@@ -395,10 +395,10 @@ class PlatformLicenseNoticesView(_PlatformLicenseBase):
             before = request.query_params.get('before')
             if before is not None:
                 if len(before) > 19 or not before.isascii() or not before.isdigit() or not 0 < int(before) <= 9223372036854775807:
-                    return json_response({'code': 400, 'msg': '提醒分页参数无效'}, 400)
+                    return error_from_status(400, '提醒分页参数无效')
                 anchor = queryset.filter(pk=int(before)).values('created_at', 'pk').first()
                 if anchor is None:
-                    return json_response({'code': 404, 'msg': '提醒分页位置不存在'}, 404)
+                    return error_from_status(404, '提醒分页位置不存在')
                 queryset = queryset.filter(Q(created_at__lt=anchor['created_at']) |
                     Q(created_at=anchor['created_at'], pk__lt=anchor['pk']))
             page = list(queryset[:101])
@@ -412,7 +412,7 @@ class PlatformLicenseNoticesView(_PlatformLicenseBase):
             return json_response({'code': 0, 'data': {'results': result, 'unread': unread,
                               'next_before': page[99].pk if len(page) > 100 else None}})
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权提醒暂不可用'}, 503)
+            return error_from_status(503, '授权提醒暂不可用')
 
 class PlatformLicenseNoticeReadView(_PlatformLicenseBase):
     def post(self, request, notice_id):
@@ -421,6 +421,6 @@ class PlatformLicenseNoticeReadView(_PlatformLicenseBase):
         from .models import PlatformLicenseNotice
         try:
             updated = PlatformLicenseNotice.objects.filter(pk=notice_id, account=request.platform_account).update(is_read=True)
-            return json_response({'code': 0, 'msg': '已读'}) if updated else json_response({'code': 404, 'msg': '提醒不存在'}, 404)
+            return json_response({'code': 0, 'msg': '已读'}) if updated else error_from_status(404, '提醒不存在')
         except DatabaseError:
-            return json_response({'code': 503, 'msg': '授权提醒暂不可用'}, 503)
+            return error_from_status(503, '授权提醒暂不可用')

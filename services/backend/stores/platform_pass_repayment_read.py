@@ -14,7 +14,7 @@ from users.models import (PassRefundRepaymentAction, PassRefundRepaymentAllocati
                           PassRefundRepaymentReceipt, ProviderPassRefund)
 from users.pass_repayment import PRECISE_REFUND_FUNDING, REFUND_FUNDING_LINKS, points_funding_table_exists, verify_refund_funding
 from wallet.money import COIN_HUNDREDTHS, COIN_HUNDREDTHS_PER_FEN
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from .hosts import is_admin_host
 from .models import PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation, PlatformPointsFundingOperation
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication
@@ -327,9 +327,9 @@ class PlatformPassRepaymentReconciliationView(APIView):
     def get(self, request, slug):
         from django.conf import settings
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if not getattr(settings, 'PLATFORM_PASS_REPAYMENT_ENABLED', False):
-            return Response({'code': 503, 'msg': '补款核销暂未开放'}, status=503)
+            return error_from_status(503, '补款核销暂未开放')
         try:
             data = read(request.auth, slug)
         except RepaymentError as error:

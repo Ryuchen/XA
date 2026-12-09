@@ -21,7 +21,7 @@ from users.pass_repayment import allocate, register_receipt, verify_receipt, ver
 from users.models import (PassReceiptUsageState, PassRefundRepaymentAction, PassRefundRepaymentAllocation,
                           PassRefundRepaymentReceipt, ProviderPassRefund)
 from wallet.book_write_gate import admit_wallet_write
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from common.errors import DomainError
 from .hosts import is_admin_host
 from .models import (PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation,
@@ -181,9 +181,9 @@ class PlatformPassRepaymentRegistrationView(APIView):
 
     def post(self, request, slug):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if not getattr(settings, 'PLATFORM_PASS_REPAYMENT_ENABLED', False):
-            return Response({'code': 503, 'msg': '到账登记暂未开放'}, status=503)
+            return error_from_status(503, '到账登记暂未开放')
         try:
             result = register(request.auth, slug, request.data)
         except RepaymentError as error:
@@ -371,9 +371,9 @@ class PlatformPassRepaymentActionView(APIView):
 
     def post(self, request, slug, claim_id, kind):
         if not is_admin_host(request.get_host()):
-            return Response({'code': 403, 'msg': '请从管理后台入口访问'}, status=403)
+            return error_from_status(403, '请从管理后台入口访问')
         if not getattr(settings, 'PLATFORM_PASS_REPAYMENT_ENABLED', False):
-            return Response({'code': 503, 'msg': '补款核销暂未开放'}, status=503)
+            return error_from_status(503, '补款核销暂未开放')
         try:
             result = act(request.auth, slug, claim_id, kind.upper(), request.data)
         except RepaymentError as error:

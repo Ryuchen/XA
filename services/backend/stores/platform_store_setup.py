@@ -34,7 +34,7 @@ from wallet.withdraw_rules import (WithdrawConfigChanged, lock_withdraw_rules,
     save_withdraw_rules, withdrawal_setup_snapshot)
 from wallet.settlement_clocks import current_rules as current_clock_rules
 
-from common.api_envelope import error_response
+from common.api_envelope import error_response, error_from_status
 from common.errors import DomainError
 from .platform_gate import PlatformAdminGateMixin
 from .models import PlatformAuditEvent, Store
@@ -261,7 +261,7 @@ class PlatformSetupView(PlatformSetupBase):
         except RechargePackageUnitUnavailable as exc:
             return error_response(exc.status_code, exc.default_code, str(exc))
         except DatabaseError:
-            return Response({'code': 503, 'msg': '门店配置暂不可读取，请稍后重试'}, status=503)
+            return error_from_status(503, '门店配置暂不可读取，请稍后重试')
 
 
 class PlatformOpeningReadinessView(PlatformSetupBase):
@@ -281,15 +281,15 @@ class PlatformOpeningReadinessView(PlatformSetupBase):
         except SetupError as exc:
             return error_response(exc.status, exc.code, str(exc))
         except (DatabaseError, InterfaceError):
-            return Response({'code': 503, 'msg': '开业配置暂不可核对，请稍后重试'}, status=503)
+            return error_from_status(503, '开业配置暂不可核对，请稍后重试')
 
     def post(self, request, pk):
         if not self.allowed(request):
             return self.denied()
         if not getattr(settings, 'STORE_FIRST_OPEN_ENABLED', False):
-            return Response({'code': 503, 'msg': '首次开业尚未开放'}, status=503)
+            return error_from_status(503, '首次开业尚未开放')
         if not isinstance(request.data, Mapping) or set(request.data) != {'confirm'} or request.data['confirm'] is not True:
-            return Response({'code': 400, 'msg': '请确认提交开业核验'}, status=400)
+            return error_from_status(400, '请确认提交开业核验')
         try:
             from .business_certificates import expired
             from .opening_readiness import opening_readiness
@@ -298,7 +298,7 @@ class PlatformOpeningReadinessView(PlatformSetupBase):
                 actor = _locked_actor(request.auth)
                 store = _store(pk, lock=True)
                 if store.status != Store.Status.CONFIGURING:
-                    return Response({'code': 409, 'msg': '门店当前不处于待开业配置状态'}, status=409)
+                    return error_from_status(409, '门店当前不处于待开业配置状态')
                 license_status = status_for_store(store)
                 with store_context(store):
                     result = opening_readiness(store, _VIEW_PERMISSIONS, license_status=license_status)
@@ -336,7 +336,7 @@ class PlatformOpeningReadinessView(PlatformSetupBase):
         except (SetupError, AccountChangeError) as exc:
             return error_response(exc.status, getattr(exc, 'code', 'SETUP_UNAVAILABLE'), str(exc))
         except (DatabaseError, InterfaceError):
-            return Response({'code': 503, 'msg': '开业配置暂不可核对，请稍后重试'}, status=503)
+            return error_from_status(503, '开业配置暂不可核对，请稍后重试')
 
 
 class PlatformSetupMonthlyCutoverView(PlatformSetupBase):
@@ -344,7 +344,7 @@ class PlatformSetupMonthlyCutoverView(PlatformSetupBase):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'confirm'} or request.data['confirm'] is not True:
-            return Response({'code': 400, 'msg': '请确认月券切换规则'}, status=400)
+            return error_from_status(400, '请确认月券切换规则')
         def change(store, actor, operation_id):
             from coupons.monthly_cutover import activate_cutover
             result = activate_cutover(platform_actor_id=actor.pk, operation_id=operation_id)
@@ -362,7 +362,7 @@ class PlatformSetupCapacityView(PlatformSetupBase):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'max_concurrent_orders', 'version'}:
-            return Response({'code': 400, 'msg': '请填写接单名额和配置版本'}, status=400)
+            return error_from_status(400, '请填写接单名额和配置版本')
         def change(store, actor, operation_id):
             def audit(row, old, new):
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150],
@@ -378,7 +378,7 @@ class PlatformSetupGrabWindowView(PlatformSetupBase):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'window_seconds', 'version'}:
-            return Response({'code': 400, 'msg': '请填写抢单窗口和配置版本'}, status=400)
+            return error_from_status(400, '请填写抢单窗口和配置版本')
         def change(store, actor, operation_id):
             def audit(row, old, new):
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150],
@@ -406,7 +406,7 @@ class PlatformSetupProviderPassView(PlatformSetupBase):
         except PassConfigUnitUnavailable as exc:
             return error_response(exc.status_code, exc.default_code, str(exc))
         except DatabaseError:
-            return Response({'code': 503, 'msg': '门店通行证配置暂不可读取'}, status=503)
+            return error_from_status(503, '门店通行证配置暂不可读取')
 
     def put(self, request, pk):
         if not self.allowed(request):
@@ -416,7 +416,7 @@ class PlatformSetupProviderPassView(PlatformSetupBase):
                 or data['kind'] not in ('rules', 'availability', 'no_pass_delay')
                 or not isinstance(data['version'], str) or len(data['version']) != 64
                 or not isinstance(data['configuration'], Mapping)):
-            return Response({'code': 400, 'msg': '请填写配置类型、版本和内容'}, status=400)
+            return error_from_status(400, '请填写配置类型、版本和内容')
 
         def change(store, actor, operation_id):
             if store.status != Store.Status.CONFIGURING:
@@ -485,10 +485,10 @@ class PlatformSetupOrderTimeoutView(PlatformSetupBase):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'minutes', 'revision'}:
-            return Response({'code': 400, 'msg': '请填写待接单时限和配置版本'}, status=400)
+            return error_from_status(400, '请填写待接单时限和配置版本')
         minutes, revision = request.data['minutes'], request.data['revision']
         if type(minutes) is not int or not 1 <= minutes <= 1440 or type(revision) is not int or revision < 0:
-            return Response({'code': 400, 'msg': '时限须为 1 至 1440 的整数分钟，版本号须为非负整数'}, status=400)
+            return error_from_status(400, '时限须为 1 至 1440 的整数分钟，版本号须为非负整数')
         def change(store, actor, operation_id):
             from orders.timeout import current_timeout_config
             from orders.models import OrderTimeoutConfigHistory
@@ -524,7 +524,7 @@ class PlatformSetupGameCommissionView(PlatformSetupBase):
             with store_context(store):
                 game = GameCategory.objects.filter(pk=game_id).first()
                 if not game:
-                    return Response({'code': 404, 'msg': '游戏类目不存在'}, status=404)
+                    return error_from_status(404, '游戏类目不存在')
                 profile = GameCommissionProfile.objects.filter(game_category=game).first()
                 data = {'game_category_id': game.pk, 'name': game.name, 'active': game.is_active,
                         'configuration': _serialized(profile), 'status': _configuration_status()}
@@ -534,16 +534,16 @@ class PlatformSetupGameCommissionView(PlatformSetupBase):
         except SetupError as exc:
             return error_response(exc.status, exc.code, str(exc))
         except DatabaseError:
-            return Response({'code': 503, 'msg': '门店配置暂不可读取，请稍后重试'}, status=503)
+            return error_from_status(503, '门店配置暂不可读取，请稍后重试')
 
     def put(self, request, pk, game_id):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'game', 'version', 'rules'}:
-            return Response({'code': 400, 'msg': '请填写游戏、抽成规则和配置版本'}, status=400)
+            return error_from_status(400, '请填写游戏、抽成规则和配置版本')
         game, version = request.data['game'], request.data['version']
         if type(version) is not int or version < 0:
-            return Response({'code': 400, 'msg': '配置版本须为非负整数'}, status=400)
+            return error_from_status(400, '配置版本须为非负整数')
         def change(store, actor, operation_id):
             from console.game_commission import _serialized, _configuration_status
             from orders.game_commission import validate_rules
@@ -594,7 +594,7 @@ class PlatformSetupMembershipView(PlatformSetupBase):
                 or (request.data['id'] is not None and
                     (type(request.data['id']) is not int or request.data['id'] < 1))
                 or not isinstance(request.data['configuration'], Mapping)):
-            return Response({'code': 400, 'msg': '请填写配置版本、目标和内容'}, status=400)
+            return error_from_status(400, '请填写配置版本、目标和内容')
 
         def change(store, actor, operation_id):
             from club_accounts.models import ClubAccount
@@ -745,7 +745,7 @@ class PlatformSetupReservationDeadlinesView(PlatformSetupBase):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'confirmation_minutes', 'payment_minutes', 'version', 'slot_minutes', 'min_duration_minutes', 'max_duration_minutes', 'max_advance_days'}:
-            return Response({'code': 400, 'msg': '请填写预约时限和配置版本'}, status=400)
+            return error_from_status(400, '请填写预约时限和配置版本')
         def change(store, actor, operation_id):
             def audit(row, old, new):
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150],
@@ -761,7 +761,7 @@ class PlatformSetupRoomConfirmationView(PlatformSetupBase):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'minutes', 'version'}:
-            return Response({'code': 400, 'msg': '请填写房间确认时限和配置版本'}, status=400)
+            return error_from_status(400, '请填写房间确认时限和配置版本')
         def change(store, actor, operation_id):
             def audit(row, old, new):
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150],
@@ -778,7 +778,7 @@ class PlatformSetupPointsTermsView(PlatformSetupBase):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {
                 'group_point_hundredths', 'group_coin_units', 'max_ratio_basis_points', 'version'}:
-            return Response({'code': 400, 'msg': '请完整填写兑换组、抵扣上限和版本'}, status=400)
+            return error_from_status(400, '请完整填写兑换组、抵扣上限和版本')
         def change(store, actor, operation_id):
             def audit(row, before, after):
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150],
@@ -796,7 +796,7 @@ class PlatformSetupPointsUsageView(PlatformSetupBase):
             return self.denied()
         from engagement.points_usage import enabled
         if not enabled():
-            return Response({'code': 409, 'msg': '积分使用联动尚未开放'}, status=409)
+            return error_from_status(409, '积分使用联动尚未开放')
         def change(store, actor, operation_id):
             def audit(row, before, after):
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150],
@@ -812,7 +812,7 @@ class PlatformSetupClocksView(PlatformSetupBase):
         if not self.allowed(request):
             return self.denied()
         if not isinstance(request.data, Mapping) or set(request.data) != {'aftersale_hours', 'income_freeze_hours', 'expected_version'}:
-            return Response({'code': 400, 'msg': '请填写售后时限、收益冻结时限及配置版本'}, status=400)
+            return error_from_status(400, '请填写售后时限、收益冻结时限及配置版本')
         def change(store, actor, operation_id):
             def audit(row, old, new):
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150],
@@ -832,10 +832,10 @@ class PlatformSetupDepositView(PlatformSetupBase):
         keys = {'targets': {'cash_target', 'earnings_target', 'expected_version'},
                 'percent': {'deposit_percent', 'fingerprint'}}
         if not isinstance(request.data, Mapping):
-            return Response({'code': 400, 'msg': '请重新读取并填写押金配置'}, status=400)
+            return error_from_status(400, '请重新读取并填写押金配置')
         fields = set(request.data) - ({'coin_units_per_coin'} if kind == 'targets' else set())
         if kind not in keys or fields != keys[kind]:
-            return Response({'code': 400, 'msg': '请重新读取并填写押金配置'}, status=400)
+            return error_from_status(400, '请重新读取并填写押金配置')
         def change(store, actor, operation_id):
             def audit(row, old, new):
                 AdminAuditLog.objects.create(operator_name=f'平台超级管理员：{actor.username}'[:150],
@@ -859,7 +859,7 @@ class PlatformSetupWithdrawalView(PlatformSetupBase):
         if not self.allowed(request):
             return self.denied()
         fields = {'min_amount', 'balance_threshold', 'tax_rate', 'fingerprint'}
-        invalid = Response({'code': 400, 'msg': '请填写有效的最低金额、余额门槛和 0–100 的整数费率'}, status=400)
+        invalid = error_from_status(400, '请填写有效的最低金额、余额门槛和 0–100 的整数费率')
         if (not isinstance(request.data, Mapping) or set(request.data) - {'coin_units_per_coin'} != fields):
             return invalid
         try:
@@ -893,7 +893,7 @@ class PlatformSetupConfirmView(PlatformSetupBase):
             return self.denied()
         if (key not in CONFIRMABLE or not isinstance(request.data, Mapping) or set(request.data) != {'fingerprint'}
                 or not isinstance(request.data['fingerprint'], str) or len(request.data['fingerprint']) != 64):
-            return Response({'code': 400, 'msg': '请重新读取并核对配置'}, status=400)
+            return error_from_status(400, '请重新读取并核对配置')
         def change(store, actor, operation_id):
             if key == 'withdraw':
                 lock_withdraw_rules()
@@ -945,9 +945,9 @@ class PlatformSetupAccountFieldsView(PlatformSetupBase):
         except SetupError as exc:
             return error_response(exc.status, exc.code, str(exc))
         except ValueError as exc:
-            return Response({'code': 409, 'msg': str(exc)}, status=409)
+            return error_from_status(409, str(exc))
         except DatabaseError:
-            return Response({'code': 503, 'msg': '门店资料规则暂不可读取'}, status=503)
+            return error_from_status(503, '门店资料规则暂不可读取')
 
     def put(self, request, pk, scope, target_id):
         data = request.data
@@ -959,7 +959,7 @@ class PlatformSetupAccountFieldsView(PlatformSetupBase):
                 or (data['fields'] is not None and (not isinstance(data['fields'], list)
                     or any(not isinstance(item, str) or item not in FIELDS for item in data['fields'])
                     or len(set(data['fields'])) != len(data['fields'])))):
-            return Response({'code': 400, 'msg': '资料规则格式无效'}, status=400)
+            return error_from_status(400, '资料规则格式无效')
 
         def change(store, actor, operation_id):
             from orders.account_fields import key, lock_guard, parse

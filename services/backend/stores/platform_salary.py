@@ -18,6 +18,7 @@ from .models import (PlatformAccount, PlatformAuditEvent, PlatformRoleGrant,
 from .platform_auth import IsPlatformAuthenticated, PlatformAuthentication, account_for_token
 from .platform_gate import allowed_for, can_access
 from .platform_permissions import platform_may, platform_stores_for, require_live_platform_access
+from common.api_envelope import error_from_status
 
 
 def month_value(value):
@@ -74,11 +75,11 @@ class PlatformSalaryView(APIView):
 
     def get(self, request, account_id=None):
         if not can_access(request, 'platform_salary:view'):
-            return Response({'code': 403, 'msg': '无平台薪资权限'}, status=403)
+            return error_from_status(403, '无平台薪资权限')
         try:
             month = month_value(request.query_params.get('month'))
         except ValueError as exc:
-            return Response({'code': 400, 'msg': str(exc)}, status=400)
+            return error_from_status(400, str(exc))
         confirmations = {row.account_id: row for row in PlatformSalaryConfirmation.objects.filter(month=month)}
         plans = PlatformSalaryPlan.objects.filter(month=month).order_by('account_id')
         period = PlatformSalaryPeriod.objects.filter(month=month).first()
@@ -96,21 +97,21 @@ class PlatformSalaryView(APIView):
 
     def put(self, request, account_id):
         if not can_access(request, 'platform_salary:configure'):
-            return Response({'code': 403, 'msg': '无平台薪资配置权限'}, status=403)
+            return error_from_status(403, '无平台薪资配置权限')
         try:
             month = month_value(request.data.get('month'))
             base, performance = amount(request.data.get('base_fen')), amount(request.data.get('performance_fen'))
             with transaction.atomic(using='default'):
                 period = lock_period(month)
                 if period.closed_at:
-                    return Response({'code': 409, 'msg': '该月平台工资已关账'}, status=409)
+                    return error_from_status(409, '该月平台工资已关账')
                 actor, target = locked_actor_and_target(request, 'platform_salary:configure', account_id)
                 if hasattr(target, 'salary_separation'):
-                    return Response({'code': 409, 'msg': '该人员已离职结清，不能新增工资方案'}, status=409)
+                    return error_from_status(409, '该人员已离职结清，不能新增工资方案')
                 if not PlatformRoleGrant.objects.filter(account=target, role='FINANCE', scope_slug='*').exists():
                     raise ValueError('仅可为有全门店授权的平台财务配置公共薪资')
                 if PlatformSalaryConfirmation.objects.filter(account=target, month=month).exists():
-                    return Response({'code': 409, 'msg': '该月工资已确认'}, status=409)
+                    return error_from_status(409, '该月工资已确认')
                 plan, created = PlatformSalaryPlan.objects.get_or_create(account=target, month=month,
                     defaults={'base_fen': base, 'performance_fen': performance, 'created_by': actor, 'updated_by': actor})
                 if not created:
@@ -122,9 +123,9 @@ class PlatformSalaryView(APIView):
                             'performance_fen': performance})
             return Response({'code': 0, 'data': serialize(plan, None)})
         except (ValueError, PlatformAccount.DoesNotExist) as exc:
-            return Response({'code': 400, 'msg': str(exc) or '平台账号不存在'}, status=400)
+            return error_from_status(400, str(exc) or '平台账号不存在')
         except (PermissionError, TokenError):
-            return Response({'code': 403, 'msg': '无平台薪资配置权限'}, status=403)
+            return error_from_status(403, '无平台薪资配置权限')
 
 
 class PlatformSalaryConfirmView(APIView):
@@ -133,23 +134,23 @@ class PlatformSalaryConfirmView(APIView):
 
     def post(self, request, account_id):
         if not can_access(request, 'platform_salary:confirm'):
-            return Response({'code': 403, 'msg': '无平台薪资确认权限'}, status=403)
+            return error_from_status(403, '无平台薪资确认权限')
         try:
             month = month_value(request.data.get('month'))
             with transaction.atomic(using='default'):
                 period = lock_period(month)
                 if period.closed_at:
-                    return Response({'code': 409, 'msg': '该月平台工资已关账'}, status=409)
+                    return error_from_status(409, '该月平台工资已关账')
                 actor, target = locked_actor_and_target(request, 'platform_salary:confirm', account_id)
                 plan = PlatformSalaryPlan.objects.filter(account=target, month=month).first()
                 if plan is None:
-                    return Response({'code': 409, 'msg': '请先配置该月薪资'}, status=409)
+                    return error_from_status(409, '请先配置该月薪资')
                 confirmed = PlatformSalaryConfirmation.objects.filter(account=target, month=month).first()
                 created = confirmed is None
                 if created:
                     confirmed_months = PlatformSalaryConfirmation.objects.filter(account=target, month__lt=month).values('month')
                     if PlatformSalaryPlan.objects.filter(account=target, month__lt=month).exclude(month__in=confirmed_months).exists():
-                        return Response({'code': 409, 'msg': '请先确认该人员更早月份的工资'}, status=409)
+                        return error_from_status(409, '请先确认该人员更早月份的工资')
                     from .platform_salary_adjustments import calculate_applications
                     from .models import PlatformSalaryAdjustmentApplication
                     increase, deduction, net, applications = calculate_applications(target, month, plan.base_fen, plan.performance_fen)
@@ -167,9 +168,9 @@ class PlatformSalaryConfirmView(APIView):
                                 'adjustment_increase_fen': increase, 'adjustment_deduction_fen': deduction, 'net_fen': net})
             return Response({'code': 0, 'data': serialize(plan, confirmed)})
         except (ValueError, PlatformAccount.DoesNotExist) as exc:
-            return Response({'code': 400, 'msg': str(exc) or '平台账号不存在'}, status=400)
+            return error_from_status(400, str(exc) or '平台账号不存在')
         except (PermissionError, TokenError):
-            return Response({'code': 403, 'msg': '无平台薪资确认权限'}, status=403)
+            return error_from_status(403, '无平台薪资确认权限')
 
 
 class PlatformSalaryCloseView(APIView):
@@ -178,7 +179,7 @@ class PlatformSalaryCloseView(APIView):
 
     def post(self, request):
         if not can_access(request, 'platform_salary:confirm'):
-            return Response({'code': 403, 'msg': '无平台薪资确认权限'}, status=403)
+            return error_from_status(403, '无平台薪资确认权限')
         try:
             month = month_value(request.data.get('month'))
             roster = request.data.get('account_ids')
@@ -191,24 +192,24 @@ class PlatformSalaryCloseView(APIView):
                 roster = sorted(roster)
                 if period.closed_at:
                     if period.roster != roster:
-                        return Response({'code': 409, 'msg': '本月已关账且人员名单不同'}, status=409)
+                        return error_from_status(409, '本月已关账且人员名单不同')
                     return Response({'code': 0, 'data': {'month': month.strftime('%Y-%m'), 'roster': roster, 'closed': True}})
                 plans = set(str(value) for value in PlatformSalaryPlan.objects.filter(month=month).values_list('account_id', flat=True))
                 confirmed = set(str(value) for value in PlatformSalaryConfirmation.objects.filter(month=month).values_list('account_id', flat=True))
                 if not period.roster_recorded or period.roster != roster:
-                    return Response({'code': 409, 'msg': '请先确认本月应发人员名单'}, status=409)
+                    return error_from_status(409, '请先确认本月应发人员名单')
                 from .models import PlatformSalaryAdjustment
                 from .platform_salary_adjustments import remaining
                 pending = PlatformSalaryAdjustment.objects.filter(due_month__lte=month).select_related('account')
                 if any(remaining(row) and str(row.account_id) not in roster for row in pending):
-                    return Response({'code': 409, 'msg': '存在待处理薪资调整，请核对本月名单'}, status=409)
+                    return error_from_status(409, '存在待处理薪资调整，请核对本月名单')
                 if month == timezone.localdate().replace(day=1):
                     active = set(str(value) for value in PlatformRoleGrant.objects.filter(
                         role='FINANCE', scope_slug='*', is_active=True, account__salary_separation__isnull=True).values_list('account_id', flat=True))
                     if not active.issubset(roster):
-                        return Response({'code': 409, 'msg': '本月新增平台财务，请先核对名单'}, status=409)
+                        return error_from_status(409, '本月新增平台财务，请先核对名单')
                 if set(roster) != plans or plans != confirmed:
-                    return Response({'code': 409, 'msg': '名单须覆盖全部已配置人员且均已确认工资'}, status=409)
+                    return error_from_status(409, '名单须覆盖全部已配置人员且均已确认工资')
                 period.roster, period.closed_by, period.closed_at = roster, actor, timezone.now()
                 period.save(update_fields=['roster', 'closed_by', 'closed_at'])
                 PlatformAuditEvent.objects.create(account=actor, action='platform_salary.close',
@@ -216,9 +217,9 @@ class PlatformSalaryCloseView(APIView):
                     detail={'month': month.isoformat(), 'roster': roster, 'scope_confirmed': True})
             return Response({'code': 0, 'data': {'month': month.strftime('%Y-%m'), 'roster': roster, 'closed': True}})
         except ValueError as exc:
-            return Response({'code': 400, 'msg': str(exc)}, status=400)
+            return error_from_status(400, str(exc))
         except (PermissionError, TokenError):
-            return Response({'code': 403, 'msg': '无平台薪资确认权限'}, status=403)
+            return error_from_status(403, '无平台薪资确认权限')
 
 
 class PlatformSalaryRosterView(APIView):
@@ -227,7 +228,7 @@ class PlatformSalaryRosterView(APIView):
 
     def put(self, request):
         if not can_access(request, 'platform_salary:configure'):
-            return Response({'code': 403, 'msg': '无平台薪资配置权限'}, status=403)
+            return error_from_status(403, '无平台薪资配置权限')
         try:
             month = month_value(request.data.get('month'))
             raw = request.data.get('account_ids')
@@ -239,7 +240,7 @@ class PlatformSalaryRosterView(APIView):
             with transaction.atomic(using='default'):
                 period = lock_period(month)
                 if period.closed_at:
-                    return Response({'code': 409, 'msg': '该月平台工资已关账'}, status=409)
+                    return error_from_status(409, '该月平台工资已关账')
                 actor, _ = locked_actor_and_target(request, 'platform_salary:configure', request.platform_account.pk)
                 eligible = set(str(value) for value in PlatformRoleGrant.objects.filter(
                     role='FINANCE', scope_slug='*', account_id__in=roster,
@@ -261,9 +262,9 @@ class PlatformSalaryRosterView(APIView):
                     detail={'month': month.isoformat(), 'roster': roster, 'scope_confirmed': True})
             return Response({'code': 0, 'data': {'month': month.strftime('%Y-%m'), 'roster': roster}})
         except (ValueError, TypeError) as exc:
-            return Response({'code': 400, 'msg': str(exc) or '人员名单无效'}, status=400)
+            return error_from_status(400, str(exc) or '人员名单无效')
         except (PermissionError, TokenError):
-            return Response({'code': 403, 'msg': '无平台薪资配置权限'}, status=403)
+            return error_from_status(403, '无平台薪资配置权限')
 
 
 def _fee_review_blocks_profit(month, stores, fee_report, token):
@@ -309,11 +310,11 @@ class PlatformLedgerView(APIView):
 
     def get(self, request):
         if not can_access(request, 'platform_ledger:view'):
-            return Response({'code': 403, 'msg': '无平台总账权限'}, status=403)
+            return error_from_status(403, '无平台总账权限')
         try:
             first = month_value(request.query_params.get('month'))
         except ValueError as exc:
-            return Response({'code': 400, 'msg': str(exc)}, status=400)
+            return error_from_status(400, str(exc))
         last = date(first.year, first.month, calendar.monthrange(first.year, first.month)[1])
         confirmations = list(PlatformSalaryConfirmation.objects.filter(month=first))
         confirmed_ids = {row.account_id for row in confirmations}
@@ -374,9 +375,9 @@ class PlatformLedgerView(APIView):
         try:
             actor = account_for_token(request.auth)
         except TokenError:
-            return Response({'code': 403, 'msg': '无平台总账权限'}, status=403)
+            return error_from_status(403, '无平台总账权限')
         if not allowed_for(actor, request, 'platform_ledger:view'):
-            return Response({'code': 403, 'msg': '无平台总账权限'}, status=403)
+            return error_from_status(403, '无平台总账权限')
         total_cost = store_cost + public_salary if complete else None
         profit = store_profit - public_salary if complete else None
         response = Response({'code': 0, 'data': {'month': first.strftime('%Y-%m'), 'currency': 'CNY',
