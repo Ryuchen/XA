@@ -16,7 +16,7 @@ export function rechargeWallet(payload: TrialAdminWalletRecharge) {
   if (payload.trade_no) data.set("trade_no", payload.trade_no)
   if (payload.remark) data.set("remark", payload.remark)
   if (payload.proof_image) data.set("proof_image", payload.proof_image)
-  return request<Record<string, any>>({
+  return request<Record<string, unknown>>({
     url: TRIAL_ADMIN_WALLET_PATHS.recharge,
     method: "POST",
     data,
