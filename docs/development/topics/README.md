@@ -15,7 +15,7 @@
 | [kook](kook/) | KOOK 接入：在线区间账本、语音积分规则、签到配置、授权核对与人工边界 | 11 |
 | [license](license/) | License 与授权：控制库故障边界、旧码重发、配额并发、离线缓存与授权规则变更 | 10 |
 | [membership](membership/) | 会员权益：VIP 等级与券、礼物/赠礼、成就、签到、领券中心与生日权益 | 30 |
-| [misc](misc/) | 未归类专题（基线记录与验收基线） | 2 |
+| [misc](misc/) | 未归类专题（基线记录与验收基线） | 3 |
 | [notification](notification/) | 通知与咨询：各类通知恢复/通知周期、站内消息、咨询转交与客服服务 | 54 |
 | [order-combos](order-combos/) | 订单组合场景：普通/积分 × 退款 × 转单 × 加购组合、安全箱与特殊玩法加购 | 43 |
 | payment | 支付与充值：充值收款恢复、赠送审批、预存退店周期（微信直付小程序方案草案已删除） | 3 |
@@ -178,6 +178,7 @@
 ### misc
 
 - [CORE_BUSINESS_WORKING_BASELINE_20261027](misc/CORE_BUSINESS_WORKING_BASELINE_20261027.md)
+- [试单主流程前端界面计划](misc/试单主流程前端界面计划.md)
 - [订单派单三端状态与原型验收基线](misc/订单派单三端状态与原型验收基线.md)
 
 ### notification
