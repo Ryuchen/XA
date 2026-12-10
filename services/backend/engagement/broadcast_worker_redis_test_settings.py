@@ -6,8 +6,10 @@ from urllib.parse import urlparse
 
 import redis
 
+from config.test_isolation import fast_migration_modules
 from config.transport_test_settings import *  # noqa: F403
-from config.test_settings import MIGRATION_MODULES  # noqa: F401
+
+MIGRATION_MODULES = fast_migration_modules()
 
 _endpoint = urlparse(CELERY_BROKER_URL)  # noqa: F405
 _pid = int(os.environ.get('XA_BIRTHDAY_TEST_REDIS_PID', '0'))

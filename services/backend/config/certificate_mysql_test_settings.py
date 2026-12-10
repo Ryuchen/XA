@@ -9,6 +9,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.test.runner import DiscoverRunner
 
 from .isolated_control_test_settings import *  # noqa: F403
+from .test_isolation import in_memory_celery_settings
 
 _registry = Path(os.environ['XA_SA14_MYSQL_REGISTRATION'])
 _record = json.loads(_registry.read_text())
@@ -68,5 +69,4 @@ class RegisteredMySQLRunner(DiscoverRunner):
 
 TEST_RUNNER = 'config.certificate_mysql_test_settings.RegisteredMySQLRunner'
 STORE_DOMAIN_INDEX_DIR = ''
-CELERY_BROKER_URL = 'memory://'
-CELERY_RESULT_BACKEND = 'cache+memory://'
+globals().update(in_memory_celery_settings())
