@@ -235,6 +235,7 @@ test("收敛守卫：boss 与 provider 不再保留重复副本且 @xa/shared �
     "boss/src/business/addon-refund-proposals.tsx",
     "provider/src/lib/addon-refund-scope.ts",
     "provider/src/components/AddonRefundProposals.tsx",
+    "shared/src/addon-refund-decision.ts",
   ]
   for (const rel of removedDuplicates) {
     assert.equal(existsSync(resolve(frontedDir, rel)), false, `${rel} must be removed after convergence`)
