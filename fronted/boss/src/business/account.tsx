@@ -72,7 +72,6 @@ import {
   Info,
   money,
   Panel,
-  queryUrl,
   RichContent,
   rows,
   State,
@@ -86,6 +85,7 @@ import {
   useQuery,
   type Row,
 } from "./ui"
+import { loadWalletInfo, loadWalletTransactions, walletTxTypeLabels } from "./trial-flow"
 import { WechatBindingButton } from "./wechat-binding"
 import { OtpSetupPanel } from "@xa/shared"
 import { PasswordSecurityForm } from "./password-security"
@@ -443,7 +443,7 @@ export function MinePage() {
   const load = useLoad(async () => {
     const [profile, wallet, stats, member] = await Promise.all([
       api.get<any>("/users/me/"),
-      api.get<any>("/wallet/info/"),
+      loadWalletInfo(),
       api.get<any>("/orders/stats/"),
       api.get<any>("/club/me/"),
     ])
@@ -714,14 +714,7 @@ export function WalletPage() {
     [filter, setFilter] = useState(query.get("tx_type") || ""),
     [page, setPage] = useState(1),
     load = useLoad(
-      () =>
-        api.get<any>(
-          queryUrl("/wallet/transactions/", {
-            page,
-            page_size: 20,
-            tx_type: filter,
-          })
-        ),
+      () => loadWalletTransactions({ page, page_size: 20, tx_type: filter }),
       [filter, page]
     )
   // 数据读取完成后再把当前筛选按钮滚到可见位置
@@ -734,18 +727,7 @@ export function WalletPage() {
     if (left < nav.scrollLeft) nav.scrollLeft = left
     else if (left + selected.offsetWidth > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = left + selected.offsetWidth - nav.clientWidth
   }, [filter, walletLoaded])
-  const labels: Row = {
-    TOPUP: "充值入账",
-    PAY: "订单支付",
-    REFUND: "订单退款",
-    INCOME: "收入",
-    WITHDRAW: "提现",
-    DEPOSIT: "押金",
-    REWARD: "奖励",
-    ADJUST: "账务调整",
-    GIFT: "赠送",
-  }
-  const filters = [{ value: "", label: "全部", title: "全部流水" }, ...Object.entries(labels).map(([value, title]) => ({ value, title, label: ({ TOPUP: "充值", PAY: "支付", REFUND: "退款", ADJUST: "调整" } as Record<string, string>)[value] || title }))]
+  const filters = [{ value: "", label: "全部", title: "全部流水" }, ...Object.entries(walletTxTypeLabels).map(([value, title]) => ({ value, title, label: ({ TOPUP: "充值", PAY: "支付", REFUND: "退款", ADJUST: "调整" } as Record<string, string>)[value] || title }))]
   return (
     <>
       <BackLink to="/mine">个人中心</BackLink>
@@ -791,7 +773,7 @@ export function WalletPage() {
                               : item.amount < 0
                                 ? "赠送支出"
                                 : "赠送"
-                            : labels[item.tx_type] || item.tx_type}
+                            : walletTxTypeLabels[item.tx_type] || item.tx_type}
                       </h3><p>{date(item.created_at)}</p></div>
                       <strong className={Number(item.amount) > 0 ? "income" : undefined}>
                         {item.amount > 0 ? "+" : ""}

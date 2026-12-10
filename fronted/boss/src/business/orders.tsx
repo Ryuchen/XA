@@ -1,6 +1,6 @@
 import { feedGiftReceiptScope } from "./gifts"
 import { accountCycle } from "./provider-feed"
-import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, useCurrentStore, PrivateAudio, NegotiationProposalPanel, OrderJourney, OrderSource, OrderSyncBar, DualHourlyCompletion, useSession } from "@xa/shared"
+import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, TRIAL_ORDER_PATHS, useCurrentStore, PrivateAudio, NegotiationProposalPanel, OrderJourney, OrderSource, OrderSyncBar, DualHourlyCompletion, useSession } from "@xa/shared"
 import { AddonRefundProposals } from "./addon-refund-proposals"
 import { formatProviderName, ProviderName } from "./provider-name"
 import { RoomCompletionPanel } from "./room-completion"
@@ -104,7 +104,7 @@ export function OrdersPage() {
     [giftsOnly, setGiftsOnly] = useState(query.get("type") === "gift"),
     load = useLoad(
       () =>
-        api.get<any>(queryUrl("/orders/orders/", { status: status || "all" })),
+        api.get<any>(queryUrl(TRIAL_ORDER_PATHS.list, { status: status || "all" })),
       [status]
     )
   const visible = rows(load.data).filter(
@@ -166,12 +166,12 @@ export function OrderPage() {
     { confirm, dialog } = useConfirm()
   const load = useLoad(async () => {
     if (!id) throw new Error("缺少订单编号，请从订单列表重新进入")
-    const order = await api.get<any>(`/orders/orders/${id}/`)
+    const order = await api.get<any>(TRIAL_ORDER_PATHS.detail(id))
     let aftersale = null,
       aftersaleError = ""
     if (order.aftersale_status)
       try {
-        aftersale = await api.get<any>(`/orders/orders/${id}/aftersale/`)
+        aftersale = await api.get<any>(`${TRIAL_ORDER_PATHS.detail(id)}aftersale/`)
       } catch (error: any) {
         aftersaleError = error.message
       }
@@ -250,7 +250,7 @@ export function OrderPage() {
   }
   function cancel() {
     if (!order || !canCancel || cancelIntent?.blocked || busy || load.loading || load.error) return
-    const path = `/orders/orders/${id}/cancel/`
+    const path = `${TRIAL_ORDER_PATHS.detail(id!)}cancel/`
     if (pointsGrab || walletCancel || cancelIntent) {
       const original = cancelIntent || {id: requestId("order-cancel"), path, payload: {reason: cancelReason.trim()},
         display: {coin_units_per_coin: order.coin_units_per_coin, wallet_cancel: walletCancel && !pointsGrab}}
@@ -305,7 +305,7 @@ export function OrderPage() {
     }
     const original = pending || {
       id: requestId("aftersale"),
-      path: `/orders/orders/${id}/aftersale/`,
+      path: `${TRIAL_ORDER_PATHS.detail(id!)}aftersale/`,
       payload: { reason: reason.trim(),
         affected_provider_account_ids: order.aftersale_scope_selection_available === true && aftersaleProvider !== "ALL"
           ? [Number(aftersaleProvider)] : null },
@@ -347,7 +347,7 @@ export function OrderPage() {
         ? { provider_account_id: selected.provider_account_id }
         : { provider_legacy_id: selected.provider_legacy_id }
       : {}
-    await mutation("/orders/evaluate/", {
+    await mutation(TRIAL_ORDER_PATHS.evaluate, {
       order_id: Number(id),
       ...identity,
       score: Number(score),
@@ -422,7 +422,7 @@ export function OrderPage() {
                           confirm: "确认选择",
                           action: () =>
                             mutation(
-                              `/orders/orders/${id}/applications/${item.id}/select/`
+                              `${TRIAL_ORDER_PATHS.detail(id!)}applications/${item.id}/select/`
                             ),
                         })
                       }
