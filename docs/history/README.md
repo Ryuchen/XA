@@ -8,6 +8,8 @@
 | --- | --- | --- |
 | [audits/](audits/) | 2026-08/09 各域审计（订单流程、钱包、资金恢复、认证会话、权益记录、实时恢复、发布管线、私有媒体、陪玩资料、提现账户、直播授权、后台职能）、系统逻辑排查报告、CLUB_IMPORT/VIP 体验审计 | 审计时点早于首版决策；其中[系统逻辑排查报告](audits/系统逻辑排查报告.md)的 P0/P1 未决项仍由 [26 规划 A6](../development/26-企业级总体规划.md) 跟踪核对，核对完成前保留追溯价值 |
 | [dev-logs/](dev-logs/) | 按月切分的旧开发进度流水账（如 [16-开发进度-202611.md](dev-logs/16-开发进度-202611.md)） | 保持 [16-开发进度.md](../development/16-开发进度.md) 可读性，历史流水原样归档供追溯 |
+| [ops-fixtures-202610/](ops-fixtures-202610/) | 2026-10 的 13 个资金/玩法联调场景夹具与截图（255 个文件，~13 MB） | 早于 2026-11 本机 Docker 联调体系，含旧端 `apps/` 历史引用，迁出 `docs/ops/` 降熵 |
+| [ops-legacy/](ops-legacy/) | 旧 WSL 固定端点登记（[local-wsl-fixed-endpoints.md](ops-legacy/local-wsl-fixed-endpoints.md)） | 已被 Mac Docker 开发环境替代 |
 
 ## 使用规则
 
