@@ -83,6 +83,10 @@ jobs:
         run: python3 scripts/check_platform_gate.py
         working-directory: .
       - run: python manage.py check
+      # 架构基线守卫：旧错误体、局部布尔表、测试隔离配置、私有媒体登记、门面拆分与函数内 import
+      # 只许收敛不许回退（services/backend/config/test_architecture_baseline.py）。
+      - name: Architecture baseline guard
+        run: python manage.py test config.test_architecture_baseline --settings=config.test_settings --noinput
       # 空库跑完整迁移链。这一步目前是红的：用例要先有种好的门店会员规则
       # （ClubOperationConfig pk=1），干净库里没有，报「门店会员规则尚未配置」。
       # 与本轮改动无关，属既有的测试数据缺口，修好前只报数、不阻断。
