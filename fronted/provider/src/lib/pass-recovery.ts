@@ -1,11 +1,11 @@
 import {
-  ApiError, createApiClient, fundRequest, getSession, getStoreSlug, listCoordinatedPendingFundRequests,
+  ApiError, fundRequest, getSession, getStoreSlug, listCoordinatedPendingFundRequests,
   sessionChangedError, updateFundMarker, type PendingFundRequest,
 } from "@xa/shared"
+import { client } from "./api"
 
 export const passPath = "/users/provider-pass/"
 const refundPath = /^\/users\/provider-pass\/([1-9]\d*)\/refund\/$/
-const client = createApiClient("provider")
 const pendingChanged = () => new ApiError("原请求号已变化，请重新读取待核记录。", 409)
 
 export const readPendingPassRequests = () =>

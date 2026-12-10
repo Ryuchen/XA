@@ -60,7 +60,7 @@ export default function OrderMessages({
 }) {
   const result = useLoad(
     async () =>
-      (await request({ url: `/orders/${order.id}/dispatch-message/` })).data,
+      (await request<Row>({ url: `/orders/${order.id}/dispatch-message/` })).data,
     [order.id]
   )
   const [selected, setSelected] = useState<string[]>([])
@@ -256,7 +256,7 @@ export default function OrderMessages({
               )
               try {
                 const data = (
-                  await request({
+                  await request<Row>({
                     url: `/orders/${order.id}/dispatch-message/`,
                     method: "POST",
                     data: {

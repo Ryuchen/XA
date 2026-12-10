@@ -26,12 +26,12 @@ import {
   type LucideIcon,
 } from "lucide-react"
 import {
-  createApiClient,
   getSession,
   formatMoney,
   formatDateTime,
   type CoinUnitsPerCoin,
 } from "@xa/shared"
+import { api } from "./api"
 import { Button } from "@/components/ui/button"
 import { EmptySurface, PageSkeleton, pageLabel } from "./visual-states"
 import { Input } from "@/components/ui/input"
@@ -66,7 +66,7 @@ export function useGuestData() {
 }
 export type Row = Record<string, any>
 export { requestId } from "@xa/shared"
-export const api = createApiClient("boss")
+export { api }
 export function money(value: unknown, units?: CoinUnitsPerCoin) {
   if (typeof value !== "number" && (typeof value !== "string" || !value.trim()))
     return "—"

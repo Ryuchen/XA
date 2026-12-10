@@ -1,10 +1,10 @@
 import {
-  createApiClient,
   getSession,
   getStoreSlug,
   useCurrentStore,
   useSession,
 } from "@xa/shared"
+import { api as closureApi } from "./api"
 import { useEffect, useRef, useState } from "react"
 import { AlertCircle, Megaphone, RefreshCw } from "lucide-react"
 import { Badge } from "../components/ui/badge"
@@ -20,8 +20,6 @@ import {
   storeClosureScope,
   type StoreClosureState,
 } from "./closure"
-
-const closureApi = createApiClient("boss")
 
 export function StoreClosureCardView({
   state,

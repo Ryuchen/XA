@@ -50,7 +50,7 @@ import {
   useLoad,
   type Row,
 } from "@/components/business"
-import { errorMessage, request, requestId, reviewedFundRequest } from "@/api/request"
+import { errorMessage, request, requestId, reviewedFundRequest, type PageResult } from "@/api/request"
 import { pendingReviews, storeReviewKey } from "@/lib/reviews"
 import { useAdminAuth } from "@/lib/auth"
 import { canExportOrders, downloadOrderExport } from "@/lib/order-export"
@@ -138,8 +138,8 @@ export default function OrdersPage() {
   const result = shownScope === listScope
     ? list
     : { ...list, data: null, rows: [], loading: true, error: "" }
-  const capacity = useLoad(async () => (await request({ url: "/config/provider-capacity/" })).data)
-  const grabWindow = useLoad(async () => (await request({ url: "/config/grab-window/" })).data)
+  const capacity = useLoad(async () => (await request<Row>({ url: "/config/provider-capacity/" })).data)
+  const grabWindow = useLoad(async () => (await request<Row>({ url: "/config/grab-window/" })).data)
   const [detailIdState, setDetailId] = useState<number | null>(
     Number(searchParams.get("detail")) || null
   )
@@ -574,7 +574,7 @@ function SegmentSettlementPlan({ orderId, revision }: { orderId: number; revisio
     const current = generation.current
     setBusy(true); setFeedback(""); setPlan(null)
     try {
-      const data = (await request({ url: `/orders/${orderId}/segment-settlement-plan/` })).data
+      const data = (await request<Row>({ url: `/orders/${orderId}/segment-settlement-plan/` })).data
       if (generation.current === current) setPlan(data)
     }
     catch (error) { if (generation.current === current) setFeedback(errorMessage(error)) }
@@ -645,15 +645,15 @@ function OrderDetail({
   const auth = useAdminAuth()
   const result = useLoad(async () => {
     const [order, logs, aftersales] = await Promise.all([
-      request({ url: `/orders/${id}/` }),
-      request({ url: `/orders/${id}/logs/` }),
-      request({ url: "/aftersales/", params: { order: id } }),
+      request<Row>({ url: `/orders/${id}/` }),
+      request<Row[]>({ url: `/orders/${id}/logs/` }),
+      request<PageResult<Row>>({ url: "/aftersales/", params: { order: id } }),
     ])
     return {
       ...order.data,
       logs: logs.data,
       aftersales: aftersales.data.list || [],
-    }
+    } as Row
   }, [id])
   useLiveReload(result.reload)
   const row = result.data
@@ -1370,7 +1370,7 @@ function AssignDialog({
       submitText="确认指派"
       disabled={selected.length !== required}
       onSubmit={async () => {
-        const latest = (await request({ url: `/orders/${order.id}/` })).data
+        const latest = (await request<Row>({ url: `/orders/${order.id}/` })).data
         if (!latest.dispatch_assignment_allowed)
           throw new Error("订单已变化，请刷新后核对。")
         await request({
@@ -1629,7 +1629,7 @@ function TransferDialog({
           )
         )
           throw new Error(coinText(integerPenalty ? "请输入非负整数浪花作为罚款金额。" : "处罚金额须为非负浪花，最多一位小数。"))
-        const latest = (await request({ url: `/orders/${order.id}/` })).data
+        const latest = (await request<Row>({ url: `/orders/${order.id}/` })).data
         const hasPenalty = !beforeStart && selected.some(row => Number(row.penalty) > 0)
         if (hasPenalty && latest.coin_units_per_coin !== order.coin_units_per_coin)
           throw new Error("钱包记账单位已变化，请重新打开订单核对。")

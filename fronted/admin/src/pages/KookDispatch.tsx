@@ -46,7 +46,7 @@ const statuses: Row = {
 }
 export default function KookDispatchPage() {
   const auth = useAdminAuth()
-  const result = useLoad(async () => (await request({ url: api })).data)
+  const result = useLoad(async () => (await request<Row>({ url: api })).data)
   const [draft, setDraft] = useState<{ source: unknown; form: Row } | null>(null)
   const [route, setRoute] = useState<Row | null>(null)
   const [action, setAction] = useState<{ kind: string; route?: Row } | null>(
@@ -411,7 +411,7 @@ export default function KookDispatchPage() {
             <RouteEditor
               row={route}
               locked={!editable}
-              config={result.data}
+              config={result.data!}
               onClose={() => setRoute(null)}
               onSave={(value) => {
                 if (!form) return
@@ -472,7 +472,7 @@ export default function KookDispatchPage() {
                 if (action.kind === "save") {
                   try {
                     const value = (
-                      await request({ url: api, method: "PUT", data: form })
+                      await request<Row>({ url: api, method: "PUT", data: form })
                     ).data
                     result.setData(value)
                     toast.success("KOOK 配置已保存")
@@ -493,7 +493,7 @@ export default function KookDispatchPage() {
                 }
                 if (action.kind === "check") {
                   const data = (
-                    await request({
+                    await request<Row>({
                       url: `${api}check/`,
                       method: "POST",
                       data: { route_id: action.route?.id },
@@ -508,7 +508,7 @@ export default function KookDispatchPage() {
                 const key = probeKeys[id] || randomUuid()
                 setProbeKeys((old) => ({ ...old, [id]: key }))
                 const data = (
-                  await request({
+                  await request<Row>({
                     url: `${api}test/`,
                     method: "POST",
                     data: { route_id: id, request_id: key, confirm: true },
@@ -567,7 +567,7 @@ function RouteEditor({
     setPreviewError("")
     try {
       const content = (
-        await request({
+        await request<{ content: string }>({
           url: `${api}preview/`,
           method: "POST",
           data: { template: form.template },

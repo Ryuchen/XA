@@ -35,7 +35,7 @@ export default function AddonFirstProposal({ orderId, ticket }: { orderId: numbe
   const units = ticket.addon_payment_coin_units_per_coin
   const target: AddonProposalTarget = { orderId, paymentId: ticket.addon_payment, caseId: ticket.id, caseRequestId: ticket.client_request_id || "", accounts: ticket.affected_provider_account_ids || [], segments: ticket.affected_segment_ids || [],
     ...(units === 100 ? { coinUnitsPerCoin: 100 } : {}) }
-  const storageKey = `xa:store:${getStoreSlug()}:admin:addon-first:${auth.profile.id}:${orderId}:${target.paymentId}:${target.caseId}`
+  const storageKey = `xa:store:${getStoreSlug()}:admin:addon-first:${auth.profile?.id}:${orderId}:${target.paymentId}:${target.caseId}`
   const [restored] = useState(() => {
     try { return { intent: parseFirstIntent(sessionStorage.getItem(storageKey), target), error: "" } }
     catch (cause) { return { intent: null, error: errorMessage(cause) } }
@@ -51,7 +51,7 @@ export default function AddonFirstProposal({ orderId, ticket }: { orderId: numbe
   const endpoint = `/orders/${orderId}/addons/payments/${target.paymentId}/refund-proposals/`
   const result = useLoad<Row[] | null>(async () => {
     if (!open || !positiveId(target.paymentId)) return null
-    const rows = (await request({ url: endpoint })).data
+    const rows = (await request<Row[]>({ url: endpoint })).data
     proposalsForCase(rows, target)
     return rows
   },
@@ -78,7 +78,7 @@ export default function AddonFirstProposal({ orderId, ticket }: { orderId: numbe
         recovering: !!pending,
         save: value => { try { sessionStorage.setItem(storageKey, JSON.stringify(value)) } catch { throw new Error("无法保存原方案请求，请检查浏览器存储后重试。") }; setPending(value) },
         clear: clearPending,
-        send: async value => (await request({ url: endpoint, method: "POST", data: value.payload })).data,
+        send: async value => (await request<Row>({ url: endpoint, method: "POST", data: value.payload })).data,
       })
       setReceipt(proposal)
       await result.reload()
@@ -91,7 +91,7 @@ export default function AddonFirstProposal({ orderId, ticket }: { orderId: numbe
     setBusy(true)
     setError("")
     try {
-      const all = (await request({ url: endpoint })).data
+      const all = (await request<Row[]>({ url: endpoint })).data
       const originalRows = proposalsForCase(all, pending.target)
       result.setData(all)
       const found = originalRows.find(proposal => proposal.request_id === pending.payload.request_id)

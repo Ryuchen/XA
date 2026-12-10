@@ -369,7 +369,7 @@ export function useList(resource: string, query: Row = {}) {
   const result = useLoad(
     async () =>
       (
-        await request<PageResult>({
+        await request<PageResult<Row>>({
           url: `/${resource}/`,
           params: { ...query, page, page_size: pageSize },
         })
@@ -897,7 +897,7 @@ export function OptionPicker({
   const result = useLoad(
     async () =>
       (
-        await request<PageResult | Row[]>({
+        await request<PageResult<Row> | Row[]>({
           url: endpoint || `/options/${resource}/`,
           params: {
             ...query,

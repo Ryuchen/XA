@@ -26,7 +26,7 @@ export default function DefaultCommission({
   onClose: () => void
 }) {
   const result = useLoad(
-    async () => (await request({ url: "/config/commission" })).data
+    async () => (await request<Row>({ url: "/config/commission" })).data
   )
   const [form, setForm] = useState<Row | null>(null)
   const [blocked, setBlocked] = useState(false)

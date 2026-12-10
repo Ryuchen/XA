@@ -2,16 +2,16 @@ import { createRefreshCoordinator, createViewScopeGuard } from "@xa/shared"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useLocation } from "react-router"
 import {
-  createApiClient,
   useRealtime,
   fundRequest as sharedFund,
   formatMoney,
   formatDateTime,
   type CoinUnitsPerCoin,
 } from "@xa/shared"
+import { client } from "./api"
 export { requestId } from "@xa/shared"
 
-export const client = createApiClient("provider")
+export { client }
 export const api = <T>(
   path: string,
   options: { method?: string; data?: unknown; public?: boolean } = {}

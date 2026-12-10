@@ -97,7 +97,7 @@ export function ReportsPage() {
   useLiveReload(result.reload)
   const current = useLoad(
     async () =>
-      detail ? (await request({ url: `/reports/${detail}/` })).data : null,
+      detail ? (await request<Row>({ url: `/reports/${detail}/` })).data : null,
     [detail]
   )
   return (
@@ -400,7 +400,7 @@ export function ReportsPage() {
               disabled={unknown || (action.kind === "reject" && !remark.trim())}
               onSubmit={async () => {
                 const latest = (
-                  await request({ url: `/reports/${action.row.id}/` })
+                  await request<Row>({ url: `/reports/${action.row.id}/` })
                 ).data
                 if (
                   latest.status !== "PENDING" ||
@@ -512,7 +512,7 @@ export function WithdrawalsPage() {
     setError("")
     setDetail(null)
     try {
-      setDetail((await request({ url: `/withdrawals/${row.id}/` })).data)
+      setDetail((await request<Row>({ url: `/withdrawals/${row.id}/` })).data)
     } catch (cause: any) {
       setError(cause.message)
     } finally {
@@ -830,7 +830,7 @@ export function WithdrawalsPage() {
               submitText="确认处理"
               onSubmit={async () => {
                 const latest = (
-                  await request({ url: `/withdrawals/${detail.id}/` })
+                  await request<Row>({ url: `/withdrawals/${detail.id}/` })
                 ).data
                 if (latest.status !== "PENDING")
                   throw new Error("申请已经处理，请重新读取。")
@@ -860,7 +860,7 @@ export function WithdrawalsPage() {
                           ...(action === "approve" ? {} : { audit_remark: reason.trim() }),
                         }
                 try {
-                  const result = await request({
+                  const result = await request<Row>({
                     url: `/withdrawals/${detail.id}/${action}/`,
                     method: "POST",
                     data: payload,
@@ -928,7 +928,7 @@ export function WithdrawalsPage() {
 
 export function WithdrawConfig({ onClose }: { onClose: () => void }) {
   const result = useLoad(
-    async () => (await request({ url: "/config/withdraw" })).data
+    async () => (await request<Row>({ url: "/config/withdraw" })).data
   )
   const [form, setForm] = useState<Row>({})
   const units: CoinUnitsPerCoin = result.data?.coin_units_per_coin ?? COIN_UNIT
@@ -967,7 +967,7 @@ export function WithdrawConfig({ onClose }: { onClose: () => void }) {
             balance_threshold: threshold,
             tax_rate: values.tax_rate,
             coin_units_per_coin: units,
-            expected_version: result.data.version,
+            expected_version: result.data?.version,
           },
         })
         toast.success("提现规则已保存")
@@ -1019,13 +1019,13 @@ export function WalletsPage() {
   const auth = useAdminAuth()
   const navigate = useNavigate()
   const [pendingOpen, setPendingOpen] = useState(false), [pendingPage, setPendingPage] = useState(1)
-  const pendingLedger = useLoad(async () => pendingOpen ? (await request({ url: "/wallets/platform-funds/", params: { pending_page: pendingPage } })).data : null, [pendingOpen, pendingPage])
+  const pendingLedger = useLoad(async () => pendingOpen ? (await request<Row>({ url: "/wallets/platform-funds/", params: { pending_page: pendingPage } })).data : null, [pendingOpen, pendingPage])
   const [operation, setOperation] = useState<{
     kind: string
     row?: Row
   } | null>(null)
   const platform = useLoad(
-    async () => (await request({ url: "/wallets/platform-funds/" })).data
+    async () => (await request<Row>({ url: "/wallets/platform-funds/" })).data
   )
   const walletReadError = [list.error && `钱包列表：${list.error}`, platform.error && `平台资金：${platform.error}`].filter(Boolean).join("；")
   const fundsLocked = !list.data || !platform.data || list.loading || platform.loading || !!list.error || !!platform.error
@@ -1352,7 +1352,7 @@ function WalletMutation({
     Promise.resolve().then(() => {
       if (!active) return
       setBonusQuote(null); setQuoteError("")
-      request({ url: "/wallets/recharge-quote/", params: { amount: enteredAmount,
+      request<{ amount: number; gift_amount: number; version: string; coin_units_per_coin?: CoinUnitsPerCoin; matches: Array<{ amount: number; count: number; gift_total: number }> }>({ url: "/wallets/recharge-quote/", params: { amount: enteredAmount,
         ...(units === COIN_UNIT ? {} : { coin_units_per_coin: units }) } }).then(result => {
         if (!active) return
         if ((result.data.coin_units_per_coin ?? COIN_UNIT) !== units) {
@@ -1417,7 +1417,7 @@ function WalletMutation({
           data.append("client_request_id", intent)
           data.append("proof_image", file)
           try {
-            const response = await request({ url: "/wallets/recharge/", method: "POST", data })
+            const response = await request<Row>({ url: "/wallets/recharge/", method: "POST", data })
             toast.success(response.data?.gift_approval_pending ? "本金已到账，赠送待门店管理员审批" : "已完成入账，请核对流水")
           } catch (cause: any) {
             if (!cause.status || cause.status >= 500) setUnknown(true)
@@ -1596,7 +1596,7 @@ export function RecordsPage({
   const source = useLoad(
     async () =>
       original
-        ? (await request({ url: `/transactions/${original}/` })).data
+        ? (await request<Row>({ url: `/transactions/${original}/` })).data
         : null,
     [original]
   )

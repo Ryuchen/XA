@@ -81,7 +81,7 @@ export default function RefundDialog({
   }
   async function readSegmentPreview(input: string, units: CoinUnitsPerCoin, scope?: number[]) {
     const body = segmentRefundPreviewBody(input, units, scope)
-    const {data} = await request({url: `/orders/${order.id}/segment-refund-preview/`, method: "POST", data: body})
+    const {data} = await request<Row>({url: `/orders/${order.id}/segment-refund-preview/`, method: "POST", data: body})
     if (!matchesSegmentRefundPreview(data, Number(order.id), body))
       throw new Error("逐段试算与原订单、提交金额或单位不一致，请重新读取。")
     return data
@@ -112,7 +112,7 @@ export default function RefundDialog({
           amount: parseAmount(row.input),
         }))
         response = (
-          await request({
+          await request<Row>({
             url: `/orders/${order.id}/subsidy-negotiation-preview/`,
             method: "POST",
             data: { allocations },
@@ -127,7 +127,7 @@ export default function RefundDialog({
         if (allocations.reduce((sum, row) => sum + row.amount, 0) !== requested)
           throw new Error("各方承担金额合计须等于本次退款金额。")
         response = (
-          await request({
+          await request<Row>({
             url: `/orders/${order.id}/negotiated-refund-preview/`,
             method: "POST",
             data: { refund_amount: requested, allocations },
@@ -145,7 +145,7 @@ export default function RefundDialog({
           }
         }
         response = (
-          await request({
+          await request<Row>({
             url: `/orders/${order.id}/refund-preview/`,
             params: requested == null ? undefined : { refund_amount: requested,
               ...(requestedUnits === HUNDREDTH_COIN_UNIT ? { coin_units_per_coin: requestedUnits } : {}) },
@@ -202,7 +202,7 @@ export default function RefundDialog({
         try {
           if (code === "SUBSIDY_NEGOTIATION_REQUIRED") {
             const data = (
-              await request({
+              await request<Row>({
                 url: `/orders/${order.id}/subsidy-negotiation-options/`,
               })
             ).data

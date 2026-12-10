@@ -61,7 +61,7 @@ export default function OrderConfig({
 }
 function GrabWindowConfig() {
   const auth = useAdminAuth()
-  const result = useLoad(async () => (await request({ url: "/config/grab-window/" })).data)
+  const result = useLoad(async () => (await request<Row>({ url: "/config/grab-window/" })).data)
   const [confirm, setConfirm] = useState(false)
   const [blocked, setBlocked] = useState("")
 // 草稿跟着读取到的窗口值走：值没变保留用户输入，重新读取后回落到服务端值。
@@ -80,14 +80,14 @@ function GrabWindowConfig() {
       {auth.hasPerm("dictionary:edit") && <Button size="sm" disabled={locked || !valid || Number(seconds) === result.data.window_seconds} onClick={() => setConfirm(true)}>保存窗口</Button>}
     </>}
     {confirm && result.data && <MutationDialog title="确认抢单窗口" description={`本店抢单窗口由 ${result.data.window_seconds === undefined ? "未读取" : result.data.window_seconds === null ? "未配置" : `${result.data.window_seconds} 秒`}调整为 ${seconds} 秒。`} onClose={() => setConfirm(false)} onSubmit={async () => {
-      try { const data = (await request({ url: "/config/grab-window/", method: "PUT", data: { window_seconds: Number(seconds), version: result.data.version } })).data; result.setData(data); toast.success("抢单窗口已保存") }
+      try { const data = (await request<Row>({ url: "/config/grab-window/", method: "PUT", data: { window_seconds: Number(seconds), version: result.data?.version } })).data; result.setData(data); toast.success("抢单窗口已保存") }
       catch (cause: any) { setBlocked(cause.status === 409 ? "配置已变化，请重新读取后核对。" : "保存结果未确认，请先刷新并核对当前配置。"); throw cause }
     }} />}
   </div>
 }
 function CapacityConfig() {
   const auth = useAdminAuth()
-  const result = useLoad(async () => (await request({ url: "/config/provider-capacity/" })).data)
+  const result = useLoad(async () => (await request<Row>({ url: "/config/provider-capacity/" })).data)
   const [confirm, setConfirm] = useState(false)
   const [blocked, setBlocked] = useState("")
 // 草稿跟着读取到的上限值走：值没变保留用户输入，重新读取后回落到服务端值。
@@ -111,8 +111,8 @@ function CapacityConfig() {
       description={`本店每位陪玩的上限由 ${result.data.max_concurrent_orders} 单调整为 ${limit} 单。`}
       onClose={() => setConfirm(false)} onSubmit={async () => {
         try {
-          const data = (await request({ url: "/config/provider-capacity/", method: "PUT",
-            data: { max_concurrent_orders: Number(limit), version: result.data.version } })).data
+          const data = (await request<Row>({ url: "/config/provider-capacity/", method: "PUT",
+            data: { max_concurrent_orders: Number(limit), version: result.data?.version } })).data
           result.setData(data)
           toast.success("接单名额已保存")
         } catch (cause: any) {
@@ -125,7 +125,7 @@ function CapacityConfig() {
 function TimeoutConfig() {
   const auth = useAdminAuth()
   const result = useLoad(
-    async () => (await request({ url: "/config/order-timeout/" })).data
+    async () => (await request<Row>({ url: "/config/order-timeout/" })).data
   )
   const [confirm, setConfirm] = useState(false)
   const [blocked, setBlocked] = useState("")
@@ -229,10 +229,10 @@ function TimeoutConfig() {
           onSubmit={async () => {
             try {
               const data = (
-                await request({
+                await request<Row>({
                   url: "/config/order-timeout/",
                   method: "PUT",
-                  data: { minutes, revision: result.data.revision },
+                  data: { minutes, revision: result.data?.revision },
                 })
               ).data
               result.setData(data)
@@ -267,7 +267,7 @@ const limits = [
 function TrafficConfig() {
   const auth = useAdminAuth()
   const result = useLoad(
-    async () => (await request({ url: "/order-traffic/" })).data
+    async () => (await request<Row>({ url: "/order-traffic/" })).data
   )
   const [formDraft, setForm] = useState<{ version: unknown; form: Row } | null>(null)
   const [modeDraft, setMode] = useState<{ version: unknown; mode: string } | null>(null)
@@ -469,7 +469,7 @@ function TrafficConfig() {
             ]
             try {
               const data = (
-                await request({
+                await request<Row>({
                   url: "/order-traffic/",
                   method: "PUT",
                   data: Object.fromEntries(

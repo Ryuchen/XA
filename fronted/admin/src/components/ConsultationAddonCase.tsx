@@ -13,7 +13,7 @@ import { checkedAddonCase, parseAddonIntent, returnedAddonScope, submitAddonCase
 
 export default function ConsultationAddonCase({ sessionId, messageId, orderId }: { sessionId: number; messageId: number; orderId: number }) {
   const auth = useAdminAuth()
-  const key = `xa:store:${getStoreSlug()}:admin:addon-case:${auth.profile.id}:${sessionId}:${messageId}`
+  const key = `xa:store:${getStoreSlug()}:admin:addon-case:${auth.profile?.id}:${sessionId}:${messageId}`
   const [restored] = useState(() => {
     try { return { intent: parseAddonIntent(sessionStorage.getItem(key), sessionId, messageId, orderId), error: "" } }
     catch (cause) { return { intent: null, error: errorMessage(cause) } }
@@ -95,7 +95,7 @@ export default function ConsultationAddonCase({ sessionId, messageId, orderId }:
       let page = 1
       let seen = 0
       while (true) {
-        const data = (await request<PageResult>({ url: "/aftersales/", params: { order: orderId, page, page_size: 100 } })).data
+        const data = (await request<PageResult<Row>>({ url: "/aftersales/", params: { order: orderId, page, page_size: 100 } })).data
         if (!Array.isArray(data?.list) || !Number.isSafeInteger(data.total) || data.total < 0) throw new Error("工单列表回执待核对。")
         const found = data.list.find(row => Array.isArray(row.history) && row.history.some((entry: Row) => entry.client_request_id === pending.payload.client_request_id))
         if (found) { checkedAddonCase(pending, found); clearPending(); accept(found, pending); return }

@@ -1,13 +1,13 @@
-import { useMemo, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import {
   coinUnit,
-  createApiClient,
   formatXaCoin,
   getStoreSlug,
   useRealtime,
   useResource,
   useSession,
 } from "@xa/shared"
+import { client as api, type ApiClient } from "../lib/api"
 import {
   addonRefundAmountsKnown,
   addonRefundProposalPath,
@@ -69,7 +69,6 @@ function ScopedAddonRefundProposals({ role, orderId, accountId, scope, initialPa
   initialPaymentId?: number | null
   initialProposalId?: number | null
 }) {
-  const api = useMemo(() => createApiClient(role), [role])
   const key = `xa:addon-refund-decision:${scope}`
   const [pending, setPending] = useState<PendingAddonRefundDecision | "invalid" | null>(() => readPendingAddonRefundDecision(storage, key))
   const pendingDecision = pending && pending !== "invalid" ? pending : null
@@ -117,7 +116,7 @@ function ScopedAddonRefundProposals({ role, orderId, accountId, scope, initialPa
 }
 
 function SelectedAddonRefundProposal({ api, role, orderId, accountId, target, storageKey, pending, refreshVersion, onBusy, onPendingChange, onRecorded }: {
-  api: ReturnType<typeof createApiClient>
+  api: ApiClient
   role: AddonRefundRole
   orderId: number
   accountId: number

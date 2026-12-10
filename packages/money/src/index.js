@@ -26,6 +26,7 @@
 export const COIN_UNIT = 10;
 export const HUNDREDTH_COIN_UNIT = 100;
 export const RMB_TO_COIN_RATE = 10;
+export const LEGACY_AMOUNT_LIMIT = 2147483647;
 
 /** 店币文本 → 指定单位的账务整数。拒绝超出精度的输入。 */
 export function parseCoinAmount(coins, units = COIN_UNIT) {

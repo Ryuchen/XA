@@ -530,7 +530,7 @@ export function ChatPage() {
     setLoading(true)
     setError("")
     try {
-      const info = (await request({ url: `/chat-sessions/${id}/` })).data
+      const info = (await request<Row>({ url: `/chat-sessions/${id}/` })).data
       if (version !== generation.current || id !== active.current) return
       setSessionInfo(info)
       if (!info.can_read) {
@@ -543,7 +543,7 @@ export function ChatPage() {
         return
       }
       const result = (
-        await request({
+        await request<Row>({
           url: `/chat-sessions/${id}/messages/`,
           params: {
             cursor: 1,
@@ -743,7 +743,7 @@ export function ChatPage() {
     setError("")
     try {
       const result = (
-        await request({
+        await request<Row>({
           url: `/chat-sessions/${sessionId}/message-status/`,
           params: { client_message_id: pending.id },
         })
@@ -789,7 +789,7 @@ export function ChatPage() {
   }
   async function chooseReceiver() {
     try {
-      setReceivers((await request({ url: "/chat-sessions/receivers/" })).data || [])
+      setReceivers((await request<Row[]>({ url: "/chat-sessions/receivers/" })).data || [])
     } catch (cause: any) { setError(cause.message) }
   }
   const selectedSession = sessionInfo || list.rows.find(row => row.id === sessionId)
@@ -1750,7 +1750,7 @@ function AuditionAction({
   const preReview = useLoad(
     async () =>
       ["approve", "reject"].includes(kind)
-        ? (await request({ url: `/audition-signups/${row.id}/` })).data
+        ? (await request<Row>({ url: `/audition-signups/${row.id}/` })).data
         : null,
     [row.id, kind]
   )
@@ -1870,7 +1870,7 @@ function AuditionAction({
           })
         } else {
           const current = (
-            await request({ url: `/audition-signups/${row.id}/` })
+            await request<Row>({ url: `/audition-signups/${row.id}/` })
           ).data
           if (current.status !== "PENDING") {
             setReviewConflict(true)
@@ -1972,7 +1972,7 @@ function AuditionSignupDetail({
   onClose: () => void
 }) {
   const result = useLoad(
-    async () => (await request({ url: "/audition-signups/" + id + "/" })).data,
+    async () => (await request<Row>({ url: "/audition-signups/" + id + "/" })).data,
     [id]
   )
   return (

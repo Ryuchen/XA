@@ -44,7 +44,7 @@ import { amountToXaCoin } from "@/lib/format"
 
 const reservationLabel = (status: string) => ({ PENDING: "待确认", CONFIRMED: "已确认", REJECTED: "已拒绝", CANCELLED: "已取消", CONVERTED: "已转单", EXPIRED: "已过期" }[String(status).toUpperCase()] || status)
 const api = (url = "", method = "GET", data?: unknown, params?: Row) =>
-  request({
+  request<Row>({
     baseURL: "/api",
     url: `/orders/reservations/${url}`,
     method,

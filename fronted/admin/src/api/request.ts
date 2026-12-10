@@ -2,12 +2,12 @@ import { ApiError, COIN_UNIT, createApiClient, fundRequest, HUNDREDTH_COIN_UNIT,
 import { clearReview, reviewDescriptor, storeReviewKey, trackReview } from "../lib/reviews"
 import { matchesStaffWalletCancellation } from "../lib/order-cancellation"
 
-export interface ApiResult<T = any> {
+export interface ApiResult<T = unknown> {
   code: number
   msg?: string
   data: T
 }
-export interface PageResult<T = any> {
+export interface PageResult<T = unknown> {
   list: T[]
   total: number
   page: number
@@ -17,8 +17,8 @@ export interface PageResult<T = any> {
 export interface RequestConfig {
   url: string
   method?: string
-  params?: Record<string, any>
-  data?: any
+  params?: Record<string, unknown>
+  data?: unknown
   baseURL?: string
   silent?: boolean
   signal?: AbortSignal
@@ -28,13 +28,24 @@ export interface RequestConfig {
 export const adminClient = createApiClient("admin")
 export const dispatchPath = "/admin/orders/dispatch/"
 
+function extractClientRequestId(data: unknown): string | undefined {
+  if (data instanceof FormData) {
+    return String(data.get("client_request_id") || "") || undefined
+  }
+  if (data && typeof data === "object" && "client_request_id" in data) {
+    const value = (data as { client_request_id?: unknown }).client_request_id
+    return typeof value === "string" ? value || undefined : value != null ? String(value) : undefined
+  }
+  return undefined
+}
+
 export function isDispatchQuoteConflict(error: unknown) {
   return error instanceof ApiError &&
     ["WALLET_UNIT_CHANGED", "WALLET_PAYMENT_UNAVAILABLE", "PRICE_CHANGED", "SERVICE_CHANGED"].includes(error.errorCode ?? "")
 }
 
 /** Preserve the existing console API envelope while sharing session refresh. */
-export function request<T = any>(config: RequestConfig): Promise<ApiResult<T>> {
+export function request<T = unknown>(config: RequestConfig): Promise<ApiResult<T>> {
   const absolute = config.baseURL && !config.baseURL.endsWith("/admin")
   const path =
     config.url.startsWith("/admin/") ||
@@ -58,14 +69,12 @@ export function request<T = any>(config: RequestConfig): Promise<ApiResult<T>> {
     ? trackReview(
         path,
         config.reviewPath ? { ...descriptor, path: config.reviewPath } : descriptor,
-        config.data instanceof FormData
-          ? String(config.data.get("client_request_id") || "") || undefined
-          : config.data?.client_request_id,
+        extractClientRequestId(config.data),
         run
       )
     : run()
 }
-export function reviewedFundRequest<T = any>(
+export function reviewedFundRequest<T = unknown>(
   path: string,
   payload: Record<string, unknown>,
   recovery?: "capture" | "resume"

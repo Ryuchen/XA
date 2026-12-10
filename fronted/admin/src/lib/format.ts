@@ -1,3 +1,4 @@
+import { LEGACY_AMOUNT_LIMIT } from "@xa/money"
 import { COIN_UNIT, formatMoney, formatDateTime, parseCoinAmount, parseRmbFen, toCoin, toRawAmount, type CoinUnitsPerCoin } from "@xa/shared"
 export const amountToXaCoin = formatMoney
 export const amountToCoinNumber = toCoin
@@ -7,26 +8,52 @@ export function parseRuleCoinAmount(value: number | string, units: CoinUnitsPerC
   const text = String(value).trim()
   const validZero = units === COIN_UNIT ? /^0(?:\.0)?$/ : /^0(?:\.0{1,2})?$/
   const amount = parseCoinAmount(text, units)
-  const limit = 2147483647 * (units / COIN_UNIT)
+  const limit = LEGACY_AMOUNT_LIMIT * (units / COIN_UNIT)
   return (amount > 0 || validZero.test(text)) && amount <= limit ? amount : undefined
 }
 export function parseDepositTarget(value: string, units: CoinUnitsPerCoin) {
   const fen = parseRmbFen(value.trim())
-  return fen > 0 && fen <= 2147483647 ? fen * (units / COIN_UNIT) : undefined
+  return fen > 0 && fen <= LEGACY_AMOUNT_LIMIT ? fen * (units / COIN_UNIT) : undefined
 }
 export const numberText = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value)
     ? value.toLocaleString("zh-CN")
     : "—"
-export const identity = (value: any) =>
+
+export interface IdentityLike {
+  id?: string | number | null
+  nickname?: string | null
+  username?: string | null
+  name?: string | null
+}
+
+export interface ProviderNameLike {
+  nickname?: string | null
+  provider_name?: string | null
+  provider_nickname?: string | null
+  provider?: {
+    nickname?: string | null
+    username?: string | null
+  } | null
+}
+
+export interface OrderProvidersLike {
+  providers?: ProviderNameLike[] | null
+  order_providers?: ProviderNameLike[] | null
+  provider_name?: string | null
+  provider_nickname?: string | null
+}
+
+export const identity = (value: IdentityLike | null | undefined): string =>
   value?.nickname ||
   value?.username ||
   value?.name ||
   (value?.id ? `#${value.id}` : "—")
-export const providerNames = (order: any) =>
-  (order.providers || order.order_providers || [])
+
+export const providerNames = (order: OrderProvidersLike | null | undefined): string =>
+  (order?.providers || order?.order_providers || [])
     .map(
-      (person: any) =>
+      (person) =>
         person.nickname ||
         person.provider_name ||
         person.provider_nickname ||
@@ -35,6 +62,6 @@ export const providerNames = (order: any) =>
     )
     .filter(Boolean)
     .join(" / ") ||
-  order.provider_name ||
-  order.provider_nickname ||
+  order?.provider_name ||
+  order?.provider_nickname ||
   "待安排"

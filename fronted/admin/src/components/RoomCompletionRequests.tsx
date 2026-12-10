@@ -13,7 +13,7 @@ import { parseReviewIntent, submitRoomCompletionReview, type ReviewDecision, typ
 /** Mounted only for order:view + support:edit; the server rechecks store and STAFF authority. */
 export default function RoomCompletionRequests({ onReviewed }: { onReviewed: () => void }) {
   const auth = useAdminAuth()
-  const storageKey = `xa:store:${getStoreSlug()}:admin:room-review:${auth.profile.id}`
+  const storageKey = `xa:store:${getStoreSlug()}:admin:room-review:${auth.profile?.id}`
   const [restored] = useState(() => {
     try { return { intent: parseReviewIntent(sessionStorage.getItem(storageKey)), error: "" } }
     catch (cause) { return { intent: null, error: errorMessage(cause) } }

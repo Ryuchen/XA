@@ -198,7 +198,7 @@ export default function RichTextEditor({
                   const data = new FormData()
                   data.append("image", file)
                   const result = (
-                    await request({ url: uploadPath, method: "POST", data })
+                    await request<{ url: string; original_url?: string }>({ url: uploadPath, method: "POST", data })
                   ).data
                   if (
                     !alive.current ||

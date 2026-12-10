@@ -94,7 +94,7 @@ import {
   statusFieldLabel,
   type Row,
 } from "@/components/business"
-import { request } from "@/api/request"
+import { request, type PageResult } from "@/api/request"
 import QualificationFilters from "@/components/QualificationFilters"
 import RichTextEditor from "@/components/RichTextEditor"
 import { useAdminAuth } from "@/lib/auth"
@@ -1033,7 +1033,7 @@ export function ResourcePage({
       try {
         setImpact(
           (
-            await request({
+            await request<Row>({
               url: "/escort-levels/" + row.id + "/deletion-impact/",
             })
           ).data
@@ -2064,7 +2064,7 @@ export function ResourceEditor({
                                 try {
                                   const body = new FormData()
                                   body.append("image", file)
-                                  const result = await request({
+                                  const result = await request<Row>({
                                     url:
                                       spec.permission === "engagement"
                                         ? "/club-content-image/"
@@ -2394,7 +2394,7 @@ function ResourcePreview({ spec, form }: { spec: ResourceSpec; form: Row }) {
 function QualificationScopeSummary() {
   const [expanded, setExpanded] = useState(false)
   const result = useLoad(
-    async () => (await request({ url: "/qualification-options/" })).data
+    async () => (await request<Row>({ url: "/qualification-options/" })).data
   )
   const data = result.data
   return (
@@ -2855,7 +2855,7 @@ export function ServicesPage() {
   }
   const review = useSourceReviewState("/admin/service-items/")
   const metadata = useLoad(
-    async () => (await request({ url: "/options/gameplays/" })).data
+    async () => (await request<PageResult<Row> | Row[]>({ url: "/options/gameplays/" })).data
   )
   const gameplayOptions: Row[] = Array.isArray(metadata.data)
     ? metadata.data
@@ -3637,7 +3637,7 @@ function ServiceEditor({
                       set(
                         "cover_url",
                         (
-                          await request({
+                          await request<{ url: string }>({
                             url: "/catalog-image/",
                             method: "POST",
                             data,
@@ -4513,7 +4513,7 @@ function BannerEditor({
           "is_active",
         ])
           body.append(key, String(form[key] ?? ""))
-        const result = await request({
+        const result = await request<Row>({
           url: `/banners/${row.id ? `${row.id}/` : ""}`,
           method: row.id ? "PATCH" : "POST",
           data: body,

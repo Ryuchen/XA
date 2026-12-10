@@ -44,7 +44,7 @@ import {
   type FormField,
   type Row,
 } from "@/components/business"
-import { request } from "@/api/request"
+import { request, type PageResult } from "@/api/request"
 import { GroupAccessDialog } from "@/components/GroupAccessDialog"
 import { useAdminAuth } from "@/lib/auth"
 import { DataRegion, DataValue, PageDataContext, ReadErrorNotice } from "@/components/page-data-state"
@@ -471,7 +471,7 @@ function RoleEditor({
   })
   const [search, setSearch] = useState("")
   const permissions = useLoad(
-    async () => (await request({ url: "/permissions" })).data
+    async () => (await request<Row[]>({ url: "/permissions" })).data
   )
   const visiblePermissions = (permissions.data || []).filter((group: Row) => `${group.label} ${group.group}`.toLowerCase().includes(search.toLowerCase()))
   function toggle(codes: string[], selected: boolean) {
@@ -738,7 +738,7 @@ export function AuditPage() {
 export function DepositRulesPage() {
   const auth = useAdminAuth()
   const result = useLoad(
-    async () => (await request({ url: "/config/deposit-rules" })).data
+    async () => (await request<Row>({ url: "/config/deposit-rules" })).data
   )
   const [targetsConfirming, setTargetsConfirming] = useState(false)
   const [needsRefresh, setNeedsRefresh] = useState(false)
@@ -852,7 +852,7 @@ export function DepositRulesPage() {
               onClose={() => setTargetsConfirming(false)} onSubmit={async () => {
                 try {
                   await request({ url: "/config/deposit-targets", method: "PUT", data: {
-                    cash_target: cashRaw, earnings_target: earningsRaw, expected_version: result.data.version,
+                    cash_target: cashRaw, earnings_target: earningsRaw, expected_version: result.data?.version,
                     coin_units_per_coin: units,
                   } })
                 } catch (cause: any) {
@@ -876,7 +876,7 @@ export function DepositRulesPage() {
                     method: "PUT",
                     data: {
                       deposit_percent: percent,
-                      expected_deposit_percent: result.data.deposit_percent,
+                      expected_deposit_percent: result.data?.deposit_percent,
                     },
                   })
                 } catch (cause: any) {
@@ -901,7 +901,7 @@ export function DepositRulesPage() {
 
 function GiftSettlementClocks() {
   const auth = useAdminAuth()
-  const result = useLoad(async () => (await request({ url: "/config/settlement-clocks" })).data)
+  const result = useLoad(async () => (await request<Row>({ url: "/config/settlement-clocks" })).data)
   const [confirming, setConfirming] = useState(false), [needsRefresh, setNeedsRefresh] = useState(false)
   // 编辑草稿与读取到的版本绑定：版本一变就回落到服务端值，等同原来在 effect 里回填。
   // 已回填的版本不再保存草稿，所以重新读取后 needsRefresh 自然解除。
@@ -924,7 +924,7 @@ function GiftSettlementClocks() {
     {confirming && result.data && <MutationDialog title="确认售后与收益冻结时限" readOnly={locked}
       description={`售后 ${result.data.aftersale_hours} → ${aftersale} 小时；冻结 ${result.data.income_freeze_hours} → ${freeze} 小时。`}
       onClose={() => setConfirming(false)} onSubmit={async () => {
-        try { await request({ url: "/config/settlement-clocks", method: "PUT", data: { aftersale_hours:Number(aftersale), income_freeze_hours:Number(freeze), expected_version:result.data.version } }) }
+        try { await request({ url: "/config/settlement-clocks", method: "PUT", data: { aftersale_hours:Number(aftersale), income_freeze_hours:Number(freeze), expected_version:result.data?.version } }) }
         catch (cause: any) { if (!cause.status || cause.status >= 500 || [408, 409, 429].includes(cause.status)) setNeedsRefresh(true); throw cause }
         toast.success("时限已保存"); void result.reload()
       }} />}
@@ -946,7 +946,7 @@ export function PassesPage() {
   const [saving, setSaving] = useState(false)
   const [needsRefresh, setNeedsRefresh] = useState(false)
   const config = useLoad(
-    async () => (await request({ url: "/config/provider-pass" })).data
+    async () => (await request<Row>({ url: "/config/provider-pass" })).data
   )
   // 规则草稿与读取到的版本绑定：版本一变就回落到服务端值，等同原来在 effect 里重建草稿。
   // 已回填的版本不再保存草稿，所以重新读取后 needsRefresh 自然解除。
@@ -1257,13 +1257,13 @@ function feeForm(data: Row | null): Row {
 export function PaymentFeePage() {
   const auth = useAdminAuth()
   const config = useLoad(
-    async () => (await request({ url: "/config/payment-fee/" })).data
+    async () => (await request<Row>({ url: "/config/payment-fee/" })).data
   )
   const [historyPage, setHistoryPage] = useState(1)
   const history = useLoad(
     async () =>
       (
-        await request({
+        await request<PageResult<Row>>({
           url: "/config/payment-fee/history/",
           params: { page: historyPage, page_size: 10 },
         })
@@ -1419,7 +1419,7 @@ export function PaymentFeePage() {
                             if (!(fen > 0))
                               throw new Error("请输入有效的服务成交金额。")
                             const result = (
-                              await request({
+                              await request<Row>({
                                 url: "/config/payment-fee/preview/",
                                 method: "POST",
                                 data: { service_fen: fen },
@@ -1501,7 +1501,7 @@ export function PaymentFeePage() {
                   await request({
                     url: "/config/payment-fee/",
                     method: "PUT",
-                    data: { revision: config.data.revision, ...form },
+                    data: { revision: config.data?.revision, ...form },
                   })
                 } catch (cause: any) {
                   if (

@@ -70,7 +70,7 @@ import {
   ResourcePage,
   type ResourceSpec,
 } from "@/pages/Catalog"
-import { errorMessage, request } from "@/api/request"
+import { errorMessage, request, type PageResult } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
 import { amountToCoinNumber, amountToXaCoin, formatDateTime, parseRuleCoinAmount } from "@/lib/format"
 import { enumLabel } from "@/lib/labels"
@@ -537,7 +537,7 @@ function ClaimsPage() {
   const [id, setId] = useState<number | null>(null)
   const current = useLoad(
     async () =>
-      id ? (await request({ url: `/club-claims/${id}/` })).data : null,
+      id ? (await request<Row>({ url: `/club-claims/${id}/` })).data : null,
     [id]
   )
   const [action, setAction] = useState<string | null>(null)
@@ -1218,7 +1218,7 @@ function ClaimsPage() {
 }
 function TiersPage() {
   const list = useList("vip-tiers")
-  const pointsConfig = useLoad(async () => (await request({ url: "/club-config/" })).data)
+  const pointsConfig = useLoad(async () => (await request<Row>({ url: "/club-config/" })).data)
   const canConfigurePoints = typeof pointsConfig.data?.base_points_rate === "number"
   const auth = useAdminAuth()
   const review = useSourceReviewState("/admin/vip-tiers/")
@@ -1471,7 +1471,7 @@ function TierEditor({
     let current = true
     // 只在确实需要核对停用影响时请求，并且不在 effect 里同步写状态
     if (!retiring || !canRetireSafely) return
-    request({ url: `/vip-tiers/${row.id}/retirement-preview/` })
+    request<Row>({ url: `/vip-tiers/${row.id}/retirement-preview/` })
       .then((result) => { if (current) setRetirementPreview({ scope: retirementScope, data: result.data, error: "" }) })
       .catch(() => { if (current) setRetirementPreview({ scope: retirementScope, data: null, error: "无法核对停用影响，请关闭后重试" }) })
     return () => { current = false }
@@ -1488,7 +1488,7 @@ function TierEditor({
     if (!needsRecalculation || !canRecalculateThreshold || retiring || (reactivating && thresholdChanged) || !thresholdValid || (creatingActive && !form.boss_type)) return
     const data = creatingActive ? JSON.parse(creationPayload) : reactivating ? { active: true } : { consumption_threshold: thresholdValue, coin_units_per_coin: units }
     const url = creatingActive ? "/vip-tiers/creation-preview/" : `/vip-tiers/${row.id}/recalculation-preview/`
-    request({ url, method: "POST", data })
+    request<Row>({ url, method: "POST", data })
       .then((result) => { if (current) setRecalculationPreview({ scope: recalculationScope, data: result.data, error: "" }) })
       .catch((error) => { if (current) setRecalculationPreview({ scope: recalculationScope, data: null, error: errorMessage(error) }) })
     return () => { current = false }
@@ -1710,7 +1710,7 @@ function LotteriesPage() {
   const auth = useAdminAuth()
   const metadata = useLoad(
     async () =>
-      (await request({ url: "/club-rewards/", params: { page_size: 1 } })).data
+      (await request<PageResult<Row>>({ url: "/club-rewards/", params: { page_size: 1 } })).data
   )
   const review = useSourceReviewState("/admin/lotteries/")
   const locked =
@@ -3088,7 +3088,7 @@ function ExternalPoints() {
         onSubmit={async () => {
           if (!reviewed || !form.account_id || !form.source_id.trim())
             throw new Error("请核对接收账号、来源记录与唯一编号。")
-          const result = await request({
+          const result = await request<Row>({
             url: "/external-points/",
             method: "POST",
             data: form,
@@ -3267,7 +3267,7 @@ function MutationInline({
 function OperationConfig() {
   const auth = useAdminAuth()
   const result = useLoad(
-    async () => (await request({ url: "/club-config/" })).data
+    async () => (await request<Row>({ url: "/club-config/" })).data
   )
   // 未编辑时表单直接取最新读取结果（含金额换算）；保存被拦下后强制以本地草稿为准
   const [edited, setEdited] = useState<Row | null>(null)
@@ -3292,7 +3292,7 @@ function OperationConfig() {
   useEffect(() => {
     let current = true
     if (!resuming) return
-    request({ url: "/club-config/vip-resume-preview/" })
+    request<Row>({ url: "/club-config/vip-resume-preview/" })
       .then((response) => { if (current) setResumePreview({ scope: resumeScope, data: response.data, error: "" }) })
       .catch((error) => { if (current) setResumePreview({ scope: resumeScope, data: null, error: errorMessage(error) }) })
     return () => { current = false }
@@ -3306,7 +3306,7 @@ function OperationConfig() {
       "base_points_rate",
       "season_code",
       "season_ends_at",
-    ].some((key) => String(form[key] ?? "") !== String(result.data[key] ?? ""))
+    ].some((key) => String(form[key] ?? "") !== String(result.data?.[key] ?? ""))
   const validate = () => {
     if (
       !Number.isInteger(Number(form.birthday_multiplier)) ||
@@ -3552,7 +3552,7 @@ function OperationConfig() {
                     throw new Error("填写赛季编号时，请同时设置截止时间。")
                   let pendingReviews = 0
                   try {
-                    const saved = await request({
+                    const saved = await request<Row>({
                       url: "/club-config/",
                       method: "PUT",
                       data: {
@@ -3586,7 +3586,7 @@ function OperationConfig() {
 }
 function KookStatus() {
   const result = useLoad(
-    async () => (await request({ url: "/kook-points-status/" })).data
+    async () => (await request<Row>({ url: "/kook-points-status/" })).data
   )
   const data = result.data
   const enabled = typeof data?.enabled === "boolean" ? data.enabled : null
@@ -3641,7 +3641,7 @@ export function CheckinPage() {
   const auth = useAdminAuth()
   const [tab, setTab] = useState("rules")
   const config = useLoad(
-    async () => (await request({ url: "/config/checkin" })).data
+    async () => (await request<Row>({ url: "/config/checkin" })).data
   )
   // 未编辑时表单直接取最新读取结果（含门槛金额换算），编辑后以本地草稿为准
   const [edited, setEdited] = useState<Row | null>(null)

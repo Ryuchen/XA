@@ -6,7 +6,7 @@ import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { request } from "@/api/request"
 import { useAdminAuth } from "@/lib/auth"
-import { createStaffDispatchNotice } from "@/lib/staffDispatchNotice"
+import { createStaffDispatchNotice, type NoticeOrder } from "@/lib/staffDispatchNotice"
 import { isUnreadCustomerMessage } from "@/lib/chatNotice"
 
 class NoticeSound {
@@ -135,17 +135,17 @@ export default function Notifications() {
         // 用入口闭包里的登录信息判断取单权限，不在调用时读渲染期的 ref。
         retrieve: async (id) =>
           auth.hasPerm("order:view")
-            ? (await request({ url: `/orders/${id}/` })).data
-            : undefined,
+            ? (await request<NoticeOrder>({ url: `/orders/${id}/` })).data
+            : (undefined as unknown as NoticeOrder),
         listPending: async () =>
           auth.hasPerm("order:view")
             ? (
-                await request({
+                await request<{ list: NoticeOrder[]; total: number; staff_queue_needs_review?: boolean }>({
                   url: "/orders/",
                   params: { actionable_staff: "1", page: 1, page_size: 1 },
                 })
               ).data
-            : undefined,
+            : (undefined as unknown as { list: NoticeOrder[]; total: number; staff_queue_needs_review?: boolean }),
         queue: (status, count) => setQueue({ status, count }),
         show: (open, closed) => {
           sounds.dispatch.play()

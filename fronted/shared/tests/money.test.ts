@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { formatXaCoin, formatRmb, formatRmbFen, parseCoinAmount, toCoin, toRawAmount } from "@xa/money";
+import { LEGACY_AMOUNT_LIMIT, formatXaCoin, formatRmb, formatRmbFen, parseCoinAmount, toCoin, toRawAmount } from "@xa/money";
 
 test("store coin displays floor signed amounts after calculating the total", () => {
   assert.equal(formatXaCoin(0), "0");
@@ -28,4 +28,8 @@ test("hundredth coin inputs are exact and values display in whole coins", () => 
   assert.equal(parseCoinAmount("1000.009", 100), 0);
   assert.equal(formatXaCoin(100009, 100), "1,000");
   assert.equal(formatXaCoin(-100009, 100), "-1,001");
+});
+
+test("LEGACY_AMOUNT_LIMIT matches signed 32-bit max integer", () => {
+  assert.equal(LEGACY_AMOUNT_LIMIT, 2147483647);
 });

@@ -59,7 +59,7 @@ import {
 } from "@/components/business"
 import QualificationFilters from "@/components/QualificationFilters"
 import PrivateImage from "@/components/PrivateImage"
-import { request, requestId, reviewedFundRequest } from "@/api/request"
+import { request, requestId, reviewedFundRequest, type PageResult } from "@/api/request"
 import { parseBossRetirementPreview } from "@/lib/boss-retirement"
 import { pendingReviews, storeReviewKey } from "@/lib/reviews"
 import { useAdminAuth } from "@/lib/auth"
@@ -533,7 +533,7 @@ function AccountAction({
   const history = useLoad(
     async () =>
       kind === "ban-history"
-        ? (await request({ url: `/${resource}/${row.id}/ban-history/` })).data
+        ? (await request<PageResult<Row> | Row[]>({ url: `/${resource}/${row.id}/ban-history/` })).data
         : null,
     [resource, kind, row.id]
   )
@@ -598,7 +598,7 @@ function AccountAction({
       disabled={!reason.trim() || !confirmed}
       submitText={`确认${title}`}
       onSubmit={async () => {
-        const result = await request({
+        const result = await request<Row>({
           url: `/${resource}/${row.id}/${kind}/`,
           method: "POST",
           data: {
@@ -1081,7 +1081,7 @@ function EscortDetail({
 }) {
   const auth = useAdminAuth()
   const result = useLoad(
-    async () => (await request({ url: "/escorts/" + id + "/" })).data,
+    async () => (await request<Row>({ url: "/escorts/" + id + "/" })).data,
     [id]
   )
   const [mediaFailed, setMediaFailed] = useState(false)
@@ -1850,7 +1850,7 @@ function QualificationsEditor({
   onChange: (value: Row[]) => void
 }) {
   const options = useLoad(
-    async () => (await request({ url: "/qualification-options/" })).data
+    async () => (await request<Row>({ url: "/qualification-options/" })).data
   )
   const config = options.data
   function change(index: number, patch: Row) {
@@ -2023,7 +2023,7 @@ function CashDepositTopup({ row, onClose, onSaved }: { row: Row; onClose: () => 
   const [confirmed, setConfirmed] = useState(false)
   const [unknown, setUnknown] = useState(false)
   const [intent] = useState(() => requestId("cash-deposit"))
-  const records = useLoad(async () => (await request({ url: `/escorts/${row.id}/deposit-topups/` })).data)
+  const records = useLoad(async () => (await request<Row[]>({ url: `/escorts/${row.id}/deposit-topups/` })).data)
   return <MutationDialog title="登记线下现金押金补差" onClose={onClose} disabled={!confirmed || unknown || !amount || !reason.trim() || (!reference.trim() && !proof)}
     description={`${row.display_name} · 当前已缴 ¥${formatRmb(row.deposit_paid)}，目标 ¥${formatRmb(row.effective_deposit_required ?? row.deposit_required)}。请先核验实际收款。`}
     onSubmit={async () => {
@@ -2102,11 +2102,11 @@ function EscortMutation({
   const eligibility = useLoad<{
     can_refund: boolean; reasons: string[]; deposit_paid: number | null; coin_units_per_coin?: CoinUnitsPerCoin
   } | null>(
-    async () => kind === "deposit-refund" ? (await request({ url: `/escorts/${row.id}/deposit-refund/` })).data : null,
+    async () => kind === "deposit-refund" ? (await request<{ can_refund: boolean; reasons: string[]; deposit_paid: number | null; coin_units_per_coin?: CoinUnitsPerCoin }>({ url: `/escorts/${row.id}/deposit-refund/` })).data : null,
     [kind, row.id]
   )
   const disposal = useLoad<{ profile_id: number; coin_units_per_coin: CoinUnitsPerCoin } | null>(
-    async () => kind === "dispose" ? (await request({ url: actionPath })).data : null,
+    async () => kind === "dispose" ? (await request<{ profile_id: number; coin_units_per_coin: CoinUnitsPerCoin }>({ url: actionPath })).data : null,
     [actionPath]
   )
   const depositPaid = eligibility.data?.deposit_paid
@@ -2291,7 +2291,7 @@ export function RegistrationsPage() {
   const current = useLoad(
     async () =>
       id
-        ? (await request({ url: `/provider-registrations/${id}/` })).data
+        ? (await request<Row>({ url: `/provider-registrations/${id}/` })).data
         : null,
     [id]
   )
@@ -2960,17 +2960,17 @@ export function RegistrationsPage() {
                   url: `/provider-registrations/${id}/${action}/`,
                   method: "POST",
                   data: {
-                    revision: current.data.revision,
+                    revision: current.data?.revision,
                     review_note: review.review_note.trim(),
                     ...(action === "approve"
                       ? {
                           level_id: review.level_id,
                           identity_confirmed: review.identity_confirmed,
                           deposit_confirmed:
-                            current.data.deposit_mode === "CASH" &&
+                            current.data?.deposit_mode === "CASH" &&
                             review.deposit_confirmed,
                           deposit_paid:
-                            current.data.deposit_mode === "CASH"
+                            current.data?.deposit_mode === "CASH"
                               ? rmbToRawAmount(review.deposit_yuan)
                               : 0,
                         }
