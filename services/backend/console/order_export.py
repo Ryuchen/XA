@@ -1,11 +1,12 @@
 import csv
 import io
-import json
 import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 from django.utils.crypto import salted_hmac
+
+from common.canonical_json import canonical_json
 
 from orders.models import Order
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
@@ -98,7 +99,7 @@ def audit_filters(query_params):
 
 
 def filters_digest(filters):
-    payload = json.dumps(filters, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    payload = canonical_json(filters, ascii_safe=False)
     return salted_hmac(_FILTER_DIGEST_SALT, payload, algorithm='sha256').hexdigest()
 
 

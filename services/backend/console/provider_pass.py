@@ -1,6 +1,4 @@
 """通行证运营配置与购买记录；金额沿用整数账务单位。"""
-import hashlib
-import json
 
 from stores.db import transaction
 from django.conf import settings
@@ -22,6 +20,7 @@ from wallet.models import (
 )
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from common.api_envelope import error_response, error_from_status
+from common.canonical_json import digest
 from .mixins import EnvelopeViewSetMixin
 from .permissions import IsConsoleUser, get_account_permissions
 
@@ -100,13 +99,12 @@ def pass_config_snapshot(*, lock=False):
     if units != LEGACY_COIN_UNITS:
         configuration['coin_units_per_coin'] = units
         identity = {**raw, 'coin_units_per_coin': units}
-    encoded = json.dumps(identity, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
     try:
         sales = pass_sales_choice(raw.get(PASS_SALES_ENABLED_KEY))
     except ValueError:
         sales = None
     return {'configuration': configuration, 'sales_enabled': sales, 'sales_configured': PASS_SALES_ENABLED_KEY in raw,
-            'version': hashlib.sha256(encoded.encode()).hexdigest()}
+            'version': digest(identity)}
 
 
 def save_pass_config(data):

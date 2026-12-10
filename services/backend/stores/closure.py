@@ -1,15 +1,14 @@
 """SA02 closure notice, expiry evidence and an explicitly unwired new-activity guard."""
 from __future__ import annotations
 
-import hashlib
 import hmac
-import json
 import re
 from datetime import datetime, timedelta, timezone as datetime_timezone
 
 from django.db import transaction
 
 from common.api_envelope import error_response
+from common.canonical_json import digest
 from common.errors import DomainError
 from .closure_clock import CLOCK_SOURCE, ControlClockEvidence, read_control_clock
 from .models import PlatformAuditEvent, Store, StoreClosureEvent, StoreClosureNotice
@@ -43,11 +42,7 @@ def _reason(value):
 
 
 def _fingerprint(store_id, operation, **values):
-    raw = json.dumps(
-        {'store_id': store_id, 'operation': operation, **values},
-        sort_keys=True, separators=(',', ':'), ensure_ascii=False,
-    ).encode('utf-8')
-    return hashlib.sha256(raw).hexdigest()
+    return digest({'store_id': store_id, 'operation': operation, **values}, ascii_safe=False)
 
 
 def _sample_clock():

@@ -8,7 +8,9 @@ points use hundredths. The cap is expressed in basis points, not a float.
 """
 from dataclasses import dataclass
 
-COIN_UNIT = 10
+from wallet.money import LEGACY_COIN_UNITS
+
+COIN_UNIT = LEGACY_COIN_UNITS
 RATIO_SCALE = 10_000
 
 

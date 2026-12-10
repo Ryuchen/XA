@@ -1,6 +1,5 @@
 """Platform-wide receipt reservation and recoverable tenant registration."""
 import hashlib
-import json
 import unicodedata
 from collections.abc import Mapping
 from datetime import datetime, timezone as utc_timezone
@@ -22,6 +21,7 @@ from users.models import (PassReceiptUsageState, PassRefundRepaymentAction, Pass
                           PassRefundRepaymentReceipt, ProviderPassRefund)
 from wallet.book_write_gate import admit_wallet_write
 from common.api_envelope import error_response, error_from_status
+from common.canonical_json import digest as canonical_digest
 from common.errors import DomainError
 from .hosts import is_admin_host
 from .models import (PlatformAuditEvent, PlatformPassRepaymentClaim, PlatformPassRepaymentOperation,
@@ -120,8 +120,10 @@ def register(token, slug, data):
     # Normalize purely for duplicate detection; original evidence stays in the
     # tenant database. A shared platform receiving account makes this global.
     ref_digest = _sha(unicodedata.normalize('NFKC', reference).casefold())
-    content = json.dumps([slug, reference, amount, received_at.isoformat(), evidence], ensure_ascii=False, separators=(',', ':'))
-    payload_digest = _sha(content)
+    payload_digest = canonical_digest(
+        [slug, reference, amount, received_at.isoformat(), evidence],
+        sorted_keys=False, ascii_safe=False,
+    )
     try:
         with transaction.atomic(using='default'):
             actor, store = _locked_finance(token, slug)
@@ -199,11 +201,13 @@ def _claimed_receipt(claim, slug, receipt=None):
     receipt = receipt or PassRefundRepaymentReceipt.objects.filter(pk=claim.tenant_receipt_id).first()
     if not receipt:
         raise RepaymentError('到账记录缺失，请先核对', 409, 'REPAYMENT_REVIEW')
-    content = json.dumps([slug, receipt.external_reference, receipt.amount,
-        receipt.received_at.astimezone(utc_timezone.utc).isoformat(), receipt.evidence],
-        ensure_ascii=False, separators=(',', ':'))
+    content_digest = canonical_digest(
+        [slug, receipt.external_reference, receipt.amount,
+         receipt.received_at.astimezone(utc_timezone.utc).isoformat(), receipt.evidence],
+        sorted_keys=False, ascii_safe=False,
+    )
     if (receipt.pk != claim.tenant_receipt_id or receipt.request_key != f'platform:{claim.pk.hex}' or receipt.registered_by != str(claim.actor_id)
-            or _sha(content) != claim.payload_digest
+            or content_digest != claim.payload_digest
             or _sha(unicodedata.normalize('NFKC', receipt.external_reference).casefold()) != claim.external_reference_digest):
         raise RepaymentError('到账记录不一致，请先核对', 409, 'REPAYMENT_REVIEW')
     return receipt
@@ -272,7 +276,7 @@ def act(token, slug, claim_id, kind, data):
     if kind == 'ALLOCATE' and (type(refund_id) is not int or not 0 < refund_id <= 9223372036854775807
             or type(amount) is not int or not 0 < amount <= 2147483647):
         raise RepaymentError('退款编号或金额无效')
-    digest = _sha(json.dumps([str(claim_id), kind, refund_id, amount], separators=(',', ':')))
+    digest = canonical_digest([str(claim_id), kind, refund_id, amount], sorted_keys=False)
     operation_id = None
     try:
         with transaction.atomic(using='default'):

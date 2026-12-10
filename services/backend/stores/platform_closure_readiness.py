@@ -1,8 +1,6 @@
 """Store-scoped, read-only E3 settlement preflight; never a finalization grant."""
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 
 from django.db import DatabaseError, InterfaceError
@@ -14,6 +12,7 @@ from wallet.closure_settlement_readiness import build_closure_funds_readiness
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS
 
 from common.api_envelope import error_from, json_response
+from common.canonical_json import digest
 from .closure import ClosureError, read_platform_closure
 from .context import store_context
 from .platform_closure import PlatformClosureBase
@@ -45,8 +44,7 @@ def closure_obligation_readiness(store):
 
 
 def _digest(value):
-    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
-    return hashlib.sha256(raw).hexdigest()
+    return digest(value, ascii_safe=False)
 
 
 def _read_blocker(store):

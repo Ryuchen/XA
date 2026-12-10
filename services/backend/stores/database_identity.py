@@ -1,15 +1,14 @@
 """Conservative checks against assigning one configured database twice."""
-import hashlib
 import ipaddress
-import json
 import os
 
 from django.conf import settings
 
+from common.canonical_json import digest
+
 
 def identity_fingerprint(identity):
-    encoded = json.dumps(identity, ensure_ascii=True, separators=(',', ':')).encode()
-    return hashlib.sha256(encoded).hexdigest()
+    return digest(identity, sorted_keys=False)
 
 
 def database_identity(alias):

@@ -15,6 +15,7 @@ import re
 
 from stores.db import connection, transaction
 
+from common.canonical_json import canonical_json
 from integrations.wechatpay_gateway import WeChatPayOutcomeUnknown
 from integrations.wechatpay_refund_evidence import parse_refund_notification
 from integrations.wechatpay_v3 import VerifiedNotification
@@ -45,7 +46,7 @@ def _require_supported_isolation():
 
 
 def _canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode('utf-8')
+    return canonical_json(value, ascii_safe=False, allow_nan=False).encode('utf-8')
 
 
 def _controlled(payload):

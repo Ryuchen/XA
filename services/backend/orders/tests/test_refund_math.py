@@ -1,12 +1,16 @@
 from django.test import SimpleTestCase
 
 from orders.refund_math import (
-    RefundCalculationError, paid_coin_refund_burden, payment_refund, provider_refund_burden,
+    COIN_UNIT, RefundCalculationError, paid_coin_refund_burden, payment_refund, provider_refund_burden,
     wallet_source_refund,
 )
+from wallet.money import LEGACY_COIN_UNITS
 
 
 class RefundPaymentMathTests(SimpleTestCase):
+    def test_coin_unit_converges_to_wallet_legacy_coin_units(self):
+        self.assertEqual(COIN_UNIT, LEGACY_COIN_UNITS)
+
     def test_each_partial_refund_floors_each_payment_asset(self):
         result = payment_refund(paid_coin_units=1700, paid_point_hundredths=30000,
             point_value_units=300, refund_equivalent_units=50)

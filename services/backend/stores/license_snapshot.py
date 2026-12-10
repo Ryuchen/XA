@@ -17,6 +17,8 @@ from django.utils import timezone
 from django.utils.crypto import salted_hmac
 from django.utils.dateparse import parse_datetime
 
+from common.canonical_json import canonical_json
+
 from .context import current_database, current_store, store_context
 from .license_policy import (FEATURE_DEFAULTS, PREPAID_CARD_FEATURE, TIERS, LicenseGrant, evaluate_scheduled,
                              feature_mode, validate_feature_overrides)
@@ -26,7 +28,7 @@ SALT = 'xa.store-license.snapshot.v1'
 
 
 def _canonical(payload):
-    return json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return canonical_json(payload, allow_nan=False)
 
 
 def _signature(payload, secret):

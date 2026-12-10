@@ -1,9 +1,9 @@
 """Recover messages from a specific committed after-sale opening event."""
-import hashlib
-import json
 import logging
 
 from django.conf import settings
+
+from common.canonical_json import digest
 
 from .delivery import DeliveryDecision, account_matches_cycle, deliver_intent, record_intent
 
@@ -16,8 +16,7 @@ def enabled():
 
 
 def _fingerprint(entry):
-    data = json.dumps(entry, sort_keys=True, ensure_ascii=True, separators=(',', ':'))
-    return hashlib.sha256(data.encode('ascii')).hexdigest()
+    return digest(entry)
 
 
 def record(case, *, account_id, legacy_user_id, cycle, account_type, title, preview):

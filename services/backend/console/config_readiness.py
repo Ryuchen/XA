@@ -1,6 +1,4 @@
 """Evidence and explicit confirmation for selected store setup rules."""
-import hashlib
-import json
 from collections.abc import Mapping
 from decimal import Decimal
 
@@ -77,8 +75,7 @@ def _snapshot(key, *, lock=False):
         fields.extend({'label': item['name'], 'value': f"价格 {item['price']}（账务单位）；抽成 "
                        f"{GIFT_COMMISSION_RATE if item['commission_rate'] is None else item['commission_rate']}%"}
                       for item in gifts)
-        encoded = json.dumps(values, ensure_ascii=True, separators=(',', ':'), sort_keys=True).encode()
-        return {'fingerprint': hashlib.sha256(encoded).hexdigest(), 'fields': fields}
+        return {'fingerprint': compute_digest(values), 'fields': fields}
     if key == 'points_award_rates':
         from engagement.models import ClubOperationConfig, VipTier
         operations = ClubOperationConfig.objects.filter(pk=1)
@@ -100,8 +97,7 @@ def _snapshot(key, *, lock=False):
         fields = [{'label': '普通会员积分倍率', 'value': f"{values['base_points_rate']}%"}]
         fields.extend({'label': f"VIP {row['level']} 积分倍率", 'value': f"{row['points_rate']}%"}
                       for row in values['tiers'])
-        encoded = json.dumps(values, ensure_ascii=True, separators=(',', ':'), sort_keys=True).encode()
-        return {'fingerprint': hashlib.sha256(encoded).hexdigest(), 'fields': fields}
+        return {'fingerprint': compute_digest(values), 'fields': fields}
     if key == 'recharge_packages':
         from engagement.models import RechargePackage
         rows = RechargePackage.objects.order_by('amount', 'pk')
@@ -118,8 +114,7 @@ def _snapshot(key, *, lock=False):
                    'value': f"赠送 {format(Decimal(row['gift_amount']) / 10, 'f')} {currency}；"
                             + ('启用' if row['active'] else '停用')} for row in values]
         fields.append({'label': '消费积分', 'value': '按付款时会员等级及本店规则计算'})
-        encoded = json.dumps(values, ensure_ascii=True, separators=(',', ':'), sort_keys=True).encode()
-        return {'fingerprint': hashlib.sha256(encoded).hexdigest(), 'fields': fields}
+        return {'fingerprint': compute_digest(values), 'fields': fields}
     spec = CONFIRMABLE[key]
     keys = spec['keys'] + (RULES_COIN_UNITS_KEY,) if key == 'withdraw' else spec['keys']
     queryset = SystemConfig.objects.filter(key__in=keys).order_by('key')

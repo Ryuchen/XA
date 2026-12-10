@@ -9,6 +9,8 @@ from pathlib import Path
 from django.conf import settings
 from django.utils.crypto import salted_hmac
 
+from common.canonical_json import canonical_json
+
 SALT = 'xa.store-domain-index.v1'
 
 
@@ -27,7 +29,7 @@ def _path(hostname):
 
 
 def _signature(payload, secret):
-    raw = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+    raw = canonical_json(payload)
     return salted_hmac(SALT, raw, secret=secret, algorithm='sha256').hexdigest()
 
 
