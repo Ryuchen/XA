@@ -6,29 +6,144 @@ export const ORDER_STATES = {
   COMPLETED: "已完成",
   CANCELLED: "已取消",
 } as const;
+export type OrderStatus = keyof typeof ORDER_STATES;
+
 export const ORDER_PAYMENTS = {
   UNPAID: "未支付",
   PAID: "已支付",
   PARTIALLY_REFUNDED: "部分退款",
   REFUNDED: "已退款",
 } as const;
+export type PaymentStatus = keyof typeof ORDER_PAYMENTS;
+export type OrderPaymentStatus = PaymentStatus;
+
+export type OrderSurface = "shared" | "admin" | "boss" | "provider";
+
+/** Boss surfaces distinguish UNPAID orders as awaiting payment confirmation. */
+export const BOSS_ORDER_PAYMENTS: Record<PaymentStatus, string> = {
+  ...ORDER_PAYMENTS,
+  UNPAID: "待支付确认",
+} as const;
+
 export const ORDER_SOURCES = {
   STAFF_MANUAL: "客服代下单",
   BOSS_H5: "老板 H5 下单",
   RESERVATION: "预约转单",
   GIFT: "礼物单",
 } as const;
+export type OrderSourceKind = keyof typeof ORDER_SOURCES;
+
 export const ORDER_ROUTES = { STAFF: "客服派单", PUBLIC: "公开接单" } as const;
+export type OrderDispatchRoute = keyof typeof ORDER_ROUTES;
+
+export const ORDER_AFTERSALE_STATES = {
+  OPEN: "售后处理中",
+  RESOLVED: "售后已结案",
+  REFUNDED: "售后已退款",
+  NONE: "无售后",
+} as const;
+export type OrderAftersaleStatus = keyof typeof ORDER_AFTERSALE_STATES;
+
+export const ORDER_SETTLEMENT_STATES = {
+  WAITING: "待整单结算",
+  SETTLED: "已结算",
+  REVIEW: "收益待核对",
+} as const;
+export type OrderSettlementStatus = keyof typeof ORDER_SETTLEMENT_STATES;
+
+export function isOrderStatus(value: unknown): value is OrderStatus {
+  return typeof value === "string" && Object.hasOwn(ORDER_STATES, value);
+}
+
+export function isPaymentStatus(value: unknown): value is PaymentStatus {
+  return typeof value === "string" && Object.hasOwn(ORDER_PAYMENTS, value);
+}
+
+export function orderStatusText(
+  status: OrderStatus,
+  surface: OrderSurface = "shared",
+): string {
+  switch (surface) {
+    case "shared":
+    case "admin":
+    case "boss":
+    case "provider":
+      break;
+  }
+  switch (status) {
+    case "PENDING":
+      return ORDER_STATES.PENDING;
+    case "GRABBED":
+      return ORDER_STATES.GRABBED;
+    case "IN_SERVICE":
+      return ORDER_STATES.IN_SERVICE;
+    case "COMPLETED":
+      return ORDER_STATES.COMPLETED;
+    case "CANCELLED":
+      return ORDER_STATES.CANCELLED;
+  }
+}
+
+function paymentTextFromMap(
+  status: PaymentStatus,
+  map: Record<PaymentStatus, string>,
+): string {
+  switch (status) {
+    case "UNPAID":
+      return map.UNPAID;
+    case "PAID":
+      return map.PAID;
+    case "PARTIALLY_REFUNDED":
+      return map.PARTIALLY_REFUNDED;
+    case "REFUNDED":
+      return map.REFUNDED;
+  }
+}
+
+export function paymentStatusText(
+  status: PaymentStatus,
+  surface: OrderSurface = "shared",
+): string {
+  switch (surface) {
+    case "boss":
+      return paymentTextFromMap(status, BOSS_ORDER_PAYMENTS);
+    case "shared":
+    case "admin":
+    case "provider":
+      return paymentTextFromMap(status, ORDER_PAYMENTS);
+  }
+}
+
+export function orderStatusLabel(
+  value: string | null | undefined,
+  surface: OrderSurface = "shared",
+  fallback?: string,
+): string {
+  if (!value) return fallback ?? "待核对";
+  if (isOrderStatus(value)) return orderStatusText(value, surface);
+  return fallback ?? `待核对（${value}）`;
+}
+
+export function paymentStatusLabel(
+  value: string | null | undefined,
+  surface: OrderSurface = "shared",
+  fallback?: string,
+): string {
+  if (!value) return fallback ?? "待核对";
+  if (isPaymentStatus(value)) return paymentStatusText(value, surface);
+  return fallback ?? `待核对（${value}）`;
+}
+
 export type OrderFacts = {
-  status?: string;
-  payment_status?: string;
+  status?: OrderStatus | (string & {});
+  payment_status?: PaymentStatus | (string & {});
   payment_display?: { kind?: string };
-  dispatch_route?: string;
-  order_source?: string;
+  dispatch_route?: OrderDispatchRoute | (string & {});
+  order_source?: OrderSourceKind | (string & {});
   requires_boss_selection?: boolean;
   pending_deadline_expired?: boolean;
-  aftersale_status?: string;
-  settlement_status?: string;
+  aftersale_status?: OrderAftersaleStatus | (string & {});
+  settlement_status?: OrderSettlementStatus | (string & {});
   created_at?: string;
   grabbed_at?: string | null;
   started_at?: string | null;
@@ -51,8 +166,8 @@ export function orderLifecycle(order: OrderFacts) {
   const paymentUncertain = order.payment_display?.kind === "DIRECT_TEST";
   const payment = paymentUncertain
     ? "支付状态待核对"
-    : label(ORDER_PAYMENTS, order.payment_status);
-  const status = label(ORDER_STATES, order.status);
+    : paymentStatusLabel(order.payment_status, "shared");
+  const status = orderStatusLabel(order.status, "shared");
   const pending = order.status === "PENDING";
   const waitingPayment = order.payment_status === "UNPAID" || paymentUncertain;
   const dispatch =
@@ -77,19 +192,8 @@ export function orderLifecycle(order: OrderFacts) {
                   : order.dispatch_route === "PUBLIC"
                     ? "公开接单中"
                     : "派单路径待核对";
-  const aftersale = label(
-    {
-      OPEN: "售后处理中",
-      RESOLVED: "售后已结案",
-      REFUNDED: "售后已退款",
-      NONE: "无售后",
-    },
-    order.aftersale_status,
-  );
-  const settlement = label(
-    { WAITING: "待整单结算", SETTLED: "已结算", REVIEW: "收益待核对" },
-    order.settlement_status,
-  );
+  const aftersale = label(ORDER_AFTERSALE_STATES, order.aftersale_status);
+  const settlement = label(ORDER_SETTLEMENT_STATES, order.settlement_status);
   const next = paymentUncertain
     ? "请核对付款结果，再继续操作。"
     : order.status === "CANCELLED"

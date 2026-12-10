@@ -6,6 +6,7 @@ import {
   fundRequest as sharedFund,
   formatMoney,
   formatDateTime,
+  ORDER_STATES,
   type CoinUnitsPerCoin,
 } from "@xa/shared"
 import { client } from "./api"
@@ -139,11 +140,9 @@ export function useViewGuard() {
   return useCallback(() => guard.current.capture(), [])
 }
 export const statuses: Record<string, string> = {
+  ...ORDER_STATES,
+  // Non-order Status badges without an explicit label keep PENDING="待处理"; order views use orderLifecycle(order).status.
   PENDING: "待处理",
-  GRABBED: "已接单",
-  IN_SERVICE: "服务中",
-  COMPLETED: "已完成",
-  CANCELLED: "已取消",
   CONFIRMED: "已确认",
   REJECTED: "已退回",
   APPROVED: "已通过",

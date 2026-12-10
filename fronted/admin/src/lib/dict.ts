@@ -26,21 +26,6 @@ export const GENDER: Dict = {
   UNKNOWN: { label: "未知", type: "info" },
 }
 
-export const ORDER_STATUS: Dict = {
-  PENDING: { label: "待接单", type: "info" },
-  GRABBED: { label: "已接单", type: "primary" },
-  IN_SERVICE: { label: "服务中", type: "warning" },
-  COMPLETED: { label: "已完成", type: "success" },
-  CANCELLED: { label: "已取消", type: "danger" },
-}
-
-export const PAYMENT_STATUS: Dict = {
-  UNPAID: { label: "未支付", type: "info" },
-  PAID: { label: "已支付", type: "success" },
-  PARTIALLY_REFUNDED: { label: "部分退款", type: "warning" },
-  REFUNDED: { label: "已退款", type: "danger" },
-}
-
 export const REPORT_STATUS: Dict = {
   PENDING: { label: "待审核", type: "warning" },
   APPROVED: { label: "已通过", type: "success" },

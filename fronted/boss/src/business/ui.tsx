@@ -1,4 +1,4 @@
-import { coinText } from "@xa/shared"
+import { BOSS_ORDER_PAYMENTS, coinText, ORDER_STATES } from "@xa/shared"
 import { getStoreSlug } from "@xa/shared"
 import {
   createContext,
@@ -81,20 +81,15 @@ export const rows = (value: any): Row[] =>
     : value?.items || value?.results || value?.list || []
 export const label = (value: string) =>
   ({
+    ...ORDER_STATES,
+    ...BOSS_ORDER_PAYMENTS,
+    // Generic label() serves non-order boss surfaces (claims/coupons); order views use orderStatusLabel(..., "boss").
     PENDING: "待处理",
-    GRABBED: "已接单",
-    IN_SERVICE: "服务中",
-    COMPLETED: "已完成",
-    CANCELLED: "已取消",
     CONFIRMED: "已确认",
     REJECTED: "已拒绝",
     EXPIRED: "已过期",
     CONVERTED: "已成单",
     FULFILLING: "交付中",
-    PAID: "已支付",
-    UNPAID: "待支付确认",
-    REFUNDED: "已退款",
-    PARTIALLY_REFUNDED: "部分退款",
     OPEN: "处理中",
   })[value] || value
 export function notifyChange() {

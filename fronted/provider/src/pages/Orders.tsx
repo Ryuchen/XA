@@ -10,6 +10,8 @@ import {
   OrderSource,
   OrderSyncBar,
   orderLifecycle,
+  orderStatusText,
+  paymentStatusLabel,
   readReservationRequest,
   reservationRequestActionLabel,
   reservationRequestNotice,
@@ -254,10 +256,10 @@ type OrderPage = {
 }
 const tabs = [
   { id: "pending", label: "抢单池" },
-  { id: "grabbed", label: "已接单" },
-  { id: "in_progress", label: "服务中" },
-  { id: "completed", label: "已完成" },
-  { id: "cancelled", label: "已取消" },
+  { id: "grabbed", label: orderStatusText("GRABBED", "provider") },
+  { id: "in_progress", label: orderStatusText("IN_SERVICE", "provider") },
+  { id: "completed", label: orderStatusText("COMPLETED", "provider") },
+  { id: "cancelled", label: orderStatusText("CANCELLED", "provider") },
 ]
 const tabIds = new Set(tabs.map((item) => item.id))
 const members = (row: Application) =>
@@ -692,13 +694,11 @@ function ProviderOrderDetail({
                     ? [
                         {
                           label: "付款状态",
-                          value:
-                            {
-                              PAID: "已支付",
-                              UNPAID: "未支付",
-                              REFUNDED: "已退款",
-                              PARTIALLY_REFUNDED: "部分退款",
-                            }[order.payment_status] || order.payment_status,
+                          value: paymentStatusLabel(
+                            order.payment_status,
+                            "provider",
+                            order.payment_status,
+                          ),
                         },
                       ]
                     : []),

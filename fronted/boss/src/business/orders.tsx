@@ -9,6 +9,9 @@ import {
   orderBusinessDetails,
   bossOrderStatusText,
   afterSaleHistoryKey,
+  orderStatusLabel,
+  orderStatusText,
+  paymentStatusLabel,
   schedulePendingOrderRefresh,
 } from "@xa/shared"
 import { useEffect, useState } from "react"
@@ -46,11 +49,11 @@ import {
 
 const orderStates = [
   { value: "", label: "全部" },
-  { value: "pending", label: "待接单" },
-  { value: "grabbed", label: "已接单" },
-  { value: "in_progress", label: "服务中" },
-  { value: "completed", label: "已完成" },
-  { value: "cancelled", label: "已取消" },
+  { value: "pending", label: orderStatusText("PENDING", "boss") },
+  { value: "grabbed", label: orderStatusText("GRABBED", "boss") },
+  { value: "in_progress", label: orderStatusText("IN_SERVICE", "boss") },
+  { value: "completed", label: orderStatusText("COMPLETED", "boss") },
+  { value: "cancelled", label: orderStatusText("CANCELLED", "boss") },
 ]
 export function bossRefundLabels(order: Row) {
   const summary = order.refund_summary
@@ -77,10 +80,15 @@ function isUnconfirmed(order: Row) {
   return bossOrderPresentation(order).isUnconfirmed
 }
 function statusText(order: Row) {
-  return bossOrderStatusText(order, label(order.status))
+  return bossOrderStatusText(
+    order,
+    orderStatusLabel(order.status, "boss", order.status),
+  )
 }
 function paymentText(order: Row) {
-  return order.fully_waived === true ? "已全额免单" : label(order.payment_status)
+  return order.fully_waived === true
+    ? "已全额免单"
+    : paymentStatusLabel(order.payment_status, "boss", order.payment_status)
 }
 function providerNames(order: Row, prefix: unknown) {
   if (isUnconfirmed(order)) return "付款状态待确认"
@@ -140,7 +148,7 @@ export function OrdersPage() {
           <div className="boss-order-card-meta"><div><span>陪玩安排</span><strong>{providerNames(order, store.provider_name_prefix)}</strong></div><div><span>下单时间</span><strong>{date(order.created_at)}</strong></div></div>
           {order.aftersale_status === "OPEN" && !isUnconfirmed(order) && <p className="boss-order-card-note">售后处理中</p>}
           {order.refund_summary && !isUnconfirmed(order) && <p className="boss-order-card-refund">{bossRefundLabels(order).card}</p>}
-          <div className="boss-order-card-footer"><p>{!isUnconfirmed(order) ? order.fulfillment : label(order.payment_status)}</p><div className="boss-actions"><Link to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>查看详情<ChevronRight size={16} /></Link>{(order.allowed_actions || []).includes("SELECT_PROVIDER") && !isUnconfirmed(order) && <Button asChild><Link to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>查看报名</Link></Button>}</div></div>
+          <div className="boss-order-card-footer"><p>{!isUnconfirmed(order) ? order.fulfillment : paymentStatusLabel(order.payment_status, "boss", order.payment_status)}</p><div className="boss-actions"><Link to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>查看详情<ChevronRight size={16} /></Link>{(order.allowed_actions || []).includes("SELECT_PROVIDER") && !isUnconfirmed(order) && <Button asChild><Link to={queryUrl("/order-detail", { id: order.id, status, type: giftsOnly ? "gift" : "" })}>查看报名</Link></Button>}</div></div>
         </article>)}</div>
       </State>
     </>

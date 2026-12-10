@@ -3,7 +3,7 @@ import {
   RecordSection as FormSection,
   RecordHeading as PageHeader,
 } from "./OrderRecordVisual"
-import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, orderRefundRemaining, refundRoundingText, OrderJourney, OrderSource, OrderSyncBar, orderLifecycle } from "@xa/shared"
+import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, ORDER_PAYMENTS, ORDER_STATES, orderRefundRemaining, orderStatusText, paymentStatusText, refundRoundingText, OrderJourney, OrderSource, OrderSyncBar, orderLifecycle, type OrderStatus, type PaymentStatus } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
 import PrivateImage from "@/components/PrivateImage"
 import RoomCompletionRequests from "@/components/RoomCompletionRequests"
@@ -69,7 +69,6 @@ import { pendingMixedRefund } from "@/lib/mixed-refund-review"
 import { NegotiationProposalEditor, NegotiationProposalEntry } from "@/pages/NegotiationProposal"
 import { NegotiationExecutionDialog, NegotiationExecutionEntry } from "@/pages/NegotiationExecution"
 import { AfterSaleWalletActions } from "@/pages/AfterSaleWalletActions"
-import { ORDER_STATUS, PAYMENT_STATUS } from "@/lib/dict"
 import { enumLabel } from "@/lib/labels"
 
 function orderQuery(input: Row) {
@@ -248,7 +247,7 @@ export default function OrdersPage() {
                     <Label htmlFor="orders-keyword">订单 / 老板 / 陪玩</Label>
                     <div className="admin-record-search"><Search size={16} /><Input id="orders-keyword" aria-label="搜索订单、老板或陪玩" placeholder="订单号、昵称、账号或手机号" value={draft.keyword || ""} onChange={event => setDraft({ ...draft, keyword: event.target.value })} /></div>
                   </div>
-                  <Field disabled={["paid_pending", "unpaid_pending"].includes(draft.queue)} field={{ key: "order_status", label: "订单状态", type: "select", options: [["", "全部状态"], ...Object.entries(ORDER_STATUS).map(([key, value]) => [key, value.label] as [string, string])] }} value={["paid_pending", "unpaid_pending"].includes(draft.queue) ? "PENDING" : draft.order_status || draft.status || ""}
+                  <Field disabled={["paid_pending", "unpaid_pending"].includes(draft.queue)} field={{ key: "order_status", label: "订单状态", type: "select", options: [["", "全部状态"], ...(Object.keys(ORDER_STATES) as OrderStatus[]).map((key) => [key, orderStatusText(key, "admin")] as [string, string])] }} value={["paid_pending", "unpaid_pending"].includes(draft.queue) ? "PENDING" : draft.order_status || draft.status || ""}
                     onChange={value => setDraft(old => ({ ...old, order_status: value, status: "" }))} />
                   <Field field={{ key: "queue", label: "工作队列", type: "select", options: [["", "全部订单"], ["paid_pending", "已支付待接单"], ["unpaid_pending", "未支付待接单"], ["staff_dispatch", "客服待派"]] }} value={draft.queue || (draft.actionable_staff === "1" ? "staff_dispatch" : "")}
                     onChange={value => setDraft(old => ({ ...old, queue: value, actionable_staff: "" }))} />
@@ -258,7 +257,7 @@ export default function OrdersPage() {
                 <div className="admin-filter-group">
                   <h3>交易与履约</h3>
                   <div className="admin-filter-fields">
-                    <Field disabled={["paid_pending", "unpaid_pending"].includes(draft.queue)} field={{ key: "payment_status", label: "支付状态", type: "select", options: [["", "全部支付状态"], ...Object.entries(PAYMENT_STATUS).map(([key, value]) => [key, value.label] as [string, string])] }} value={draft.queue === "paid_pending" ? "PAID" : draft.queue === "unpaid_pending" ? "UNPAID" : draft.payment_status} onChange={value => setDraft({ ...draft, payment_status: value })} />
+                    <Field disabled={["paid_pending", "unpaid_pending"].includes(draft.queue)} field={{ key: "payment_status", label: "支付状态", type: "select", options: [["", "全部支付状态"], ...(Object.keys(ORDER_PAYMENTS) as PaymentStatus[]).map((key) => [key, paymentStatusText(key, "admin")] as [string, string])] }} value={draft.queue === "paid_pending" ? "PAID" : draft.queue === "unpaid_pending" ? "UNPAID" : draft.payment_status} onChange={value => setDraft({ ...draft, payment_status: value })} />
                     <Field field={{ key: "dispatch_route", label: "接单路径", type: "select", options: [["", "全部路径"], ["STAFF", "客服派单"], ["PUBLIC", "公开接单"]] }} value={draft.dispatch_route} onChange={value => setDraft({ ...draft, dispatch_route: value })} />
                     <Field field={{ key: "order_kind", label: "订单类型", type: "select", options: [["", "全部类型"], ["SERVICE", "服务单"], ["GIFT", "礼物单"]] }} value={draft.order_kind} onChange={value => setDraft({ ...draft, order_kind: value })} />
                     <Field field={{ key: "aftersale_status", label: "售后状态", type: "select", options: [["", "全部售后状态"], ["OPEN", "处理中"]] }} value={draft.aftersale_status || (draft.aftersale_open === "1" ? "OPEN" : "")} onChange={value => setDraft(old => ({ ...old, aftersale_status: value, aftersale_open: "" }))} />
