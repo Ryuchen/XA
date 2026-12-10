@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from "react"
 import { AlertCircle, Megaphone, RefreshCw } from "lucide-react"
 import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
-import { Skeleton } from "../components/ui/skeleton"
+import { Skeleton } from "@xa/shared/ui"
 import {
   completeStoreClosureLoad,
   emptyStoreClosureState,

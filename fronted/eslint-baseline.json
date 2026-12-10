@@ -15,7 +15,7 @@
     "no-useless-assignment": 1
   },
   "boss": {
-    "@typescript-eslint/no-explicit-any": 126,
+    "@typescript-eslint/no-explicit-any": 124,
     "@typescript-eslint/no-floating-promises": 23,
     "react-hooks/refs": 61,
     "preserve-caught-error": 2

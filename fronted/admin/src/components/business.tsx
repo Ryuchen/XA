@@ -28,7 +28,7 @@ import { DataValue, PageDataContext, ReadErrorNotice, TablePlaceholder, usePageD
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Checkbox } from "@/components/ui/checkbox"
-import { Label } from "@/components/ui/label"
+import { Label } from "@xa/shared/ui"
 import { Textarea } from "@/components/ui/textarea"
 import { Badge } from "@/components/ui/badge"
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@/components/ui/select"
@@ -50,7 +50,7 @@ import {
   useTableSelection,
   type TableSelectionControl,
 } from "@/components/ui/table"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Skeleton } from "@xa/shared/ui"
 import { type AdminSkeletonKind } from "@/components/AdminPageSkeleton"
 import CatalogImage from "@/components/CatalogImage"
 import {

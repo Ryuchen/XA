@@ -5,7 +5,7 @@ import { Heart, Gamepad2, Headphones, ChevronRight, AudioLines, ShieldCheck, Sli
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Skeleton } from "@xa/shared/ui"
 import { DirectoryCard, DirectoryFilter, DirectoryState } from "./companion-directory"
 import { formatProviderName, ProviderName } from "./provider-name"
 import { ProviderPickerCard } from "./provider-picker-card"

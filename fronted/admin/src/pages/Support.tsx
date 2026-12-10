@@ -26,10 +26,10 @@ import { getSession, useRealtime } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { AdminFilters } from "@/components/AdminFilters"
-import { Label } from "@/components/ui/label"
+import { Label } from "@xa/shared/ui"
 import { Textarea } from "@/components/ui/textarea"
 import { Switch } from "@/components/ui/switch"
-import { Avatar, AvatarImage, AvatarFallback } from "@/components/ui/avatar"
+import { Avatar, AvatarImage, AvatarFallback } from "@xa/shared/ui"
 import {
   Dialog,
   DialogContent,

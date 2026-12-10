@@ -33,7 +33,7 @@ import { Link, useNavigate } from "react-router"
 import { toast } from "sonner"
 import { CalendarClock, ChevronRight, Gamepad2, WalletCards, ShieldCheck, Check, Copy, CalendarCheck2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Avatar, AvatarFallback } from "@/components/ui/avatar"
+import { Avatar, AvatarFallback } from "@xa/shared/ui"
 import { ArrowRight, Clock3, CheckCircle2, XCircle } from "lucide-react"
 import {
   api,

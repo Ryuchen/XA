@@ -24,6 +24,7 @@ export * from "./service-funding";
 export { readFundMarker, updateFundMarker } from "./fund-marker-storage";
 export * from "./trial-contract";
 export * from "./saas";
+export * from "./ui";
 export * from "@xa/money";
 export { formatXaCoin as formatMoney } from "@xa/money";
 

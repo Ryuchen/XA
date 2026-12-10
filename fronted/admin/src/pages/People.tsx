@@ -30,7 +30,7 @@ import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { AdminFilters } from "@/components/AdminFilters"
 import { Checkbox } from "@/components/ui/checkbox"
-import { Label } from "@/components/ui/label"
+import { Label } from "@xa/shared/ui"
 import { Textarea } from "@/components/ui/textarea"
 import {
   Dialog,

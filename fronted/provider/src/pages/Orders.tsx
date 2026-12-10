@@ -59,7 +59,7 @@ import { VoicePicker } from "@/components/VoicePicker"
 import { RoomCompletionPanel } from "@/components/RoomCompletionPanel"
 import { SearchField } from "@/components/SearchField"
 import { Textarea } from "@/components/ui/textarea"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Skeleton } from "@xa/shared/ui"
 import {
   Dialog,
   DialogClose,

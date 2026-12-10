@@ -5,7 +5,7 @@ import { getSession } from "@xa/shared"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import { Label } from "@xa/shared/ui"
 import { Textarea } from "@/components/ui/textarea"
 import {
   DataTable,

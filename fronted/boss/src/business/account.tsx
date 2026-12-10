@@ -49,8 +49,8 @@ import {
 } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Avatar, AvatarFallback, AvatarImage } from "@xa/shared/ui"
+import { Skeleton } from "@xa/shared/ui"
 import {
   Dialog,
   DialogClose,

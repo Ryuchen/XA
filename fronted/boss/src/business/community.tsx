@@ -10,7 +10,7 @@ import { Award, Trophy, ChevronRight, Crown, Heart, Waves, WalletCards, Calendar
 import { formatRmb, couponPresentation } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Progress } from "@/components/ui/progress"
+import { Progress } from "@xa/shared/ui"
 import {
   api,
   Choice,

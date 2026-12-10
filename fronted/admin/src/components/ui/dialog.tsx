@@ -4,7 +4,7 @@ import { Dialog as DialogPrimitive } from "radix-ui"
 
 import { Button } from "@/components/ui/button"
 import { X as Cancel01Icon } from "@/components/ui/icons"
-import { dialogRegions, dialogContentStyle, dialogFooterStyle } from "./dialog-layout"
+import { dialogRegions, dialogContentStyle, dialogFooterStyle } from "@xa/shared/ui"
 
 const CloseButtonContext = React.createContext(false)
 
