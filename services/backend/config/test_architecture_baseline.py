@@ -422,3 +422,41 @@ class TestViewModuleImports(unittest.TestCase):
             if count > ceiling:
                 grown.append(f'{relative}: {ceiling} → {count}')
         self.assertEqual(grown, [], '这些视图模块新增了函数内 import；依赖请写到文件顶部（见 ADR 0008）。')
+
+
+class TestSiteMessagesNoticeDelivery(unittest.TestCase):
+    """`site_messages/*_notice.py` 统一经由 `site_messages.delivery` 投递，不得回退到各自手写样板。"""
+
+    def _notice_modules(self):
+        notice_dir = BASE_DIR / 'site_messages'
+        return sorted(notice_dir.glob('*_notice.py'))
+
+    def test_notice_modules_exist_and_delegate_to_delivery(self):
+        modules = self._notice_modules()
+        self.assertGreaterEqual(len(modules), 39)
+        missing_delivery_import = []
+        raw_notifier_users = []
+        direct_message_creators = []
+        for path in modules:
+            rel = path.relative_to(BASE_DIR)
+            source = path.read_text(encoding='utf-8')
+            tree = ast.parse(source)
+            imports_delivery = False
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module in ('delivery', 'site_messages.delivery'):
+                    imports_delivery = True
+                if isinstance(node, ast.ImportFrom) and node.module in ('notifier', 'site_messages.notifier'):
+                    raw_notifier_users.append(f'{rel}:{node.lineno}')
+                if isinstance(node, ast.Name) and node.id == 'notify_messages_after_commit':
+                    raw_notifier_users.append(f'{rel}:{node.lineno}')
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    if (isinstance(func, ast.Attribute) and func.attr == 'create'
+                            and isinstance(func.value, ast.Attribute) and func.value.attr == 'objects'
+                            and isinstance(func.value.value, ast.Name) and func.value.value.id == 'Message'):
+                        direct_message_creators.append(f'{rel}:{node.lineno}')
+            if not imports_delivery:
+                missing_delivery_import.append(str(rel))
+        self.assertEqual(missing_delivery_import, [], '所有 *_notice.py 必须委托给 site_messages.delivery。')
+        self.assertEqual(raw_notifier_users, [], '*_notice.py 不得直接导入或调用 notify_messages_after_commit。')
+        self.assertEqual(direct_message_creators, [], '*_notice.py 不得直接调用 Message.objects.create，请走 delivery。')

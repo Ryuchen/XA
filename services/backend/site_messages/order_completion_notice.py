@@ -1,7 +1,8 @@
 """Project a customer completion notice from a committed order status transition."""
 from django.conf import settings
-from django.utils import timezone
 from stores.db import transaction
+
+from .delivery import DeliveryDecision, account_matches_cycle, deliver_intent
 
 
 def prepare(order, status_log):
@@ -29,35 +30,44 @@ def prepare(order, status_log):
 def deliver(intent_id):
     from club_accounts.models import ClubAccount
     from orders.models import Order, OrderStatusLog
-    from .models import Message, OrderCompletionNotice
-    from .notifier import notify_messages_after_commit
+    from .models import OrderCompletionNotice
 
-    initial = OrderCompletionNotice.objects.filter(pk=intent_id).values('account_id', 'status_log_id').first()
-    if not initial:
-        return
-    with transaction.atomic():
+    def lock_targets(initial):
         account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
         order_id = OrderStatusLog.objects.filter(pk=initial['status_log_id']).values_list('order_id', flat=True).first()
         order = Order.objects.select_for_update().filter(pk=order_id).first()
         log = (OrderStatusLog.objects.select_for_update().filter(pk=initial['status_log_id'], order=order).first()
                if order else None)
-        intent = OrderCompletionNotice.objects.select_for_update().filter(pk=intent_id,
-            account_id=initial['account_id'], status_log_id=initial['status_log_id']).first()
-        if not intent or intent.completed_at:
-            return
+        intent = OrderCompletionNotice.objects.select_for_update().filter(
+            pk=intent_id, account_id=initial['account_id'], status_log_id=initial['status_log_id']).first()
+        return intent, (account, order, log)
+
+    def evaluate(intent, ctx):
+        account, order, log = ctx
         cycle = intent.business_cycle
-        valid = bool(order and log and log.action == 'COMPLETE' and log.from_status == 'IN_SERVICE'
-                     and log.to_status == 'COMPLETED' and order.status == Order.Status.COMPLETED
-                     and order.room_required_snapshot is not True and order.customer_account_id == intent.account_id
-                     and order.customer_id == intent.legacy_user_id and type(cycle) is int and cycle > 0
-                     and order.business_cycle == cycle and account and account.account_type == 'BOSS'
-                     and account.license_membership_active and account.business_cycle == cycle)
+        valid = bool(
+            order and log and log.action == 'COMPLETE' and log.from_status == 'IN_SERVICE'
+            and log.to_status == 'COMPLETED' and order.status == Order.Status.COMPLETED
+            and order.room_required_snapshot is not True and order.customer_account_id == intent.account_id
+            and order.customer_id == intent.legacy_user_id and order.business_cycle == cycle
+            and account_matches_cycle(account, cycle, account_type='BOSS')
+        )
         if not valid:
-            intent.skipped_reason = '完成来源不可核验、订单状态或账号周期已变化'
-        else:
-            intent.message = Message.objects.create(recipient_account=account, recipient_id=intent.legacy_user_id,
-                recipient_business_cycle=cycle, type='ORDER', title=intent.title, preview=intent.preview,
-                related_order_id=order.pk)
-            notify_messages_after_commit(account.pk, business_cycle=cycle)
-        intent.completed_at = timezone.now()
-        intent.save(update_fields=['message', 'skipped_reason', 'completed_at'])
+            return DeliveryDecision.skip('完成来源不可核验、订单状态或账号周期已变化')
+        return DeliveryDecision.send(
+            account=account,
+            business_cycle=cycle,
+            msg_type='ORDER',
+            recipient_id=intent.legacy_user_id,
+            title=intent.title,
+            preview=intent.preview,
+            related_order_id=order.pk,
+        )
+
+    deliver_intent(
+        intent_id,
+        model=OrderCompletionNotice,
+        initial_fields=('account_id', 'status_log_id'),
+        lock_targets=lock_targets,
+        evaluate=evaluate,
+    )

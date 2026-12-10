@@ -5,6 +5,13 @@ from django.conf import settings
 from django.utils import timezone
 from stores.db import transaction
 
+from .delivery import (
+    DeliveryDecision,
+    account_matches_cycle,
+    deliver_delivery_record,
+    deliver_intent_batch,
+)
+
 log = logging.getLogger(__name__)
 
 
@@ -48,10 +55,9 @@ def _source(kind):
 def _deliver_one(kind, source_id, position, intent):
     from club_accounts.models import ClubAccount
     from .grab_cycle import receipt_cycle, team_cycle
-    from .models import GrabDisqualificationNoticeBatch, GrabDisqualificationNoticeDelivery, Message
-    from .notifier import notify_messages_after_commit
+    from .models import GrabDisqualificationNoticeBatch, GrabDisqualificationNoticeDelivery
 
-    with transaction.atomic():
+    def lock_and_get_or_create():
         account_id = intent.get('account_id') if isinstance(intent, dict) else None
         account = (ClubAccount.objects.select_for_update().filter(pk=account_id).first()
                    if type(account_id) is int and account_id > 0 else None)
@@ -60,11 +66,14 @@ def _deliver_one(kind, source_id, position, intent):
         if (not source or not isinstance(source.disqualification_notice_intents, list)
                 or position >= len(source.disqualification_notice_intents)
                 or source.disqualification_notice_intents[position] != intent):
-            return
-        batch, _ = GrabDisqualificationNoticeBatch.objects.get_or_create(**{kind if kind == 'team' else 'admission': source})
+            return None, False, None
+        batch, _ = GrabDisqualificationNoticeBatch.objects.get_or_create(
+            **{kind if kind == 'team' else 'admission': source})
         delivery, created = GrabDisqualificationNoticeDelivery.objects.get_or_create(batch=batch, position=position)
-        if not created:
-            return
+        return delivery, created, (account_id, account, source)
+
+    def evaluate(ctx):
+        account_id, account, source = ctx
         cycle = intent.get('business_cycle') if isinstance(intent, dict) else None
         if kind == 'single':
             source_ok = (source.phase == 'PARKED' and source.account_id == account_id
@@ -72,38 +81,43 @@ def _deliver_one(kind, source_id, position, intent):
         else:
             source_ok = (account_id in (source.captain_id, source.partner_id)
                          and team_cycle(source, account_id) == cycle)
-        if (not source_ok or type(cycle) is not int or cycle <= 0 or not account
-                or account.account_type != 'PROVIDER' or not account.license_membership_active
-                or account.business_cycle != cycle):
-            delivery.skipped_reason = '原抢单来源不可核验或收件账号周期已变化'
-            delivery.save(update_fields=['skipped_reason'])
-            return
-        delivery.message = Message.objects.create(recipient_account=account, recipient_business_cycle=cycle,
-            type='ORDER', title=str(intent.get('title', ''))[:100], preview=str(intent.get('preview', ''))[:255],
-            related_order_id=source.round.pool.order_id)
-        delivery.save(update_fields=['message'])
-        notify_messages_after_commit(account.pk, business_cycle=cycle)
+        if not source_ok or not account_matches_cycle(account, cycle, account_type='PROVIDER'):
+            return DeliveryDecision.skip('原抢单来源不可核验或收件账号周期已变化')
+        return DeliveryDecision.send(
+            account=account,
+            business_cycle=cycle,
+            msg_type='ORDER',
+            title=str(intent.get('title', '')),
+            preview=str(intent.get('preview', '')),
+            related_order_id=source.round.pool.order_id,
+        )
+
+    deliver_delivery_record(lock_and_get_or_create=lock_and_get_or_create, evaluate=evaluate)
 
 
 def deliver(kind, source_id):
     from .models import GrabDisqualificationNoticeBatch, GrabDisqualificationNoticeDelivery
     source = _source(kind).objects.filter(pk=source_id, status='DISQUALIFIED').first()
     intents = source.disqualification_notice_intents if source else None
-    if not isinstance(intents, list) or not intents:
-        return
-    for position, intent in enumerate(intents):
-        try:
-            _deliver_one(kind, source_id, position, intent)
-        except Exception:
-            log.exception('抢单失格通知待恢复 kind=%s source=%s position=%s', kind, source_id, position)
-    try:
-        with transaction.atomic():
-            source = _source(kind).objects.select_for_update().filter(pk=source_id, status='DISQUALIFIED').first()
-            if not source or source.disqualification_notice_intents != intents:
-                return
-            batch = GrabDisqualificationNoticeBatch.objects.filter(**{kind if kind == 'team' else 'admission': source}).first()
-            if batch and set(GrabDisqualificationNoticeDelivery.objects.filter(batch=batch).values_list('position', flat=True)) == set(range(len(intents))):
-                batch.completed_at = timezone.now()
-                batch.save(update_fields=['completed_at'])
-    except Exception:
-        log.exception('抢单失格通知批次待恢复 kind=%s source=%s', kind, source_id)
+
+    def finalize_batch():
+        locked = _source(kind).objects.select_for_update().filter(pk=source_id, status='DISQUALIFIED').first()
+        if not locked or locked.disqualification_notice_intents != intents:
+            return
+        batch = GrabDisqualificationNoticeBatch.objects.filter(
+            **{kind if kind == 'team' else 'admission': locked}).first()
+        if batch and set(GrabDisqualificationNoticeDelivery.objects.filter(batch=batch).values_list(
+                'position', flat=True)) == set(range(len(intents))):
+            batch.completed_at = timezone.now()
+            batch.save(update_fields=['completed_at'])
+
+    deliver_intent_batch(
+        intents=intents,
+        deliver_item=lambda position, intent: _deliver_one(kind, source_id, position, intent),
+        finalize_batch=finalize_batch,
+        logger=log,
+        item_error_message='抢单失格通知待恢复 kind=%s source=%s position=%s',
+        item_error_args=lambda position, _intent: (kind, source_id, position),
+        batch_error_message='抢单失格通知批次待恢复 kind=%s source=%s',
+        batch_error_args=(kind, source_id),
+    )

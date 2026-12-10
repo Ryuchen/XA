@@ -1,8 +1,14 @@
 """Notify the original recipients when staff commit a service transfer."""
 from django.conf import settings
-from django.utils import timezone
 from stores.db import transaction
 
+from .delivery import (
+    DeliveryDecision,
+    account_matches_cycle,
+    deliver_intent,
+    record_intent,
+    require_atomic,
+)
 from .service_transfer_notice import enabled
 
 
@@ -10,8 +16,7 @@ def record_or_schedule(order, log, events, previous_assignments, *, transferred_
     """Capture one recipient per staff action, before the order transaction commits."""
     from .models import ServiceTransferAssignmentNotice
 
-    if not transaction.get_connection().in_atomic_block:
-        raise RuntimeError('客服转单通知必须与转单同事务登记')
+    require_atomic('客服转单通知必须与转单同事务登记')
     incoming_ids = {event.new_account_id for event in events}
     incoming = {row.provider_account_id: row for row in order.providers.filter(provider_account_id__in=incoming_ids)}
     targets = [(None, 'BOSS', '已为你更换大神', f'你的「{order.service_name_snapshot}」已更换服务大神')]
@@ -45,14 +50,15 @@ def record_or_schedule(order, log, events, previous_assignments, *, transferred_
                                        assignment.provider_business_cycle) if assignment else
                                       (order.customer_account_id, order.customer_id, order.business_cycle))
         if persistent and account_id:
-            evidence = {'assignment': assignment, 'role': role, 'seat_event_ids': event_ids,
-                        'transferred_at': transferred_at, 'business_cycle': cycle, 'legacy_user_id': user_id,
-                        'title': title, 'preview': preview[:255]}
-            intent, created = ServiceTransferAssignmentNotice.objects.get_or_create(status_log=log,
-                account_id=account_id, defaults=evidence)
-            if not created and any(getattr(intent, key) != value for key, value in evidence.items()):
-                raise ValueError('客服转单通知来源不一致')
-            transaction.on_commit(lambda pk=intent.pk: deliver(pk), robust=True)
+            record_intent(
+                ServiceTransferAssignmentNotice,
+                lookup={'status_log': log, 'account_id': account_id},
+                defaults={'assignment': assignment, 'role': role, 'seat_event_ids': event_ids,
+                          'transferred_at': transferred_at, 'business_cycle': cycle, 'legacy_user_id': user_id,
+                          'title': title, 'preview': preview[:255]},
+                mismatch_error='客服转单通知来源不一致',
+                schedule=lambda pk: deliver(pk),
+            )
         else:
             from orders.services import push_message_safe
             transaction.on_commit(lambda aid=account_id, uid=user_id, original_cycle=cycle, subject=title,
@@ -110,30 +116,38 @@ def deliver(intent_id):
     from club_accounts.models import ClubAccount
     from orders.models import Order
     from .models import Message, ServiceTransferAssignmentNotice
-    from .notifier import notify_messages_after_commit
 
-    initial = ServiceTransferAssignmentNotice.objects.filter(pk=intent_id).values('account_id', 'status_log__order_id').first()
-    if not initial:
-        return
-    with transaction.atomic():
+    def lock_targets(initial):
         order = Order.objects.select_for_update().get(pk=initial['status_log__order_id'])
         account = ClubAccount.objects.select_for_update().get(pk=initial['account_id'])
         intent = ServiceTransferAssignmentNotice.objects.select_for_update().get(pk=intent_id)
-        if intent.completed_at:
-            return
+        return intent, (order, account)
+
+    def evaluate(intent, ctx):
+        order, account = ctx
         cycle = intent.business_cycle
         account_type, current_assignment = _source(order, intent)
         if not account_type or type(cycle) is not int or cycle <= 0:
-            intent.skipped_reason = '客服转单来源或原业务周期待核对'
-        elif (not current_assignment or account.account_type != account_type or not account.license_membership_active
-                or not account.is_active or not account.can_login or account.business_cycle != cycle):
-            intent.skipped_reason = '订单、席位或收件账号周期已变化'
-        else:
-            alert = intent.role == 'NEW'
-            intent.message = Message.objects.create(recipient_account=account, recipient_id=intent.legacy_user_id,
-                recipient_business_cycle=cycle, type=Message.Type.ORDER, title=intent.title, preview=intent.preview,
-                related_order_id=order.pk, action_url=f'/pages/orderList/index?orderId={order.pk}', assignment_alert=alert)
-            notify_messages_after_commit(account.pk, business_cycle=cycle,
-                                         assignment_message_id=intent.message_id if alert else None)
-        intent.completed_at = timezone.now()
-        intent.save(update_fields=['message', 'skipped_reason', 'completed_at'])
+            return DeliveryDecision.skip('客服转单来源或原业务周期待核对')
+        if (not current_assignment
+                or not account_matches_cycle(account, cycle, account_type=account_type, require_login=True)):
+            return DeliveryDecision.skip('订单、席位或收件账号周期已变化')
+        return DeliveryDecision.send(
+            account=account,
+            business_cycle=cycle,
+            msg_type=Message.Type.ORDER,
+            recipient_id=intent.legacy_user_id,
+            title=intent.title,
+            preview=intent.preview,
+            related_order_id=order.pk,
+            action_url=f'/pages/orderList/index?orderId={order.pk}',
+            assignment_alert=intent.role == 'NEW',
+        )
+
+    deliver_intent(
+        intent_id,
+        model=ServiceTransferAssignmentNotice,
+        initial_fields=('account_id', 'status_log__order_id'),
+        lock_targets=lock_targets,
+        evaluate=evaluate,
+    )

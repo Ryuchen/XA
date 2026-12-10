@@ -1,7 +1,7 @@
 """Recover store-local pending-order timeout notices from the cancellation fact."""
 from django.conf import settings
-from django.utils import timezone
-from stores.db import transaction
+
+from .delivery import DeliveryDecision, account_matches_cycle, deliver_intent, record_intent
 
 
 def enabled():
@@ -11,14 +11,16 @@ def enabled():
 
 def record(order, *, refund, refunded_to_wallet, refunded_points, preview):
     from .models import OrderTimeoutNotice
-    expected = {'refund_id': refund.pk if refund else None, 'account_id': order.customer_account_id,
-                'business_cycle': order.business_cycle, 'legacy_user_id': order.customer_id,
-                'refunded_to_wallet': bool(refunded_to_wallet), 'refunded_points': bool(refunded_points),
-                'preview': preview[:255]}
-    intent, created = OrderTimeoutNotice.objects.get_or_create(order=order, defaults=expected)
-    if not created and any(getattr(intent, key) != value for key, value in expected.items()):
-        raise ValueError('订单超时通知来源不一致')
-    transaction.on_commit(lambda: deliver(intent.pk), robust=True)
+    record_intent(
+        OrderTimeoutNotice,
+        lookup={'order': order},
+        defaults={'refund_id': refund.pk if refund else None, 'account_id': order.customer_account_id,
+                  'business_cycle': order.business_cycle, 'legacy_user_id': order.customer_id,
+                  'refunded_to_wallet': bool(refunded_to_wallet), 'refunded_points': bool(refunded_points),
+                  'preview': preview[:255]},
+        mismatch_error='订单超时通知来源不一致',
+        schedule=lambda pk: deliver(pk),
+    )
 
 
 def deliver(intent_id):
@@ -26,28 +28,28 @@ def deliver(intent_id):
     from orders.models import Order, OrderRefund
     from orders.points_payment_models import OrderPointsRefund
     from rest_framework.exceptions import ValidationError
-    from .models import Message, OrderTimeoutNotice
-    from .notifier import notify_messages_after_commit
+    from .models import OrderTimeoutNotice
 
-    initial = OrderTimeoutNotice.objects.filter(pk=intent_id).values('account_id', 'order_id').first()
-    if not initial:
-        return
-    with transaction.atomic():
+    def lock_targets(initial):
         order = Order.objects.select_for_update().filter(pk=initial['order_id']).first()
-        intent = OrderTimeoutNotice.objects.select_for_update().filter(pk=intent_id,
-            account_id=initial['account_id'], order_id=initial['order_id']).first()
-        if not intent or intent.completed_at:
-            return
+        intent = OrderTimeoutNotice.objects.select_for_update().filter(
+            pk=intent_id, account_id=initial['account_id'], order_id=initial['order_id']).first()
+        return intent, (order, initial['account_id'])
+
+    def evaluate(intent, ctx):
+        order, account_id = ctx
         cycle = intent.business_cycle
         refund = OrderRefund.objects.filter(pk=intent.refund_id, order=order).first() if intent.refund_id else None
         points = OrderPointsRefund.objects.filter(refund=refund).first() if refund else None
         actual_wallet = bool(points.coin_units) if points else bool(refund and refund.amount)
         actual_points = bool(points and points.points_hundredths and points.points_ledger_id)
-        refund_valid = bool((not intent.refund_id and not intent.refunded_to_wallet and not intent.refunded_points)
+        refund_valid = bool(
+            (not intent.refund_id and not intent.refunded_to_wallet and not intent.refunded_points)
             or (refund and actual_wallet == intent.refunded_to_wallet and actual_points == intent.refunded_points
                 and order.payment_status == Order.PaymentStatus.REFUNDED
                 and (not points or (points.is_final and ((not points.coin_units or points.coin_transaction_id)
-                                    and (not points.points_hundredths or points.points_ledger_id))))))
+                                    and (not points.points_hundredths or points.points_ledger_id)))))
+        )
         if points and refund_valid:
             from orders.points_service_refund import points_cutover_refund_ids, verify_refund_history_locked
             if refund.pk in points_cutover_refund_ids([refund]):
@@ -62,18 +64,31 @@ def deliver(intent_id):
                     verify_posted_refund(order, refund)
                 except (ValidationError, ValueError):
                     refund_valid = False
-        account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
-        valid = bool(order and order.status == Order.Status.CANCELLED and order.status_logs.filter(
-            from_status='PENDING', to_status='CANCELLED', action='AUTO_CANCEL').exists() and refund_valid
+        account = ClubAccount.objects.select_for_update().filter(pk=account_id).first()
+        valid = bool(
+            order and order.status == Order.Status.CANCELLED and order.status_logs.filter(
+                from_status='PENDING', to_status='CANCELLED', action='AUTO_CANCEL').exists() and refund_valid
             and intent.account_id == order.customer_account_id and intent.legacy_user_id == order.customer_id
-            and type(cycle) is int and cycle > 0 and cycle == order.business_cycle and account
-            and account.account_type == 'BOSS' and account.license_membership_active and account.business_cycle == cycle)
+            and cycle == order.business_cycle
+            and account_matches_cycle(account, cycle, account_type='BOSS')
+        )
         if not valid:
-            intent.skipped_reason = '超时退款来源不可核验或收件账号周期已变化'
-        else:
-            intent.message = Message.objects.create(recipient_account=account, recipient_id=intent.legacy_user_id,
-                recipient_business_cycle=cycle, type='ORDER', title='订单超时已取消', preview=intent.preview,
-                action_url=f'/pages/orderList/index?orderId={order.pk}', related_order_id=order.pk)
-            notify_messages_after_commit(account.pk, business_cycle=cycle)
-        intent.completed_at = timezone.now()
-        intent.save(update_fields=['message', 'skipped_reason', 'completed_at'])
+            return DeliveryDecision.skip('超时退款来源不可核验或收件账号周期已变化')
+        return DeliveryDecision.send(
+            account=account,
+            business_cycle=cycle,
+            msg_type='ORDER',
+            recipient_id=intent.legacy_user_id,
+            title='订单超时已取消',
+            preview=intent.preview,
+            action_url=f'/pages/orderList/index?orderId={order.pk}',
+            related_order_id=order.pk,
+        )
+
+    deliver_intent(
+        intent_id,
+        model=OrderTimeoutNotice,
+        initial_fields=('account_id', 'order_id'),
+        lock_targets=lock_targets,
+        evaluate=evaluate,
+    )

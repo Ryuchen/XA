@@ -1,8 +1,8 @@
 """Project committed non-points balance refunds into per-recipient notices."""
 from django.conf import settings
 from django.db.models import F
-from django.utils import timezone
-from stores.db import transaction
+
+from .delivery import DeliveryDecision, account_matches_cycle, deliver_intent, record_intent
 
 
 def enabled():
@@ -79,12 +79,14 @@ def record(source, *, account_id, legacy_user_id, cycle, title, preview, can_ope
     if not account_id or source is None:
         return
     refund, amount, wallet_tx = source
-    expected = {'wallet_transaction_id': wallet_tx, 'business_cycle': cycle, 'legacy_user_id': legacy_user_id,
-                'amount': amount, 'title': title[:100], 'preview': preview[:255], 'can_open_order': can_open_order}
-    intent, created = OrderRefundNotice.objects.get_or_create(refund=refund, account_id=account_id, defaults=expected)
-    if not created and any(getattr(intent, key) != value for key, value in expected.items()):
-        raise ValueError('退款通知来源不一致')
-    transaction.on_commit(lambda: deliver(intent.pk), robust=True)
+    record_intent(
+        OrderRefundNotice,
+        lookup={'refund': refund, 'account_id': account_id},
+        defaults={'wallet_transaction_id': wallet_tx, 'business_cycle': cycle, 'legacy_user_id': legacy_user_id,
+                  'amount': amount, 'title': title[:100], 'preview': preview[:255], 'can_open_order': can_open_order},
+        mismatch_error='退款通知来源不一致',
+        schedule=lambda pk: deliver(pk),
+    )
 
 
 def deliver(intent_id):
@@ -92,19 +94,13 @@ def deliver(intent_id):
     from orders.models import Order, OrderRefund
     from orders.points_payment_models import OrderPointsRefund
     from wallet.models import Transaction
-    from .models import Message, OrderRefundNotice
-    from .notifier import notify_messages_after_commit
+    from .models import OrderRefundNotice
     from .order_cycle import recipient_cycle
     from orders.main_order_waiver import SOURCE
 
-    initial = OrderRefundNotice.objects.filter(pk=intent_id).values(
-        'account_id', 'refund_id', 'refund__order_id', 'refund__hourly_completion__id',
-        'refund__benefit_effects__source').first()
-    if not initial:
-        return
-    waiver = initial['refund__benefit_effects__source'] == SOURCE
-    order_first = waiver or initial['refund__hourly_completion__id']
-    with transaction.atomic():
+    def lock_targets(initial):
+        waiver = initial['refund__benefit_effects__source'] == SOURCE
+        order_first = waiver or initial['refund__hourly_completion__id']
         order_rows = Order.objects.select_for_update()
         if order_first:
             order = order_rows.filter(pk=initial['refund__order_id']).first()
@@ -112,18 +108,22 @@ def deliver(intent_id):
         if not order_first:
             order = order_rows.filter(pk=initial['refund__order_id']).first()
         refund = OrderRefund.objects.select_for_update().filter(pk=initial['refund_id'], order=order).first() if order else None
-        intent = OrderRefundNotice.objects.select_for_update().filter(pk=intent_id,
-            account_id=initial['account_id'], refund_id=initial['refund_id']).first()
-        if not intent or intent.completed_at:
-            return
+        intent = OrderRefundNotice.objects.select_for_update().filter(
+            pk=intent_id, account_id=initial['account_id'], refund_id=initial['refund_id']).first()
+        return intent, (order, account, refund, waiver)
+
+    def evaluate(intent, ctx):
+        order, account, refund, waiver = ctx
         cycle = intent.business_cycle
-        wallet_valid = bool(refund and order and refund.amount == intent.amount and intent.amount > 0
+        wallet_valid = bool(
+            refund and order and refund.amount == intent.amount and intent.amount > 0
             and order.refund_records.filter(amount=intent.amount).count() == 1
             and not OrderPointsRefund.objects.filter(refund=refund).exists()
             and Transaction.objects.filter(pk=intent.wallet_transaction_id, order=order,
                 wallet__account_id=order.customer_account_id, amount=intent.amount, tx_type='REFUND',
                 status='SUCCESS', reversal_of__isnull=True, reversals__isnull=True,
-                balance_after=F('balance_before') + F('amount')).exists())
+                balance_after=F('balance_before') + F('amount')).exists()
+        )
         if refund and waiver:
             wallet_tx = _waiver_wallet_transaction(refund)
             wallet_valid = (refund.amount == intent.amount and wallet_tx is not None
@@ -145,16 +145,29 @@ def deliver(intent_id):
                                 and wallet_tx == intent.wallet_transaction_id)
         owner_valid = (intent.legacy_user_id is None or LegacyAccountMap.objects.filter(
             account_id=intent.account_id, legacy_user_id=intent.legacy_user_id).exists())
-        valid = bool(wallet_valid and owner_valid and account and account.account_type in ('BOSS', 'PROVIDER')
-            and account.license_membership_active and type(cycle) is int and cycle > 0
-            and account.business_cycle == cycle and recipient_cycle(order, intent.account_id) == cycle)
+        valid = bool(
+            wallet_valid and owner_valid
+            and account_matches_cycle(account, cycle, account_types=('BOSS', 'PROVIDER'))
+            and recipient_cycle(order, intent.account_id) == cycle
+        )
         if not valid:
-            intent.skipped_reason = '退款流水或收件来源不可核验，或账号周期已变化'
-        else:
-            intent.message = Message.objects.create(recipient_account=account, recipient_id=intent.legacy_user_id,
-                recipient_business_cycle=cycle, type='ORDER', title=intent.title, preview=intent.preview,
-                related_order_id=order.pk if intent.can_open_order else None,
-                action_url='' if intent.can_open_order else '/pages/wallet/index')
-            notify_messages_after_commit(account.pk, business_cycle=cycle)
-        intent.completed_at = timezone.now()
-        intent.save(update_fields=['message', 'skipped_reason', 'completed_at'])
+            return DeliveryDecision.skip('退款流水或收件来源不可核验，或账号周期已变化')
+        return DeliveryDecision.send(
+            account=account,
+            business_cycle=cycle,
+            msg_type='ORDER',
+            recipient_id=intent.legacy_user_id,
+            title=intent.title,
+            preview=intent.preview,
+            related_order_id=order.pk if intent.can_open_order else None,
+            action_url='' if intent.can_open_order else '/pages/wallet/index',
+        )
+
+    deliver_intent(
+        intent_id,
+        model=OrderRefundNotice,
+        initial_fields=('account_id', 'refund_id', 'refund__order_id',
+                        'refund__hourly_completion__id', 'refund__benefit_effects__source'),
+        lock_targets=lock_targets,
+        evaluate=evaluate,
+    )
