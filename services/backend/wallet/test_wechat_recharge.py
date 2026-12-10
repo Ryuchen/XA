@@ -9,6 +9,7 @@ from club_accounts.services import get_or_create_account_for_legacy_user
 from engagement.models import RechargePackage
 from orders.tests.factories import make_console_user, make_user
 from stores.context import resolve_store, store_context
+from wallet.services import get_wallet
 
 from .models import RechargeRecord, Transaction, Wallet
 
@@ -77,7 +78,7 @@ class WeChatRechargeTest(APITestCase):
         staff_user.admin_membership.account = staff
         staff_user.admin_membership.save(update_fields=['account'])
         buyer_user_id = self.boss.legacy_mapping.legacy_user_id
-        wallet = Wallet.objects.get(user_id=buyer_user_id)
+        wallet = get_wallet(user_id=buyer_user_id)
         Wallet.objects.filter(pk=wallet.pk).update(account=self.boss, coin_units_per_coin=100)
         intent = prepare_recharge(self.boss, **self.request)
 
@@ -151,11 +152,25 @@ class WeChatRechargeTest(APITestCase):
         self.assertEqual([unknown[key] for key in ('status', 'paid_fen', 'wechat_transaction_id', 'paid_at')],
                          ['REVIEW', None, None, None])
         type(receipt).objects.filter(pk=receipt.pk).update(evidence_signature=receipt.evidence_signature)
-        posted_response = self.client.post(f'{queue_url}{intent.pk}/post/', {}, format='json')
+        with patch('wallet.wechat_recharge_posting.log_money_event') as money_log, \
+                self.captureOnCommitCallbacks(execute=True):
+            posted_response = self.client.post(f'{queue_url}{intent.pk}/post/', {}, format='json')
         self.assertEqual(posted_response.status_code, 200, posted_response.data)
         self.assertEqual(posted_response.data['data']['record']['paid_fen'], 123)
         self.assertEqual(posted_response.data['data']['record']['wechat_intent_id'], intent.pk)
         posted = RechargeRecord.objects.get(pk=posted_response.data['data']['record']['id'])
+        money_log.assert_called_once()
+        self.assertEqual(money_log.call_args.args[0], 'wallet.recharge')
+        self.assertEqual(money_log.call_args.kwargs['account_id'], self.boss.pk)
+        self.assertEqual(money_log.call_args.kwargs['user_id'], posted.user_id)
+        self.assertEqual(money_log.call_args.kwargs['tx_type'], 'TOPUP')
+        self.assertEqual(money_log.call_args.kwargs['amount'], 1230)
+        self.assertEqual(money_log.call_args.kwargs['coin_units_per_coin'], 100)
+        self.assertEqual(money_log.call_args.kwargs['balance_before'], 0)
+        self.assertEqual(money_log.call_args.kwargs['balance_after'], 1230)
+        self.assertEqual(money_log.call_args.kwargs['operator_id'], staff.pk)
+        self.assertEqual(money_log.call_args.kwargs['request_id'], posted.trade_no)
+        self.assertEqual(money_log.call_args.kwargs['reason'], '微信支付充值')
         ledger_url = f'/api/admin/recharge-records/{posted.pk}/'
         original_url = f'/api/admin/wallets/wechat-recharge-orders/{intent.pk}/reconcile/'
         self.assertEqual(self.client.get(ledger_url).data['data']['paid_fen'], 123)

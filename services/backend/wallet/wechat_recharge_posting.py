@@ -9,6 +9,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from club_accounts.models import ClubAccount
+from common.logging_utils import log_money_event, new_trace_id
 from console.permissions import get_account_permissions
 from engagement.models import PointFundingLot
 from engagement.recharge_pricing import lock_recharge_packages
@@ -19,7 +20,7 @@ from stores.context import current_database, current_store
 from stores.db import transaction
 
 from .book_write_gate import admit_wallet_write
-from .models import RechargeGiftApproval, RechargeRecord
+from .models import RechargeGiftApproval, RechargeRecord, Transaction
 from .money import LEGACY_COIN_UNITS, coin_amount_limit, convert_coin_units
 from .recharge_posting import post_recharge_assets
 from .recharge_receipts import RechargeReplayError, _verify_record, receipt_key
@@ -290,4 +291,18 @@ def _post_assets(receipt, wallet, actor, key):
     record_recharge(record, points_rate=intent.points_rate)
     record_notice(record, gift_pending=False)
     transaction.on_commit(lambda: notify_wallet_update(wallet), robust=True)
+    log_values = dict(
+        account_id=intent.buyer_id,
+        user_id=wallet.user_id,
+        tx_type=Transaction.TxType.TOPUP,
+        amount=record.amount,
+        coin_units_per_coin=wallet.coin_units_per_coin,
+        balance_before=record.recharge_tx.balance_before,
+        balance_after=record.recharge_tx.balance_after,
+        trace_id=new_trace_id(),
+        request_id=receipt.transaction_id,
+        operator_id=actor.pk,
+        reason='微信支付充值',
+    )
+    transaction.on_commit(lambda: log_money_event('wallet.recharge', **log_values), robust=True)
     return record
