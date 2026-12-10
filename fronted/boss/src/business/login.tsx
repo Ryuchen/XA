@@ -106,7 +106,7 @@ export default function LoginPage() {
   const next = query.get("next") || "/home"
   const nextPath = next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/login") ? next : "/home"
   const alreadySignedIn = !!session.token && !verifyPhone
-  if (alreadySignedIn) navigate(nextPath, { replace: true })
+  if (alreadySignedIn) void navigate(nextPath, { replace: true })
   useEffect(() => {
     if (!challenge) return
     if (cooldown <= 0) return
@@ -121,7 +121,7 @@ export default function LoginPage() {
     }
     persistSession("boss", data)
     const next = query.get("next") || "/home"
-    navigate(next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/login") ? next : "/home", { replace: true })
+    void navigate(next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/login") ? next : "/home", { replace: true })
   }
   const wechat = useH5Auth("boss", finish)
 

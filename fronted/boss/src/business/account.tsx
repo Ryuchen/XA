@@ -116,10 +116,10 @@ export function LoginPage() {
       return
     }
     persistSession("boss", result)
-    if (verifyPhone) navigate("/security", { replace: true })
+    if (verifyPhone) void navigate("/security", { replace: true })
     else {
       const next = query.get("next") || "/home"
-      navigate(
+      void navigate(
         next.startsWith("/") &&
           !next.startsWith("//") &&
           !next.startsWith("/login")
@@ -134,7 +134,7 @@ export function LoginPage() {
   useEffect(() => {
     if (session?.token && !verifyPhone) {
       const next = new URLSearchParams(queryKey).get("next") || "/home"
-      navigate(
+      void navigate(
         next.startsWith("/") &&
           !next.startsWith("//") &&
           !next.startsWith("/login")
@@ -332,13 +332,13 @@ export function HomePage() {
         throw new Error("活动内容已更新，请重新查看")
       }
       const value = String(current.link_value || "")
-      if (current.link_type === "PRODUCT") navigate("/service?id=" + value)
+      if (current.link_type === "PRODUCT") void navigate("/service?id=" + value)
       else if (current.link_type === "GAMEPLAY")
-        navigate("/catalog?gameplay=" + value)
+        void navigate("/catalog?gameplay=" + value)
       else if (current.link_type === "CONTENT")
-        navigate("/club-content?id=" + value)
+        void navigate("/club-content?id=" + value)
       else if (current.link_type === "ANNOUNCEMENT")
-        navigate("/announcement-detail?id=" + value)
+        void navigate("/announcement-detail?id=" + value)
       else if (
         current.link_type === "PAGE" &&
         [
@@ -352,7 +352,7 @@ export function HomePage() {
           "support",
         ].includes(value)
       )
-        navigate("/" + value)
+        void navigate("/" + value)
       else if (current.link_type === "URL" && value.startsWith("https://"))
         window.open(value, "_blank", "noopener,noreferrer")
     } catch (error) {
@@ -396,7 +396,7 @@ export function HomePage() {
   return (
     <>
       <Title title={store.name} description="找到合拍的队友，现在开局" support />
-      <form className="boss-filter boss-home-search" onSubmit={event => { event.preventDefault(); navigate("/catalog?keyword=" + encodeURIComponent(keyword)) }}><SearchField label="搜索服务" value={keyword} onChange={setKeyword} placeholder="游戏、玩法或服务名称" /><Button><Search size={16} />搜索</Button></form>
+      <form className="boss-filter boss-home-search" onSubmit={event => { event.preventDefault(); void navigate("/catalog?keyword=" + encodeURIComponent(keyword)) }}><SearchField label="搜索服务" value={keyword} onChange={setKeyword} placeholder="游戏、玩法或服务名称" /><Button><Search size={16} />搜索</Button></form>
       {initial ? <section className="boss-home-hero-skeleton" aria-busy="true" aria-label="正在加载首页"><Skeleton className="h-5 w-28" /><Skeleton className="h-9 w-4/5" /><Skeleton className="h-4 w-full" /><Skeleton className="h-11 w-full rounded-lg" /></section> : <section className="boss-home-hero" aria-labelledby="boss-home-hero-title"><div className="boss-home-hero-content"><Badge>游戏陪伴</Badge><h2 id="boss-home-hero-title">{brand?.welcome || <>先听听声音，<br />再决定和谁组队</>}</h2><p>从轻松体验到默契陪伴，找到合拍的队友。</p><Button asChild><Link to="/companions">看看谁在线<ArrowRight size={16} /></Link></Button></div><span className="boss-home-hero-ring first" aria-hidden="true" /><span className="boss-home-hero-ring second" aria-hidden="true" /><AudioLines className="boss-home-hero-art" aria-hidden="true" strokeWidth={1.2} /></section>}
       {data && <HomeCarousel announcements={data.announcements} activities={data.activities} content={data.content} />}
       {!!data?.banners.length && <section className="boss-home-banners" aria-label="门店推荐">{data.banners.map((item: Row) => <button key={item.id} type="button" onClick={() => void banner(item)} aria-label={item.title || "查看活动"}><Image src={item.image_url} alt={item.title || "活动"} className="boss-banner" /></button>)}</section>}

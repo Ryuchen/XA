@@ -185,7 +185,7 @@ function DelegationCreate({ sessionId }: { sessionId: number }) {
     }
     const expectedService = original.payload.service_id
     const saved = await send(original, item => Number.isSafeInteger(item.id) && item.id > 0 && item.service_id === expectedService)
-    navigate(delegationDetailPath(saved.id), { replace: true })
+    void navigate(delegationDetailPath(saved.id), { replace: true })
   }
 
   return <>

@@ -414,7 +414,7 @@ export function CouponsPage() {
     }
     if (Array.isArray(current.service_ids) && !current.service_ids.length)
       throw new Error("适用套餐待配置，请联系客服")
-    navigate("/catalog?coupon_id=" + current.id)
+    void navigate("/catalog?coupon_id=" + current.id)
   }
   return (
     <>
@@ -595,7 +595,7 @@ export function PointsPage() {
   async function redeem(original: Intent) {
     try {
       const claim = await submitIntent("redemption", original)
-      navigate("/reward-claim?id=" + claim.id)
+      void navigate("/reward-claim?id=" + claim.id)
     } finally {
       setIntent(readIntent("redemption"))
       load.reload()

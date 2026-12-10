@@ -61,7 +61,7 @@ export default function LoginPage() {
       return
     }
     persistSession("provider", data)
-    navigate(destination, { replace: true })
+    void navigate(destination, { replace: true })
   }
   const wechat = useH5Auth("provider", finish)
 

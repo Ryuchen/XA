@@ -168,7 +168,7 @@ export function MessagesPage() {
     if (destination) {
       setTarget(null)
       setDetail(null)
-      navigate(destination)
+      void navigate(destination)
     }
   }
   const visibleRows = (data.data?.messages || []).map((row) =>

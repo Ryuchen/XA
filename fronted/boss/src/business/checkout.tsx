@@ -84,7 +84,7 @@ export function CheckoutReceiptRecovery() {
     if (readSubmittedCheckoutIntent()?.id === original.id) storeIntent("order", null)
     setIntent(readSubmittedCheckoutIntent())
     if (orderId === null) setSealed(true)
-    else navigate("/order-detail?id=" + orderId)
+    else void navigate("/order-detail?id=" + orderId)
   }
 
   if (!intent) return sealed ? (
@@ -423,7 +423,7 @@ export function CheckoutPage() {
       const result = await submitIntent("order", original, data => checkoutReceiptMatches(original, data))
       if (!result?.id) throw new Error("已收到下单响应，请在订单列表核对结果")
       sessionStorage.removeItem(draftKey)
-      navigate("/order-detail?id=" + result.id, { replace: true })
+      void navigate("/order-detail?id=" + result.id, { replace: true })
     } catch (error) {
       const code = (error as { errorCode?: string })?.errorCode
       if (code === "H5_ORDER_NOT_ALLOWED" || code === "H5_ENTITLEMENT_UNAVAILABLE") {
@@ -446,7 +446,7 @@ export function CheckoutPage() {
     storeIntent("order", null)
     syncIntent()
     if (orderId === null) load.reload()
-    else navigate("/order-detail?id=" + orderId)
+    else void navigate("/order-detail?id=" + orderId)
   }
   async function prepare() {
     if (!service || !quote || !load.data) return

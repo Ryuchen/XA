@@ -374,7 +374,7 @@ export function ReservationPage() {
       storeIntent(scope, null)
       if (scope === paymentScope && samePaymentRequest(readIntent(paidScope), original)) storeIntent(paidScope, null)
       refreshPayments()
-      navigate("/order-detail?id=" + orderId)
+      void navigate("/order-detail?id=" + orderId)
       return
     }
     // Keep a verified payment available after the current request or page changes.
@@ -837,7 +837,7 @@ export function ReservationCreatePage() {
       setPending("")
       setRequestSnapshot(readReservationRequest(localStorage, requestKey))
       setRequestNotice("")
-      navigate("/reservation-detail?id=" + result.id, { replace: true })
+      void navigate("/reservation-detail?id=" + result.id, { replace: true })
     } catch (error) {
       ordering.showDenial(error)
       const latest = readReservationRequest(localStorage, requestKey)
