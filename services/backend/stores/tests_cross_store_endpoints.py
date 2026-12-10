@@ -242,3 +242,61 @@ class CrossStoreEndpointIsolationTest(TestCase):
                 self.assertEqual(Order.objects.count(), 0)
                 self.assertEqual(Transaction.objects.filter(tx_type='PAY').count(), 0)
                 self.assertEqual(IdempotencyKey.objects.filter(scope='order.create').count(), 0)
+
+    # ---- A4/B6 补齐：店存卡下单与钱包调账端点的跨店拒绝 ----
+
+    @override_settings(PREPAID_CARD_ENABLED=True)
+    def test_a4_cross_store_boss_token_rejected_on_store_card_create(self):
+        # 跨店 BOSS 令牌打 /api/orders/store-card/create/：
+        # StoreMiddleware 先按 host 解析门店，再校验 store_slug 绑定；
+        # 令牌声明的 store_slug 与 host 解析出的门店不一致 → 401。
+        # 不开 ISOLATED_CONTROL_PLANE（路由会拦截控制库上的门店业务表）。
+        for host_store, foreign_store in ((self.first, self.second), (self.second, self.first)):
+            with self.subTest(host=host_store.slug, foreign=foreign_store.slug):
+                seeded = self.seed_store(host_store, service_name=f'a4-card-service-{host_store.slug}')
+                foreign = foreign_store_token(seeded['account'], foreign_store.slug)
+                client = self.order_client(host_store, foreign)
+                response = client.post('/api/orders/store-card/create/', {
+                    'card_id': 1,
+                    'service_id': seeded['service'].pk,
+                    'provider_id': seeded['provider'].pk,
+                    'dispatch_mode': 'BOSS_SELECT',
+                    'expected_amount': 1_000,
+                    'coin_units_per_coin': 10,
+                }, format='json')
+                self.assertEqual(response.status_code, 401, response.content)
+                body = self.envelope(response)
+                detail = body.get('detail') or body.get('errors', {}).get('detail') or body.get('msg', '')
+                self.assertIn('门店', str(detail))
+                with store_context(host_store):
+                    self.assertEqual(Order.objects.count(), 0)
+                    self.assertEqual(IdempotencyKey.objects.filter(scope='order.create').count(), 0)
+                    self.assertEqual(Transaction.objects.filter(tx_type='PAY').count(), 0)
+
+    def test_a5_cross_store_staff_token_rejected_on_wallet_adjust(self):
+        # 跨店 STAFF 令牌打 /api/admin/wallets/{pk}/adjust/：
+        # admin_entry.neutral_admin_request 校验令牌 store_slug 与目标门店；
+        # 声明 foreign_slug 但 host 是 admin.esports.club（无预选门店）→ 401。
+        # pk=999 虚构钱包确保目标库不存在该 pk，401 发生在视图解析前。
+        for host_store, foreign_slug in ((self.first, 'xinan'), (self.second, 'shenglang')):
+            with self.subTest(host=host_store.slug):
+                refresh = RefreshToken()
+                refresh['token_kind'] = ACCOUNT_TOKEN_KIND
+                refresh['account_id'] = 999
+                refresh['account_type'] = 'STAFF'
+                refresh['business_cycle'] = 1
+                refresh['store_slug'] = foreign_slug
+                refresh['auth_method'] = 'legacy'
+                foreign = str(refresh.access_token)
+                client = APIClient(HTTP_HOST='admin.esports.club',
+                                   HTTP_AUTHORIZATION='Bearer ' + foreign)
+                response = client.post('/api/admin/wallets/999/adjust/', {
+                    'amount': 100,
+                    'remark': 'cross-store-adjust-test',
+                    'balance_kind': 'PREPAID',
+                }, format='json')
+                self.assertEqual(response.status_code, 401, response.content)
+                body = json.loads(response.content)
+                self.assertEqual(body.get('errorCode'), 'ADMIN_LOGIN_INVALID')
+                with store_context(host_store):
+                    self.assertEqual(Transaction.objects.count(), 0)
