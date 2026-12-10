@@ -7,7 +7,7 @@ const result = { status: "COMPLETED", ...intent, order_id: 8 }
 const pointsOnly = { ...result, refund_equivalent_units: 100, refund_coin_units: 0, refund_points_hundredths: 500,
   customer_transaction_id: null, wallet_refund_amount: 0, wallet_coin_units_per_coin: 100, points_ledger_id: 19 }
 
-test("a precise points-only result proves the original refund without a wallet transaction", () => {
+void test("a precise points-only result proves the original refund without a wallet transaction", () => {
   assert.equal(matchesPreciseNegotiationReceipt(pointsOnly, intent, 8), true)
   for (const changed of [{ points_ledger_id: 0 }, { refund_points_hundredths: 0 }, { wallet_refund_amount: 1 },
     { wallet_coin_units_per_coin: 10 }, { customer_transaction_id: undefined }, { refund_coin_units: 1 },
@@ -22,7 +22,7 @@ test("a precise points-only result proves the original refund without a wallet t
   assert.equal(matchesPreciseNegotiationReceipt({ ...pointsOnly, customer_transaction_id: 12 }, saved, 8), false)
 })
 
-test("a previously supported precise cash receipt still needs a positive original transaction", () => {
+void test("a previously supported precise cash receipt still needs a positive original transaction", () => {
   assert.equal(matchesPreciseNegotiationReceipt({ ...result, customer_transaction_id: 12 }, intent, 8), true)
   assert.equal(matchesPreciseNegotiationReceipt({ ...result, customer_transaction_id: 0 }, intent, 8), false)
   const cashIntent = { ...intent, points_only_hundredths: 0 }
@@ -38,7 +38,7 @@ test("a previously supported precise cash receipt still needs a positive origina
   assert.equal(matchesPreciseNegotiationReceipt({ ...native, wallet_refund_amount: 200, refund_coin_units: 200 }, cashIntent, 8), false)
 })
 
-test("native mixed receipts must prove both of the exact assets saved from the original proposal", () => {
+void test("native mixed receipts must prove both of the exact assets saved from the original proposal", () => {
   const saved = {...intent, refund_units: 200, native_points_refund: {refund_coin_units: 100, refund_points_hundredths: 1333}}
   const mixed = { ...result, refund_units: 200, refund_equivalent_units: 200, refund_coin_units: 100,
     refund_points_hundredths: 1333, wallet_refund_amount: 100, wallet_coin_units_per_coin: 100,
@@ -58,7 +58,7 @@ test("native mixed receipts must prove both of the exact assets saved from the o
   assert.equal(matchesPreciseNegotiationReceipt({...mixed, refund_points_hundredths: 0}, cashOnly, 8), false)
 })
 
-test("a new native execution repeats the originally signed amount and reads with the original identifiers", () => {
+void test("a new native execution repeats the originally signed amount and reads with the original identifiers", () => {
   const original = {proposal_id: 5, client_request_id: "original-negotiation"}
   const amounts = {refund_coin_units: 100, refund_points_hundredths: 1333}
   assert.deepEqual(nativeRefundAmounts(amounts, 200), amounts)
@@ -72,7 +72,7 @@ test("a new native execution repeats the originally signed amount and reads with
   assert.deepEqual(negotiationExecutionPayload(intent, "POST"), original)
 })
 
-test("initial confirmation cannot replace the original request already saved in another tab", () => {
+void test("initial confirmation cannot replace the original request already saved in another tab", () => {
   const data = new Map<string, string>()
   const storage = {getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => data.set(key, value)}
   const first = {...intent, native_points_refund: {refund_coin_units: 50, refund_points_hundredths: 666}}

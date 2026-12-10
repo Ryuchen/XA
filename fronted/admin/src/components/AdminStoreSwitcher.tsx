@@ -33,7 +33,7 @@ export function AdminStoreSwitcher({ expanded = true }: { expanded?: boolean }) 
       if (isAdminEntry()) {
         const result = await adminClient.post("/stores/switch/", { store_slug: target.slug })
         persistSession("admin", result)
-        navigate("/dashboard")
+        void navigate("/dashboard")
       } else switchStore(target.slug)
       toast.success(`已切换至${target.name}`)
     } catch (cause: any) {

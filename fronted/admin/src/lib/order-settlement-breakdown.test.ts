@@ -88,7 +88,7 @@ const payload = (): any => ({
   unknown_items: [],
 })
 
-test("逐段收益按百分位显示整数，未识别单位时暂停展示", () => {
+void test("逐段收益按百分位显示整数，未识别单位时暂停展示", () => {
   const precise = { ...payload(), coin_units_per_coin: 100 }
   const view = normalizeSettlementBreakdown(precise, 3)
   assert.equal(view.coinUnitsPerCoin, 100)
@@ -96,7 +96,7 @@ test("逐段收益按百分位显示整数，未识别单位时暂停展示", ()
   assert.equal(normalizeSettlementBreakdown({ ...precise, coin_units_per_coin: 1000 }, 3).state, "unsupported")
 })
 
-test("按陪玩本人实际契约读取主单、逐笔加购、待入账、冻结、已入账和流水", () => {
+void test("按陪玩本人实际契约读取主单、逐笔加购、待入账、冻结、已入账和流水", () => {
   const view = normalizeSettlementBreakdown(payload(), 3)
   const line0 = view.lines[0]
   assert.ok(line0, "应返回第 1 条结算明细")
@@ -135,7 +135,7 @@ test("按陪玩本人实际契约读取主单、逐笔加购、待入账、冻�
   assert.deepEqual(view.unknownItems, [])
 })
 
-test("内部单位只在展示边界换算，不把未知或畸形金额变成零", () => {
+void test("内部单位只在展示边界换算，不把未知或畸形金额变成零", () => {
   for (const value of [undefined, null, "", "1.5", "1e3", "-1", -1, Number.NaN, Number.POSITIVE_INFINITY, {}, true]) {
     assert.equal(settlementAmount(value), null)
   }
@@ -157,7 +157,7 @@ test("内部单位只在展示边界换算，不把未知或畸形金额变成�
   assert.ok(view.unknownItems.some(item => item.message.includes("冻结收益待核对")))
 })
 
-test("冻结和解冻流水分别按原单位向下显示", () => {
+void test("冻结和解冻流水分别按原单位向下显示", () => {
   const source = payload()
   source.transaction_refs = [
     { id: 90, tx_type: "EARNINGS_FREEZE", amount_raw: -139 },
@@ -168,7 +168,7 @@ test("冻结和解冻流水分别按原单位向下显示", () => {
   assert.deepEqual(rows.map(row => settlementMoney(row.amountRaw, row.coinUnitsPerCoin ?? undefined)), ["-14", "13", "—"])
 })
 
-test("明确空清单与不支持响应分开，空清单只保留服务端合计", () => {
+void test("明确空清单与不支持响应分开，空清单只保留服务端合计", () => {
   const changed = payload()
   changed.main_segments = []
   changed.addon_earnings = []
@@ -197,7 +197,7 @@ test("明确空清单与不支持响应分开，空清单只保留服务端合�
   }
 })
 
-test("错单与错误陪玩范围分别停止展示，不把员工权限当成陪玩本人权限", () => {
+void test("错单与错误陪玩范围分别停止展示，不把员工权限当成陪玩本人权限", () => {
   const mismatch = normalizeSettlementBreakdown(payload(), 4)
   assert.equal(mismatch.state, "mismatch")
   assert.equal(mismatch.orderId, 3)
@@ -217,7 +217,7 @@ test("错单与错误陪玩范围分别停止展示，不把员工权限当成�
   }
 })
 
-test("服务端未知项保留代码、原因和付款或履约段范围并去重", () => {
+void test("服务端未知项保留代码、原因和付款或履约段范围并去重", () => {
   const changed = payload()
   changed.status = "REVIEW"
   changed.totals.unknown = true
@@ -234,7 +234,7 @@ test("服务端未知项保留代码、原因和付款或履约段范围并去�
   assert.equal(line0.unknownItems[0]!.code, "SEGMENT_POSTED_UNKNOWN")
 })
 
-test("未知元数据缺失或非数组时停止展示金额", () => {
+void test("未知元数据缺失或非数组时停止展示金额", () => {
   const person = payload().person_settlement
   for (const value of [
     { ...payload(), unknown_items: {} },
@@ -265,7 +265,7 @@ test("未知元数据缺失或非数组时停止展示金额", () => {
   assert.match(staff.unknownItems[0]!.message, /未知|待核对/)
 })
 
-test("合计未知标记只接受布尔值，字符串 true 不降级为 false", () => {
+void test("合计未知标记只接受布尔值，字符串 true 不降级为 false", () => {
   for (const value of ["true", "false", 1, 0, null, undefined]) {
     const changed = payload()
     changed.totals.unknown = value
@@ -277,7 +277,7 @@ test("合计未知标记只接受布尔值，字符串 true 不降级为 false",
   }
 })
 
-test("多段共用一笔入账时保留本人合计，但逐段到账和冻结继续未知", () => {
+void test("多段共用一笔入账时保留本人合计，但逐段到账和冻结继续未知", () => {
   const changed = payload()
   changed.status = "REVIEW"
   changed.addon_earnings = []
@@ -294,7 +294,7 @@ test("多段共用一笔入账时保留本人合计，但逐段到账和冻结�
   assert.deepEqual(view.unknownItems.map(item => item.code), ["SEGMENT_POSTED_UNKNOWN", "SEGMENT_FROZEN_UNKNOWN"])
 })
 
-test("只使用服务端合计，不在前端从分段相加补出总额或掩盖矛盾", () => {
+void test("只使用服务端合计，不在前端从分段相加补出总额或掩盖矛盾", () => {
   const changed = payload()
   changed.totals.main_net_income_raw = 1249
   changed.totals.net_income_raw = 1749
@@ -312,7 +312,7 @@ test("只使用服务端合计，不在前端从分段相加补出总额或掩�
   assert.ok(unknown.unknownItems.some(item => item.message.includes("收益总额待核对")))
 })
 
-test("坏行、未知状态和缺失流水编号不会被静默降级成可核对金额", () => {
+void test("坏行、未知状态和缺失流水编号不会被静默降级成可核对金额", () => {
   const malformed = payload()
   malformed.main_segments = [null]
   const stopped = normalizeSettlementBreakdown(malformed)
@@ -335,7 +335,7 @@ test("坏行、未知状态和缺失流水编号不会被静默降级成可核�
   assert.ok(view.unknownItems.some(item => item.message.includes("流水引用待核对")))
 })
 
-test("普通订单使用已核验结算依据，未知原因不为空时不额外伪造零或原因", () => {
+void test("普通订单使用已核验结算依据，未知原因不为空时不额外伪造零或原因", () => {
   const changed = payload()
   changed.addon_earnings = []
   changed.main_segments = [{ ...mainLine, line_id: "main:assignment:41", segment_id: null, amount_basis: "VERIFIED_ORDINARY_SETTLEMENT", pending_income_raw: 0, frozen_income_raw: 0, posted_income_raw: 1250, settlement_status: "POSTED" }]
@@ -354,7 +354,7 @@ test("普通订单使用已核验结算依据，未知原因不为空时不额�
   assert.deepEqual(view.unknownItems, [])
 })
 
-test("员工订单范围逐陪玩保留本人合计，不在前端合并跨人收益", () => {
+void test("员工订单范围逐陪玩保留本人合计，不在前端合并跨人收益", () => {
   const first = payload()
   const second = payload()
   second.current_provider = { account_id: 21, account_no: "P21", display_name: "乙" }
@@ -377,7 +377,7 @@ test("员工订单范围逐陪玩保留本人合计，不在前端合并跨人�
   assert.ok(staff.providers.every(item => !("providers" in item)))
 })
 
-test("员工范围拒绝错单、错误 scope、重复陪玩和坏子项，不展示部分金额", () => {
+void test("员工范围拒绝错单、错误 scope、重复陪玩和坏子项，不展示部分金额", () => {
   const provider = payload()
   const envelope = (providers: unknown[] = [provider]): any => ({
     order_id: 3,
@@ -408,7 +408,7 @@ test("员工范围拒绝错单、错误 scope、重复陪玩和坏子项，不�
   }
 })
 
-test("员工逐段收益要求外层订单身份并逐陪玩严格匹配门店和订单号", () => {
+void test("员工逐段收益要求外层订单身份并逐陪玩严格匹配门店和订单号", () => {
   const provider = payload()
   const envelope = (providers: unknown[] = [provider]): any => ({
     order_id: 3,
@@ -437,7 +437,7 @@ test("员工逐段收益要求外层订单身份并逐陪玩严格匹配门店�
   }
 })
 
-test("合法空未知清单和 false 标记保持可展示", () => {
+void test("合法空未知清单和 false 标记保持可展示", () => {
   const view = normalizeSettlementBreakdown(payload(), 3)
   assert.equal(view.state, "ready")
   assert.equal(view.totals.unknown, false)
@@ -457,7 +457,7 @@ test("合法空未知清单和 false 标记保持可展示", () => {
   assert.deepEqual(staff.unknownItems, [])
 })
 
-test("员工空清单和陪玩未知项不会补出零收益或隐藏原因", () => {
+void test("员工空清单和陪玩未知项不会补出零收益或隐藏原因", () => {
   const empty = payload()
   empty.main_segments = []
   empty.addon_earnings = []

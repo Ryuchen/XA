@@ -361,7 +361,7 @@ function AdminApplication() {
   const openQuickDispatch = () => {
     const params = new URLSearchParams(location.search)
     params.set("dispatch", "quick")
-    navigate({ pathname: "/orders", search: `?${params.toString()}` })
+    void navigate({ pathname: "/orders", search: `?${params.toString()}` })
   }
   return (
     <div
@@ -545,7 +545,7 @@ function AdminApplication() {
               onClick={() => {
                 clearSession("admin")
                 setLogoutOpen(false)
-                navigate("/login")
+                void navigate("/login")
               }}
             >
               确认退出

@@ -164,8 +164,8 @@ export default function Notifications() {
   )
   useEffect(() => {
     const unlock = () => {
-      sounds.dispatch.unlock()
-      sounds.chat.unlock()
+      void sounds.dispatch.unlock()
+      void sounds.chat.unlock()
     }
     for (const event of ["click", "touchend", "keydown"])
       document.addEventListener(event, unlock, true)
@@ -249,7 +249,7 @@ export default function Notifications() {
             chats.current = null
             // 弹窗建立后登录可能已被替换；届时按当前 effect 闭包里的登录信息判断，不跳转旧会话。
             if (auth.revision === revision)
-              navigate(
+              void navigate(
                 sessions.size === 1
                   ? `/chat?session_id=${id}`
                   : "/chat?only_unread=1"

@@ -1349,7 +1349,7 @@ function WalletMutation({
     if (kind !== "recharge" || !hasValidAmount) return
     let active = true
     // 请求回来时再清空上一次试算，effect 本体不直接改状态。
-    Promise.resolve().then(() => {
+    void Promise.resolve().then(() => {
       if (!active) return
       setBonusQuote(null); setQuoteError("")
       request<{ amount: number; gift_amount: number; version: string; coin_units_per_coin?: CoinUnitsPerCoin; matches: Array<{ amount: number; count: number; gift_total: number }> }>({ url: "/wallets/recharge-quote/", params: { amount: enteredAmount,
@@ -1785,7 +1785,7 @@ export function RecordsPage({
           />
           <Dialog open={!!disposeDetail} onOpenChange={open => { if (!open) setDisposeDetail(null) }}><DialogContent className="sm:max-w-xl"><DialogHeader><DialogTitle>奖惩记录 #{disposeDetail?.id}</DialogTitle><DialogDescription>已发生记账的只读审计快照。</DialogDescription></DialogHeader>{disposeDetail && <div className="space-y-4"><div className="fin-money-summary"><p>{disposeDetail.nickname || disposeDetail.username}</p><strong className={disposeDetail.dispose_type === "REWARD" ? "text-success" : "text-destructive"}>{disposeDetail.dispose_type === "REWARD" ? "+" : ""}{displayCoin(disposeDetail.dispose_type === "PENALTY" && hasMoneyAmount(disposeDetail.amount) ? -Number(disposeDetail.amount) : disposeDetail.amount, disposeDetail.coin_units_per_coin)} {coinUnit()}</strong></div><Details data={disposeDetail} fields={[["username", "陪玩账号"], ["dispose_type_display", "奖惩类型"], ["reason", "奖惩原因"], ["operator_name", "操作人"], ["created_at", "记账时间"]]} /></div>}</DialogContent></Dialog>
           {giftDecision && <MutationDialog title={giftDecision.decision === "APPROVED" ? "通过赠送调整" : "驳回赠送调整"} description={`充值 #${giftDecision.row.id} · ${giftDecision.row.nickname || giftDecision.row.username}。标准赠送 ${amountToXaCoin(giftDecision.row.gift_approval.standard_amount, giftDecision.row.coin_units_per_coin)} ${coinUnit()}，申请赠送 ${amountToXaCoin(giftDecision.row.gift_approval.requested_amount, giftDecision.row.coin_units_per_coin)} ${coinUnit()}；${giftDecision.decision === "APPROVED" ? "通过后发放申请金额" : "驳回后发放标准金额"}。`} disabled={giftDecisionUnknown} onClose={() => setGiftDecision(null)} onSubmit={async () => {
-            try { await request({ url: `/recharge-records/${giftDecision.row.id}/gift-decision/`, method: "POST", data: { decision: giftDecision.decision } }); result.reload(); toast.success("审批完成，赠送已按结果入账") }
+            try { await request({ url: `/recharge-records/${giftDecision.row.id}/gift-decision/`, method: "POST", data: { decision: giftDecision.decision } }); void result.reload(); toast.success("审批完成，赠送已按结果入账") }
             catch (cause: any) { if (!cause.status || cause.status >= 500 || cause.status === 409) setGiftDecisionUnknown(true); throw cause }
           }}>{giftDecisionUnknown && <PendingResult>请关闭并刷新充值记录后核对赠送审批。</PendingResult>}</MutationDialog>}
           <Dialog

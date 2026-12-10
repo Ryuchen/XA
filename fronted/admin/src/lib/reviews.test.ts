@@ -13,7 +13,7 @@ function storage() {
   }
 }
 
-test("pre-service reassignment keeps its original request until participants and payment are verified", async () => {
+void test("pre-service reassignment keeps its original request until participants and payment are verified", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
     location: { value: new URL("https://admin.esports.club/"), configurable: true },
@@ -49,7 +49,7 @@ test("pre-service reassignment keeps its original request until participants and
   }
 })
 
-test("a transfer penalty preserves its request until the original seat and debit agree", async () => {
+void test("a transfer penalty preserves its request until the original seat and debit agree", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
     location: { value: new URL("https://admin.esports.club/"), configurable: true },
@@ -86,7 +86,7 @@ test("a transfer penalty preserves its request until the original seat and debit
   }
 })
 
-test("a percentage wallet transfer verifies the settlement and any linked penalty", async () => {
+void test("a percentage wallet transfer verifies the settlement and any linked penalty", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
     location: { value: new URL("https://admin.esports.club/"), configurable: true },
@@ -143,7 +143,7 @@ test("a percentage wallet transfer verifies the settlement and any linked penalt
   }
 })
 
-test("a mixed refund retains its original request until the wallet credit is verified", async () => {
+void test("a mixed refund retains its original request until the wallet credit is verified", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
     location: { value: new URL("https://admin.esports.club/"), configurable: true },
@@ -184,7 +184,7 @@ test("a mixed refund retains its original request until the wallet credit is ver
   }
 })
 
-test("a gift after-sale recovery submits the same explicit amount and verifies the wallet credit", async () => {
+void test("a gift after-sale recovery submits the same explicit amount and verifies the wallet credit", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
     location: { value: new URL("https://admin.esports.club/"), configurable: true },
@@ -226,7 +226,7 @@ test("a gift after-sale recovery submits the same explicit amount and verifies t
   }
 })
 
-test("a cutover gift quote supplies the original case and exact amount even without a rounding entry", async () => {
+void test("a cutover gift quote supplies the original case and exact amount even without a rounding entry", async () => {
   const { giftWalletRefundQuote } = await import("./mixed-refund-review.ts")
   const quote = {
     refund_amount: 15990, coin_units_per_coin: 100, full_refund: true,
@@ -242,7 +242,7 @@ test("a cutover gift quote supplies the original case and exact amount even with
   assert.throws(() => giftWalletRefundQuote(quote, false), /待核对/)
 })
 
-test("a points refund keeps the original request until both assets are verified", async () => {
+void test("a points refund keeps the original request until both assets are verified", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
     location: { value: new URL("https://admin.esports.club/"), configurable: true },
@@ -279,7 +279,7 @@ test("a points refund keeps the original request until both assets are verified"
   }
 })
 
-test("pending precise adjustment resumes only its original request in the original store", async () => {
+void test("pending precise adjustment resumes only its original request in the original store", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
     location: { value: new URL("https://admin.esports.club/"), configurable: true },
@@ -330,7 +330,7 @@ test("pending precise adjustment resumes only its original request in the origin
   assert.deepEqual(pendingReviews(), [])
 })
 
-test("a legacy adjustment keeps its original receipt unit after the wallet switches", async () => {
+void test("a legacy adjustment keeps its original receipt unit after the wallet switches", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
     location: { value: new URL("https://admin.esports.club/"), configurable: true },
@@ -365,7 +365,7 @@ test("a legacy adjustment keeps its original receipt unit after the wallet switc
   }
 })
 
-test("a wallet adjustment keeps an older unresolved request locked after upgrade", async () => {
+void test("a wallet adjustment keeps an older unresolved request locked after upgrade", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
     location: { value: new URL("https://admin.esports.club/"), configurable: true },
@@ -392,7 +392,7 @@ test("a wallet adjustment keeps an older unresolved request locked after upgrade
   }
 })
 
-test("staff checkout can refresh a refused quote and recover the original debit after reopening", async () => {
+void test("staff checkout can refresh a refused quote and recover the original debit after reopening", async () => {
   Object.defineProperties(globalThis, {
     window: { value: new EventTarget(), configurable: true },
     location: { value: new URL("https://admin.esports.club/"), configurable: true },
@@ -439,7 +439,7 @@ test("staff checkout can refresh a refused quote and recover the original debit 
   }
 })
 
-test("staff can recover the original legacy reservation payment after reopening", async () => {
+void test("staff can recover the original legacy reservation payment after reopening", async () => {
   const { persistSession } = await import("@xa/shared")
   const { pendingReviews } = await import("./reviews.ts")
   const { reviewedFundRequest } = await import("../api/request.ts")
@@ -471,7 +471,7 @@ test("staff can recover the original legacy reservation payment after reopening"
   }
 })
 
-test("a pending one-hundredth deposit refund requires the matching original receipt", async () => {
+void test("a pending one-hundredth deposit refund requires the matching original receipt", async () => {
   const { persistSession } = await import("@xa/shared")
   const { pendingReviews } = await import("./reviews.ts")
   const { reviewedFundRequest } = await import("../api/request.ts")
@@ -505,7 +505,7 @@ test("a pending one-hundredth deposit refund requires the matching original rece
   }
 })
 
-test("a legacy deposit refund replays its unchanged body and validates the original unit", async () => {
+void test("a legacy deposit refund replays its unchanged body and validates the original unit", async () => {
   const { persistSession } = await import("@xa/shared")
   const { pendingReviews } = await import("./reviews.ts")
   const { reviewedFundRequest } = await import("../api/request.ts")
@@ -539,7 +539,7 @@ test("a legacy deposit refund replays its unchanged body and validates the origi
   }
 })
 
-test("earlier deposit reviews without a saved body block a new debit", async () => {
+void test("earlier deposit reviews without a saved body block a new debit", async () => {
   const { persistSession } = await import("@xa/shared")
   const { clearReview, pendingReviews } = await import("./reviews.ts")
   const { reviewedFundRequest } = await import("../api/request.ts")
@@ -572,7 +572,7 @@ test("earlier deposit reviews without a saved body block a new debit", async () 
   }
 })
 
-test("deposit review keys follow the authenticated store and recover old explicitly attributed saves", async () => {
+void test("deposit review keys follow the authenticated store and recover old explicitly attributed saves", async () => {
   const { persistSession } = await import("@xa/shared")
   const { pendingReviews } = await import("./reviews.ts")
   const { reviewedFundRequest } = await import("../api/request.ts")
@@ -606,7 +606,7 @@ test("deposit review keys follow the authenticated store and recover old explici
   }
 })
 
-test("an old deposit save without a store blocks a new request without disclosing its contents", async () => {
+void test("an old deposit save without a store blocks a new request without disclosing its contents", async () => {
   const { persistSession } = await import("@xa/shared")
   const { acknowledgeReview, pendingReviews } = await import("./reviews.ts")
   const { reviewedFundRequest } = await import("../api/request.ts")
@@ -641,7 +641,7 @@ test("an old deposit save without a store blocks a new request without disclosin
   }
 })
 
-test("an unbound pending recharge still prevents a second submission", async () => {
+void test("an unbound pending recharge still prevents a second submission", async () => {
   const { persistSession } = await import("@xa/shared")
   const { acknowledgeReview, pendingReviews } = await import("./reviews.ts")
   const { request } = await import("../api/request.ts")
@@ -670,7 +670,7 @@ test("an unbound pending recharge still prevents a second submission", async () 
   }
 })
 
-test("a scoped cancellation cannot bypass a corresponding unbound review", async () => {
+void test("a scoped cancellation cannot bypass a corresponding unbound review", async () => {
   const { persistSession } = await import("@xa/shared")
   const { reviewedFundRequest } = await import("../api/request.ts")
   persistSession("admin", { store_slug: "shenglang", token: "isolated-admin-session", user: { id: 151 } })
@@ -688,7 +688,7 @@ test("a scoped cancellation cannot bypass a corresponding unbound review", async
   }
 })
 
-test("precise escort disposal recovers only the original amount and operation", async () => {
+void test("precise escort disposal recovers only the original amount and operation", async () => {
   const { persistSession } = await import("@xa/shared")
   const { pendingReviews } = await import("./reviews.ts")
   const { reviewedFundRequest } = await import("../api/request.ts")
@@ -727,7 +727,7 @@ test("precise escort disposal recovers only the original amount and operation", 
   }
 })
 
-for (const units of [10, 100] as const) test(`store top-up recovers the original verified receipt at ${units} units`, async () => {
+for (const units of [10, 100] as const) void test(`store top-up recovers the original verified receipt at ${units} units`, async () => {
   const { persistSession } = await import("@xa/shared")
   const { pendingReviews } = await import("./reviews.ts")
   const { reviewedFundRequest } = await import("../api/request.ts")
