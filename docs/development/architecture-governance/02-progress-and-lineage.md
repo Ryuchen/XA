@@ -43,18 +43,18 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
               │                        └── [Slice 12] ba8a29614955d26df20bc22c5bef58f0df29b9e1 (后端末端 · Done+QA)
               │                              └── [Logging/Redaction Audit] xa-52-logging-audit @ ba8a2961 (dispatch:ctx_c49cacea9bbd · 0 代码改动，安全边界已记录并封板)
               │
-              └─── 【前端候选谱系 — 独立于后端谱系，未合流联测】
+              └─── 【前端候选谱系 — 已于 aa6548a4 完成本轮独立 QA 收官，独立于后端谱系（另已通过一次性导出合流预演）】
                      └── [Slice 2] Ryuchen/xa-52-slice2-shared @ 3d5d0018d7fb1cb7b0ca2f158a674f35331569b4
                            └── [Slice 3] Ryuchen/xa-52-slice3-ui-dedup @ 3be85ff66c6bf65021ab26c2328f12126c0156d0
                                  └── [Slice 4+5(FE)] 3e8f640ef642261f2564e2b57c1cec94a96297a4 (Done+QA)
-                                       └── [Slice 7] 33f7f59bda7f6169ea58106a7485c0c367c8b8c2 (Done-QA-Pending · msg_9c832fdf8df4 独立 QA 中)
-                                             └── [Slice 10] xa-52-slice10-promises (进行中 · ctx_f5a418f21d91 · boss + provider 清零)
+                                       └── [Slice 7] 33f7f59bda7f6169ea58106a7485c0c367c8b8c2 (Done+QA · msg_6941b929d6bb)
+                                             └── [Slice 10(boss+provider)] aa6548a48931aaf4731a552bb98bf8f50a2ab753 (前端末端 · Done+QA · msg_fe3c394f1934 §A)
 ```
 
 | 谱系 | 完整祖先链（短 SHA） | 当前末端节点 | 是否合流联测 | 当前总体状态 |
 | --- | --- | --- | --- | --- |
-| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961` | `ba8a29614955d26df20bc22c5bef58f0df29b9e1`（Slice 12） | **否**（独立于前端谱系） | **已于 `ba8a2961` 洁净收官**（Slice 1、8、5(BE)+6、12 均 `Done+QA`；日志/脱敏审计 `xa-52-logging-audit` 确认 0 代码改动并延后至独立结构化日志契约议题） |
-| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 33f7f59b → xa-52-slice10-promises` | `33f7f59bda7f6169ea58106a7485c0c367c8b8c2`（Slice 7 候选） / `xa-52-slice10-promises`（Slice 10 进行中） | **否**（独立于后端谱系） | Slice 2、3、4+5(FE) 均 `Done+QA`；Slice 7 终版 `33f7f59b` 独立 QA 中（`msg_9c832fdf8df4`）；Slice 10 活跃推进中；Slice 9 与 Slice 11 保持在活跃待办队列 |
+| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961` | `ba8a29614955d26df20bc22c5bef58f0df29b9e1`（Slice 12） | **未合并分支**（另已通过一次性导出合流预演） | **已于 `ba8a2961` 洁净收官**（Slice 1、8、5(BE)+6、12 均 `Done+QA`；日志/脱敏审计 `xa-52-logging-audit` 0 改动结单） |
+| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 33f7f59b → aa6548a4` | `aa6548a48931aaf4731a552bb98bf8f50a2ab753`（Slice 10 `boss`+`provider`） | **未合并分支**（另已通过一次性导出合流预演） | **已于 `aa6548a4` 完成本轮高价值低风险收官**（Slice 2、3、4+5(FE)、7、10(`boss`+`provider`) 均 `Done+QA`；Slice 9 与 Slice 11 保留在活跃待办中） |
 
 ---
 
@@ -171,33 +171,45 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | --- | --- |
 | **分支与提交 SHA** | `xa-52-slice7-addon-refund @ 33f7f59bda7f6169ea58106a7485c0c367c8b8c2`（基于初版 `820eaf88` 跟进收口完成） |
 | **父提交（Base SHA）** | `3e8f640ef642261f2564e2b57c1cec94a96297a4`（Slice 4+5(FE)） |
-| **当前状态** | `Done-QA-Pending`（终版候选已提交，正在独立 QA `msg_9c832fdf8df4` 中） |
+| **当前状态** | `Done+QA`（独立 QA PASS） |
 | **变更与收敛范围** | 相比基线累计净减 **-566 LOC**：<br>1. 正式退役被替代的 `fronted/shared/src/addon-refund-decision.ts`；<br>2. 将 **12 条**原 `addon-refund-decision.test.ts` 测试迁移至权威实现 `addon-refund-scope.ts` 并附删除防回退守卫；<br>3. ESLint 基线由 `692` 压至 `662`。 |
-| **自验与 QA 状态** | 终版自验 **543/543** 前端单测通过、ESLint 基线 `662`；**独立 QA 正在进行中（`msg_9c832fdf8df4`）**，仍未执行真实浏览器交互与后端谱系合流联测。 |
-| **Owner 合入门禁** | 须待独立 QA `msg_9c832fdf8df4` 明确给出 PASS 后方可作为已验前端锚点或随后端合流预演。 |
+| **验证与独立 QA 证据** | 独立 QA **PASS**（`msg_6941b929d6bb`，日志 `/tmp/xa-52-slice7-qa.guMMWJf0`）：<br>- Typecheck：**4/4** 通过；<br>- ESLint：**662/662** 通过（`692 → 662`）；<br>- 前端单测：**543/543** 通过（其中 **87/87** 定向测试含 `12` 条迁移用例 + `60` 项范围测试 + `15` 项组件测试）；<br>- 构建：**3/3** 应用构建通过；<br>- 角色差分校验：**12/12** 场景（`6 boss + 6 provider`）与原实现输出一致，且确认 `addon-refund-decision.ts` 退役并受删除守卫保护。 |
+| **剩余风险与未验证边界** | **真实浏览器与 Node 22 CI 尚未验证**。 |
+| **Owner 合入门禁** | 已随前端完整谱系 `aa6548a4` 通过独立 QA 及一次性导出合流预演，待 Owner 审批合并与推送。 |
 
-#### Frontend-5：Slice 10 — `boss` + `provider` `no-floating-promises` 清零（进行中）
+#### Frontend-5：Slice 10 — `boss` + `provider` `no-floating-promises` 清零（前端谱系末端）
 
 | 台账项 | 记录内容 |
 | --- | --- |
-| **工作树 / 调度标识** | `xa-52-slice10-promises`（`ctx_f5a418f21d91`） |
-| **父提交（Base SHA）** | `33f7f59bda7f6169ea58106a7485c0c367c8b8c2`（Slice 7 终版候选） |
-| **当前状态** | `In-Progress` |
-| **规划范围** | 清零 `boss`（23 条）与 `provider`（34 条）存量 `no-floating-promises` 并同步收紧 `fronted/eslint-baseline.json`；**Slice 9**（前端订单状态枚举联合类型）与 **Slice 11**（高价值页面拆 Tab）继续保留在活跃待办中，待各自证据确认后再决定收口或延后。 |
+| **提交 SHA** | `aa6548a48931aaf4731a552bb98bf8f50a2ab753` |
+| **父提交（Base SHA）** | `33f7f59bda7f6169ea58106a7485c0c367c8b8c2`（Slice 7） |
+| **当前状态** | `Done+QA`（独立 QA PASS；前端候选谱系本轮收官末端） |
+| **变更与收敛范围** | 合计改动 **11 个文件**（`+27/-29`）：<br>1. `boss` 存量 `no-floating-promises` **23 → 0**；<br>2. `provider` 存量 `no-floating-promises` **4 → 0**；<br>3. 同步收紧全仓 ESLint 基线 **662 → 635**，**0 处新增 `eslint-disable`**。 |
+| **验证与独立 QA 证据** | 独立 QA **PASS**（`msg_fe3c394f1934` Section A，日志 `/tmp/xa-52-slice10-qa.zpKxxBir`）：<br>- Typecheck：**4/4** 通过；<br>- ESLint：**635/635** 通过（`662 → 635`，`0 eslint-disable`）；<br>- 前端单测：**543/543** 通过；<br>- 构建：**3/3** 应用构建通过。 |
+| **剩余风险与未验证边界** | **真实浏览器与 Node 22 CI 尚未验证**；`admin`（237 条 `no-floating-promises`）以及 **Slice 9**（前端订单状态枚举联合类型）、**Slice 11**（高价值页面拆 Tab）保留在活跃待办队列，待后续排期批次推进。 |
+| **Owner 合入门禁** | 前端谱系已于 `aa6548a4` 闭环并完成一次性导出合流预演，待补齐真实浏览器/Node 22 CI 及 Owner 审批后方可合并与推送。 |
 
 ---
 
-## 4. 合流、推送与发布总门禁清单（Owner Merge Gate）
+## 4. 一次性零引用变更合流预演实证（与第 3 节单分支 QA 严格分列）
 
-在未满足下列全部条件前，**禁止**跨谱系合流、`git merge`、`git push`、提 PR 或执行部署：
+> [!NOTE]
+> 本节记录的是在**临时导出目录**上对「后端谱系末端 + 前端谱系末端」进行的**合流预演验证**（`msg_fe3c394f1934` Section B），与第 3 节各自独立分支 QA 严格分开记账；预演未修改任何仓库分支或 Git 引用。
 
-1. **在途切片收尾与独立 QA 闭环**：
-   - 后端候选谱系已在 `ba8a2961`（Slice 12）完成全线独立 QA（含 `msg_6f731fcc4e06` 等价补充复核与 `xa-52-logging-audit` 零改动审计结单）；
-   - 前端 `Slice 7`（`33f7f59b`）等待独立 QA `msg_9c832fdf8df4` 结单，并行推进中的 `Slice 10`（`xa-52-slice10-promises`）完成提交并通过独立 QA。
-2. **补齐当前未覆盖的验证边界**：
-   - 后端补充 MySQL 实库行锁与并发投递回归（`TestMySQL` / `TestMulti`）、Redis/容器套件及远端 GitHub Actions runner 复核；
-   - 前端补充 Node 22 CI 环境跑通与三端真实浏览器冒烟检查。
-3. **一次性隔离合流预演（Disposable Combined Validation）**：
-   - 严格按 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) 的不相交路径集校验（`comm -12` 为空）+ 临时导出补丁法验证 `ba8a2961` 与已验前端末端兼容性，并将独立分支 QA 证据与合流预演证据分开归档。
-4. **Owner 显式授权**：
-   - 由仓库 Owner 复核台账与双份验证证据并明确批准后，再按 [AGENTS.md](../../../AGENTS.md#分支与合并) 流程执行合并与推送。
+| 核查维度 | 实测结果与完整证据（`msg_fe3c394f1934` Section B · `/tmp/xa-52-combined-evidence.ZLLJXw`） |
+| --- | --- |
+| **合流锚点** | `BASE_SHA = 4265b51d70071344ae4feedaca34358d5f1d9bbe`；`BACKEND_TIP = ba8a29614955d26df20bc22c5bef58f0df29b9e1`；`FRONTEND_TIP = aa6548a48931aaf4731a552bb98bf8f50a2ab753`。 |
+| **路径互斥与快照一致性** | `comm -12` 比对返回 **0 个重叠路径**（后端改动 101 路径、前端改动 131 路径，含重命名两侧均无重叠）；临时目录内 **5,044/5,044** 个受控 blob 与文件权限模式与源树完全一致。 |
+| **后端合并检查（全部 PASS，exit 0）** | - 规范摘要守卫：**0 违例**（保留 6 处显式棘轮例外）；<br>- 模块分层守卫：**127/127** 通过；<br>- `ruff` 检查：**0 告警**；<br>- 迁移检查：双端 `makemigrations --dry-run` **0 新增变更**；<br>- 定向后端治理单测：**115/115** 项在 **16.246s** 内通过。 |
+| **前端合并检查（全部 PASS，exit 0）** | - Typecheck：**4/4** 通过；<br>- ESLint：**635/635** 通过；<br>- 前端单测：**543/543** 通过；<br>- 生产构建：**3/3** 应用构建通过，且每端构建产物 CSS 均包含全部 **121/121** 个共享 UI Tailwind 选择器；<br>- *跳过项明确标注*：**33 项**依赖实库夹具的 `scripts/fronted-*-contracts.test.mjs` 因未注入 live fixtures 而跳过。 |
+| **现场清理与零引用污染确认** | 临时快照目录已删除；前后核对仓库全部 **48 个 Git 引用（refs）**、**16 个工作树（worktree）注册项**及干净的源工作树均**零变更**。 |
+| **仍未验证的边界（显式保留）** | 1. MySQL / Redis / 容器套件与 MySQL 行级锁（`select_for_update`）并发投递；<br>2. **33 项**依赖实时夹具的 `scripts/fronted-*-contracts.test.mjs`；<br>3. 真实浏览器运行与交互；<br>4. 远端 GitHub Actions runner 与 Node 22 CI 环境；<br>5. Owner 合流、推送与发布审批门禁。 |
+
+---
+
+## 5. 本轮收官收敛总结与 Owner 合入门禁（Owner Merge Gate）
+
+- **本轮（#52）收敛结论**：本轮本地 #52 治理周期已在所有高价值低风险且配守卫的切片上完成收敛——包含 **Slice 1、2、3、4+5(FE)、5(BE)+6、7、8、10(`boss`+`provider`)、12** 以及 **logging/redaction 零改动审计结单**；**Slice 9** 与 **Slice 11** 保留在活跃待办队列供后续排期批次推进，**D-01..D-09** 保持按责任人延后拍板（见 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md)）。
+- **合并、推送与发布门禁**：在未满足下列条件前，**禁止**跨谱系执行 `git merge`、`git push`、提 PR 或部署：
+  1. **补齐未覆盖的真实环境边界**：按需补跑 MySQL 行锁/并发（`TestMySQL` / `TestMulti`）、Redis/容器套件、33 项带实库夹具的契约测试、真实浏览器冒烟以及远端 GitHub Actions / Node 22 CI 验证；
+  2. **Owner 显式授权**：由仓库 Owner 复核本台账（含第 3 节独立 QA 与第 4 节一次性合流预演双份实证）并明确批准后，再按 [AGENTS.md](../../../AGENTS.md#分支与合并) 流程执行合并与推送。
