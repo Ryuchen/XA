@@ -59,11 +59,13 @@ export type ProposalScopeRow = {
   burdenRaw: number
 }
 
-type DecisionStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">
-type DecisionClient = {
+export type AddonRefundDecisionStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">
+export type AddonRefundDecisionClient = {
   get<T>(path: string): Promise<T>
   post<T>(path: string, payload: unknown): Promise<T>
 }
+
+export type AddonRefundDeductions = ReturnType<typeof ownAddonRefundDeductions>
 
 const positiveId = (value: unknown): value is number =>
   Number.isSafeInteger(value) && Number(value) > 0
@@ -78,7 +80,7 @@ export function addonRefundProposalPath(orderId: number, paymentId: number, prop
 }
 
 export function readPendingAddonRefundDecision(
-  storage: DecisionStorage,
+  storage: AddonRefundDecisionStorage,
   key: string,
 ): PendingAddonRefundDecision | "invalid" | null {
   try {
@@ -112,23 +114,25 @@ export function proposalScope(
   for (const participant of participants) {
     if (!positiveId(participant.account_id) || accounts.has(participant.account_id))
       throw new Error("方案陪玩归属暂无法核对，请联系客服。")
-    if (role === "provider" && proposal.coin_units_per_coin === 100 &&
-        participant.wallet_deduction_raw != null && !nonnegativeInteger(participant.wallet_deduction_raw))
-      throw new Error("方案钱包扣款暂无法核对，请联系客服。")
-    const combined = participant.wallet_or_deposit_deduction_raw
-    if (role === "provider" && proposal.coin_units_per_coin === 100 && combined != null &&
-        (!positiveId(combined) || (proposal.refund_executed
-          ? !nonnegativeInteger(participant.deposit_deduction_raw) || !nonnegativeInteger(participant.wallet_deduction_raw) ||
-            participant.deposit_deduction_raw + participant.wallet_deduction_raw !== combined
-          : participant.wallet_deduction_raw != null || participant.deposit_deduction_raw != null ||
-            !/^[a-f0-9]{64}$/.test(proposal.cash_deposit_consent_token ?? ""))))
-      throw new Error("方案押金补足暂无法核对，请联系客服。")
+    if (role === "provider" && proposal.coin_units_per_coin === 100) {
+      if (participant.wallet_deduction_raw != null && !nonnegativeInteger(participant.wallet_deduction_raw))
+        throw new Error("方案钱包扣款暂无法核对，请联系客服。")
+      const combined = participant.wallet_or_deposit_deduction_raw
+      if (combined != null &&
+          (!positiveId(combined) || (proposal.refund_executed
+            ? !nonnegativeInteger(participant.deposit_deduction_raw) || !nonnegativeInteger(participant.wallet_deduction_raw) ||
+              participant.deposit_deduction_raw + participant.wallet_deduction_raw !== combined
+            : participant.wallet_deduction_raw != null || participant.deposit_deduction_raw != null ||
+              !/^[a-f0-9]{64}$/.test(proposal.cash_deposit_consent_token ?? ""))))
+        throw new Error("方案押金补足暂无法核对，请联系客服。")
+    }
     accounts.add(participant.account_id)
     if (!Array.isArray(participant.share_plan) || !participant.share_plan.length)
       throw new Error("方案受影响履约段暂无法核对，请联系客服。")
     const pending = participant.addon_deductions
     if (role === "provider" && proposal.coin_units_per_coin === 100 && Array.isArray(pending) &&
         pending.some(row => row?.payment_id !== proposal.payment_id)) {
+      const combined = participant.wallet_or_deposit_deduction_raw
       const main = participant.main_pending_deduction_raw
       const addon = participant.addon_pending_deduction_raw
       if (pending.some(row => !row || !positiveId(row.payment_id) || !positiveId(row.amount_raw) ||
@@ -178,7 +182,7 @@ export function ownAddonRefundDeductions(proposal: AddonRefundProposal, role: Ad
   }
 }
 
-export function proposalScopeKey(rows: ProposalScopeRow[], deductions?: ReturnType<typeof ownAddonRefundDeductions>) {
+export function proposalScopeKey(rows: ProposalScopeRow[], deductions?: AddonRefundDeductions) {
   if (!rows.length) throw new Error("方案受影响履约段为空，请联系客服。")
   const segments = rows
     .map(row => `${row.accountId}:${row.segmentId}:${row.basisRaw}:${row.refundBasisRaw}:${row.burdenRaw}`)
@@ -210,7 +214,12 @@ export function ownAddonRefundDecision(
 }
 
 function addonRefundAmounts(proposal: AddonRefundProposal, role: AddonRefundRole) {
-  return [proposal.amount_raw, ...(role === "provider" ? [proposal.provider_burden_raw, proposal.provider_income_retained_raw] : [])]
+  switch (role) {
+    case "boss":
+      return [proposal.amount_raw]
+    case "provider":
+      return [proposal.amount_raw, proposal.provider_burden_raw, proposal.provider_income_retained_raw]
+  }
 }
 
 function addonRefundReceiptStatusMatches(proposal: AddonRefundProposal, accepted: boolean) {
@@ -226,7 +235,7 @@ export function addonRefundAmountsKnown(proposal: AddonRefundProposal, role: Add
   return addonRefundAmounts(proposal, role).every(value => nonnegativeInteger(value))
 }
 
-export async function loadAddonRefundProposalTargets(client: Pick<DecisionClient, "get">, orderId: number) {
+export async function loadAddonRefundProposalTargets(client: Pick<AddonRefundDecisionClient, "get">, orderId: number) {
   const targets = await client.get<AddonRefundProposalTarget[]>(`/orders/orders/${orderId}/addons/refund-proposals/`)
   if (!Array.isArray(targets) || targets.some(row => !row || !positiveId(row.payment_id) || !positiveId(row.proposal_id) ||
       typeof row.status !== "string" || !(row.my_accepted === null || typeof row.my_accepted === "boolean")) ||
@@ -244,7 +253,7 @@ function validateAddonRefundProposal(proposal: AddonRefundProposal, orderId: num
 }
 
 export async function loadAddonRefundProposal(
-  client: Pick<DecisionClient, "get">,
+  client: Pick<AddonRefundDecisionClient, "get">,
   orderId: number,
   paymentId: number,
   proposalId: number,
@@ -259,8 +268,8 @@ export async function loadAddonRefundProposal(
 
 /** The server stores one decision per account and original proposal. */
 export async function recordAddonRefundDecision({ client, storage, key, orderId, accountId, role, decision, scopeKey, mode }: {
-  client: DecisionClient
-  storage: DecisionStorage
+  client: AddonRefundDecisionClient
+  storage: AddonRefundDecisionStorage
   key: string
   orderId: number
   accountId: number
@@ -310,33 +319,41 @@ export async function recordAddonRefundDecision({ client, storage, key, orderId,
   if (mode === "check") return proposal
   if (!addonRefundAmountsKnown(proposal, role))
     throw new Error("方案金额暂无法核对，请联系客服。")
+
   const rows = proposalScope(proposal, role, accountId)
-  const deductions = ownAddonRefundDeductions(proposal, role, accountId)
-  if (!scopeKey || proposalScopeKey(rows) !== scopeKey.split(/\|(?:wallet|pending)/, 1)[0])
+  const deductions = role === "provider" ? ownAddonRefundDeductions(proposal, role, accountId) : undefined
+  if (role === "provider") {
+    if (!scopeKey || proposalScopeKey(rows) !== scopeKey.split(/\|(?:wallet|pending)/, 1)[0])
+      throw new Error("原方案受影响履约段已变化，请保留原决定并联系客服核对。")
+    if (proposalScopeKey(rows, deductions) !== scopeKey)
+      throw new Error(scopeKey.includes("|pending=") || deductions?.pending.length
+        ? "原方案待结承担已变化，请保留原决定并联系客服核对。" : scopeKey.includes("|wallet-or-deposit=")
+        ? "原方案押金补足已变化，请保留原决定并联系客服核对。"
+        : "原方案钱包扣款已变化，请保留原决定并联系客服核对。")
+  } else if (!scopeKey || proposalScopeKey(rows) !== scopeKey) {
     throw new Error("原方案受影响履约段已变化，请保留原决定并联系客服核对。")
-  if (proposalScopeKey(rows, deductions) !== scopeKey)
-    throw new Error(scopeKey.includes("|pending=") || deductions.pending.length
-      ? "原方案待结承担已变化，请保留原决定并联系客服核对。" : scopeKey.includes("|wallet-or-deposit=")
-      ? "原方案押金补足已变化，请保留原决定并联系客服核对。"
-      : "原方案钱包扣款已变化，请保留原决定并联系客服核对。")
+  }
 
   const confirmedTarget: PendingAddonRefundDecision = { ...decision, caseId: proposal.case_id, scopeKey }
   storage.setItem(key, JSON.stringify(confirmedTarget))
   const requestedAmounts = addonRefundAmounts(proposal, role)
   try {
-    proposal = await client.post<AddonRefundProposal>(path, { accepted: decision.accepted,
-      ...(deductions.combined ? { cash_deposit_consent_token: deductions.cashConsent } : {}) })
+    proposal = await client.post<AddonRefundProposal>(path, {
+      accepted: decision.accepted,
+      ...(deductions?.combined ? { cash_deposit_consent_token: deductions.cashConsent } : {}),
+    })
   } catch (cause) {
     if (!saved && authenticationRejected(cause)) storage.removeItem(key)
     throw cause
   }
   try {
     validateAddonRefundProposal(proposal, orderId, decision.paymentId, decision.proposalId)
+    const receiptDeductions = role === "provider" ? ownAddonRefundDeductions(proposal, role, accountId) : undefined
     if (proposal.case_id !== confirmedTarget.caseId || proposal.refund_executed ||
         !addonRefundAmountsKnown(proposal, role) ||
         addonRefundAmounts(proposal, role).some((value, index) => value !== requestedAmounts[index]) ||
         !addonRefundReceiptStatusMatches(proposal, decision.accepted) ||
-        proposalScopeKey(proposalScope(proposal, role, accountId), ownAddonRefundDeductions(proposal, role, accountId)) !== scopeKey ||
+        proposalScopeKey(proposalScope(proposal, role, accountId), receiptDeductions) !== scopeKey ||
         ownAddonRefundDecision(proposal, accountId, role) !== decision.accepted)
       throw new Error("receipt mismatch")
   } catch {

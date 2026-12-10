@@ -1,7 +1,6 @@
 import { feedGiftReceiptScope } from "./gifts"
 import { accountCycle } from "./provider-feed"
-import { coinText, coinUnit, HUNDREDTH_COIN_UNIT, TRIAL_ORDER_PATHS, useCurrentStore, PrivateAudio, NegotiationProposalPanel, OrderJourney, OrderSource, OrderSyncBar, DualHourlyCompletion, useSession } from "@xa/shared"
-import { AddonRefundProposals } from "./addon-refund-proposals"
+import { AddonRefundProposals, coinText, coinUnit, HUNDREDTH_COIN_UNIT, TRIAL_ORDER_PATHS, useCurrentStore, PrivateAudio, NegotiationProposalPanel, OrderJourney, OrderSource, OrderSyncBar, DualHourlyCompletion, useSession } from "@xa/shared"
 import { formatProviderName, ProviderName } from "./provider-name"
 import { RoomCompletionPanel } from "./room-completion"
 import { matchesWalletCancellation } from "./wallet-cancellation"
@@ -393,7 +392,7 @@ export function OrderPage() {
             <OrderJourney order={order} audience="boss" />
             <div className="boss-order-detail-columns">
               <div className="boss-order-detail-main">
-                <AddonRefundProposals key={`${order.id}:${addonPaymentId || ""}:${addonProposalId || ""}`} role="boss" orderId={order.id} initialPaymentId={addonPaymentId} initialProposalId={addonProposalId} />
+                <AddonRefundProposals key={`${order.id}:${addonPaymentId || ""}:${addonProposalId || ""}`} role="boss" orderId={order.id} initialPaymentId={addonPaymentId} initialProposalId={addonProposalId} api={api} />
                 {order.room_required_snapshot === true && <RoomCompletionPanel key={order.id} orderId={order.id} status={order.status} onSaved={load.reload} />}
             {can("SELECT_PROVIDER") && !order.pending_deadline_expired && (
               <Panel icon={UsersRound} title="挑选接单陪玩" className="boss-order-provider-selection">

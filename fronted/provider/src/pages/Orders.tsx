@@ -1,4 +1,5 @@
 import {
+  AddonRefundProposals,
   coinText,
   coinUnit,
   createReservationRequest,
@@ -18,7 +19,6 @@ import {
   type ReservationRequestSnapshot,
   type CoinUnitsPerCoin,
 } from "@xa/shared"
-import { AddonRefundProposals } from "@/components/AddonRefundProposals"
 import {
   providerOrderActions,
   providerOrderPresentation,
@@ -89,6 +89,7 @@ import {
 } from "@/components/provider-ui"
 import {
   api,
+  client,
   useLoad,
   useRefresh,
   money,
@@ -675,7 +676,7 @@ function ProviderOrderDetail({
             )}
             {presentation.aftersaleOpen && ["IN_SERVICE", "COMPLETED"].includes(order.status) &&
               <NegotiationProposalPanel role="provider" orderId={order.id} />}
-            <AddonRefundProposals role="provider" orderId={order.id} initialPaymentId={addonPaymentId} initialProposalId={addonProposalId} />
+            <AddonRefundProposals role="provider" orderId={order.id} initialPaymentId={addonPaymentId} initialProposalId={addonProposalId} api={client} />
             {order.cancel_reason && (
               <p className="rounded-[8px] bg-muted/40 p-3 text-xs leading-5 text-muted-foreground">
                 取消/退款原因：{order.cancel_reason}

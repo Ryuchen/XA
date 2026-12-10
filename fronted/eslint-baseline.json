@@ -21,11 +21,11 @@
     "preserve-caught-error": 2
   },
   "provider": {
-    "@typescript-eslint/no-floating-promises": 34,
     "react-hooks/refs": 7,
     "react-hooks/set-state-in-effect": 1,
     "react-hooks/exhaustive-deps": 5,
     "react-hooks/purity": 4,
+    "@typescript-eslint/no-floating-promises": 4,
     "no-extra-boolean-cast": 1,
     "@typescript-eslint/no-unused-vars": 1
   },

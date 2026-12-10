@@ -3,9 +3,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act, createElement } from "react"
 import { clearSession, persistSession } from "../../shared/src/session.ts"
-import { AddonRefundProposals as BossAddonRefundProposals } from "../src/business/addon-refund-proposals.tsx"
-
-const { AddonRefundProposals: ProviderAddonRefundProposals } = await import("../../provider/src/components/AddonRefundProposals.tsx")
+import { AddonRefundProposals } from "../../shared/src/addon-refund-proposals.tsx"
 
 function memoryStorage() {
   const values = new Map<string, string>()
@@ -286,8 +284,8 @@ function installFetch(role: "boss" | "provider", getProposal: () => unknown, pos
 }
 
 const implementations = [
-  { name: "boss", role: "boss" as const, accountId: 1, accountRole: "customer", Component: BossAddonRefundProposals },
-  { name: "provider", role: "provider" as const, accountId: 7, accountRole: "provider", Component: ProviderAddonRefundProposals },
+  { name: "boss", role: "boss" as const, accountId: 1, accountRole: "customer", Component: AddonRefundProposals },
+  { name: "provider", role: "provider" as const, accountId: 7, accountRole: "provider", Component: AddonRefundProposals },
 ]
 
 for (const implementation of implementations) {
@@ -422,3 +420,111 @@ for (const implementation of implementations) {
     assert.match(nodeText(view.container), /原决定已核对/)
   })
 }
+
+test("角色展示与提交边界：陪玩展示扣款拆解与尾额提示并附带押金补足令牌，老板隐藏陪玩明细且只提交同意", async t => {
+  const token = "c".repeat(64)
+  const providerProposal = proposalFor("provider", 7, {
+    coin_units_per_coin: 100,
+    amount_raw: 1500,
+    provider_burden_raw: 1500,
+    provider_income_retained_raw: 205,
+    cash_deposit_consent_token: token,
+    participants: [
+      {
+        account_id: 7,
+        burden_raw: 1500,
+        addon_pending_deduction_raw: 1050,
+        main_pending_deduction_raw: 254,
+        wallet_or_deposit_deduction_raw: 196,
+        addon_deductions: [
+          { payment_id: 11, addon_name: "本笔", segment_id: 101, amount_raw: 990 },
+          { payment_id: 12, addon_name: "同段加购", segment_id: 101, amount_raw: 60 },
+        ],
+        share_plan: [{ segment_id: 101, basis: 1500, refund_basis: 1500, burden: 1500 }],
+      },
+      { account_id: 8, share_plan: [{ segment_id: 102, basis: 200, refund_basis: 0, burden: 0 }] },
+    ],
+  })
+  const bossProposal = {
+    ...providerProposal,
+    decisions: [
+      { account_id: 1, role: "BOSS", accepted: null, decided_at: null },
+      { account_id: 7, role: "PROVIDER", accepted: null, decided_at: null },
+    ],
+  }
+
+  for (const role of ["provider", "boss"] as const) {
+    sessionStorage.clear()
+    const accountId = role === "boss" ? 1 : 7
+    const accountRole = role === "boss" ? "customer" : "provider"
+    persistSession(role, { token: "test-token", user: { id: accountId, role: accountRole } })
+    const server = role === "provider" ? providerProposal : bossProposal
+    const posts: { path: string; payload: unknown }[] = []
+    const injectedApi = {
+      async get<T>(path: string): Promise<T> {
+        if (path === "/orders/orders/5/addons/refund-proposals/")
+          return [{ payment_id: 11, proposal_id: 21, status: "PENDING", my_accepted: null }] as T
+        if (path === "/orders/orders/5/addons/payments/11/refund-proposals/21/")
+          return server as T
+        throw new Error(`unexpected GET ${path}`)
+      },
+      async post<T>(path: string, payload: unknown): Promise<T> {
+        posts.push({ path, payload })
+        return {
+          ...server,
+          decisions: server.decisions.map(row =>
+            row.account_id === accountId ? { ...row, accepted: true, decided_at: "2026-11-24T10:00:00Z" } : row,
+          ),
+        } as T
+      },
+    }
+    const container = document.createElement("div")
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    t.after(async () => {
+      await act(async () => root.unmount())
+      container.remove()
+      clearSession(role)
+      sessionStorage.clear()
+    })
+    await act(async () => {
+      root.render(createElement(AddonRefundProposals, { role, orderId: 5, api: injectedApi }))
+    })
+    await flush()
+
+    await click(button(container, "查看方案"))
+    const text = nodeText(container)
+    if (role === "provider") {
+      assert.match(text, /本人承担/)
+      assert.match(text, /本人拟保留加购收益/)
+      assert.match(text, /同段加购 · 付款 12待结承担 · 不足 1 /)
+      assert.match(text, /原主单待结承担 · .*（含不足 1 .*的尾额）/)
+      assert.match(text, /拟补足 · .*（含不足 1 .*的尾额）。先扣可用钱包，余额不足时从已缴押金补足。/)
+      assert.match(text, /请核对本方案列出的履约段和各笔待结承担。/)
+    } else {
+      assert.doesNotMatch(text, /本人承担/)
+      assert.doesNotMatch(text, /本人拟保留加购收益/)
+      assert.doesNotMatch(text, /待结承担/)
+      assert.doesNotMatch(text, /拟补足/)
+      assert.match(text, /退款按所选付款的原批次退回。请核对本方案列出的履约段。/)
+    }
+
+    const checkboxes = allElements(container).filter(node => node.tagName === "INPUT")
+    assert.equal(checkboxes.length, role === "boss" ? 2 : 1)
+    for (const box of checkboxes) await change(box, true)
+    await click(button(container, "同意方案"))
+    await click(button(container, "确认提交"))
+    await submitForm(container)
+
+    assert.equal(posts.length, 1)
+    assert.deepEqual(
+      posts[0]?.payload,
+      role === "provider" ? { accepted: true, cash_deposit_consent_token: token } : { accepted: true },
+    )
+
+    await act(async () => root.unmount())
+    container.remove()
+    clearSession(role)
+    sessionStorage.clear()
+  }
+})
