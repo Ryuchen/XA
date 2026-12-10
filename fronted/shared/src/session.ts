@@ -9,7 +9,7 @@ export interface SessionUser {
   role?: string;
   permissions?: string[];
   is_superuser?: boolean;
-  [key: string]: any;
+  [key: string]: unknown;
 }
 export interface Session {
   token: string;

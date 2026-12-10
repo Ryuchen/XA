@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const baselinePath = resolve(here, 'eslint-baseline.json')
-const terminals = ['admin', 'boss', 'provider']
+const terminals = ['admin', 'boss', 'provider', 'shared']
 const update = process.argv.includes('--update')
 
 /** 跑 eslint，返回 { 端: { 规则: 条数 } }。同一条规则出现多次按次数累计。 */

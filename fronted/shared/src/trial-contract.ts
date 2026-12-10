@@ -66,13 +66,13 @@ export type TrialOrderResolveResult = {
 };
 
 export type TrialOrderList = {
-  list: Record<string, any>[];
+  list: Record<string, unknown>[];
   total: number;
   page: number;
   page_size: number;
 };
 
-export type TrialOrderDetail = Record<string, any>;
+export type TrialOrderDetail = Record<string, unknown>;
 
 export type TrialWalletInfo = {
   balance: number;
@@ -100,7 +100,7 @@ export type TrialWalletTransactions = {
   page_size: number;
 };
 
-export type TrialAdminWalletRechargeQuote = Record<string, any>;
+export type TrialAdminWalletRechargeQuote = Record<string, unknown>;
 
 export type TrialAdminWalletRecharge = {
   account_id?: number;

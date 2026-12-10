@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createApiClient } from "./client.ts";
-import { getSession, type Role } from "./session.ts";
+import { getSession, type LoginPayload, type Role } from "./session.ts";
 
 export type H5LoginFlow = {
   ticket: string;
@@ -9,11 +9,24 @@ export type H5LoginFlow = {
   expires_in: number;
 };
 
+export type H5LoginStatusResult = LoginPayload & {
+  status?: string;
+  requiresSms?: boolean;
+  requiresOTP?: boolean;
+  otpChallenge?: string;
+  smsChallenge?: string;
+  maskedPhone?: string;
+  requiresWechatBinding?: boolean;
+  bindToken?: string;
+  identity_kind?: "platform";
+  [key: string]: unknown;
+};
+
 export function isWechatBrowser() {
   return typeof navigator !== "undefined" && /MicroMessenger/i.test(navigator.userAgent);
 }
 
-export function useH5Auth(role: Role, onSuccess: (result: any) => void) {
+export function useH5Auth<T = H5LoginStatusResult>(role: Role, onSuccess: (result: T) => void) {
   const [flow, setFlow] = useState<H5LoginFlow | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -50,7 +63,7 @@ export function useH5Auth(role: Role, onSuccess: (result: any) => void) {
       if (!active || polling) return;
       polling = true;
       try {
-        const result = await client.get<any>(
+        const result = await client.get<T & { status?: string }>(
           role === "admin" ? "/admin/auth/h5-login/status" : "/users/h5-login/status/",
           { ticket: flow.ticket, poll_token: flow.poll_token },
           { public: true },

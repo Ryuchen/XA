@@ -33,8 +33,8 @@ export async function renewPrivateMedia(
 
 /** Each image gets one automatic renewal; explicit retry starts a new attempt. */
 export function createPrivateMediaRecovery(role: Role, initialSource: string) {
-  let source = initialSource,
-    url = source,
+  const source = initialSource;
+  let url = source,
     attempted = false,
     failed = false,
     generation = 0,

@@ -28,5 +28,11 @@
     "react-hooks/purity": 4,
     "no-extra-boolean-cast": 1,
     "@typescript-eslint/no-unused-vars": 1
+  },
+  "shared": {
+    "@typescript-eslint/no-explicit-any": 4,
+    "react-hooks/refs": 8,
+    "react-hooks/set-state-in-effect": 6,
+    "react-hooks/exhaustive-deps": 4
   }
 }
