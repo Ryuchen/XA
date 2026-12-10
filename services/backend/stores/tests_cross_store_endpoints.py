@@ -82,8 +82,12 @@ class CrossStoreEndpointIsolationTest(TestCase):
                 account=account, kind='PREPAID',
                 source_key=f'cross-store-{store.slug}-funds', remaining=3_000,
             )
-            player = make_provider(deposit_mode='CASH', deposit_paid=40_000)
+            player = make_provider(deposit_mode='CASH', deposit_paid=40_000,
+                                   wechat_avatar_legacy_exempt=True)
             provider = get_or_create_account_for_legacy_user(player)
+            provider.openid = f'cross-store-{store.slug}-provider'
+            provider.is_openid_bound = True
+            provider.save(update_fields=['openid', 'is_openid_bound'])
             profile = player.escort_profile
             profile.account = provider
             profile.save(update_fields=['account'])
