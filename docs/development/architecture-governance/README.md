@@ -9,7 +9,7 @@
 | 文档 | 内容 | 基线 / 状态 |
 | --- | --- | --- |
 | [01-baseline-inventory-and-task-pool.md](01-baseline-inventory-and-task-pool.md) | **Batch 1 全仓只读架构盘点与优先任务池**：真实业务/数据/生产约束、架构与依赖地图、状态与数据所有权、重复实现与真实调用方盘点、技术选型与偏离清单、按「价值 × 安全性」排序的可独立验证切片任务池及待拍板项 | 基线 `767fa744`（相对 `develop@6f7337de`）· 已同步 Slice 1–12 最新状态 |
-| [02-progress-and-lineage.md](02-progress-and-lineage.md) | **Batch 2+ 推进台账与双谱系分支谱图**：明确隔离后端候选谱系（Slice 1 / 8 / 5(BE)+6 / 12 至 `ba8a2961`）与前端候选谱系（Slice 2 / 3 / 4+5(FE) / 7 / 10），记录精确提交 SHA、迁移与删减明细、独立 QA 证据、未验证边界及 Owner 合入门禁 | 基于 `4265b51d` · 后端 `ba8a2961` 独立 QA 闭环；前端推进至 Slice 7 跟进（未合流联测） |
+| [02-progress-and-lineage.md](02-progress-and-lineage.md) | **Batch 2+ 推进台账与双谱系分支谱图**：明确隔离后端候选谱系（Slice 1 / 8 / 5(BE)+6 / 12 至 `ba8a2961` + 日志审计结单）与前端候选谱系（Slice 2 / 3 / 4+5(FE) / 7 / 10），记录精确提交 SHA、迁移与删减明细、独立 QA 证据、未验证边界及 Owner 合入门禁 | 基于 `4265b51d` · 后端 `ba8a2961` 洁净封板；前端 Slice 7（`33f7f59b`）独立 QA 中、Slice 10 活跃（未合流联测） |
 | [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) | **12 域剩余范围审计与一次性隔离合流验证方案**：逐域盘点 #52 已收敛成果、守卫锁定、剩余可逆安全切片、延后决策项（`D-01`..`D-09`）及不改分支引用的临时导出合流验证规程 | 基于后端 `ba8a2961` / 前端当前进展 · 审计与合流预演方案 |
 | [adr/0001-governance-guardrails-and-dual-lineage.md](adr/0001-governance-guardrails-and-dual-lineage.md) | **ADR 0001：架构治理快速守卫、字节兼容棘轮、零迁移深模块与双谱系隔离策略** | 2026-12-11 · 已采纳（本地候选谱系约束） |
 

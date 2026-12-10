@@ -36,24 +36,25 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
               │
               ├─── [文档槽位] Ryuchen/xa-52-governance-docs (仅 docs/development/architecture-governance/**)
               │
-              ├─── 【后端候选谱系 — 已全线 QA 闭环，独立于前端谱系，未合流联测】
+              ├─── 【后端候选谱系 — 已于 ba8a2961 全线 QA 闭环（日志审计零修改结单），独立于前端谱系，未合流联测】
               │      └── [Slice 1] Ryuchen/xa-52-slice1-ci @ 81a171cf1f8ec976a41758f352554fcdfe57a4a5
               │            └── [Slice 8] Ryuchen/xa-52-slice8-notices @ 5074712411ddb5cecd2cecff3af5928683d7668a
               │                  └── [Slice 5(BE)+6] Ryuchen/xa-52-slice6-canonical @ d79dd841fdf0ff85aab2cea3c661e35e54571a0c
               │                        └── [Slice 12] ba8a29614955d26df20bc22c5bef58f0df29b9e1 (后端末端 · Done+QA)
+              │                              └── [Logging/Redaction Audit] xa-52-logging-audit @ ba8a2961 (dispatch:ctx_c49cacea9bbd · 0 代码改动，安全边界已记录并封板)
               │
               └─── 【前端候选谱系 — 独立于后端谱系，未合流联测】
                      └── [Slice 2] Ryuchen/xa-52-slice2-shared @ 3d5d0018d7fb1cb7b0ca2f158a674f35331569b4
                            └── [Slice 3] Ryuchen/xa-52-slice3-ui-dedup @ 3be85ff66c6bf65021ab26c2328f12126c0156d0
                                  └── [Slice 4+5(FE)] 3e8f640ef642261f2564e2b57c1cec94a96297a4 (Done+QA)
-                                       └── [Slice 7] xa-52-slice7-addon-refund (初版 820eaf88 · 跟进中 ctx_02fdca3d36e6)
-                                             └── [Queued] Slice 10 (boss + provider no-floating-promises 清零)
+                                       └── [Slice 7] 33f7f59bda7f6169ea58106a7485c0c367c8b8c2 (Done-QA-Pending · msg_9c832fdf8df4 独立 QA 中)
+                                             └── [Slice 10] xa-52-slice10-promises (进行中 · ctx_f5a418f21d91 · boss + provider 清零)
 ```
 
 | 谱系 | 完整祖先链（短 SHA） | 当前末端节点 | 是否合流联测 | 当前总体状态 |
 | --- | --- | --- | --- | --- |
-| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961` | `ba8a29614955d26df20bc22c5bef58f0df29b9e1`（Slice 12） | **否**（独立于前端谱系） | **已通过全部独立 QA 收官**（Slice 1、8、5(BE)+6、12 均 `Done+QA`） |
-| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → xa-52-slice7-addon-refund` | `xa-52-slice7-addon-refund`（初版 `820eaf88`，`ctx_02fdca3d36e6` 跟进中） | **否**（独立于后端谱系） | Slice 2、3、4+5(FE) 均 `Done+QA`；Slice 7 跟进中待独立 QA；Slice 10 排在其后 |
+| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961` | `ba8a29614955d26df20bc22c5bef58f0df29b9e1`（Slice 12） | **否**（独立于前端谱系） | **已于 `ba8a2961` 洁净收官**（Slice 1、8、5(BE)+6、12 均 `Done+QA`；日志/脱敏审计 `xa-52-logging-audit` 确认 0 代码改动并延后至独立结构化日志契约议题） |
+| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 33f7f59b → xa-52-slice10-promises` | `33f7f59bda7f6169ea58106a7485c0c367c8b8c2`（Slice 7 候选） / `xa-52-slice10-promises`（Slice 10 进行中） | **否**（独立于后端谱系） | Slice 2、3、4+5(FE) 均 `Done+QA`；Slice 7 终版 `33f7f59b` 独立 QA 中（`msg_9c832fdf8df4`）；Slice 10 活跃推进中；Slice 9 与 Slice 11 保持在活跃待办队列 |
 
 ---
 
@@ -107,11 +108,19 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **提交 SHA** | `ba8a29614955d26df20bc22c5bef58f0df29b9e1` |
 | **父提交（Base SHA）** | `d79dd841fdf0ff85aab2cea3c661e35e54571a0c`（`Ryuchen/xa-52-slice6-canonical`） |
 | **当前状态** | `Done+QA`（独立 QA PASS；后端候选谱系到此全部 QA 闭环） |
-| **变更、调用方迁移与删减** | 合计改动 **27 个文件**（`+464/-204`）：将碎片化的 `*settings*.py` 测试配置继承链收敛为共享基类/参数化组合，同时完整保留 **39/39** 个历史 settings 模块导入路径兼容，并扩展守卫防止新增纯克隆微调配置文件。 |
+| **变更、调用方迁移与删减** | 合计改动 **27 个文件**（`+464/-204`）：将碎片化的 `*settings*.py` 测试配置继承链收敛为共享基类/参数化组合，同时完整保留 **39/39** 个历史 settings 模块导入路径兼容，并扩展守卫防止新增纯克隆微调配置文件；清理 3 个 beat settings 文件内部的临时变量 `PRODUCTION_SCHEDULE`（经全仓排查为 `0` 外部调用方）。 |
 | **备选方案与取舍** | 备选方案为直接删除 39 个旧 `*settings*.py` 入口路径并强改所有测试脚本与命令；但那样会破坏现有测试命令和 CI/脚本引用。选择先收口共享基类与守卫、同时保持 39/39 旧模块名解析等价，实现零破坏平滑收敛。 |
-| **验证与独立 QA 证据** | 独立 QA **PASS**（`msg_a0124cf61795`，日志 `/tmp/xa-52-slice12-qa.910wD47W`）：<br>- 定向测试：**70/70** 项在 **22.712s** 内通过；<br>- 迁移检查：双端 `makemigrations` 均干净；<br>- 静态与守卫：`ruff` **27/27** 通过、分层守卫 **127/127** 通过、规范摘要守卫干净；<br>- 有效配置等价性核验：**39/39** 个历史 settings 模块全部解析成功，其中 **38/39** 与 `d79dd841` 相比**有效配置值为零差异**，仅 `fronted_acceptance_settings` 因随机 `mkdtemp MEDIA_ROOT` 存在预期路径差异。 |
+| **验证与独立 QA 证据** | 1. 独立 QA **PASS**（`msg_a0124cf61795`，日志 `/tmp/xa-52-slice12-qa.910wD47W`）：<br>- 定向测试：**70/70** 项在 **22.712s** 内通过；<br>- 迁移检查：双端 `makemigrations` 均干净；<br>- 静态与守卫：`ruff` **27/27** 通过、分层守卫 **127/127** 通过、规范摘要守卫干净；<br>- 有效配置等价性核验：**39/39** 个历史 settings 模块全部解析成功，其中 **38/39** 与 `d79dd841` 相比**有效配置值为零差异**，仅 `fronted_acceptance_settings` 因随机 `mkdtemp MEDIA_ROOT` 存在预期路径差异。<br>2. **等价复核补充报告（`msg_6f731fcc4e06`）**：跨 **37 个模块**执行 **74 对**成对配置比对，**0 导入失败**，**100% 保留配置值与 `CELERY_BEAT_SCHEDULE` 完全等价**；确认 `PRODUCTION_SCHEDULE` 全仓 **0 外部调用方**（仅为 3 个 beat settings 文件内部临时变量，属于可接受的良性清理）。 |
 | **剩余风险与未验证边界** | **实库 MySQL、Redis 及完整容器套件尚未在该分支上实测**；仍未与前端谱系合流联测。 |
 | **Owner 合入门禁** | 后端候选谱系已于 `ba8a2961` 闭环；进入正式合流前须补齐合流预演、MySQL/Redis/容器验证并获 Owner 批准。 |
+
+#### Backend-5（只读审计结单）：后端日志与敏感链接脱敏专项审计（零改动关闭）
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **工作树 / 调度标识** | `xa-52-logging-audit @ ba8a2961`（`dispatch:ctx_c49cacea9bbd`，**0 代码改动**） |
+| **审计范围** | `common/logging_utils.py`、`config/settings.py` `LOGGING` 配置、`wallet/income.py`、`site_messages/tasks.py`、`stores/tasks.py`，以及全仓 `assertLogs` 测试与日志采集器契约。 |
+| **核查结论** | **确认零代码改动洁净结单（Clean No-Edit Determination）**：<br>1. 涉事位置发出的是非资金（non-money）`WARNING`/`ERROR` 诊断日志，使用模块 `__name__` logger，且已被 `assertLogs` 单测与采集器 schema 契约严格锁定；<br>2. 全局 `PlainLogFormatter` 与 `JsonLogFormatter` 均已自动对输出应用 `redact_sensitive_urls` 脱敏。<br>因此，**在未定义新的非资金结构化日志契约并迁移 `assertLogs` 测试之前，不存在等价的安全收敛空间**；该项延后处理，后端谱系洁净停靠在 `ba8a29614955d26df20bc22c5bef58f0df29b9e1`。 |
 
 ---
 
@@ -156,23 +165,25 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **剩余风险与未验证边界** | **真实浏览器与 Node 22 CI 尚未验证**；`admin` 仍余 `118` 处 `no-explicit-any` 与待清理的 `no-floating-promises`。 |
 | **Owner 合入门禁** | 需与后续 `Slice 7` / `Slice 10` 及合流预演一并复核，由 Owner 批准合入。 |
 
-#### Frontend-4：Slice 7 — `boss`/`provider` 双份加购退款范围与提议组件收敛（跟进中）
+#### Frontend-4：Slice 7 — `boss`/`provider` 双份加购退款范围与提议组件收敛
 
 | 台账项 | 记录内容 |
 | --- | --- |
-| **分支 / 调度标识** | `xa-52-slice7-addon-refund`（初版提交 `820eaf88`，目前在 `ctx_02fdca3d36e6` 跟进收口） |
+| **分支与提交 SHA** | `xa-52-slice7-addon-refund @ 33f7f59bda7f6169ea58106a7485c0c367c8b8c2`（基于初版 `820eaf88` 跟进收口完成） |
 | **父提交（Base SHA）** | `3e8f640ef642261f2564e2b57c1cec94a96297a4`（Slice 4+5(FE)） |
-| **当前状态** | `In-Progress`（初版 `-496 LOC`、ESLint `692→662`，跟进完成测试迁移与旧模块退役后再送审独立 QA） |
-| **变更与跟进范围** | 初版已实现 `-496 LOC` 净减并将 ESLint 基线由 `692` 压至 `662`；当前在 `ctx_02fdca3d36e6` 跟进两项收口工作后再交独立 QA：<br>1. 将 `addon-refund-decision.test.ts` 的测试覆盖迁至权威实现 `addon-refund-scope.ts`；<br>2. 正式退役已被替代的 `fronted/shared/src/addon-refund-decision.ts`。 |
-| **验证与未验证边界** | **独立 QA 尚未执行**（待 `ctx_02fdca3d36e6` 收口后触发）；后续需补真实浏览器交互回归与后端谱系合流预演。 |
-| **Owner 合入门禁** | 必须待 `ctx_02fdca3d36e6` 完成且独立 QA PASS 后，才可放行进入前端下一切片或合流预演。 |
+| **当前状态** | `Done-QA-Pending`（终版候选已提交，正在独立 QA `msg_9c832fdf8df4` 中） |
+| **变更与收敛范围** | 相比基线累计净减 **-566 LOC**：<br>1. 正式退役被替代的 `fronted/shared/src/addon-refund-decision.ts`；<br>2. 将 **12 条**原 `addon-refund-decision.test.ts` 测试迁移至权威实现 `addon-refund-scope.ts` 并附删除防回退守卫；<br>3. ESLint 基线由 `692` 压至 `662`。 |
+| **自验与 QA 状态** | 终版自验 **543/543** 前端单测通过、ESLint 基线 `662`；**独立 QA 正在进行中（`msg_9c832fdf8df4`）**，仍未执行真实浏览器交互与后端谱系合流联测。 |
+| **Owner 合入门禁** | 须待独立 QA `msg_9c832fdf8df4` 明确给出 PASS 后方可作为已验前端锚点或随后端合流预演。 |
 
-#### Frontend-5：Slice 10 — `boss` + `provider` `no-floating-promises` 清零（待启动）
+#### Frontend-5：Slice 10 — `boss` + `provider` `no-floating-promises` 清零（进行中）
 
 | 台账项 | 记录内容 |
 | --- | --- |
-| **当前状态** | `Queued`（排定在更新后的 Slice 7 独立 QA PASS 之后在前端谱系上紧接执行） |
-| **规划范围** | 清零 `boss`（23 条）与 `provider`（34 条）存量 `no-floating-promises` 并同步收紧 `fronted/eslint-baseline.json`（`admin` 的 237 条后续按页分批推进）。 |
+| **工作树 / 调度标识** | `xa-52-slice10-promises`（`ctx_f5a418f21d91`） |
+| **父提交（Base SHA）** | `33f7f59bda7f6169ea58106a7485c0c367c8b8c2`（Slice 7 终版候选） |
+| **当前状态** | `In-Progress` |
+| **规划范围** | 清零 `boss`（23 条）与 `provider`（34 条）存量 `no-floating-promises` 并同步收紧 `fronted/eslint-baseline.json`；**Slice 9**（前端订单状态枚举联合类型）与 **Slice 11**（高价值页面拆 Tab）继续保留在活跃待办中，待各自证据确认后再决定收口或延后。 |
 
 ---
 
@@ -181,12 +192,12 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 在未满足下列全部条件前，**禁止**跨谱系合流、`git merge`、`git push`、提 PR 或执行部署：
 
 1. **在途切片收尾与独立 QA 闭环**：
-   - 后端候选谱系已在 `ba8a2961`（Slice 12）完成全线独立 QA；
-   - 前端 `Slice 7`（`xa-52-slice7-addon-refund`，`ctx_02fdca3d36e6`）完成收口并通过独立 QA，且视排期完成排队中的 `Slice 10`（`boss` + `provider` `no-floating-promises` 清零）及独立 QA。
+   - 后端候选谱系已在 `ba8a2961`（Slice 12）完成全线独立 QA（含 `msg_6f731fcc4e06` 等价补充复核与 `xa-52-logging-audit` 零改动审计结单）；
+   - 前端 `Slice 7`（`33f7f59b`）等待独立 QA `msg_9c832fdf8df4` 结单，并行推进中的 `Slice 10`（`xa-52-slice10-promises`）完成提交并通过独立 QA。
 2. **补齐当前未覆盖的验证边界**：
    - 后端补充 MySQL 实库行锁与并发投递回归（`TestMySQL` / `TestMulti`）、Redis/容器套件及远端 GitHub Actions runner 复核；
    - 前端补充 Node 22 CI 环境跑通与三端真实浏览器冒烟检查。
 3. **一次性隔离合流预演（Disposable Combined Validation）**：
-   - 严格按 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) 的临时导出补丁法验证 `ba8a2961` 与前端末端兼容性，并将独立分支 QA 证据与合流预演证据分开归档。
+   - 严格按 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) 的不相交路径集校验（`comm -12` 为空）+ 临时导出补丁法验证 `ba8a2961` 与已验前端末端兼容性，并将独立分支 QA 证据与合流预演证据分开归档。
 4. **Owner 显式授权**：
    - 由仓库 Owner 复核台账与双份验证证据并明确批准后，再按 [AGENTS.md](../../../AGENTS.md#分支与合并) 流程执行合并与推送。
