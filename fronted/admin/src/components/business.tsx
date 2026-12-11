@@ -20,7 +20,7 @@ import {
   LoaderCircle,
   RefreshCw,
 } from "@/components/ui/icons"
-import { createRefreshCoordinator, useRealtime, useSession } from "@xa/shared"
+import { createRefreshCoordinator, getStoreSlug, useRealtime, useSession } from "@xa/shared"
 import { useLocation } from "react-router"
 import { adminRealtimeTypes, isAdminRealtimeInvalidation } from "@/lib/realtime"
 import { pageIntroduction } from "@/lib/page-introductions"
@@ -301,9 +301,17 @@ export function useLoad<T>(
   dependencies: unknown[] = []
 ) {
   const { revision } = useSession("admin")
+  const storeSlug = getStoreSlug()
   const sequence = useRef(0)
-  // 读取范围（登录态 + 调用方依赖）按内容比对：范围变了就回落到空数据，不必在 effect 里同步清场
-  const scopeKey = JSON.stringify([revision, dependencies])
+  const mounted = useRef(true)
+  // 读取范围（门店 + 登录态 + 调用方依赖）按内容比对：范围变了就回落到空数据，不必在 effect 里同步清场
+  const scopeKey = JSON.stringify([storeSlug, revision, dependencies])
+  const loaderRef = useRef(loader)
+  const scopeRef = useRef(scopeKey)
+  useEffect(() => {
+    loaderRef.current = loader
+    scopeRef.current = scopeKey
+  }, [loader, scopeKey])
   const [state, setState] = useState({
     scope: "",
     data: null as T | null,
@@ -314,38 +322,53 @@ export function useLoad<T>(
   // 读取结果连同"发起读取时的范围"一起保存，不在 effect 里同步写状态
   const reload = useCallback(async () => {
     const current = ++sequence.current
-    const scope = scopeKey
-    const write = (patch: { data?: T | null; loading?: boolean; error?: string }) =>
-      setState((old) => ({ ...old, scope, ...patch }))
-    write({ data: null, loading: true, error: "" })
-    try {
-      const result = await loader()
-      if (current === sequence.current) write({ data: result, loading: false })
-    } catch (cause) {
-      if (current === sequence.current)
-        write({ error: errorMessage(cause), loading: false })
+    const scope = scopeRef.current
+    const write = (patch: { data?: T | null; loading?: boolean; error?: string }) => {
+      if (mounted.current && current === sequence.current) {
+        setState((old) => ({
+          ...old,
+          scope,
+          data: old.scope === scope ? old.data : null,
+          ...patch,
+        }))
+      }
     }
-  }, [loader, scopeKey])
+    write({ loading: true, error: "" })
+    try {
+      const result = await loaderRef.current()
+      write({ data: result, loading: false })
+    } catch (cause) {
+      write({ error: errorMessage(cause), loading: false })
+    }
+  }, [])
   useEffect(() => {
+    mounted.current = true
+    scopeRef.current = scopeKey
     void reload()
-  }, [reload])
+    return () => {
+      mounted.current = false
+    }
+  }, [reload, scopeKey])
+  const setData = useCallback(
+    (value: T | null | ((old: T | null) => T | null)) =>
+      setState((old) => {
+        const scope = scopeRef.current
+        const current = old.scope === scope ? old.data : null
+        return {
+          ...old,
+          scope,
+          data: typeof value === "function" ? (value as (old: T | null) => T | null)(current) : value,
+        }
+      }),
+    []
+  )
   return {
     data: applied ? state.data : null,
     loading: !applied || state.loading,
     error: applied ? state.error : "",
     reload,
     // 兼容旧调用：直接写入数据；需要清空时请用 reload()
-    setData: (
-      value: T | null | ((old: T | null) => T | null)
-    ) =>
-      setState((old) => {
-        const current = old.scope === scopeKey ? old.data : null
-        return {
-          ...old,
-          scope: scopeKey,
-          data: typeof value === "function" ? (value as (old: T | null) => T | null)(current) : value,
-        }
-      }),
+    setData,
   }
 }
 export function useList(resource: string, query: Row = {}) {

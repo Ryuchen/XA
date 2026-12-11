@@ -14,7 +14,7 @@ import {
   paymentStatusLabel,
   schedulePendingOrderRefresh,
 } from "@xa/shared"
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { Link } from "react-router"
 import { toast } from "sonner"
 import { ChevronRight, Gift, Copy, UsersRound, Clock3, Gamepad2, Headphones, ShieldCheck, Star, MessageSquareText, WalletCards, Heart, ReceiptText } from "lucide-react"
@@ -114,16 +114,20 @@ export function OrdersPage() {
         api.get<any>(queryUrl(TRIAL_ORDER_PATHS.list, { status: status || "all" })),
       [status]
     )
-  const visible = rows(load.data).filter(
-    (item) =>
-      !giftsOnly ||
-      !!item.source_order ||
-      (item.is_gift_snapshot ?? item.service?.is_gift)
+  const visible = useMemo(
+    () =>
+      rows(load.data).filter(
+        (item) =>
+          !giftsOnly ||
+          !!item.source_order ||
+          (item.is_gift_snapshot ?? item.service?.is_gift)
+      ),
+    [load.data, giftsOnly]
   )
   const hasFilters = Boolean(status || giftsOnly)
   useEffect(
     () => schedulePendingOrderRefresh("boss", visible, load.reload),
-    [load.data, giftsOnly, status, load.reload, visible]
+    [load.reload, visible]
   )
   return (
     <>

@@ -27,6 +27,7 @@ import {
 } from "lucide-react"
 import {
   getSession,
+  useSession,
   formatMoney,
   formatDateTime,
   type CoinUnitsPerCoin,
@@ -116,38 +117,43 @@ export function useLoad<T = any>(
   live = true
 ) {
   const guest = useGuestData()
-  const [version] = useState(0),
-    read = useCallback(
-      () => (guest ? Promise.resolve(null as T) : loader()),
-      [guest, loader]
-    )
+  const { revision } = useSession("boss")
+  const storeSlug = getStoreSlug()
   const generation = useRef(0)
+  const mounted = useRef(true)
+  // 读取范围按内容比对：范围变了就回落到空数据（含加载中），不必在 effect 里同步清场
+  const scopeKey = JSON.stringify([guest, storeSlug, revision, deps])
+  const loaderRef = useRef(loader)
+  const scopeRef = useRef(scopeKey)
+  const guestRef = useRef(guest)
+  useEffect(() => {
+    loaderRef.current = loader
+    scopeRef.current = scopeKey
+    guestRef.current = guest
+  }, [loader, scopeKey, guest])
   const [run, setRun] = useState(() => ({
     scope: "",
     data: null as T | null,
     loading: true,
     error: "",
   }))
-  // 读取范围按内容比对：范围变了就回落到空数据（含加载中），不必在 effect 里同步清场
-  const scopeKey = JSON.stringify([guest, deps])
   const scopeChanged = run.scope !== scopeKey
-  const reload = useCallback(
-    () => setRun((prev) => ({ ...prev, scope: scopeKey })),
-    [scopeKey]
-  )
-  useEffect(() => {
+  const reload = useCallback(() => {
     const seq = ++generation.current
-    let active = true
-    const current = () => active && seq === generation.current
+    const scope = scopeRef.current
+    const isGuest = guestRef.current
+    const current = () => mounted.current && seq === generation.current
     const update = (next: (prev: typeof run) => typeof run) => {
       if (current()) setRun(next)
     }
     const begin = (prev: typeof run) => ({
       ...prev,
-      scope: scopeKey,
+      scope,
+      data: prev.scope === scope ? prev.data : null,
       loading: true,
       error: "",
     })
+    const read = () => (isGuest ? Promise.resolve(null as T) : loaderRef.current())
     Promise.resolve()
       .then(() => update(begin))
       .then(read)
@@ -159,10 +165,16 @@ export function useLoad<T = any>(
         }))
       )
       .finally(() => update((prev) => ({ ...prev, loading: false })))
+  }, [])
+  useEffect(() => {
+    mounted.current = true
+    scopeRef.current = scopeKey
+    guestRef.current = guest
+    reload()
     return () => {
-      active = false
+      mounted.current = false
     }
-  }, [scopeKey, version, read])
+  }, [reload, scopeKey, guest])
   useEffect(() => {
     if (!live) return
     window.addEventListener("boss:changed", reload)
@@ -177,23 +189,25 @@ export function useLoad<T = any>(
       window.removeEventListener("focus", focus)
     }
   }, [reload, live])
-  return {
-    data: scopeChanged ? null : run.data,
-    setData: useCallback(
-      (next: T | null | ((prev: T | null) => T | null)) =>
-        setRun((prev) => {
-          const old = prev.scope === scopeKey ? prev.data : null
-          return {
-            ...prev,
-            scope: scopeKey,
-            data:
+  const setData = useCallback(
+    (next: T | null | ((prev: T | null) => T | null)) =>
+      setRun((prev) => {
+        const scope = scopeRef.current
+        const old = prev.scope === scope ? prev.data : null
+        return {
+          ...prev,
+          scope,
+          data:
             typeof next === "function"
               ? (next as (prev: T | null) => T | null)(old)
               : next,
-          }
-        }),
-      [scopeKey]
-    ),
+        }
+      }),
+    []
+  )
+  return {
+    data: scopeChanged ? null : run.data,
+    setData,
     loading: scopeChanged || run.loading,
     error: scopeChanged ? "" : run.error,
     reload,
