@@ -9,7 +9,7 @@
 > [!IMPORTANT]
 > **双谱系隔离、QA 分级与合流门禁声明**：
 > 1. 自 `4265b51d` 起，**后端候选谱系**与**前端候选谱系**在各自独立的本地分支串行推进；本台账**严格按精确 SHA 与回执 ID 区分「已通过独立 QA（`Done+QA`）」、「待最终裁决（`Pending Final Verdict`）」与「仅实现 / 进行中 / 待独立 QA（`In-Progress` / `Pending-QA`）」**，不将待决合流或待 QA 候选视作已验证定案。
-> 2. 任一分支上的**独立 QA 通过**仅证明该分支在其所属谱系基线上的局部正确性，**不等同于**最新双端合流验证通过。目前**已收终审回执**的最新双端合流实证为 **`a3cbeb7d + 7ca00d05`** 最终回执（**`msg_ab8950b0be64` / `#52 e751`**，取代此前阶段回执 `msg_e71355af1ad4`；组装/静态/定向后端 `128/130`/前端 `604/604`/冻结 `28/33` 契约/Chrome 结账创建+重试/People Chrome `2/2` 全部 PASS，并**显式保留原始严格离线全量 SQLite 失败明细与 `UNVERIFIED` 边界**；更早阶段性检查点 `a3cbeb7d + 4309c3b8` `#52 e664` 等归入历史锚点）。前端谱系已相继完成 P1 `People.tsx` 边界拆分（`Ryuchen/xa-52-p1-people @ 271d2331`，`msg_f7e87769a9c4` PASS + `#52 e742`）与 P2 `ClaimsPage` 筛选预填（`Ryuchen/xa-52-p2-claims-prefill @ d09360eb`，独立 QA PASS **`msg_6dcfbe2df2a8` / `#52 e760`** + 本地浏览器 `#52 e753`），**当前活跃 Slot 2** 为基于 `d09360eb` 启动的 P2 `Operations.tsx` 拆分 **`xa-52-p2-operations`（`ctx_6c5f8872b294`）**；另已针对 **`a1f288b8 + 271d2331`** 派发新一轮一次性零引用变更合流 QA（**`msg_a1935216a396`**，`#52 e743` 核实 `107 BE + 266 FE = 373` 条互不相交路径），**在收到其自身最终回执之前显式保持 `PENDING`（`Pending Final Verdict`）**。
+> 2. 任一分支上的**独立 QA 通过**仅证明该分支在其所属谱系基线上的局部正确性，**不等同于**最新双端合流验证通过。目前**最新已收终审回执**的双端合流实证为 **`a1f288b8 + 271d2331`** 终审回执（**`msg_5e06516a7c03` / `#52 e767-e768`**，接替原 `msg_a1935216a396` / `#52 e743` 派单：组装/静态/定向后端 `128/130`/前端 `609/609`、`393` lint、`3/3` 构建/精确冻结 `28/33` 契约 `22/22` 生产者、`30` 项 Node 断言 ALL PASS，`107 BE + 266 FE = 373` 条不相交路径、`5,137` 份追踪文件核验，并**显式保留原始严格离线全量 SQLite 失败明细**：`7,512` 发现 / `7,347` 执行 / `677` 失败 / `417` 错误 / `2,005` 跳过，及与前轮清洗结果 `msg_ab8950b0be64` / `#52 e751` 仅作计数对比的 `949->949` 冻结、`0->0` 非冻结业务失败、`89->89` 沙箱 `LiveServer` `PermissionError` 与 `165` 未执行测试体 `UNVERIFIED`）。前端谱系现已将 **P2 `Operations.tsx` 边界拆分（`Ryuchen/xa-52-p2-operations @ 0ff70ecdb657e5de0a4b630cce544e057e7a70aa`）** 推进为 **独立 QA PASS**（**`msg_96b51fe64bff` / `#52 e783`**，`4/4` typecheck、`383` lint、`619/619` 单测、`3/3` 构建，另附独立 Chrome/Django `25/25` 实证 **`#52 e776`**），**当前活跃 Slot 2** 为基于已验收 `0ff70ecd` 启动的成员设置 `#operation-birthday` 草稿窄修 **`xa-52-member-settings-draft`（`ctx_3cef51443ac2`，`#52 e769`/`e770`/`e780`）**；**下一轮合流检查点**将在 **`a1f288b8` + 成员设置窄修验收后的前端末端**上执行。
 > 3. 任何将双谱系合流、合并回基线、推送远端、提 PR 或部署的行为，均必须由 **Owner 单独审批** 后方可放行（`#38` 维持 `Canceled`）。
 
 ---
@@ -46,7 +46,7 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
               │                                          └── [MySQL 夹具] Ryuchen/xa-52-mysql-fixtures @ a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd (Done+QA msg_8990735a7967 · #52 e657)
               │                                                └── [ASGI Chat 驱动] Ryuchen/xa-52-redis-chat-driver @ a1f288b88fa3d206652a1629e050da55580138ba (已验末端 · Done+QA msg_9861a972e804 · #52 e738)
               │
-              └─── 【前端候选谱系 — 已通过独立 QA 末端：d09360eb；进行中：xa-52-p2-operations】
+              └─── 【前端候选谱系 — 已通过独立 QA 末端：0ff70ecd；进行中：xa-52-member-settings-draft】
                      └── [Slice 2] Ryuchen/xa-52-slice2-shared @ 3d5d0018d7fb1cb7b0ca2f158a674f35331569b4 (Done+QA)
                            └── [Slice 3] Ryuchen/xa-52-slice3-ui-dedup @ 3be85ff66c6bf65021ab26c2328f12126c0156d0 (Done+QA)
                                  └── [Slice 4+5(FE)] 3e8f640ef642261f2564e2b57c1cec94a96297a4 (Done+QA)
@@ -66,14 +66,15 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
                                                                                                                      └── [DOM-Fixture Dedup] 9dfa869e225db85c0a7c881eee72a456bb129775 (Done+QA · msg_464941b8ed17)
                                                                                                                            └── [People Deposit Dialog] Ryuchen/xa-52-people-deposit-dialog @ 7ca00d05c95a6da224590df490452806dc01682e (Done+QA · msg_2491e6797f81 · #52 e723)
                                                                                                                                  └── [P1 People 拆分] Ryuchen/xa-52-p1-people @ 271d2331a71ab98329e211745944aef6940d6e7a (Done+QA · msg_f7e87769a9c4 · #52 e742)
-                                                                                                                                       └── [P2 Claims 预填] Ryuchen/xa-52-p2-claims-prefill @ d09360ebab4e1ddc1c1de511e875a15bb8c43cc7 (已验末端 · Done+QA · msg_6dcfbe2df2a8 · #52 e760 + #52 e753)
-                                                                                                                                             └── [In-Progress / Pending-QA] xa-52-p2-operations (ctx_6c5f8872b294 · Slot 2 P2 Operations 边界拆分)
+                                                                                                                                       └── [P2 Claims 预填] Ryuchen/xa-52-p2-claims-prefill @ d09360ebab4e1ddc1c1de511e875a15bb8c43cc7 (Done+QA · msg_6dcfbe2df2a8 · #52 e760 + #52 e753)
+                                                                                                                                             └── [P2 Operations 拆分] Ryuchen/xa-52-p2-operations @ 0ff70ecdb657e5de0a4b630cce544e057e7a70aa (已验末端 · Done+QA · msg_96b51fe64bff · #52 e783 + #52 e776)
+                                                                                                                                                   └── [In-Progress] xa-52-member-settings-draft (ctx_3cef51443ac2 · Slot 2 #operation-birthday 窄修 #52 e769/e770/e780)
 ```
 
 | 谱系 | 已通过独立 QA 祖先链 | 已验末端 | 进行中 / 待 QA 延伸（未定案） | 合流状态 |
 | --- | --- | --- | --- | --- |
-| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961 → fe6e8f99 → 45fad905 → a3cbeb7d → a1f288b8` | `a1f288b8` | 无待 QA 后端分支（`a1f288b8` 附 WSL/Docker 本地未验标注；`a3cbeb7d` 附 `#52 e684` API 契约基线） | 已收终审回执：`a3cbeb7d + 7ca00d05`（`msg_ab8950b0be64` / `#52 e751`，保留原始严格离线全量 SQLite 失败明细与未验边界）；**最新待决合流（PENDING）**：`a1f288b8 + 271d2331`（`msg_a1935216a396`、`#52 e743` 核实 `107 BE + 266 FE = 373` 条不相交路径）；历史检查点：`a3cbeb7d + 4309c3b8`（`#52 e664`） |
-| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 820eaf88 → 33f7f59b → aa6548a4 → 4fca868a → 8118b250 → 7bf4a523 → b959df06 → f13bd87c → 7abe1201 → 11b2ed8f → b99a2760 → d2d13c81 → 4309c3b8 → 27072a2d → 9dfa869e → 7ca00d05 → 271d2331 → d09360eb` | `d09360eb` | Slot 2 `xa-52-p2-operations`（`dispatch:ctx_6c5f8872b294`，基于 `d09360eb`，P2 Operations 边界拆分进行中/待 QA） | 已收终审回执：`a3cbeb7d + 7ca00d05`（`msg_ab8950b0be64` / `#52 e751`，保留原始严格离线全量 SQLite 失败明细）；**最新待决合流（PENDING）**：`a1f288b8 + 271d2331`（`msg_a1935216a396`、`#52 e743` 373 条不相交路径）；待 `xa-52-p2-operations` 过 QA 后再排后续合流 |
+| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961 → fe6e8f99 → 45fad905 → a3cbeb7d → a1f288b8` | `a1f288b8` | 无待 QA 后端分支（`a1f288b8` 附 WSL/Docker 本地未验标注；`a3cbeb7d` 附 `#52 e684` API 契约基线） | **最新已结单合流**：`a1f288b8 + 271d2331`（**`msg_5e06516a7c03` / `#52 e767-e768`**，`107 BE + 266 FE = 373` 条不相交路径、`5,137` 文件，组装/静态/定向 BE `128/130`/FE `609/609`/28-of-33 契约全 PASS，显式保留原始严格离线全量 SQLite FAIL 及与前轮 `msg_ab8950b0be64` / `#52 e751` 计数对比 `949->949` / `0->0` / `89->89` / `165` 未执行）；下一轮将基于 `a1f288b8` + 成员设置窄修验收后前端末端运行 |
+| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 820eaf88 → 33f7f59b → aa6548a4 → 4fca868a → 8118b250 → 7bf4a523 → b959df06 → f13bd87c → 7abe1201 → 11b2ed8f → b99a2760 → d2d13c81 → 4309c3b8 → 27072a2d → 9dfa869e → 7ca00d05 → 271d2331 → d09360eb → 0ff70ecd` | `0ff70ecd` | Slot 2 `xa-52-member-settings-draft`（`dispatch:ctx_3cef51443ac2`，基于 `0ff70ecd`，窄修 `#52 e769/e770/e780`） | **最新已结单合流**：`a1f288b8 + 271d2331`（**`msg_5e06516a7c03` / `#52 e767-e768`**，保留原始严格离线全量 SQLite FAIL）；前轮 `a3cbeb7d + 7ca00d05`（`msg_ab8950b0be64` / `#52 e751`）；下轮合流将在 `a1f288b8` + 成员设置窄修验收后的前端末端上执行 |
 
 ---
 
@@ -392,7 +393,7 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **独立 QA 回执** | **PASS** — `msg_f7e87769a9c4`；**另行绑定独立浏览器实证 `#52 e742`** |
 | **变更与迁移范围** | 合计改动 **21 个文件**（`+4560/-3014`），**零后端/迁移改动**：<br>1. 将 `fronted/admin/src/pages/People.tsx` 从 **3,012 LOC 拆瘦为 4 LOC 薄入口导出壳**，拆出 **18 个私有子模块（均 `<= 384 LOC`）**；<br>2. ESLint 基线由 **396 压降至 393**；<br>3. 完整保留 `UsersPage` / `EscortsPage` / `RegistrationsPage` 公开导出边界、`Store-key` 回落（fallback）、活跃草稿隔离（active draft isolation）及 `7ca00d05` `CashDepositTopup` 弹窗行为，并接入共享 `page-boundary-helper` 守卫。 |
 | **独立 QA 实测结果** | - **全量门禁**：**4/4** typecheck、**393/393** lint（`0` 新增、`0` `no-floating-promises`）、**609/609** 前端单测（含 **5/5** `people-decomposition` 与 **4/4** `people-deposit-dialog`）、**3/3** 构建均 PASS；<br>- **结构与状态守卫**：共享 `page-boundary-helper` 守卫、`UsersPage`/`EscortsPage`/`RegistrationsPage` 公开导出、`Store-key` 回落与活跃草稿隔离全部验证通过；<br>- **另行绑定浏览器实证**：**`#52 e742`**（与 `msg_f7e87769a9c4` 分开登记）。 |
-| **显式未验证边界** | `msg_f7e87769a9c4` 本次独立 QA 仅执行单测与 DOM 套件，**该次 QA 运行内未单跑独立 Chrome/Django**（独立浏览器实证由另行绑定的 `#52 e742` 单独记账）；跨端合流对应待决组合 `a1f288b8 + 271d2331`（`msg_a1935216a396` PENDING）。 |
+| **显式未验证边界** | `msg_f7e87769a9c4` 本次独立 QA 仅执行单测与 DOM 套件，**该次 QA 运行内未单跑独立 Chrome/Django**（独立浏览器实证由另行绑定的 `#52 e742` 单独记账）；跨端合流已对应已结单检查点 `a1f288b8 + 271d2331`（`msg_5e06516a7c03` / `#52 e767-e768`，原派单 `msg_a1935216a396`，详见第 5.1 节）。 |
 
 #### Frontend-20（Done+QA）：P2 预拆分 `ClaimsPage` 筛选预填（`d09360eb`）
 
@@ -404,14 +405,24 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **变更与迁移范围** | 合计改动 **2 个文件**（`+339/-2`），**零后端/迁移/ESLint 基线扩张**：<br>1. `fronted/admin/src/pages/Operations.tsx`（`+2/-2`）：首轮加载应用初始筛选参数；<br>2. 新增 `fronted/admin/tests/operations-claims-prefill.test.ts`（`+337`）。 |
 | **独立 QA 实测结果** | - **静态、构建与全量单测**：**`393`** lint、**`3/3`** 构建、**`614/614`** 前端单测全部 **PASS**；<br>- **父提交负对照**：未改父提交 `271d2331` 在 **`search=VIP`** 与 **`search=海洋搭子`** 上按预期 **`2/5` 失败**；<br>- **本地浏览器实证**：**`#52 e753`**（另行登记）。 |
 
-#### Frontend-21（In-Progress / Pending-QA）：Slot 2 P2 `Operations.tsx` 边界拆分（`xa-52-p2-operations`）
+#### Frontend-21（Done+QA）：P2 `Operations.tsx` 边界拆分（`0ff70ecd`）
 
 | 台账项 | 记录内容 |
 | --- | --- |
-| **工作树 / 调度** | `xa-52-p2-operations`（`dispatch:ctx_6c5f8872b294` · **Slot 2**） |
+| **分支与提交 SHA** | `Ryuchen/xa-52-p2-operations @ 0ff70ecdb657e5de0a4b630cce544e057e7a70aa`（**当前已通过独立 QA 的前端末端**） |
 | **父提交（Base SHA）** | `d09360ebab4e1ddc1c1de511e875a15bb8c43cc7`（`Ryuchen/xa-52-p2-claims-prefill`） |
-| **当前状态** | **`In-Progress / Pending-QA`** |
-| **目标范围与验证计划** | 在保留 `#52 e686`/`e721`/`e722`（`ClubOperationsPage`/`OperationPage`/`CheckinPage` 与 14 个 `operationPages` 路由目标）及 `d09360eb` `ClaimsPage` 预填行为的前提下拆解 `fronted/admin/src/pages/Operations.tsx`（3,924L），并纳入 **`#52 e752`**（路由/权限外壳、`ClaimsPage` 查询/详情/草稿、process 上的 **`expected_details`** / **`expected_status`** / **`expected_terms`** 与 tag 动作上的 **`expected_tag`**〔`Operations` 无 `expected_version` 字段〕、3 处 `MutationInline` 调用方）与 **`#52 e755`**（P2 草稿持久化）。 |
+| **独立 QA 回执** | **PASS** — **`msg_96b51fe64bff` / `#52 e783`**；**另附独立 Chrome/Django `25/25` 实证 `#52 e776`** |
+| **变更与迁移范围** | 合计改动 **19 个文件**（`+5594/-3929`），**零后端/迁移改动**：<br>1. 将 `fronted/admin/src/pages/Operations.tsx` 从 **3,924 LOC 拆瘦为 3 LOC 桶入口（barrel）**，拆出 **16 个私有子模块（均 `<= 465 LOC`）**；<br>2. ESLint 基线由 **393 压降至 383**；<br>3. 完整保留 `#52 e686`/`e721`/`e722`（`ClubOperationsPage`/`OperationPage`/`CheckinPage` 与 14 个 `operationPages` 路由目标）、`d09360eb` `ClaimsPage` 预填行为、直接 API/列表/审核调用签名，并覆盖 **`#52 e752`**（路由/权限外壳、`ClaimsPage` 查询/详情/草稿、process 上的 `expected_details`/`expected_status`/`expected_terms` 与 tag 动作上的 `expected_tag`〔`Operations` 无 `expected_version` 字段〕、3 处 `MutationInline` 调用方）与 **`#52 e755`**（P2 草稿持久化）；<br>4. **原样保留既有缺陷**：`#operation-birthday` 草稿既有缺陷（**`#52 e769`**）在 P2 中保持未改，交由紧接其后的窄修处理。 |
+| **独立 QA 与实证结果** | - **离线仓内门禁（`msg_96b51fe64bff` / `#52 e783`）**：**`4/4`** typecheck、**`383`** lint、**`619/619`** 前端单测、**`3/3`** 应用构建全部 **PASS**；<br>- **独立 Chrome/Django 实证（`#52 e776`）**：在精确 **`0ff70ecd + a1f288b8`** 上重放 **`25/25`** 项 Chrome/Django 用例，**`0` 写操作**且**快照一致**，完整保留公开导出与直接 API/列表/审核调用签名；<br>- **分离记账边界**：`#52 e752` 所附受限后端预绑定监听与过期状态 `409` 详情观察继续独立于合流门禁与浏览器基线保留。 |
+
+#### Frontend-22（In-Progress）：Slot 2 成员设置 `#operation-birthday` 草稿窄修（`xa-52-member-settings-draft`）
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **工作树 / 调度** | `xa-52-member-settings-draft`（`dispatch:ctx_3cef51443ac2` · **Slot 2**） |
+| **父提交（Base SHA）** | `0ff70ecdb657e5de0a4b630cce544e057e7a70aa`（`Ryuchen/xa-52-p2-operations`） |
+| **当前状态** | **`In-Progress`**（尚未产出最终独立 QA 回执） |
+| **目标范围与关联实证** | 针对 `0ff70ecd` 原样保留的既有 `#operation-birthday` 草稿缺陷（**`#52 e769`**）实施最小窄修，关联 **`#52 e769` / `#52 e770` / `#52 e780`**；其中 **`#52 e770`** 记录快照绑定正向 Chrome/Django 实证（编辑/保存、零写入重置、提交后 `503`、失败重读保留草稿与锁定状态、成功重读应用已保存快照并保留共享待审区、`核对后解除` 显式解锁且不再发 `PUT`）。**下一轮合流检查点**将在 `a1f288b8` + 本窄修验收后的前端末端上执行。 |
 
 ---
 
@@ -429,24 +440,24 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 ## 5. 合流预演实证、阶段附证与浏览器对比锚点（严格区分单分支 QA）
 
 > [!IMPORTANT]
-> 本节严格分列 **`a3cbeb7d + 7ca00d05` 最终合流回执（`msg_ab8950b0be64` / `#52 e751`，保留原始严格离线全量 SQLite 失败明细）**、**最新在途待决合流 QA（`a1f288b8 + 271d2331` · `msg_a1935216a396` · `#52 e743` · `PENDING`）**、**历史阶段性检查点（`a3cbeb7d + 4309c3b8` `#52 e664`、`45fad905 + f13bd87c` `msg_589c7af1548d` §B、`ba8a2961 + aa6548a4`）** 与 **浏览器/局部附证（`#52 e742`/`e752`/`e753` 等）**；严禁将单分支 QA、受限范围观测或尚未收到最终回执的组合视作已结单合流 PASS。
+> 本节严格分列 **最新已结单合流回执 `a1f288b8 + 271d2331`（`msg_5e06516a7c03` / `#52 e767-e768`，保留原始严格离线全量 SQLite 失败明细及与 `msg_ab8950b0be64` 计数对比）**、**前轮已清洗合流回执 `a3cbeb7d + 7ca00d05`（`msg_ab8950b0be64` / `#52 e751`）**、**历史阶段性检查点（`a3cbeb7d + 4309c3b8` `#52 e664`、`45fad905 + f13bd87c` `msg_589c7af1548d` §B、`ba8a2961 + aa6548a4`）** 与 **浏览器/局部/未来矩阵附证（`#52 e742`/`e752`/`e753`/`e762`/`e769`/`e770`/`e773`–`e776`/`e780`/`e781`/`e783` 等）**；严禁将单分支 QA 或受限范围观测视作后续末端合流 PASS。
 
-### 5.1 `a3cbeb7d + 7ca00d05` 最终合流回执（`msg_ab8950b0be64` / `#52 e751`，替代原阶段回执 `msg_e71355af1ad4`）
+### 5.1 最新已结单合流检查点：`a1f288b8 + 271d2331` 终审回执（`msg_5e06516a7c03` / `#52 e767-e768`）
 
 | 核查维度 | 最终实测结果与显式保留的失败/未验边界 |
 | --- | --- |
+| **合流锚点对与回执** | `BACKEND_TIP = a1f288b88fa3d206652a1629e050da55580138ba`（`Ryuchen/xa-52-redis-chat-driver`） + `FRONTEND_TIP = 271d2331a71ab98329e211745944aef6940d6e7a`（`Ryuchen/xa-52-p1-people`）；派单号 `msg_a1935216a396`（`#52 e743`），**已收最终裁决回执 `msg_5e06516a7c03` / `#52 e767-e768`**。 |
+| **组装、静态、定向后端、前端与冻结契约（ALL PASS）** | 1. **组装与路径互斥**：零引用变更组装、`107` BE + `266` FE = **`373`** 条互不相交路径、`5,137` 份追踪文件核验全部 **PASS**；<br>2. **静态与定向后端**：全套静态守卫、定向后端 **`128/130`**（`2` 项 MySQL 跳过）**PASS**；<br>3. **前端与精确冻结契约**：**`609/609`** 前端单测、**`393`** lint、**`3/3`** 构建、精确冻结 **`28/33`** 契约（**`22/22`** 生产者、**`30`** 项 Node 断言）全部 **PASS**。 |
+| **显式保留的原始严格离线全量 SQLite 门禁 FAIL** | 本次严格离线全量 SQLite 跑测结果**原样失败且必须完整保留，不得概括为全绿**：<br>- 发现 **`7,512`** 项、实际执行 **`7,347`** 项；<br>- 原始统计：**`677`** 失败（failures）/ **`417`** 错误（errors）/ **`2,005`** 跳过（skipped）；<br>- **与已清洗前轮 `msg_ab8950b0be64`（`#52 e751`）仅作计数对比**：**`949 -> 949`** 命中冻结已知失败清单、已执行测试中 **`0 -> 0`** 项非冻结业务失败、**`89 -> 89`** 项沙箱 `LiveServer` `socket.bind PermissionError`，另有 **`165`** 个未执行测试体标为 **`UNVERIFIED`**。 |
+| **显式保留的 `UNVERIFIED` 与后续合流边界** | 1. 其余受沙箱阻断的 `LiveServer` 覆盖与 `165` 个未执行测试体；<br>2. 合流快照上的真实 MySQL / Redis 运行；<br>3. 远端 GitHub Actions / Node 22 与 Owner 合入门禁；<br>4. 已验收前端推进（`d09360eb` → `0ff70ecd`）及活跃 Slot 2 `xa-52-member-settings-draft` 尚未纳入本轮合流快照，**下一轮合流检查点将在 `a1f288b8` + 成员设置窄修验收后的前端末端上执行**。 |
+
+### 5.2 前轮已清洗合流检查点：`a3cbeb7d + 7ca00d05`（`msg_ab8950b0be64` / `#52 e751`，替代原阶段回执 `msg_e71355af1ad4`）
+
+| 核查维度 | 历史已清洗实测结果（供连续性对照与计数比较） |
+| --- | --- |
 | **合流锚点对与回执** | `BACKEND_TIP = a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd`（`Ryuchen/xa-52-mysql-fixtures`） + `FRONTEND_TIP = 7ca00d05c95a6da224590df490452806dc01682e`（`Ryuchen/xa-52-people-deposit-dialog`）；最终回执 **`msg_ab8950b0be64` / `#52 e751`**（取代此前 `msg_e53cfa2c291c` 的阶段回执 `msg_e71355af1ad4`）。 |
 | **组装、静态、前端、契约与 Chrome 检查（ALL PASS）** | 1. **组装与静态 / 定向后端**：零引用变更组装、`106` BE / `247` FE 零路径重叠、全套静态守卫、`128/130` 定向后端单测（`2` 项 MySQL 跳过）全部 **PASS**；<br>2. **前端与冻结契约**：**`604/604`** 前端单测、**`396`** lint、**`3/3`** 构建、冻结 **`28/33`** 契约（**`22/22`** 生产者、**`30`** 项 Node 断言）全部 **PASS**；<br>3. **浏览器真实联动**：Chrome 首次结账创建+重试（**`1`** 笔 `Order`、**`1`** 笔 `PAY`、**`1`** 个请求键、余额 **`100000 -> 80000`**、HTTP **`409 FUND_ALREADY_PROCESSED`** 返回原回执）与 **People Chrome `2/2`** 全部 **PASS**。 |
-| **显式保留的原始严格离线全量 SQLite 失败明细** | 本次严格离线全量 SQLite 跑测结果**原样失败且必须完整保留，不得概括为全绿**：<br>- 发现 **`7,512`** 项、实际执行 **`7,347`** 项；<br>- 原始统计：**`677`** 失败（failures）/ **`417`** 错误（errors）/ **`2,005`** 跳过（skipped）；<br>- 去重归因：**`949`** 项命中冻结已知失败清单（`scripts/known-failing-tests.txt`），已执行测试中 **`0`** 项非冻结业务失败，**`89`** 项非清单错误**全部为 `LiveServer setUpClass socket.bind PermissionError [Errno 1]`**，另有 **`165`** 个因 `setUpClass` 报错而未执行的测试体；<br>- **`3`** 项通知 HTTP 用例通过单次预绑定 `127.0.0.1` 监听器重跑 **`3/3 PASS`**。 |
-| **显式保留的 `UNVERIFIED` 边界** | 1. 其余受沙箱阻断的 `LiveServer` 覆盖；<br>2. 合流快照上的真实 MySQL / Redis 运行；<br>3. 远端 GitHub Actions / Node 22；<br>4. Owner 合入/推送/发布审批门禁（以及新末端 `a1f288b8` / `271d2331` 对应待决合流 `msg_a1935216a396`）。 |
-
-### 5.2 新一轮在途待决合流 QA：`a1f288b8 + 271d2331`（`PENDING` · `msg_a1935216a396` · `#52 e743`）
-
-| 核查维度 | 在途状态（**显式 PENDING，待自身最终回执到达**） |
-| --- | --- |
-| **合流锚点对与派单** | `BACKEND_TIP = a1f288b88fa3d206652a1629e050da55580138ba`（`Ryuchen/xa-52-redis-chat-driver`） + `FRONTEND_TIP = 271d2331a71ab98329e211745944aef6940d6e7a`（`Ryuchen/xa-52-p1-people`）；一次性零引用变更合流 QA 派单 **`msg_a1935216a396`**。 |
-| **路径互斥预检（`#52 e743`）** | 经 **`#52 e743`** 核实 **`107` 后端路径 + `266` 前端路径 = `373` 条互不相交路径**（`0` 路径重叠）。 |
-| **当前裁决状态** | **显式 `PENDING`（`Pending Final Verdict`）**——在其自身最终回执到达前，不视作 PASS，也不得由 `msg_ab8950b0be64` / `#52 e751` 或单分支 QA `msg_9861a972e804` / `msg_f7e87769a9c4` 替代。 |
+| **原始严格离线全量 SQLite 失败明细（前轮基准）** | 发现 **`7,512`** 项、执行 **`7,347`** 项、原始 **`677` 失败 / `417` 错误 / `2,005` 跳过**；去重 **`949`** 项命中冻结清单、已执行测试中 **`0`** 项非冻结业务失败、**`89`** 项非清单错误全为 `LiveServer setUpClass socket.bind PermissionError [Errno 1]`、**`165`** 个未执行测试体；**`3`** 项通知 HTTP 用例通过单次预绑定 `127.0.0.1` 监听器重跑 **`3/3 PASS`**；其余受沙箱阻断 `LiveServer`、合流快照 MySQL/Redis、远端 GitHub Actions/Node 22 与 Owner 合入门禁标为 **`UNVERIFIED`**。 |
 
 ### 5.3 先前合流检查点 PASS（`a3cbeb7d + 4309c3b8` `#52 e664` 与 `45fad905 + f13bd87c` `msg_589c7af1548d` §B）
 
@@ -460,23 +471,24 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | 证据项 | 标识符 / 锚点 | 核心实测记录与分离边界说明 |
 | --- | --- | --- |
 | **早期中期合流预演与 Release 预检** | `msg_fe3c394f1934` §B · `msg_c7f239ebd430` · `e585` | 基于 `ba8a2961 + aa6548a4`：`comm -12` 0 重叠（101 后端 / 131 前端），`5,044/5,044` blob 一致、`115/115` 后端、`4/4` typecheck、`635/635` lint、`543/543` 单测、`3/3` 构建 PASS；`msg_c7f239ebd430` 为中期 Release 预检；`e585` 为临时 MySQL/Redis 同 ID 与结算阶段实库附证。 |
-| **真机与本地浏览器独立对比锚点** | `msg_f65a40bfac28`、`msg_eafe9491bb32`、`#52 e647`、`#52 e656`、`#52 e742`、`#52 e753` | 1. **`msg_f65a40bfac28`**（**三版本修复前复现，three-revision pre-fix reproduction**）与 **`msg_eafe9491bb32`**（**`f13bd87c` 修复后重跑实测**，[ADR 0002](adr/0002-frontend-loading-lifecycle-ownership.md)）；<br>2. `#52 e647`（`msg_45138f16f33e`）：`Notifications.tsx` 9/9 用例、89/89 一致 HTTP；<br>3. `#52 e656`（`msg_9160e94eeb1e`）：`d2d13c81` + `45fad905` 报价/解析冒烟（0 浏览器写入）；<br>4. **`#52 e742`**：P1 `People.tsx` 拆分（`271d2331`）**单独绑定的浏览器实证**（与 `msg_f7e87769a9c4` 仅单测/DOM QA 分开记账）；<br>5. **`#52 e753`**：P2 预拆分 `ClaimsPage` 筛选预填（`d09360eb`，独立 QA PASS `msg_6dcfbe2df2a8` / `#52 e760`）**精确本地浏览器实证**。 |
-| **Setup-isolated 后端与依赖所有权观测** | **`#52 e752`** | 归入 P2 `Operations.tsx` 拆分验证计划（路由/权限外壳、`ClaimsPage` 查询/详情/草稿、process 上的 **`expected_details`** / **`expected_status`** / **`expected_terms`** 与 tag 动作上的 **`expected_tag`**〔`Operations` 无 `expected_version` 字段〕、3 处 `MutationInline` 调用方）；其附带的**受限范围后端预绑定监听（scoped backend prebound-listener）与过期状态 `409` 详情观察（stale-STATUS-409 detail observations）与合流门禁及浏览器基线严格分列**。 |
+| **真机与本地浏览器独立对比锚点** | `msg_f65a40bfac28`、`msg_eafe9491bb32`、`#52 e647`、`#52 e656`、`#52 e742`、`#52 e753`、`#52 e776`、`#52 e769`/`e770`/`e780`、`#52 e773`/`e774`/`e775`、`#52 e762`、`#52 e781` | 1. **`msg_f65a40bfac28`**（**三版本修复前复现**）与 **`msg_eafe9491bb32`**（**`f13bd87c` 修复后重跑实测**，[ADR 0002](adr/0002-frontend-loading-lifecycle-ownership.md)）；<br>2. `#52 e647`（`msg_45138f16f33e`）：`Notifications.tsx` 9/9 用例、89/89 一致 HTTP；<br>3. `#52 e656`（`msg_9160e94eeb1e`）：`d2d13c81` + `45fad905` 报价/解析冒烟（0 浏览器写入）；<br>4. **`#52 e742`**：P1 `People.tsx` 拆分（`271d2331`）单独绑定的浏览器实证；<br>5. **`#52 e753`**：P2 预拆分 `ClaimsPage` 筛选预填（`d09360eb`，独立 QA PASS `msg_6dcfbe2df2a8` / `#52 e760`）精确本地浏览器实证；<br>6. **`#52 e776`**：P2 `Operations.tsx` 拆分（`0ff70ecd`，独立 QA PASS `msg_96b51fe64bff` / `#52 e783`）单独附带的精确 `0ff70ecd + a1f288b8` **`25/25`** Chrome/Django 零写入重放与快照匹配实证（保留公开导出与直接 API/列表/审核调用签名）；<br>7. **`#52 e769` / `e770` / `e780`**：`0ff70ecd` 原样保留既有 `#operation-birthday` 草稿缺陷（`e769`），`e770` 提供快照绑定正向 Chrome/Django 实证（编辑/保存、零写入重置、提交后 `503`、失败重读保留草稿与锁定、成功重读应用已保存快照并保留共享待审区、`核对后解除` 显式解锁且不再发 `PUT`），由活跃 Slot 2 `xa-52-member-settings-draft` 落地；<br>8. **`#52 e773` / `e774` / `e775`**：排队 P3 `Catalog.tsx` 实证——`e773` 为 `d09360eb + a1f288b8` 上 `ServicesPage` Chrome/Django 基线（`25` GET / `0` 写）；`e774` 为已复现的玩法筛选选中遮蔽（**独立排队于保持行为不变的 P3 结构拆分之外**）；`e775` 为可丢弃 Catalog 实证与 P3 范围核定的 **`16` 个实际 Catalog 调用方文件**；<br>9. **`#52 e762` 与 `#52 e781`（未来 P4 浏览器矩阵分列记录）**：**`#52 e762`** 为排队 P4 `boss/community.tsx` 真实单抽提交、响应丢失重载及同 ID 重试返回相同结果实证（`1` 次抽奖 / `1` 个批次 / `1000 -> 900` 扣减 / `1` 份奖品）；**`#52 e781`** 与 `e762` 严格分列，记录十连抽提交、响应丢失与同 ID 重放、有序抽取及单批次保底末抽奖励。 |
+| **Setup-isolated 后端与依赖所有权观测** | **`#52 e752`** | 归入 P2 `Operations.tsx`（`0ff70ecd`）验证范围（路由/权限外壳、`ClaimsPage` 查询/详情/草稿、process 上的 **`expected_details`** / **`expected_status`** / **`expected_terms`** 与 tag 动作上的 **`expected_tag`**〔`Operations` 无 `expected_version` 字段〕、3 处 `MutationInline` 调用方）；其附带的**受限范围后端预绑定监听（scoped backend prebound-listener）与过期状态 `409` 详情观察（stale-STATUS-409 detail observations）继续与合流门禁及浏览器基线严格分列**。 |
 
 ---
 
 ## 6. 当前在研与排队后续（Backlog）及 Owner 合入门禁
 
-- **当前已通过 QA 收官基线**：后端 **`a1f288b8`**（`Ryuchen/xa-52-redis-chat-driver`，`msg_9861a972e804`，`#52 e738`，基于 `a3cbeb7d` `msg_8990735a7967` + `#52 e684` API 契约基线；WSL/Docker 容器启动器本地无 `wsl.exe` 显式标注 `UNVERIFIED`） + 前端 **`d09360eb`**（`Ryuchen/xa-52-p2-claims-prefill`，父提交 `271d2331`，`2` 文件 `+339/-2`，独立 QA PASS **`msg_6dcfbe2df2a8` / `#52 e760`**〔`614/614` 单测、`393` lint、`3/3` 构建、未改父提交 `271d2331` 负对照在 `search=VIP` 与 `search=海洋搭子` 上按预期 `2/5` 失败〕+ 本地浏览器实证 **`#52 e753`**；紧接其前 `271d2331` `msg_f7e87769a9c4` + `#52 e742`）。
+- **当前已通过 QA 收官基线**：后端 **`a1f288b8`**（`Ryuchen/xa-52-redis-chat-driver`，`msg_9861a972e804`，`#52 e738`，基于 `a3cbeb7d` `msg_8990735a7967` + `#52 e684` API 契约基线；WSL/Docker 容器启动器本地无 `wsl.exe` 显式标注 `UNVERIFIED`） + 前端 **`0ff70ecd`**（`Ryuchen/xa-52-p2-operations`，父提交 `d09360eb`，`19` 文件 `+5594/-3929`，`Operations.tsx` `3,924 -> 3 LOC` 桶入口 + `16` 子模块 `<= 465 LOC`，ESLint `393 -> 383`，独立 QA PASS **`msg_96b51fe64bff` / `#52 e783`**〔`4/4` typecheck、`383` lint、`619/619` 单测、`3/3` 构建〕+ 独立 Chrome/Django `25/25` 零写入快照重放 **`#52 e776`** + `#52 e752`/`e755`；紧接其前 `d09360eb` `msg_6dcfbe2df2a8` / `#52 e760` + `#52 e753` 与 `271d2331` `msg_f7e87769a9c4` + `#52 e742`）。
 - **合流检查点状态（严格分列）**：
-  - **最新已收终审回执**：`a3cbeb7d + 7ca00d05`（**`msg_ab8950b0be64` / `#52 e751`**，组装/静态/定向后端 `128/130`/前端 `604/604`/28-of-33 契约/Chrome 结账+People `2/2` 全 PASS，显式保留 `7,512` 项严格离线全量 SQLite 失败明细与 `UNVERIFIED` 边界）；
-  - **新一轮在途待决（`PENDING`）**：**`a1f288b8 + 271d2331`**（**`msg_a1935216a396`**，`#52 e743` 核实 `107 BE + 266 FE = 373` 条不相交路径），在其自身最终回执到达前显式保持 `PENDING`。
+  - **最新已结单合流检查点**：**`a1f288b8 + 271d2331`**（**`msg_5e06516a7c03` / `#52 e767-e768`**，接替原 `msg_a1935216a396` / `#52 e743`：`107 BE + 266 FE = 373` 条不相交路径、`5,137` 文件，组装/静态/定向 BE `128/130`/FE `609/609`、`393` lint、`3/3` 构建/精确冻结 `28/33` 契约 `22/22` 生产者、`30` 项 Node 断言 ALL PASS；**显式保留原始严格离线全量 SQLite 失败明细**：`7,512` 发现 / `7,347` 执行 / `677` 失败 / `417` 错误 / `2,005` 跳过，与前轮 **`msg_ab8950b0be64` / `#52 e751`** 仅作计数对比 `949->949` 冻结、`0->0` 非冻结业务失败、`89->89` 沙箱 `LiveServer` `PermissionError`，以及 `165` 未执行测试体 `UNVERIFIED`）；
+  - **前轮已清洗参考检查点**：`a3cbeb7d + 7ca00d05`（**`msg_ab8950b0be64` / `#52 e751`**，含 Chrome 首次结账+重试与 People Chrome `2/2` 及 `3` 项通知预绑定重跑 `3/3 PASS`）；
+  - **下一轮合流计划**：将在 **`a1f288b8` + 成员设置窄修（`xa-52-member-settings-draft`）验收后的前端末端**上执行。
 - **当前在研与紧接排队事项**：
-  - **进行中（Slot 2）**：**`xa-52-p2-operations`**（`dispatch:ctx_6c5f8872b294`，基于已通过 QA 的 **`d09360eb`**）— **P2 `Operations.tsx`**（3,924L）边界拆分：除 `#52 e721` / `e722`（`ClaimsPage` 筛选与独立 feed 授权边界）与 `d09360eb` 预填行为外，**P2 拆分验证计划正式纳入**：setup-isolated 后端与依赖所有权 **`#52 e752`**（路由/权限外壳、`ClaimsPage` 查询/详情/草稿、process 上的 **`expected_details`** / **`expected_status`** / **`expected_terms`** 与 tag 动作上的 **`expected_tag`**〔`Operations` 无 `expected_version` 字段〕、**`3` 处 `MutationInline` 调用方**；其受限后端预绑定监听与过期状态 `409` 详情观察独立于合流门禁与浏览器基线保留）及 P2 草稿持久化 **`#52 e755`**；
+  - **进行中（Slot 2）**：**`xa-52-member-settings-draft`**（`dispatch:ctx_3cef51443ac2`，基于已通过 QA 的 **`0ff70ecd`**）— 成员设置 `#operation-birthday` 草稿窄修（关联 **`#52 e769` / `#52 e770` / `#52 e780`**；修补 `0ff70ecd` 原样保留的既有 `#operation-birthday` 草稿缺陷 `#52 e769`，并落地 `#52 e770` 快照绑定正向 Chrome/Django 验证闭环）；
   - **紧接排队（P3–P4 实测基线与独立候选）**：
-    1. **P3 `Catalog.tsx`**（4,706L）：除 `#52 e686` 10 值 + 2 类型导出外，保留 **`#52 e725`**（`/promotions` 精确路由与审核状态所有权基线）；
-    2. **P4 `boss/community.tsx`**（1,915L）：保留 **`#52 e728`**（9 条 Boss 社区路由读取）及紧邻 P4 的独立候选 **`#52 e732`**（受限抽奖标记修复，**与 P4 页面拆分保持区分**）。（完整边界详见 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) 第 3 节）。
+    1. **P3 `Catalog.tsx`**（4,706L）：除 `#52 e686` 10 值 + 2 类型导出与 **`#52 e725`**（`/promotions` 精确路由与审核状态所有权基线）外，纳入 **`#52 e773`**（`d09360eb + a1f288b8` 上 `ServicesPage` Chrome/Django 基线：`25` GET / `0` 写）、**`#52 e775`**（可丢弃 Catalog 实证与 P3 范围核定的 **`16` 个实际 Catalog 调用方文件**）；**`#52 e774`**（已复现的玩法筛选选中遮蔽）**独立排队于保持行为不变的 P3 结构拆分之外**；
+    2. **P4 `boss/community.tsx`**（1,915L）：保留 **`#52 e728`**（9 条 Boss 社区路由读取）、紧邻 P4 的独立候选 **`#52 e732`**（受限抽奖标记修复，**与 P4 页面拆分保持区分**），以及 P4 浏览器矩阵中**分列记录**的 **`#52 e762`**（真实单抽提交、响应丢失重载及同 ID 重试返回相同结果：`1` 次抽奖 / `1` 个批次 / `1000->900` 扣减 / `1` 份奖品）与 **`#52 e781`**（十连抽提交、响应丢失与同 ID 重放、有序抽取及单批次保底末抽奖励）。（完整边界详见 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) 第 3 节）。
 - **合并、推送与发布门禁**：在未满足下列条件前，**禁止**跨谱系执行 `git merge`、`git push`、提 PR 或部署（`#38` 维持 `Canceled`）：
-  1. 收回 `a1f288b8 + 271d2331` 合流 QA（`msg_a1935216a396`）的最终裁决，并在 Slot 2 P2 `Operations.tsx`（`xa-52-p2-operations` · `ctx_6c5f8872b294`）通过独立 QA 后，基于届时已验收后端末端（**`a1f288b8`**）与已验收前端末端运行后续一次性零引用变更全量合流预演；
-  2. 显式记录与复核未覆盖环境（`a1f288b8` 在 macOS 本地未验的 WSL/Docker 容器启动器、`a3cbeb7d + 7ca00d05` `#52 e751` 中标为 `UNVERIFIED` 的受沙箱阻断 `LiveServer` 覆盖 / 合流快照真实 MySQL 与 Redis / 远端 GitHub Actions 与 Node 22、`a3cbeb7d` `13306` 端口与 `deploy/local-validation.sh:67-70` 配置对齐、另一种混合并发交错、`#52 e752` 受限后端预绑定监听与过期状态 `409` 详情观察之独立边界、5 项遗留政策假设、`D-01`..`D-09`、`admin/Orders.tsx` `enumLabel` 文案评审）；
+  1. 在活跃 Slot 2 `xa-52-member-settings-draft`（`ctx_3cef51443ac2`）通过独立 QA 后，基于 **`a1f288b8`** 与**成员设置窄修验收后的前端末端**执行下一轮一次性零引用变更全量合流检查点；
+  2. 显式记录与复核未覆盖环境（`a1f288b8` 在 macOS 本地未验的 WSL/Docker 容器启动器、`a1f288b8 + 271d2331` `#52 e767-e768` 与 `a3cbeb7d + 7ca00d05` `#52 e751` 中标为 `UNVERIFIED` 的 `165` 未执行测试体 / 受沙箱阻断 `LiveServer` 覆盖 / 合流快照真实 MySQL 与 Redis / 远端 GitHub Actions 与 Node 22、`a3cbeb7d` `13306` 端口与 `deploy/local-validation.sh:67-70` 配置对齐、另一种混合并发交错、`#52 e752` 受限后端预绑定监听与过期状态 `409` 详情观察之独立边界、5 项遗留政策假设、`D-01`..`D-09`、`admin/Orders.tsx` `enumLabel` 文案评审）；
   3. 由仓库 **Owner 显式批准**后，再按 [AGENTS.md](../../../AGENTS.md#分支与合并) 流程执行合并与推送。
