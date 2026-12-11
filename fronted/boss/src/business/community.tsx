@@ -1694,7 +1694,7 @@ export function LotteryPage() {
           <>
             <Panel title={campaign.name || "当前活动"} className="boss-lottery-campaign"><div className="boss-lottery-account"><div><span>可用积分</span><strong>{load.data?.points.points}<small>积分</small></strong></div><div><span>今日剩余</span><strong>{campaign.daily_remaining == null ? "按活动规则" : campaign.daily_remaining}<small>次</small></strong></div></div>
               <div
-                className={`boss-lottery-stage${phase === "summon" ? "is-spinning" : ""}${reduceMotion ? "is-reduced" : ""}`}
+                className={`boss-lottery-stage${phase === "summon" ? " is-spinning" : ""}${reduceMotion ? " is-reduced" : ""}`}
               >
                 <LotteryWheel
                   prizes={
@@ -1858,7 +1858,7 @@ export function LotteryPage() {
             <div className="boss-lottery-result-grid">
               {rows(result.draws).map((item, index) => (
                 <article
-                  className={`boss-lottery-result-card${index < revealed ? "is-revealed" : "is-concealed"}`}
+                  className={`boss-lottery-result-card${index < revealed ? " is-revealed" : " is-concealed"}`}
                   key={item.id}
                   aria-label={
                     index < revealed
