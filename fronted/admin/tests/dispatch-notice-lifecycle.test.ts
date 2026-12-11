@@ -4,188 +4,11 @@ import { after, afterEach, test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { StrictMode, act, createElement, useState } from "react"
 import { createServer } from "vite"
+import { createDomFixture, DomEvent } from "../../shared/tests/dom-fixture.ts"
 
 type MutationCallback = (records: unknown[]) => void
 
-class DomNode {
-  nodeType: number
-  ownerDocument: DomDocument
-  parentNode: DomNode | null = null
-  childNodes: DomNode[] = []
-  constructor(nodeType: number, ownerDocument: DomDocument) {
-    this.nodeType = nodeType
-    this.ownerDocument = ownerDocument
-  }
-  appendChild(child: DomNode) {
-    child.parentNode = this
-    this.childNodes.push(child)
-    this.ownerDocument.notifyObservers(this)
-    return child
-  }
-  insertBefore(child: DomNode, ref: DomNode | null) {
-    child.parentNode = this
-    if (!ref) return this.appendChild(child)
-    const index = this.childNodes.indexOf(ref)
-    if (index === -1) return this.appendChild(child)
-    this.childNodes.splice(index, 0, child)
-    this.ownerDocument.notifyObservers(this)
-    return child
-  }
-  removeChild(child: DomNode) {
-    const index = this.childNodes.indexOf(child)
-    if (index !== -1) this.childNodes.splice(index, 1)
-    child.parentNode = null
-    this.ownerDocument.notifyObservers(this)
-    return child
-  }
-  remove() {
-    this.parentNode?.removeChild(this)
-  }
-  get textContent(): string {
-    return this.childNodes.map((child) => child.textContent).join("")
-  }
-  set textContent(value: string) {
-    this.childNodes = value ? [new DomText(value, this.ownerDocument)] : []
-    this.ownerDocument.notifyObservers(this)
-  }
-}
-
-class DomText extends DomNode {
-  data: string
-  constructor(data: string, ownerDocument: DomDocument) {
-    super(3, ownerDocument)
-    this.data = data
-  }
-  override get textContent() {
-    return this.data
-  }
-  override set textContent(value: string) {
-    this.data = value
-  }
-  get nodeValue() {
-    return this.data
-  }
-  set nodeValue(value: string) {
-    this.data = String(value)
-  }
-}
-
-class DomComment extends DomNode {
-  data: string
-  constructor(data: string, ownerDocument: DomDocument) {
-    super(8, ownerDocument)
-    this.data = data
-  }
-  override get textContent() {
-    return ""
-  }
-}
-
-class DomEvent {
-  type: string
-  bubbles: boolean
-  cancelable: boolean
-  defaultPrevented = false
-  target: unknown = null
-  currentTarget: unknown = null
-  constructor(type: string, init: { bubbles?: boolean; cancelable?: boolean } = {}) {
-    this.type = type
-    this.bubbles = Boolean(init.bubbles)
-    this.cancelable = Boolean(init.cancelable)
-  }
-  preventDefault() {
-    this.defaultPrevented = true
-  }
-  stopPropagation() {}
-}
-
-type DomListener = (event: DomEvent) => void
-
-class DomElement extends DomNode {
-  tagName: string
-  style: Record<string, string> = {}
-  attributes = new Map<string, string>()
-  listeners = new Map<string, Set<DomListener>>()
-  constructor(tagName: string, ownerDocument: DomDocument) {
-    super(1, ownerDocument)
-    this.tagName = tagName.toUpperCase()
-  }
-  setAttribute(name: string, value: string) {
-    this.attributes.set(name, String(value))
-    this.ownerDocument.notifyObservers(this)
-  }
-  getAttribute(name: string) {
-    return this.attributes.get(name) ?? null
-  }
-  removeAttribute(name: string) {
-    this.attributes.delete(name)
-    this.ownerDocument.notifyObservers(this)
-  }
-  hasAttribute(name: string) {
-    return this.attributes.has(name)
-  }
-  get className() {
-    return this.attributes.get("class") ?? ""
-  }
-  set className(value: string) {
-    this.setAttribute("class", value)
-  }
-  getClientRects() {
-    if (this.attributes.has("hidden") || this.style.display === "none") return []
-    return [{ width: 100, height: 40 }]
-  }
-  addEventListener(type: string, listener: DomListener) {
-    const set = this.listeners.get(type) ?? new Set<DomListener>()
-    set.add(listener)
-    this.listeners.set(type, set)
-  }
-  removeEventListener(type: string, listener: DomListener) {
-    this.listeners.get(type)?.delete(listener)
-  }
-  dispatchEvent(event: DomEvent) {
-    event.target ??= this
-    let current: DomNode | null = this
-    while (current) {
-      if (current instanceof DomElement) {
-        event.currentTarget = current
-        for (const listener of current.listeners.get(event.type) ?? []) listener(event)
-      }
-      current = event.bubbles ? current.parentNode : null
-    }
-    return !event.defaultPrevented
-  }
-}
-
-function matchesSimpleSelector(element: DomElement, selector: string): boolean {
-  const parts = selector
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean)
-  return parts.some((part) => {
-    if (part.startsWith(".")) {
-      const targetClass = part.slice(1)
-      return element.className.split(/\s+/).includes(targetClass)
-    }
-    const attrMatches = Array.from(part.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g))
-    if (!attrMatches.length) return element.tagName.toLowerCase() === part.toLowerCase()
-    const tagPrefix = part.slice(0, part.indexOf("[")).trim()
-    if (tagPrefix && element.tagName.toLowerCase() !== tagPrefix.toLowerCase()) return false
-    return attrMatches.every(([, attrName, expected]) => {
-      if (expected === undefined) return element.hasAttribute(attrName)
-      return element.getAttribute(attrName) === expected
-    })
-  })
-}
-
-function collectMatching(root: DomNode, selector: string, out: DomElement[] = []): DomElement[] {
-  for (const child of root.childNodes) {
-    if (child instanceof DomElement) {
-      if (matchesSimpleSelector(child, selector)) out.push(child)
-      collectMatching(child, selector, out)
-    }
-  }
-  return out
-}
+const observers = new Set<FakeMutationObserver>()
 
 class FakeMutationObserver {
   callback: MutationCallback
@@ -195,67 +18,14 @@ class FakeMutationObserver {
   }
   observe() {
     this.observed = true
-    doc.observers.add(this)
+    observers.add(this)
   }
   disconnect() {
     this.observed = false
-    doc.observers.delete(this)
+    observers.delete(this)
   }
   takeRecords() {
     return []
-  }
-}
-
-class DomDocument extends DomNode {
-  documentElement: DomElement
-  body: DomElement
-  head: DomElement
-  defaultView: Record<string, unknown>
-  hidden = false
-  activeElement: DomElement
-  listeners = new Map<string, Set<DomListener>>()
-  observers = new Set<FakeMutationObserver>()
-  constructor(defaultView: Record<string, unknown>) {
-    super(9, null as unknown as DomDocument)
-    this.ownerDocument = this
-    this.defaultView = defaultView
-    this.documentElement = new DomElement("html", this)
-    this.head = new DomElement("head", this)
-    this.body = new DomElement("body", this)
-    this.documentElement.appendChild(this.head)
-    this.documentElement.appendChild(this.body)
-    this.activeElement = this.body
-  }
-  createElement(tagName: string) {
-    return new DomElement(tagName, this)
-  }
-  createElementNS(_ns: string, tagName: string) {
-    return new DomElement(tagName, this)
-  }
-  createTextNode(value: string) {
-    return new DomText(value, this)
-  }
-  createComment(value: string) {
-    return new DomComment(value, this)
-  }
-  querySelector(selector: string) {
-    return collectMatching(this.body, selector)[0] ?? null
-  }
-  querySelectorAll(selector: string) {
-    return collectMatching(this.body, selector)
-  }
-  addEventListener(type: string, listener: DomListener) {
-    const set = this.listeners.get(type) ?? new Set<DomListener>()
-    set.add(listener)
-    this.listeners.set(type, set)
-  }
-  removeEventListener(type: string, listener: DomListener) {
-    this.listeners.get(type)?.delete(listener)
-  }
-  notifyObservers(_target: DomNode) {
-    for (const observer of Array.from(this.observers)) {
-      if (observer.observed) observer.callback([])
-    }
   }
 }
 
@@ -288,90 +58,31 @@ class FakeWebSocket {
   }
 }
 
-function makeStorage() {
-  const map = new Map<string, string>()
-  return {
-    get length() {
-      return map.size
-    },
-    key: (index: number) => Array.from(map.keys())[index] ?? null,
-    getItem: (key: string) => map.get(key) ?? null,
-    setItem: (key: string, value: string) => {
-      map.set(key, String(value))
-    },
-    removeItem: (key: string) => {
-      map.delete(key)
-    },
-    clear: () => {
-      map.clear()
-    },
-  }
-}
+const fixture = await createDomFixture({
+  storage: true,
+  location: {
+    protocol: "http:",
+    hostname: "admin.xa.localhost",
+    host: "admin.xa.localhost",
+    port: "",
+    pathname: "/",
+    search: "",
+    hash: "#/dashboard",
+    href: "http://admin.xa.localhost/#/dashboard",
+  },
+  globals: {
+    MutationObserver: FakeMutationObserver,
+    WebSocket: FakeWebSocket,
+  },
+  onMutate: () => {
+    for (const observer of Array.from(observers)) {
+      if (observer.observed) observer.callback([])
+    }
+  },
+})
 
-const localStore = makeStorage()
-const sessionStore = makeStorage()
-const loc = {
-  protocol: "http:",
-  hostname: "admin.xa.localhost",
-  host: "admin.xa.localhost",
-  port: "",
-  pathname: "/",
-  search: "",
-  hash: "#/dashboard",
-  href: "http://admin.xa.localhost/#/dashboard",
-  assign() {},
-  replace() {},
-}
-const winListeners = new Map<string, Set<DomListener>>()
-const win: Record<string, unknown> = {
-  location: loc,
-  addEventListener(type: string, listener: DomListener) {
-    const set = winListeners.get(type) ?? new Set<DomListener>()
-    set.add(listener)
-    winListeners.set(type, set)
-  },
-  removeEventListener(type: string, listener: DomListener) {
-    winListeners.get(type)?.delete(listener)
-  },
-  dispatchEvent(event: DomEvent) {
-    for (const listener of winListeners.get(event.type) ?? []) listener(event)
-    return true
-  },
-  getComputedStyle: (element: DomElement) => ({
-    visibility: element.style.visibility || "visible",
-    getPropertyValue: () => "",
-  }),
-}
-const doc = new DomDocument(win)
-Object.assign(win, {
-  window: win,
-  self: win,
-  document: doc,
-  localStorage: localStore,
-  sessionStorage: sessionStore,
-  Node: DomNode,
-  Element: DomElement,
-  HTMLElement: DomElement,
-  HTMLIFrameElement: class extends DomElement {},
-  Event: DomEvent,
-  MutationObserver: FakeMutationObserver,
-  WebSocket: FakeWebSocket,
-})
-Object.defineProperties(globalThis, {
-  window: { configurable: true, value: win },
-  document: { configurable: true, value: doc },
-  localStorage: { configurable: true, value: localStore },
-  sessionStorage: { configurable: true, value: sessionStore },
-  location: { configurable: true, value: loc },
-  Node: { configurable: true, value: DomNode },
-  Element: { configurable: true, value: DomElement },
-  HTMLElement: { configurable: true, value: DomElement },
-  Event: { configurable: true, value: DomEvent },
-  MutationObserver: { configurable: true, value: FakeMutationObserver },
-  WebSocket: { configurable: true, value: FakeWebSocket },
-  getComputedStyle: { configurable: true, value: win.getComputedStyle },
-  IS_REACT_ACT_ENVIRONMENT: { configurable: true, value: true },
-})
+const doc = fixture.document
+const { flush, settle } = fixture
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const server = await createServer({
@@ -382,41 +93,30 @@ const server = await createServer({
   ssr: { noExternal: ["@xa/shared", "react-router", "sonner"] },
   server: { middlewareMode: true, watch: { ignored: ["**/*"] } },
 })
-after(() => server.close())
 
 const sharedMod = await server.ssrLoadModule("@xa/shared")
-const authMod = await server.ssrLoadModule("/src/lib/auth.ts")
 const notificationsMod = await server.ssrLoadModule("/src/components/Notifications.tsx")
 const { createStaffDispatchNotice } = await server.ssrLoadModule("/src/lib/staffDispatchNotice.ts")
 const { MemoryRouter, useLocation, useNavigate } = await server.ssrLoadModule("react-router")
 const { toast } = await server.ssrLoadModule("sonner")
-const { createRoot } = await import("react-dom/client")
 
 const originalFetch = globalThis.fetch
 const originalToastInfo = toast.info
 const originalToastDismiss = toast.dismiss
-const settle = () => new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 0))
-async function flush(ticks = 6) {
-  await act(async () => {
-    for (let i = 0; i < ticks; i++) await settle()
-  })
-}
 
-let activeClose: (() => Promise<void>) | null = null
+after(async () => {
+  await server.close()
+  await fixture.teardown()
+})
+
 afterEach(async () => {
-  await activeClose?.()
-  activeClose = null
+  await fixture.cleanup()
   globalThis.fetch = originalFetch
   toast.info = originalToastInfo
   toast.dismiss = originalToastDismiss
   sharedMod.clearSession("admin")
-  localStore.clear()
-  sessionStore.clear()
-  winListeners.clear()
-  doc.observers.clear()
-  doc.listeners.clear()
+  observers.clear()
   FakeWebSocket.instances = []
-  while (doc.body.childNodes.length) doc.body.removeChild(doc.body.childNodes[0])
 })
 
 function loginAdmin({
@@ -476,17 +176,14 @@ function mountNotifications({ strict = false }: { strict?: boolean } = {}) {
   let bumpUi: (() => void) | null = null
   let navigateTo: ((to: string) => void) | null = null
   let currentPath = ""
-  const authSnapshots: Array<{ auth: unknown; hasPerm: unknown }> = []
 
   function Probe() {
-    const auth = authMod.useAdminAuth()
     const navigate = useNavigate()
     const location = useLocation()
     const [tick, setTick] = useState(0)
     bumpUi = () => setTick((n) => n + 1)
     navigateTo = (to: string) => navigate(to)
     currentPath = `${location.pathname}${location.search}`
-    authSnapshots.push({ auth, hasPerm: auth.hasPerm })
     return createElement(
       "div",
       { "data-tick": String(tick) },
@@ -494,14 +191,7 @@ function mountNotifications({ strict = false }: { strict?: boolean } = {}) {
     )
   }
 
-  const container = doc.createElement("div")
-  doc.body.appendChild(container)
-  const root = createRoot(container as unknown as Element)
-  activeClose = async () => {
-    await act(async () => root.unmount())
-    container.remove()
-  }
-
+  const { container, render } = fixture.createMount()
   const tree = createElement(
     MemoryRouter,
     { initialEntries: ["/dashboard"] },
@@ -509,13 +199,7 @@ function mountNotifications({ strict = false }: { strict?: boolean } = {}) {
   )
   return {
     container,
-    authSnapshots,
-    render: async () => {
-      await act(async () => {
-        root.render(strict ? createElement(StrictMode, null, tree) : tree)
-      })
-      await flush()
-    },
+    render: () => render(strict ? createElement(StrictMode, null, tree) : tree),
     bumpUi: async () => {
       await act(async () => {
         bumpUi?.()
