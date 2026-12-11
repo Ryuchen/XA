@@ -325,7 +325,7 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **父提交（Base SHA）** | `b99a2760516a5e6159fa257dec0f293ebf698e3c`（`b99a2760`） |
 | **独立 QA 回执** | **PASS** — `msg_9160e94eeb1e`（`#52 e656`，`/tmp/xa-52-checkout-cycle-qa.CjzySeOz/`） |
 | **变更与非运行时环台账** | 合计改动 **3 个文件**（`+719/-3`）：`boss/src/App.tsx`、`boss/src/business/commerce.tsx`、`shared/tests/runtime-dependency-cycles.test.ts`。<br>*依赖台账精准标注*：`admin` 内保留未改的 2 处循环（`SearchableSelect/business` 与 `PlatformPassRepaymentActions/PlatformPassRepaymentRead`）属于 **type-only-return（仅类型返回）非运行时环**，单独评估、**不标记为运行时循环**。 |
-| **独立 QA 验证与守卫边界** | 扫描 **343 个文件 / 1,583 条静态运行时边**，**0 运行时 SCC 环**；变更植入（mutation）破坏证明通过；真实 Chrome 158 + Django `45fad905` 报价（quote）与解析（resolve）冒烟 PASS（0 次浏览器创建写入）。<br>*显式守卫演进边界*：`d2d13c81` 当时仅强制检查**静态 import 边**（并对当时 3 处字面量 `import()` 单独扫描确认 0 循环）；**随后 `27072a2d` 已引入共享 TS AST 图引擎 `ts-module-graph.ts`，使 `runtime-dependency-cycles.test.ts` 与页面边界守卫现均已同时捕获静态边与字面量 `import()` 运行时循环**（仅非常量动态 `import(expr)` 仍在静态 AST 解析之外）。 |
+| **独立 QA 验证与守卫边界** | 扫描 **343 个文件 / 1,583 条静态运行时边**，**0 运行时 SCC 环**；变更植入（mutation）破坏证明通过；真实 Chrome 158 + Django `45fad905` 报价（quote）与解析（resolve）冒烟 PASS（0 次浏览器创建写入）。<br>*历史局限与 `27072a2d` 取代说明*：**仅限静态依赖边**属于 **`d2d13c81` 当时的历史检验结果**（当时对 3 处字面量 `import()` 仅作单独扫描确认 0 循环，未来动态环不在该静态守卫内）；**该局限已于 `27072a2d` 明确被取代（superseded）**——据 `msg_f29bc09e9377`，借助共享 `ts-module-graph.ts`，**页面边界守卫与工作区依赖守卫现双双拦截由可解析字符串字面量 `import()` 调用引入的运行时循环**，目前**仅计算型 / 非字面量动态 `import(expr)`** 仍处于静态图解析范围之外。 |
 
 #### Frontend-15（Done+QA）：管理端 `Notifications.tsx` 最小收窄（`4309c3b8`）
 
@@ -344,7 +344,7 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **父提交（Base SHA）** | `4309c3b81130e0f21357ae1099774909555e17f2`（`4309c3b8`） |
 | **独立 QA 回执** | **PASS** — `msg_f29bc09e9377`（`/tmp/xa-52-page-boundary-qa.3Ul92giE/`） |
 | **变更内容** | 仅改动 **8 个测试文件**（`+1260/-631`），**零生产代码、零依赖、零 ESLint 基线变更**；抽取共享 TS AST 模块图引擎 `ts-module-graph.ts` 并与 `runtime-dependency-cycles.test.ts` 协同，以路由门面 / 公共导出 / 依赖边界守卫替代 admin Support/Financials/Orders 与 provider Orders 测试中脆性的 `readdirSync`/`deepEqual` 私有文件清单断言。 |
-| **独立 QA 实测结果** | - **全量门禁**：**4/4** typecheck、**396/396** lint、**597/597** 单测、**3/3** 构建均 PASS；<br>- **行为等价**：全部 **14 项**既有非结构测试及 **143 条**断言逐字节一致；<br>- **双向变异证明**：正向变异（嵌套私有 `.ts`/`.tsx` 辅助模块）**6/6** 通过；**6 项**负向变异全部拒止（包含门面膨胀、缺失导出、直接静态/动态私有导入、静态运行时循环，以及**字面量 `import()` 运行时循环——两类守卫现均已拦截**）。 |
+| **独立 QA 实测结果** | - **全量门禁**：**4/4** typecheck、**396/396** lint、**597/597** 单测、**3/3** 构建均 PASS；<br>- **行为等价**：全部 **14 项**既有非结构测试及 **143 条**断言逐字节一致；<br>- **双向变异证明**：正向变异（嵌套私有 `.ts`/`.tsx` 辅助模块）**6/6** 通过；**6 项**负向变异全部拒止（包含门面膨胀、缺失导出、直接静态/动态私有导入、静态运行时循环，以及**通过可解析字符串字面量 `import()` 形成的运行时循环——页面边界与工作区依赖两类守卫现已双双拒止**，仅计算型/非字面量动态 `import(expr)` 留在静态图之外）。 |
 
 #### Frontend-17（In-Progress / Pending-QA）：仅测试 DOM-Shim 去重（`xa-52-test-dom-fixture`）
 

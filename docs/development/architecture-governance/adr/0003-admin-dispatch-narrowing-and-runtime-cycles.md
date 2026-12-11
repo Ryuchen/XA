@@ -22,7 +22,7 @@
 
 ### (b) 区分「运行时 SCC 环」与「仅类型返回（type-only-return）环」
 
-- **运行时循环消除（`Ryuchen/xa-52-boss-checkout-cycle @ d2d13c81`，`#52 e656` 独立 QA PASS；并在 `27072a2d` 升级双端字面量 `import()` 拦截）**：通过调整 `boss/src/App.tsx` 与 `boss/src/business/commerce.tsx` 边界并在 `shared/tests/runtime-dependency-cycles.test.ts` 加单向依赖守卫，`d2d13c81` 已获 **独立 QA PASS**（`msg_9160e94eeb1e`，`/tmp/xa-52-checkout-cycle-qa.CjzySeOz/`：343 文件 / 1,583 静态运行时边 / 0 运行时 SCC、变异证明通过、Chrome 158 + Django `45fad905` 冒烟 PASS）。随后 **`27072a2d`**（`msg_f29bc09e9377`）引入共享 TS AST 图引擎 `ts-module-graph.ts`，使 `runtime-dependency-cycles.test.ts` 与页面边界守卫**现均已同时拦截静态依赖边与字面量 `import()` 运行时环**（仅非常量动态 `import(expr)` 仍在静态 AST 解析之外）。
+- **运行时循环消除（`Ryuchen/xa-52-boss-checkout-cycle @ d2d13c81`，`#52 e656` 独立 QA PASS；仅静态局限已由 `27072a2d` 取代）**：通过调整 `boss/src/App.tsx` 与 `boss/src/business/commerce.tsx` 边界并在 `shared/tests/runtime-dependency-cycles.test.ts` 加单向依赖守卫，`d2d13c81` 已获 **独立 QA PASS**（`msg_9160e94eeb1e`，`/tmp/xa-52-checkout-cycle-qa.CjzySeOz/`：343 文件 / 1,583 静态运行时边 / 0 运行时 SCC、变异证明通过、Chrome 158 + Django `45fad905` 冒烟 PASS）。该版本当时对 3 处字面量 `import()` 仅作单独扫描、不拦截未来动态环，这一**“仅静态边”局限作为 `d2d13c81` 历史实证予以保留，并已在 `27072a2d`（`msg_f29bc09e9377`）明确被取代（superseded）**：借助共享 `ts-module-graph.ts`，**页面边界守卫与工作区依赖守卫现双双拒止由可解析字符串字面量 `import()` 调用产生的运行时循环**，目前仅**计算型 / 非字面量动态 `import(expr)`** 仍处于静态图解析之外。
 - **非运行时类型环单列台账**：`admin` 内的 `SearchableSelect/business` 与 `PlatformPassRepaymentActions/PlatformPassRepaymentRead` 属于 **type-only-return**（编译擦除后无运行时互相引用），在依赖台账中显式标注为**非运行时环**、单独评估，不贴「运行时环」标签，也不强行混入本轮运行期去环切片。
 
 ## 被否决的方案
