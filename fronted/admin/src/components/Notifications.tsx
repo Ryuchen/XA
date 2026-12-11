@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router"
-import { useRealtime } from "@xa/shared"
+import { getStoreSlug, useRealtime } from "@xa/shared"
 import { ClipboardList, ChevronRight, Volume2, VolumeX } from "@/components/ui/icons"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -94,6 +94,18 @@ class NoticeSound {
 export default function Notifications() {
   const auth = useAdminAuth()
   const navigate = useNavigate()
+  const navigateRef = useRef(navigate)
+  useEffect(() => {
+    navigateRef.current = navigate
+  }, [navigate])
+  const hasToken = Boolean(auth.token)
+  const canViewOrders = auth.hasPerm("order:view")
+  const canDispatch = hasToken && canViewOrders && auth.hasPerm("order:dispatch")
+  const sessionRevision = auth.revision
+  const accountId = auth.profile?.id ?? ""
+  const storeSlug = getStoreSlug()
+  const scopeKey = `${storeSlug}:${String(accountId)}:${sessionRevision}`
+  const scopeRef = useRef(scopeKey)
   const sounds = useMemo(
     () => ({
       dispatch: new NoticeSound("xa_admin_dispatch_sound"),
@@ -109,6 +121,7 @@ export default function Notifications() {
     status: "idle",
     count: null,
   })
+  const dispatchRef = useRef<ReturnType<typeof createStaffDispatchNotice> | null>(null)
   const chats = useRef<{
     toast: string | number
     sessions: Set<number>
@@ -116,53 +129,51 @@ export default function Notifications() {
   const seenChats = useRef(new Set<number>())
   const seenPool = useRef(new Set<string>())
   // 清理时按 ref 对象清空当前集合，不依赖 effect 建立时的快照。
-  const dispatch = useMemo(
-    () =>
-      createStaffDispatchNotice({
-        session: () => auth.revision,
-        allowed: () =>
-          !!auth.token && auth.hasPerm("order:view") && auth.hasPerm("order:dispatch"),
-        blocked: () =>
-          Array.from(
-            document.querySelectorAll<HTMLElement>(
-              '[role="dialog"], [role="alertdialog"]'
-            )
-          ).some(
-            (element) =>
-              element.getClientRects().length > 0 &&
-              getComputedStyle(element).visibility !== "hidden"
-          ),
-        // 用入口闭包里的登录信息判断取单权限，不在调用时读渲染期的 ref。
-        retrieve: async (id) =>
-          auth.hasPerm("order:view")
-            ? (await request<NoticeOrder>({ url: `/orders/${id}/` })).data
-            : (undefined as unknown as NoticeOrder),
-        listPending: async () =>
-          auth.hasPerm("order:view")
-            ? (
-                await request<{ list: NoticeOrder[]; total: number; staff_queue_needs_review?: boolean }>({
-                  url: "/orders/",
-                  params: { actionable_staff: "1", page: 1, page_size: 1 },
-                })
-              ).data
-            : (undefined as unknown as { list: NoticeOrder[]; total: number; staff_queue_needs_review?: boolean }),
-        queue: (status, count) => setQueue({ status, count }),
-        show: (open, closed) => {
-          sounds.dispatch.play()
-          const id = toast.info("客服待派订单", {
-            description: "有订单需要客服指派，请查看待派列表。",
-            duration: 8000,
-            action: { label: "查看待派", onClick: open },
-            onDismiss: closed,
-            onAutoClose: closed,
-          })
-          return { close: () => toast.dismiss(id) }
-        },
-        open: () => navigate("/orders?actionable_staff=1"),
-      }),
-    [navigate, sounds, auth]
-  )
+  // 控制器仅随会话/门店/账号/派单权限原语变化重建，避免队列刷新、提示音切换或路由跳转触发重置循环。
   useEffect(() => {
+    scopeRef.current = scopeKey
+    const dispatch = createStaffDispatchNotice({
+      session: () => sessionRevision,
+      allowed: () => canDispatch && scopeRef.current === scopeKey,
+      blocked: () =>
+        Array.from(
+          document.querySelectorAll<HTMLElement>(
+            '[role="dialog"], [role="alertdialog"]'
+          )
+        ).some(
+          (element) =>
+            element.getClientRects().length > 0 &&
+            getComputedStyle(element).visibility !== "hidden"
+        ),
+      // 用入口闭包里的登录信息判断取单权限，不在调用时读渲染期的 ref。
+      retrieve: async (id) =>
+        canViewOrders
+          ? (await request<NoticeOrder>({ url: `/orders/${id}/` })).data
+          : (undefined as unknown as NoticeOrder),
+      listPending: async () =>
+        canViewOrders
+          ? (
+              await request<{ list: NoticeOrder[]; total: number; staff_queue_needs_review?: boolean }>({
+                url: "/orders/",
+                params: { actionable_staff: "1", page: 1, page_size: 1 },
+              })
+            ).data
+          : (undefined as unknown as { list: NoticeOrder[]; total: number; staff_queue_needs_review?: boolean }),
+      queue: (status, count) => setQueue({ status, count }),
+      show: (open, closed) => {
+        sounds.dispatch.play()
+        const id = toast.info("客服待派订单", {
+          description: "有订单需要客服指派，请查看待派列表。",
+          duration: 8000,
+          action: { label: "查看待派", onClick: open },
+          onDismiss: closed,
+          onAutoClose: closed,
+        })
+        return { close: () => toast.dismiss(id) }
+      },
+      open: () => navigateRef.current("/orders?actionable_staff=1"),
+    })
+    dispatchRef.current = dispatch
     const unlock = () => {
       void sounds.dispatch.unlock()
       void sounds.chat.unlock()
@@ -191,6 +202,7 @@ export default function Notifications() {
         document.removeEventListener(event, unlock, true)
       observer.disconnect()
       dispatch.reset()
+      if (dispatchRef.current === dispatch) dispatchRef.current = null
       if (chats.current) toast.dismiss(chats.current.toast)
       chats.current = null
       // 清空的是 ref 指向的当前集合，与 effect 建立时的快照无关，因此不需要补依赖。
@@ -203,13 +215,13 @@ export default function Notifications() {
     }
     // 卸载时清空当前已提醒集合，供重新挂载后重新提醒；这里只改 ref 自身，与 effect 建立时的快照无关，
     // 因此下面两个“ref 值在 cleanup 时可能已变化”的提示在本处是误报。
-  }, [dispatch, sounds])
+  }, [sounds, scopeKey, sessionRevision, canViewOrders, canDispatch])
   useRealtime(
     "admin",
     (event) => {
       if (event.type === "order_status_update")
-        void dispatch.receive(event.data)
-      if (event.type === "reconnected") void dispatch.reconcile()
+        void dispatchRef.current?.receive(event.data)
+      if (event.type === "reconnected") void dispatchRef.current?.reconcile()
       if (!auth.hasPerm("chat:view")) return
       if (event.type !== "chat_message" && event.type !== "chat_session_update") return
       const data = event.data,
