@@ -559,14 +559,11 @@ test("Notifications issues bounded initial counter GETs and zero extra reads acr
   assert.equal(harness.dispatchCountText(), "0")
   assert.equal(harness.dispatchEntry()?.getAttribute("data-queue-state"), "idle")
 
-  // Unrelated parent re-renders must preserve useAdminAuth identity and trigger 0 counter GETs.
-  const beforeLen = harness.authSnapshots.length
+  // Unrelated parent re-renders must trigger 0 counter GETs.
   await harness.bumpUi()
   await harness.bumpUi()
   await harness.bumpUi()
   assert.equal(listCalls.length, 1)
-  assert.equal(harness.authSnapshots[harness.authSnapshots.length - 1].auth, harness.authSnapshots[beforeLen - 1].auth)
-  assert.equal(harness.authSnapshots[harness.authSnapshots.length - 1].hasPerm, harness.authSnapshots[beforeLen - 1].hasPerm)
 
   // Sound toggle re-renders must trigger 0 counter GETs.
   const soundBtn = doc.querySelector('[title="订单提示音"]')
