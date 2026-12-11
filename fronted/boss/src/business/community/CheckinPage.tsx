@@ -54,16 +54,7 @@ export function CheckinPage() {
     return () => { active.current = false }
   }, [requestScope])
   const [recovery, setRecovery] = useState<{ scope: string; intent: Intent | null }>({ scope: "", intent: null })
-  const stored = recovery.scope === scope ? recovery.intent : scope ? readIntent(scope) : null
-  function matchesCalendar(intent: Intent) {
-    if (intent.blocked) return true
-    if (!calendar || intent.path !== "/users/checkin/" || intent.payload.account_business_cycle !== cycle) return false
-    const day = Number(intent.payload.day || calendar.today)
-    const expectedDate = [calendar.year, calendar.month, day].map(value => String(value).padStart(2, "0")).join("-")
-    return Number.isSafeInteger(day) && day > 0 && day <= calendar.days_in_month &&
-      (!intent.payload.day || day < calendar.today) && intent.payload.expected_date === expectedDate
-  }
-  const pending = stored && matchesCalendar(stored) ? stored : null
+  const pending = recovery.scope === scope ? recovery.intent : scope ? readIntent(scope) : null
   const busyRef = useRef(false)
   const checked: number[] = calendar?.checked_days || [], available: number[] = calendar?.makeup_available_days || [], blanks = calendar ? new Date(calendar.year, calendar.month - 1, 1).getDay() : 0
   const spendMissing = calendar ? Math.max(0, calendar.daily_spend_required - calendar.today_spend) : 0
@@ -72,7 +63,7 @@ export function CheckinPage() {
     : "未达到签到门槛"
   const locked = busy || refreshing || load.loading || !!load.error || !!issue || !!pending || !scope
   async function send(original: Intent) {
-    if (busyRef.current || !scope || original.blocked || !matchesCalendar(original)) return
+    if (busyRef.current || !scope || original.blocked || original.path !== "/users/checkin/" || original.payload.account_business_cycle !== cycle) return
     const originalScope = requestScope, current = () => active.current && requestScopeRef.current === originalScope
     busyRef.current = true
     setBusy(true)
@@ -105,7 +96,7 @@ export function CheckinPage() {
   async function submit(day?: number) {
     if (busyRef.current || locked || !calendar) return
     const previous = readIntent(scope)
-    if (previous && matchesCalendar(previous)) { setRecovery({ scope, intent: previous }); return }
+    if (previous) { setRecovery({ scope, intent: previous }); return }
     if (day ? !available.includes(day) || !calendar.makeup_cards : calendar.today_checked || !calendar.today_eligible) return
     const expected_date = [calendar.year, calendar.month, day ?? calendar.today]
       .map(value => String(value).padStart(2, "0")).join("-")
