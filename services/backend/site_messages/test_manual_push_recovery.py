@@ -266,6 +266,11 @@ class ManualPushStoreIsolationTest(TestCase):
     def test_same_numeric_campaign_account_and_request_ids_stay_store_local(self):
         stores = [resolve_store(), xinan_store()]
         staged = []
+        original_get_or_create = ManualMessageCampaign.objects.get_or_create
+
+        def staged_get_or_create(*, defaults=None, **kwargs):
+            return original_get_or_create(defaults={**(defaults or {}), 'id': 90003}, **kwargs)
+
         for store in stores:
             with store_context(store):
                 creator = ClubAccount.objects.create_account(username='same-creator',
@@ -274,11 +279,18 @@ class ManualPushStoreIsolationTest(TestCase):
                     account_no='XA900000000002', account_type='BOSS', id=90002)
                 digest = fingerprint({'title': '双店隔离', 'preview': '', 'detail': '',
                                       'type': 'SYSTEM', 'selector': {'accounts': [account.pk]}})
-                campaign, created = stage_campaign(creator=creator, request_id='shared-request',
+                with patch.object(ManualMessageCampaign.objects, 'get_or_create', side_effect=staged_get_or_create):
+                    campaign, created = stage_campaign(creator=creator, request_id='shared-request',
+                        digest=digest, title='双店隔离', preview='', detail='', message_type='SYSTEM',
+                        selector={'accounts': [account.pk]},
+                        account_cycles={account.pk: (account.business_cycle, account.account_type)})
+                self.assertTrue(created)
+                replayed, replay_created = stage_campaign(creator=creator, request_id='shared-request',
                     digest=digest, title='双店隔离', preview='', detail='', message_type='SYSTEM',
                     selector={'accounts': [account.pk]},
                     account_cycles={account.pk: (account.business_cycle, account.account_type)})
-                self.assertTrue(created)
+                self.assertFalse(replay_created)
+                self.assertEqual(replayed.pk, campaign.pk)
                 staged.append((store, campaign, account))
         self.assertEqual(staged[0][1].pk, staged[1][1].pk)
         self.assertEqual(staged[0][2].pk, staged[1][2].pk)

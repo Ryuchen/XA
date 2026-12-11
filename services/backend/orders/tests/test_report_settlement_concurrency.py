@@ -1,21 +1,25 @@
-from datetime import timedelta
-from django.utils import timezone
 """Use real row locks to arbitrate final report approval against duplicate approval/refund."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from threading import Barrier
 import tempfile
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.db import close_old_connections, connections
 from django.test import TransactionTestCase, override_settings, skipUnlessDBFeature
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from club_accounts.tokens import issue_account_tokens
-from orders.models import Order, OrderProvider
-from orders.tests.factories import make_console_user, make_order, make_provider, make_service, make_user, make_wallet
-from orders.tests.test_release_flow import screenshot
-from wallet.models import ProviderReport, ProviderReportImage, Transaction, Wallet
+from engagement.models import ClubOperationConfig
+from orders.models import Order
+from orders.tests.factories import make_console_user, make_provider, make_service, make_user
+from orders.tests.test_release_flow import screenshot, settlement_time
+from support.models import SupportContactCard
+from wallet.models import ProviderReport, Transaction, Wallet
+from wallet.services import get_wallet
 
 
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, ORDER_SETTLEMENT_MODE='REPORT_APPROVAL', REQUIRE_ORDER_EVIDENCE_IMAGES=True)
@@ -26,8 +30,10 @@ class ReportSettlementConcurrencyTest(TransactionTestCase):
         self.addCleanup(media.cleanup)
         self.enterContext(override_settings(MEDIA_ROOT=media.name))
         self.enterContext(patch('console.views_orders.notify_order_update'))
-        self.boss, self.provider = make_user(), make_provider()
-        admin = make_console_user(['order:refund', 'report:audit'])
+        suffix = uuid4().hex
+        self.boss = make_user()
+        self.provider = make_provider(deposit_paid=40000, wechat_avatar_legacy_exempt=True)
+        admin = make_console_user(['wallet:recharge', 'order:refund', 'report:audit'])
         accounts = {user.pk: get_or_create_account_for_legacy_user(user) for user in (self.boss, self.provider, admin)}
         membership = admin.admin_membership
         membership.account = accounts[admin.pk]
@@ -35,24 +41,76 @@ class ReportSettlementConcurrencyTest(TransactionTestCase):
         profile = self.provider.escort_profile
         profile.account = accounts[self.provider.pk]
         profile.save(update_fields=['account'])
-        self.token, _ = issue_account_tokens(accounts[admin.pk])
-        make_wallet(self.boss, balance=90000)
-        self.order = make_order(
-            self.boss, service=make_service(price=10000), provider=self.provider,
-            customer_account=accounts[self.boss.pk], provider_account=accounts[self.provider.pk],
-            status=Order.Status.COMPLETED, payment_status=Order.PaymentStatus.PAID, completed_at=timezone.now(),
-            amount=10000, commission_rate=20, provider_income=8000, shop_income=2000,
+        provider_account = accounts[self.provider.pk]
+        provider_account.openid = f'report-concurrency-{suffix}'
+        provider_account.is_openid_bound = True
+        provider_account.save(update_fields=['openid', 'is_openid_bound'])
+        get_wallet(user=self.provider, account=provider_account)
+        tokens = {user.pk: issue_account_tokens(accounts[user.pk])[0] for user in (self.boss, self.provider, admin)}
+        self.token = tokens[admin.pk]
+
+        def post_ok(user, path, payload=None, *, format='json'):
+            client = APIClient()
+            client.credentials(HTTP_AUTHORIZATION='Bearer ' + tokens[user.pk])
+            response = client.post(path, payload or {}, format=format)
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data['code'], 0, response.data)
+            return response.data.get('data')
+
+        service = make_service(price=10000, commission_rate=20)
+        ClubOperationConfig.objects.get_or_create(pk=1)
+        card = SupportContactCard.objects.create(
+            name='负责客服',
+            staff_account=accounts[admin.pk],
+            wecom_corp_id='wwtest',
+            wecom_service_url='https://work.weixin.qq.com/kfid/kf-test',
         )
-        OrderProvider.objects.create(
-            order=self.order, provider=self.provider, provider_account=accounts[self.provider.pk],
-            settlement_base=10000, commission_rate=20, provider_income=8000,
+        post_ok(
+            admin,
+            '/api/admin/wallets/recharge/',
+            {
+                'account_id': accounts[self.boss.pk].pk,
+                'amount': 100000,
+                'gift_amount': 0,
+                'trade_no': f'race-receipt-{suffix}',
+                'proof_image': screenshot(),
+                'client_request_id': f'race-recharge-{suffix}',
+            },
+            format='multipart',
         )
-        self.report = ProviderReport.objects.create(
-            order=self.order, provider=self.provider, provider_account=accounts[self.provider.pk],
-            game_name='并发结算验收', amount=10000, status=ProviderReport.Status.PENDING, submitted_at=timezone.now(),
-            entry_image=screenshot(), completion_image=screenshot(),
+        order_data = post_ok(
+            self.boss,
+            '/api/orders/create/',
+            {
+                'service_id': service.pk,
+                'provider_id': provider_account.pk,
+                'support_contact_id': card.pk,
+                'client_request_id': f'race-order-{suffix}',
+            },
         )
-        ProviderReportImage.objects.create(report=self.report, image=screenshot())
+        self.order = Order.objects.get(pk=order_data['id'])
+        post_ok(
+            self.provider,
+            f'/api/orders/orders/{self.order.pk}/start/',
+            {'entry_image': screenshot()},
+            format='multipart',
+        )
+        post_ok(
+            self.provider,
+            f'/api/orders/orders/{self.order.pk}/complete/',
+            {'completion_image': screenshot()},
+            format='multipart',
+        )
+        self.report = ProviderReport.objects.get(order=self.order, provider=self.provider)
+        post_ok(
+            self.provider,
+            f'/api/wallet/reports/{self.report.pk}/images/',
+            {'kind': 'RESULT', 'image': screenshot()},
+            format='multipart',
+        )
+        post_ok(self.provider, f'/api/wallet/reports/{self.report.pk}/submit/')
+        self.order.refresh_from_db()
+        self.report.refresh_from_db()
 
     def race(self, requests, *, both_success_allowed=False):
         barrier = Barrier(2)
@@ -78,7 +136,7 @@ class ReportSettlementConcurrencyTest(TransactionTestCase):
         self.race([request, request])
         self.assertIsNone(self.order.settled_at)
         from engagement.confirmation import process_order
-        with patch('django.utils.timezone.now',return_value=timezone.now()+timedelta(hours=73)):
+        with settlement_time(timezone.now() + timedelta(hours=73)):
             process_order(self.order.pk)
         self.order.refresh_from_db()
         self.assertIsNotNone(self.order.settled_at)
