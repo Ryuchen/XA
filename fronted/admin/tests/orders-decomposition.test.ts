@@ -1,11 +1,12 @@
 import assert from "node:assert/strict"
-import { readdirSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { after, test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { createServer } from "vite"
+import { assertPageDecompositionBoundary } from "../../shared/tests/page-boundary-helper.ts"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const pagesDir = resolve(root, "src/pages")
@@ -32,48 +33,18 @@ const asideMod = await server.ssrLoadModule("/src/pages/orders/OrderDetailAside.
 const aftersaleLogsMod = await server.ssrLoadModule("/src/pages/orders/OrderAftersaleAndLogSections.tsx")
 const labelsMod = await server.ssrLoadModule("/src/lib/labels.ts")
 
-test("Orders.tsx stays a thin shell (<60 LOC) delegating to cohesive domain submodules", () => {
-  const source = readFileSync(resolve(pagesDir, "Orders.tsx"), "utf8")
-  const lines = source.trimEnd().split(/\r?\n/).length
-  assert.ok(lines < 60, `Expected Orders.tsx < 60 LOC, got ${lines}`)
-  assert.doesNotMatch(
-    source,
-    /export\s+(?:default\s+)?function\s+/,
-    "Orders.tsx should re-export decomposed modules rather than define components inline",
-  )
-
-  const files = readdirSync(ordersDir)
-    .filter((name) => name.endsWith(".ts") || name.endsWith(".tsx"))
-    .sort()
-  assert.deepEqual(files, [
-    "NegotiationCaseDialog.tsx",
-    "OrderAftersaleAndLogSections.tsx",
-    "OrderAssignDialog.tsx",
-    "OrderColumns.tsx",
-    "OrderDetailAside.tsx",
-    "OrderDetailDialog.tsx",
-    "OrderFiltersBar.tsx",
-    "OrderFulfillmentSections.tsx",
-    "OrderLifecycleActionDialog.tsx",
-    "OrderMoneyAndRefundSections.tsx",
-    "OrderSegmentReview.tsx",
-    "OrderTransferDialog.tsx",
-    "OrderTransferFormParts.tsx",
-    "OrdersPage.tsx",
-    "order-helpers.ts",
-    "order-transfer-helpers.ts",
-  ])
-
-  for (const name of ["Orders.tsx", ...files.map((f) => `orders/${f}`)]) {
-    const content = readFileSync(resolve(pagesDir, name), "utf8")
-    assert.equal(
-      /eslint-disable/.test(content),
-      false,
-      `${name} must not add eslint-disable suppressions`,
-    )
-    const loc = content.trimEnd().split(/\r?\n/).length
-    assert.ok(loc < 500, `Expected ${name} < 500 LOC, got ${loc}`)
-  }
+test("Orders.tsx stays a thin facade (<60 LOC) with isolated orders/* submodules (.ts/.tsx) and 0 cycles", () => {
+  const result = assertPageDecompositionBoundary({
+    facadeFile: resolve(pagesDir, "Orders.tsx"),
+    privateSubdir: ordersDir,
+    maxFacadeLoc: 60,
+    maxPrivateFileLoc: 500,
+    disallowEslintDisable: "all",
+    allowedSharedTypeModules: ["@xa/shared"],
+    expectedValueExports: ["default"],
+    expectedTypeExports: ["OrderStatus", "PaymentStatus"],
+  })
+  assert.ok(result.privateFiles.length > 0)
 })
 
 test("Orders.tsx preserves default export identity, @xa/shared contract, and status-log copy", () => {

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
-import { readdirSync, readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { after, test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { createServer } from "vite"
+import { assertPageDecompositionBoundary } from "../../shared/tests/page-boundary-helper.ts"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const pagesDir = resolve(root, "src/pages")
@@ -18,35 +18,16 @@ const server = await createServer({
 })
 after(() => server.close())
 
-test("Support.tsx stays a thin shell (<300 LOC) delegating to cohesive submodules", () => {
-  const supportSource = readFileSync(resolve(pagesDir, "Support.tsx"), "utf8")
-  const supportLines = supportSource.trimEnd().split(/\r?\n/).length
-  assert.ok(supportLines < 300, `Expected Support.tsx < 300 LOC, got ${supportLines}`)
-  assert.doesNotMatch(supportSource, /export function /, "Support.tsx should re-export decomposed modules rather than define pages inline")
-
-  const files = readdirSync(supportDir).filter((name) => name.endsWith(".tsx")).sort()
-  assert.deepEqual(files, [
-    "AuditionColumns.tsx",
-    "AuditionDialogs.tsx",
-    "AuditionsPage.tsx",
-    "ChatConversationPane.tsx",
-    "ChatPage.tsx",
-    "ChatSessionList.tsx",
-    "EvaluationsPage.tsx",
-    "MessagesPage.tsx",
-    "SupportHeader.tsx",
-  ])
-
-  for (const name of [ "Support.tsx", ...files.map((f) => `support/${f}`) ]) {
-    const content = readFileSync(resolve(pagesDir, name), "utf8")
-    assert.equal(
-      /eslint-disable[^\n]*no-floating-promises/.test(content),
-      false,
-      `${name} must not suppress @typescript-eslint/no-floating-promises`,
-    )
-    const loc = content.trimEnd().split(/\r?\n/).length
-    assert.ok(loc < 500, `Expected ${name} < 500 LOC, got ${loc}`)
-  }
+test("Support.tsx stays a thin facade (<300 LOC) with isolated support/* submodules (.ts/.tsx) and 0 cycles", () => {
+  const result = assertPageDecompositionBoundary({
+    facadeFile: resolve(pagesDir, "Support.tsx"),
+    privateSubdir: supportDir,
+    maxFacadeLoc: 300,
+    maxPrivateFileLoc: 500,
+    disallowEslintDisable: "no-floating-promises",
+    expectedValueExports: ["EvaluationsPage", "MessagesPage", "ChatPage", "AuditionsPage"],
+  })
+  assert.ok(result.privateFiles.length > 0)
 })
 
 test("Support.tsx re-exports all expected page components with identical references", async () => {

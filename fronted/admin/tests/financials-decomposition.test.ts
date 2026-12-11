@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
-import { readdirSync, readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { after, test } from "node:test"
 import { fileURLToPath } from "node:url"
 import { createServer } from "vite"
+import { assertPageDecompositionBoundary } from "../../shared/tests/page-boundary-helper.ts"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const pagesDir = resolve(root, "src/pages")
@@ -18,43 +18,25 @@ const server = await createServer({
 })
 after(() => server.close())
 
-test("Financials.tsx stays a thin shell (<50 LOC) delegating to cohesive submodules", () => {
-  const source = readFileSync(resolve(pagesDir, "Financials.tsx"), "utf8")
-  const lines = source.trimEnd().split(/\r?\n/).length
-  assert.ok(lines < 50, `Expected Financials.tsx < 50 LOC, got ${lines}`)
-  assert.doesNotMatch(
-    source,
-    /export function /,
-    "Financials.tsx should re-export decomposed modules rather than define components inline",
-  )
-
-  const files = readdirSync(financialsDir).filter((name) => name.endsWith(".tsx")).sort()
-  assert.deepEqual(files, [
-    "FinancialShared.tsx",
-    "RecordColumns.tsx",
-    "RecordDialogs.tsx",
-    "RecordStats.tsx",
-    "RecordsPage.tsx",
-    "ReportDialogs.tsx",
-    "ReportsPage.tsx",
-    "WalletColumns.tsx",
-    "WalletMutation.tsx",
-    "WalletsPage.tsx",
-    "WithdrawConfig.tsx",
-    "WithdrawalDialogs.tsx",
-    "WithdrawalsPage.tsx",
-  ])
-
-  for (const name of ["Financials.tsx", ...files.map((f) => `financials/${f}`)]) {
-    const content = readFileSync(resolve(pagesDir, name), "utf8")
-    assert.equal(
-      /eslint-disable/.test(content),
-      false,
-      `${name} must not add eslint-disable suppressions`,
-    )
-    const loc = content.trimEnd().split(/\r?\n/).length
-    assert.ok(loc < 500, `Expected ${name} < 500 LOC, got ${loc}`)
-  }
+test("Financials.tsx stays a thin facade (<50 LOC) with isolated financials/* submodules (.ts/.tsx) and 0 cycles", () => {
+  const result = assertPageDecompositionBoundary({
+    facadeFile: resolve(pagesDir, "Financials.tsx"),
+    privateSubdir: financialsDir,
+    maxFacadeLoc: 50,
+    maxPrivateFileLoc: 500,
+    disallowEslintDisable: "all",
+    expectedValueExports: [
+      "FinancialHeader",
+      "FinancialStats",
+      "FinancialSection",
+      "ReportsPage",
+      "WithdrawalsPage",
+      "WithdrawConfig",
+      "WalletsPage",
+      "RecordsPage",
+    ],
+  })
+  assert.ok(result.privateFiles.length > 0)
 })
 
 test("Financials.tsx re-exports all expected public components with identical references", async () => {
