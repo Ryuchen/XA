@@ -1,13 +1,13 @@
 {
   "admin": {
     "no-empty": 7,
-    "@typescript-eslint/no-explicit-any": 116,
+    "@typescript-eslint/no-explicit-any": 114,
     "react-hooks/error-boundaries": 13,
     "no-irregular-whitespace": 6,
     "react-hooks/refs": 13,
     "no-useless-escape": 1,
     "@typescript-eslint/no-unused-vars": 1,
-    "preserve-caught-error": 4,
+    "preserve-caught-error": 3,
     "no-control-regex": 3,
     "react-hooks/purity": 2,
     "react-hooks/immutability": 1,
