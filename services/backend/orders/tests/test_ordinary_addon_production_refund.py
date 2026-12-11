@@ -860,6 +860,8 @@ class FundedLegacyAddonFeeTest(APITestCase):
     settle_single_provider_paid_addon = OrdinaryAddonProductionRefundTest.settle_single_provider_paid_addon
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         from tempfile import TemporaryDirectory
 
         from stores.context import store_context

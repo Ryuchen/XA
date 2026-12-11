@@ -26,6 +26,8 @@ class GameplayFlowTest(APITestCase):
     finish = release.ReleaseFlowTest.finish
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         release.ReleaseFlowTest.setUp(self)
         self.gameplay = Gameplay.objects.create(name='测试转盘', code='test-wheel', kind='ROULETTE', rules='按目标提交凭证')
         self.service.gameplay = self.gameplay

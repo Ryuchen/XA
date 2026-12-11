@@ -205,6 +205,8 @@ class CreateOrderPricingTest(APITestCase):
     """C 端下单接口的计价明细落库与拆账。"""
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.customer = make_user()
         make_wallet(self.customer, balance=1000000)
         self.client.force_authenticate(self.customer)

@@ -24,6 +24,8 @@ from wallet.models import Transaction, Wallet
                    CELERY_TASK_ALWAYS_EAGER=False)
 class TimeoutCustomerNoticeTest(APITransactionTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.boss = make_user()
         self.account = get_or_create_account_for_legacy_user(self.boss)
         self.service = make_service(price=10000)

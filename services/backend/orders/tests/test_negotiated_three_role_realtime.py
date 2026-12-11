@@ -38,6 +38,8 @@ class NegotiatedRealtimeJourneyTest(LiveServerTestCase):
         self.ok(self.client.post(base + 'negotiated-refund/', dict(payload, plan_token=preview['plan_token']), format='json'))
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         media = TemporaryDirectory(prefix='xa-negotiated-live-')
         self.addCleanup(media.cleanup)

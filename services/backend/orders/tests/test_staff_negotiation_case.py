@@ -29,6 +29,8 @@ class StaffNegotiationCaseTests(APITestCase):
         return APIClient(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.boss = make_user(); self.boss_account = self.account(self.boss)
         self.a = make_provider(); self.a_account = self.account(self.a)
         self.b = make_provider(); self.b_account = self.account(self.b)

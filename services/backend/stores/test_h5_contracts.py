@@ -39,6 +39,8 @@ class H5AnnualContractTests(TestCase):
     databases = {'default', 'store_a', 'store_b'} & settings.DATABASES.keys()
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.now = timezone.now()
         first_alias = 'store_a' if settings.ISOLATED_CONTROL_PLANE else 'default'
         self.first, _ = Store.objects.update_or_create(slug='shenglang', defaults={

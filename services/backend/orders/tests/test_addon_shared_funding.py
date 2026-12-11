@@ -28,6 +28,8 @@ class AddonSharedFundingTests(TestCase):
     payload = funding_fixture.ServiceFundingApiTest.payload
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         from tempfile import TemporaryDirectory
         funding_fixture.ServiceFundingApiTest.setUp(self)
         media = TemporaryDirectory()

@@ -20,6 +20,8 @@ from wallet.models import ProviderReport
     REQUIRE_RECHARGE_PROOF=True, LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class AccountOnlyVipRefundNoticeTest(APITransactionTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         flow.ReleaseFlowTest.setUp(self)
         profile = self.provider.escort_profile

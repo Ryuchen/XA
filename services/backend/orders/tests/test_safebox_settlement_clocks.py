@@ -26,6 +26,8 @@ from wallet.services import get_wallet
 
 class SafeBoxSettlementFixture:
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         media=TemporaryDirectory(prefix='xa-safebox-clocks-')
         self.addCleanup(media.cleanup)
         self.enterContext(override_settings(MEDIA_ROOT=media.name))

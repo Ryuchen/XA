@@ -20,6 +20,8 @@ from orders.tests.factories import make_console_user, make_order, make_provider,
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False, WECHAT_DIRECT_DOMAIN_TESTING=True)
 class StaffPendingReconciliationTest(APITestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.boss = make_user()
         self.boss_account = get_or_create_account_for_legacy_user(self.boss)
         self.service = make_service()

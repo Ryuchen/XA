@@ -22,6 +22,8 @@ CONFIG = '/api/admin/config/order-timeout/'
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False)
 class OrderTimeoutConfigTest(APITestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.boss = make_user()
         self.provider = make_provider()
         self.reader = make_console_user(['order:view'])

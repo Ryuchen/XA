@@ -20,6 +20,8 @@ from orders.tests.factories import make_provider
                    KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False)
 class ProviderVueGrabRetryHTTPTest(LiveServerTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         self.client = APIClient()
         flow.ReleaseFlowTest.setUp(self)

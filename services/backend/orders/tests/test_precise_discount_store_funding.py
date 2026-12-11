@@ -65,6 +65,8 @@ class PreciseDiscountStoreFundingTests(TransactionTestCase):
     authorize_store = test_platform_service_fee.PlatformServiceFeeTests.authorize_store
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         for alias in self.databases:
             if connections[alias].vendor == 'mysql':
                 require_disposable_mysql(connections[alias])

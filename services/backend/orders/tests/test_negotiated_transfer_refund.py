@@ -610,6 +610,8 @@ from rest_framework.test import APIClient
 @override_settings(ORDER_SETTLEMENT_MODE='COMPLETION', REQUIRE_ORDER_EVIDENCE_IMAGES=True, LEGACY_FORCE_AUTH_COMPAT=False)
 class NegotiatedRefundAdminBrowserTest(LiveServerTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         self.client = APIClient()
         flow.ReleaseFlowTest.setUp(self)

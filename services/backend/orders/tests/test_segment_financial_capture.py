@@ -450,6 +450,8 @@ class SegmentFinancialTeamTest(APITransactionTestCase):
                    CHANNEL_LAYERS={'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}})
 class SegmentStandardTransferTest(APITransactionTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         fixture.PrestartHandoffTest.setUp(self)
         self.card.staff_account = self.accounts[self.admin.pk]
         self.card.save(update_fields=['staff_account'])

@@ -28,6 +28,8 @@ class ProviderCompletionRankingTest(APITestCase):
         return Order.objects.get(pk=result.data['data']['id'])
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         fixture.StaffTeamDispatchTest.setUp(self)
         self.service.price = 5000
         self.service.save(update_fields=['price'])

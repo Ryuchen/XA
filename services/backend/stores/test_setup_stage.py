@@ -18,6 +18,8 @@ class SetupStageTests(TestCase):
     databases = {'default', 'store_b'}
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.original = resolve_store()
         self.branch = xinan_store()
         self.branch.status = Store.Status.CONFIGURING

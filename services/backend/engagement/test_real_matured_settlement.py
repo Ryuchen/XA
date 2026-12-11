@@ -25,6 +25,8 @@ class MaturedSettlementRealTest(APITestCase):
     finish = flow.ReleaseFlowTest.finish
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         flow.ReleaseFlowTest.setUp(self)
         # This suite exercises settlement, not the cash-deposit entry gate.
         # Its historical default profile is now below the store's cash target.

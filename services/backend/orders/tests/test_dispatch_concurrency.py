@@ -20,6 +20,8 @@ from orders.tests.factories import make_console_user, make_order, make_provider,
 @skipUnlessDBFeature('has_select_for_update')
 class DispatchConcurrencyTest(TransactionTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.provider = make_provider(deposit_mode='EARNINGS')
         self.provider_account = get_or_create_account_for_legacy_user(self.provider)
         profile = self.provider.escort_profile

@@ -24,6 +24,8 @@ from wallet.services import get_wallet
                    CELERY_TASK_ALWAYS_EAGER=False)
 class DiscountPurchaseApiTest(APITestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         user = make_user(); self.account = get_or_create_account_for_legacy_user(user)
         self.account.boss_type = make_boss_type(name='隔离购买会员', discount_rate=90)
         self.account.save(update_fields=['boss_type'])

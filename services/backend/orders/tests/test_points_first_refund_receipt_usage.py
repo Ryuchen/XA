@@ -41,6 +41,8 @@ class FirstNegotiationReceiptUsageTest(TestCase):
     verify = base.PointsRealRechargeClosureTest.verify
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         base.PointsRealRechargeClosureTest.setUp(self, recharge_gift=2300, commission_rate=65)
 
     def test_shared_receipt_first_refund_release_is_atomic_and_replayable(self):

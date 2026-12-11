@@ -62,6 +62,8 @@ class NativeTeamAddonMainRefundTest(APITransactionTestCase):
         super().setUpClass()
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         media = self.enterContext(TemporaryDirectory())
         domains = self.enterContext(TemporaryDirectory())
         self.enterContext(override_settings(MEDIA_ROOT=media, STORE_DOMAIN_INDEX_DIR=domains))

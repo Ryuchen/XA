@@ -20,6 +20,8 @@ from rest_framework.test import APITestCase
 
 class OrderGameAccountFieldTest(APITestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.customer = make_user()
         make_wallet(self.customer, balance=100000)
         self.service = make_service(price=10000)

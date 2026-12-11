@@ -29,6 +29,8 @@ class ClubCatalogTest(APITestCase):
         cls.boss = make_user()
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.client.force_authenticate(self.boss)
 
     def find(self, prefix, platform='PC', level='TOP_SECRET'):

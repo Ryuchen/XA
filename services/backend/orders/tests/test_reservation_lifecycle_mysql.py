@@ -40,6 +40,8 @@ class ReservationLifecycleMySQLTest(TransactionTestCase):
     create_payload = ReservationApiTestBase.create_payload
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         require_isolated(self)
         self.store = xinan_store()
         self.client = APIClient()

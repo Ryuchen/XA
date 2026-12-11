@@ -23,6 +23,8 @@ from wallet.models import ProviderReport, Wallet
                    CELERY_TASK_ALWAYS_EAGER=False)
 class ReportStaleFrontendHTTPTest(LiveServerTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.client = APIClient()
         flow.ProviderAfterSaleStatusTest.setUp(self)
 

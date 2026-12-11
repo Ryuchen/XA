@@ -81,6 +81,8 @@ class PlatformClosureReadinessTests(TransactionTestCase):
         databases.add('store_a')
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         if 'store_a' in self.databases:
             from stores.models import Store
 

@@ -757,6 +757,8 @@ class PointsTransferAddonSettlementTest(TestCase):
     fund = fixture.PointsFundingPlatformRecoveryTests.fund
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         if _formal_mysql and settings.ISOLATED_CONTROL_PLANE:
             from stores.models import Store
             Store.objects.get_or_create(slug='shenglang', defaults={

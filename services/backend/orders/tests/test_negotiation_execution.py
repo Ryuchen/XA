@@ -62,6 +62,8 @@ class NegotiationExecutionPostingTests(APITestCase):
     propose = test_negotiation_proposals.NegotiationProposalTests.propose
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         test_negotiation_proposals.NegotiationProposalTests.setUp(self)
         self.operator = make_console_user(['order:view', 'order:refund'])
         self.operator_account = self.account(self.operator)

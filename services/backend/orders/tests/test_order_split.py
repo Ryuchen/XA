@@ -66,6 +66,8 @@ class CreateOrderSplitTest(APITestCase):
     """下单时按服务抽成率 + 推荐人配置 + 老板折扣落库拆账。"""
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.customer = make_user()
         make_wallet(self.customer, balance=1000000)
         self.client.force_authenticate(self.customer)

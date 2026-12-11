@@ -21,6 +21,8 @@ from orders.tests.factories import make_service
                    CELERY_TASK_ALWAYS_EAGER=False)
 class ProviderVueApplicationReadinessHTTPTest(LiveServerTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         self.client = APIClient()
         flow.ReleaseFlowTest.setUp(self)

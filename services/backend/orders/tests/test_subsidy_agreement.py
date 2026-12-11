@@ -24,6 +24,8 @@ from wallet.models import Transaction
 
 class SubsidyAgreementFixture(SafeBoxSettlementFixture):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         created = timezone.now()-timedelta(minutes=20)
         Order.objects.filter(pk=self.order.pk).update(status='IN_SERVICE', completed_at=None,

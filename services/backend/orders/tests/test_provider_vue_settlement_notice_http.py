@@ -20,6 +20,8 @@ from wallet.models import IncomeHold, ProviderReport, SystemConfig, Wallet
     REQUIRE_ORDER_EVIDENCE_IMAGES=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False)
 class ProviderVueSettlementNoticeHTTPTest(LiveServerTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp(); self.client=APIClient(); flow.ProviderAfterSaleStatusTest.setUp(self)
     login=flow.ProviderAfterSaleStatusTest.login
     ok=flow.ProviderAfterSaleStatusTest.ok

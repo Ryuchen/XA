@@ -104,6 +104,8 @@ class InviteRewardDirectPaymentTest(InviteRewardDirectPaymentFixture, Transactio
     databases = {'default', 'store_b'}
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         if connection.vendor != 'sqlite' or not test_domain_available():
             self.skipTest('Requires the SQLite in-memory direct-payment simulator')
         self.configure_test_callback()

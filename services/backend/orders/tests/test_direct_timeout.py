@@ -47,6 +47,8 @@ class DirectTimeoutFixture:
 @override_settings(WECHAT_DIRECT_DOMAIN_TESTING=True)
 class DirectTimeoutTests(DirectTimeoutFixture, TestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.intent, self.wallet = self.make_paid_direct_order()
 
     def test_task_reserves_once_and_does_not_claim_refund_arrived(self):

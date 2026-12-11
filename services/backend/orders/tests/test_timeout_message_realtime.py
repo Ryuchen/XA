@@ -25,6 +25,8 @@ from orders.tests.factories import make_service, make_user, make_wallet
                    CHANNEL_LAYERS={'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}})
 class TimeoutMessageRealtimeTest(APITransactionTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.boss = make_user()
         self.other = make_user()
         self.accounts = {user.pk: get_or_create_account_for_legacy_user(user) for user in (self.boss, self.other)}

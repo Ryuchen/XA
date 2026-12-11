@@ -270,6 +270,8 @@ class CertificateAdmissionMySQLTests(TransactionTestCase):
     upload = certificate_fixture.BusinessCertificateTests.upload
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         for alias in self.databases:
             connection = connections[alias]
             require_disposable_mysql(connection)

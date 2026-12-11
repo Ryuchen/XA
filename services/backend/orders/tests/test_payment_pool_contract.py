@@ -17,6 +17,8 @@ from users.models import EscortProfile
 @override_settings(WECHAT_DIRECT_DOMAIN_TESTING=True)
 class PaymentPoolContractTests(TestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.boss = make_user()
         self.account = get_or_create_account_for_legacy_user(self.boss)
         self.account.openid, self.account.wechat_appid, self.account.is_openid_bound = 'test-openid', 'wx-test', True

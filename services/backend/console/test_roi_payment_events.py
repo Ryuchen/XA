@@ -28,6 +28,8 @@ from wallet.models import Transaction
             'ROI 暂估完整度依赖工资预览 can_confirm，须退款工资核算＋工资事件屏障；屏障旗标使资金写入取 MySQL 行锁，SQLite 无法承载（18-盘点工资屏障待联调）')
 class RoiPaymentEventsTest(APITransactionTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         negotiation_flow.NegotiationTerminationActualOrderTest.setUp(self)
         from console.payroll_models import PayrollEventBarrier
         from engagement.models import RechargePackage, PointFundingLot

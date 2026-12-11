@@ -851,6 +851,8 @@ class InviteRewardTests(LookupFixture, TransactionTestCase):
 @override_settings(WECHAT_DIRECT_DOMAIN_TESTING=True)
 class InviteRewardChannelOrderingTests(FeeFixture, TestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         from orders.direct_payment import test_domain_available
 
         if not test_domain_available():

@@ -53,6 +53,8 @@ class H5PhysicalControlOutageTests(TransactionTestCase):
     payment = reservation.H5ReservationEntitlementTests.payment
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         for alias in ALIASES:
             require_disposable_mysql(connections[alias])
         ordinary.H5OrderEntitlementTests.setUp(self)

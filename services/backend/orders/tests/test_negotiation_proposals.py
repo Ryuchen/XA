@@ -17,6 +17,8 @@ class NegotiationProposalTests(APITestCase):
     client_for = test_staff_negotiation_case.StaffNegotiationCaseTests.client_for
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         from django.utils import timezone
         from orders.models import OrderOriginalAttribution, OrderParticipationSegment
         from wallet.services import get_wallet

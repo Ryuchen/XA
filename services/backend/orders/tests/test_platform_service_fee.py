@@ -32,6 +32,8 @@ class PlatformServiceFeeTests(APITransactionTestCase):
     prepare = fixture.ProviderAfterSaleStatusTest.prepare
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.store = resolve_store()
         with store_context(self.store):
             fixture.ProviderAfterSaleStatusTest.setUp(self)

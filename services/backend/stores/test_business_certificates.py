@@ -25,6 +25,8 @@ class BusinessCertificateTests(TestCase):
     databases = {'default', 'store_b'}
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.branch = Store.objects.create(slug='xinan', name='证照隔离店', database_alias='store_b',
                                           initialized_at=timezone.now(), status=Store.Status.CONFIGURING)
         self.other = Store.objects.get(slug='shenglang')

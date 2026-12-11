@@ -18,6 +18,8 @@ from wallet.models import ProviderReport
                    CELERY_TASK_ALWAYS_EAGER=False)
 class ProviderTransferReportBrowserTest(LiveServerTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         self.client = APIClient()
         flow.ProviderAfterSaleStatusTest.setUp(self)

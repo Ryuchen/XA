@@ -26,6 +26,8 @@ class NegotiationTerminationTests(APITestCase):
     propose = test_negotiation_execution.NegotiationExecutionPostingTests.propose
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         test_negotiation_execution.NegotiationExecutionPostingTests.setUp(self)
         self.media = TemporaryDirectory()
         self.addCleanup(self.media.cleanup)

@@ -240,6 +240,8 @@ class RefundedSameSeatHandoverReadTest(TestCase):
                    LEGACY_FORCE_AUTH_COMPAT=False, ALLOWED_HOSTS=['*'])
 class AddonHandoverTests(TestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.fixture = test_addon_intents.AddonIntentTests(methodName='test_boss_intent_records_sources_snapshot_and_idempotency_without_payment')
         self.fixture.setUp()
         fixture = self.fixture

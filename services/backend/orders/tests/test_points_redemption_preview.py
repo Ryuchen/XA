@@ -43,6 +43,8 @@ def seed_recharge(wallet, *, principal=None, gift=0):
                    DISCOUNT_COMBINATIONS_PAYMENT_ENABLED=True, LEGACY_FORCE_AUTH_COMPAT=False)
 class PointsServiceQuoteTest(APITestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         user = make_user()
         self.account = get_or_create_account_for_legacy_user(user)
         self.account.boss_type = make_boss_type(discount_rate=90)

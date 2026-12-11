@@ -36,6 +36,8 @@ def image():
                    CHANNEL_LAYERS={'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}})
 class ProviderAfterSaleStatusTest(APITransactionTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.media = tempfile.TemporaryDirectory()
         self.addCleanup(self.media.cleanup)
         self.media_settings = override_settings(MEDIA_ROOT=self.media.name)

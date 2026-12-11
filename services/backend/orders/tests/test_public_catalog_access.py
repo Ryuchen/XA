@@ -7,6 +7,8 @@ from orders.tests.factories import make_service
 
 class PublicCatalogAccessTest(APITestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.service = make_service(name='公开浏览测试服务')
         self.client.force_authenticate(None)
 

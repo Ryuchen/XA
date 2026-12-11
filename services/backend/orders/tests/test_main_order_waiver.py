@@ -63,6 +63,8 @@ class WaiverFixture:
     ok = flow.ReleaseFlowTest.ok
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         for alias in self.databases:
             if connections[alias].vendor == 'mysql':

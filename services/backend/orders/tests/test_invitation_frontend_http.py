@@ -25,6 +25,8 @@ from site_messages.models import Message
                    CHANNEL_LAYERS={'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}})
 class InvitationFrontendHTTPTest(LiveServerTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         release_flow.ReleaseFlowTest.setUp(self)
         self.client = APIClient()

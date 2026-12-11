@@ -48,6 +48,8 @@ class PayrollReentryLiveTest(TransactionTestCase):
     confirm_url = '/api/admin/payroll/confirm/'
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         if connection.vendor == 'mysql':
             for alias in self.databases:
                 require_disposable_mysql(connections[alias])

@@ -40,6 +40,8 @@ class RefundInboxFixture:
                                    platform_keys={'PUB_KEY_ID_test': public})
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         user = make_user()
         account = get_or_create_account_for_legacy_user(user)

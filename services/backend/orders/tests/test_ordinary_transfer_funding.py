@@ -32,6 +32,8 @@ from stores import test_platform_pass_repayment as platform_fixture
                    CHANNEL_LAYERS={'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}})
 class OrdinaryTransferFundingTest(APITransactionTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         segment_fixture.SegmentSettlementCreditTest.setUp(self)
         account = self.accounts[self.provider.pk]
         self.provider.escort_profile.deposit_business_cycle = account.business_cycle

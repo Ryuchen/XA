@@ -23,6 +23,8 @@ from orders.tests import test_direct_payment_session as session_tests
 @override_settings(WECHAT_DIRECT_DOMAIN_TESTING=True)
 class DirectPaymentQueryTest(session_tests.SessionFixture, TransactionTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         self.create()
 

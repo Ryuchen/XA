@@ -30,6 +30,8 @@ URL = '/api/orders/reservations/'
                    CELERY_TASK_ALWAYS_EAGER=False)
 class ReservationMySQLConcurrencyTest(TransactionTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         require_disposable_mysql(connection)
         OrderFinancialLock.objects.get_or_create(pk=1)
         from console.reservation_deadlines import save_deadlines

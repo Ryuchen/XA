@@ -25,6 +25,8 @@ from wallet.services import get_wallet
                    KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class ServiceFundingApiTest(APITestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.user = make_user()
         self.account = get_or_create_account_for_legacy_user(self.user)
         self.wallet = get_wallet(account=self.account, user=self.user)

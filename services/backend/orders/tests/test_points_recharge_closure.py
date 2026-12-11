@@ -397,6 +397,8 @@ class PointsAssignedWalletCutoverTest(TransactionTestCase):
     create_paid_order = PointsRealRechargeClosureTest.create_paid_order
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         from tempfile import TemporaryDirectory
 
         from django.db import connections

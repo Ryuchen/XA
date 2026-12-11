@@ -21,6 +21,8 @@ from wallet.models import Transaction
 @override_settings(WECHAT_DIRECT_DOMAIN_TESTING=True)
 class DirectPaymentTimePolicyTest(TestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.user = make_user()
         self.account = get_or_create_account_for_legacy_user(self.user)
         self.account.openid, self.account.wechat_appid, self.account.is_openid_bound = 'openid-time', 'wx-test', True

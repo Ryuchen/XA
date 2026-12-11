@@ -40,6 +40,8 @@ class DualMainOrderWaiverFixture:
     operating_roi = fixture.WaiverFixture.operating_roi
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         from common.mysql_test_support import require_disposable_mysql
 

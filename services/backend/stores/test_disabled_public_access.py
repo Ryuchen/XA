@@ -44,6 +44,8 @@ class DisabledPublicAccessTests(TestCase):
     databases = {'default', 'store_a', 'store_b'}
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.first = Store.objects.get(slug='shenglang')
         self.first.database_alias = 'store_a'
         self.first.status = Store.Status.ACTIVE

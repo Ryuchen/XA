@@ -49,6 +49,8 @@ class PointsCheckoutIntegrationTests(TestCase):
     payload = quote_tests.PointsServiceQuoteTest.payload
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         quote_tests.PointsServiceQuoteTest.setUp(self)
         from console.grab_config import save_grab_window
         save_grab_window(30, 0, lambda *args: None)

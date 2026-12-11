@@ -26,6 +26,8 @@ from wallet.models import Transaction, Wallet
 @skipUnlessDBFeature('has_select_for_update')
 class ProviderBanDispatchRaceTest(TransactionTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.boss = make_user()
         self.boss_account = get_or_create_account_for_legacy_user(self.boss)
         self.wallet = make_wallet(self.boss, balance=50000)

@@ -19,6 +19,8 @@ class TeamReportNavigationHTTPTest(LiveServerTestCase):
     host = '127.0.0.1'
     port = 19167
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.client = APIClient()
         flow.ReleaseFlowTest.setUp(self)
 

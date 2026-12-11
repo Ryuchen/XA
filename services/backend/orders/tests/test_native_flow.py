@@ -17,6 +17,8 @@ from wallet.services import get_wallet
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False)
 class NativeBossFlowTest(APITestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.user = make_user()
         self.account = get_or_create_account_for_legacy_user(self.user)
         self.wallet = get_wallet(account=self.account, user=self.user)

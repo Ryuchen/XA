@@ -60,7 +60,8 @@ class ReleaseFlowTest(APITestCase):
         self.service = make_service(price=10000, commission_rate=20)
         self.card = SupportContactCard.objects.create(name='负责客服', staff_account=self.accounts[self.admin.pk],
             wecom_corp_id='wwtest', wecom_service_url='https://work.weixin.qq.com/kfid/kf-test')
-        from engagement.models import RechargePackage
+        from engagement.models import ClubOperationConfig, RechargePackage
+        ClubOperationConfig.objects.get_or_create(pk=1)
         RechargePackage.objects.create(amount=20000, gift_amount=1000, active=True)
 
     def login(self, user):

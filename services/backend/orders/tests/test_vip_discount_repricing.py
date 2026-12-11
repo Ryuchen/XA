@@ -23,6 +23,8 @@ from wallet.services import get_wallet
     LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False)
 class VipDiscountRepricingTest(APITestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         user = make_user(); self.account = get_or_create_account_for_legacy_user(user)
         self.wallet = get_wallet(account=self.account, user=user); self.wallet.balance = 20000; self.wallet.save(update_fields=['balance'])
         PointFundingLot.objects.create(account=self.account, source_key='vip-repricing-principal', kind='PREPAID', remaining=20000)

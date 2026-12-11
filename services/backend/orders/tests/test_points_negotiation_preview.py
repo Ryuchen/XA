@@ -2931,6 +2931,8 @@ class PointsNegotiationMixedFundingReleaseTests(TestCase):
     fund = test_points_checkout_integration.PointsFundingPlatformRecoveryTests.fund
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         test_points_checkout_integration.PointsFundingPlatformRecoveryTests.setUp(
             self, principal=4340, gift=3660, commission_rate=81,
         )

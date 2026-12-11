@@ -39,6 +39,8 @@ class PayrollRetirementJourneyMySQLTest(TransactionTestCase):
     closeout_url = '/api/admin/payroll/separation-settlements/'
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         for alias in self.databases:
             require_disposable_mysql(connections[alias])
         self.enterContext(override_settings(STORE_DOMAIN_INDEX_DIR=self.enterContext(TemporaryDirectory())))

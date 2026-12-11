@@ -79,6 +79,8 @@ class ReportFixtures:
                    REQUIRE_ORDER_EVIDENCE_IMAGES=False, ORDER_SETTLEMENT_MODE='COMPLETION')
 class ReportAuditRealtimeTest(ReportFixtures, APITestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.provider, self.account = self.make_owner()
         self.admin = make_console_user(['report:view', 'report:audit'])
         admin_account = get_or_create_account_for_legacy_user(self.admin)

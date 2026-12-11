@@ -38,6 +38,8 @@ class LegacyReportClockChainTest(APITestCase):
     finish = flow.ReleaseFlowTest.finish
 
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         flow.ReleaseFlowTest.setUp(self)
         self._order_seq = 0
         self.prepare_profile()

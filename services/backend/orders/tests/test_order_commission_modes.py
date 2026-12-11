@@ -18,6 +18,8 @@ from wallet.models import COMMISSION_RATE_KEY, SystemConfig, Transaction
 
 class OrderCommissionModeTest(APITestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         self.admin = make_superuser()
         self.boss = make_user()
         self.providers = [make_provider(deposit_mode='EARNINGS') for _ in range(3)]

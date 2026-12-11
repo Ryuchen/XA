@@ -19,6 +19,8 @@ from orders.tests.test_provider_vue_team_progress_http import isolated_realtime
                    KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False)
 class ProviderVueTransferHTTPTest(LiveServerTestCase):
     def setUp(self):
+        from engagement.models import ClubOperationConfig
+        ClubOperationConfig.objects.get_or_create(pk=1)
         super().setUp()
         self.client = APIClient()
         flow.ReleaseFlowTest.setUp(self)
