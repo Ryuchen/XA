@@ -151,7 +151,7 @@
 
 每个切片均遵循 **小步、零业务变更、零数据库迁移、可独立验证、配自动化守卫** 原则，可直接作为后续 Batch 执行卡。各切片的分支谱系、独立 QA 证据、一次性合流预演实证与合入门禁详见 [02-progress-and-lineage.md](02-progress-and-lineage.md) 与 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md)。
 
-> **#52 推进总览**：后端谱系已通过独立 QA 收敛至 `45fad905`（含 Slice 1 / 8 / 5(BE)+6 / 12 + 日志零改动审计 + 两轮契约夹具收口 `fe6e8f99` / `45fad905`）；前端谱系已通过独立 QA 收敛至 `b959df06`（含 Slice 2 / 3 / 4+5(FE) / 7 / 10A / **9** / **11A** / **10B** / **11B**，全仓前端 `no-floating-promises` 已清零），当前正在 `xa-52-loading-lifecycle`（`ctx_0717d1a659b0`）修复浏览器复现的重载死循环；前期 `ba8a2961 + aa6548a4` 为**中期检查点（interim checkpoint）**，待剩余安全切片收口后须在最新双端末端（`45fad905` + `loading-lifecycle` 后前端末端）重跑一次零引用变更合流预演；**D-01..D-09** 及 5 项遗留政策假设按责任人延后拍板。
+> **#52 推进总览**：后端谱系最终通过独立 QA 收官在 `Ryuchen/xa-52-contract-fixtures @ 45fad905`（含 Slice 1 / 8 / 5(BE)+6 / 12 + 日志零改动审计 + 两轮契约夹具收口 `fe6e8f99` / `45fad905`）；前端谱系最终通过独立 QA 收官在 `Ryuchen/xa-52-loading-lifecycle @ f13bd87c`（含 Slice 2 / 3 / 4+5(FE) / 7 / 10A / 9 / 11A / 10B / 11B 及 `useLoad` 自稳态修复，全仓前端 `no-floating-promises` 已清零，ESLint 降至 398，572/572 单测通过）。最新双端末端（`45fad905 + f13bd87c`）已通过一次性零引用变更合流预演 PASS（`msg_589c7af1548d` §B，区别于早先 `ba8a2961 + aa6548a4` 中期检查点）；Slice 11 剩余大页（按耦合度重排）保留在活跃待办，**D-01..D-09** 与 5 项遗留政策假设按责任人延后拍板。
 
 | 排序 | 切片编号与名称 | 状态 | 目标文件 / 调用方 | 唯一权威实现 | 行为与测试基线命令 | 锁定规则的守卫 | 预期收益 | 风险 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |

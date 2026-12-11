@@ -8,10 +8,11 @@
 
 | 文档 | 内容 | 基线 / 状态 |
 | --- | --- | --- |
-| [01-baseline-inventory-and-task-pool.md](01-baseline-inventory-and-task-pool.md) | **Batch 1 全仓只读架构盘点与优先任务池**：真实业务/数据/生产约束、架构与依赖地图、状态与数据所有权、重复实现与真实调用方盘点、技术选型与偏离清单、按「价值 × 安全性」排序的可独立验证切片任务池及待拍板项 | 基线 `767fa744`（相对 `develop@6f7337de`）· 已同步 Slice 1–12（含 9 / 10B / 11A / 11B）最新状态 |
-| [02-progress-and-lineage.md](02-progress-and-lineage.md) | **Batch 2+ 推进台账与双谱系分支谱图**：明确隔离后端候选谱系（至 `45fad905`）与前端候选谱系（至 `b959df06`，`loading-lifecycle` 进行中），记录精确提交 SHA、28/33 前端契约覆盖、阶段附证 `e585`、中期预演/Release 预检与浏览器对比锚点及 Owner 合入门禁 | 基于 `4265b51d` · 后端 `45fad905` / 前端 `b959df06` 已验；`loading-lifecycle` 活跃中（需在最新末端重跑一次性合流预演） |
-| [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) | **12 域剩余范围审计与一次性隔离合流验证方案**：逐域盘点 #52 已收敛成果、守卫锁定、按耦合度/变更频率重排的剩余大页拆分顺序、28/33 契约与 5 项遗留政策假设、延后决策项（`D-01`..`D-09`）及隔离合流预演规程 | 后端 `45fad905` / 前端 `b959df06`（`loading-lifecycle` 活跃）· 中期检查点已验，待末端重跑 |
+| [01-baseline-inventory-and-task-pool.md](01-baseline-inventory-and-task-pool.md) | **Batch 1 全仓只读架构盘点与优先任务池**：真实业务/数据/生产约束、架构与依赖地图、状态与数据所有权、重复实现与真实调用方盘点、技术选型与偏离清单、按「价值 × 安全性」排序的可独立验证切片任务池及待拍板项 | 基线 `767fa744`（相对 `develop@6f7337de`）· 已同步 Slice 1–12 及 `loading-lifecycle` 最终收官状态 |
+| [02-progress-and-lineage.md](02-progress-and-lineage.md) | **Batch 2+ 推进台账与双谱系分支谱图**：明确隔离后端最终候选谱系（`Ryuchen/xa-52-contract-fixtures @ 45fad905`）与前端最终候选谱系（`Ryuchen/xa-52-loading-lifecycle @ f13bd87c`），记录精确提交 SHA、28/33 契约覆盖、阶段附证 `e585`、最新一次性合流预演 PASS（`msg_589c7af1548d`）、未验证边界及 Owner 合入门禁 | 基于 `4265b51d` · 双谱系最终末端均 `Done+QA`，最新合流预演 PASS（未合并/未推送） |
+| [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) | **12 域剩余范围审计与一次性隔离合流验证方案**：逐域盘点 #52 已收敛成果、守卫锁定、按耦合度/变更频率重排的剩余大页拆分顺序、28/33 契约与 5 项遗留政策假设、延后决策项（`D-01`..`D-09`）及最新 `45fad905 + f13bd87c` 合流预演实证 | 后端 `45fad905` + 前端 `f13bd87c` · 最终双末端合流预演 PASS |
 | [adr/0001-governance-guardrails-and-dual-lineage.md](adr/0001-governance-guardrails-and-dual-lineage.md) | **ADR 0001：架构治理快速守卫、字节兼容棘轮、零迁移深模块与双谱系隔离策略** | 2026-12-11 · 已采纳（本地候选谱系约束） |
+| [adr/0002-frontend-loading-lifecycle-ownership.md](adr/0002-frontend-loading-lifecycle-ownership.md) | **ADR 0002：前端异步加载生命周期所有权下沉（`useLoad` 自稳态设计）** | 2026-12-11 · 已采纳（`f13bd87c` 独立 QA PASS） |
 
 ## 关联参考
 
