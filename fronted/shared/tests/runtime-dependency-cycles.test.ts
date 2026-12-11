@@ -411,6 +411,74 @@ function formatSccs(sccs: readonly string[][]): string {
     .join("\n")
 }
 
+function importsNamedSymbolFrom(
+  filePath: string,
+  sourceText: string,
+  targetSpecifier: string,
+  symbolName: string,
+): boolean {
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    scriptKindForPath(filePath),
+  )
+  for (const statement of sourceFile.statements) {
+    if (!ts.isImportDeclaration(statement)) continue
+    if (!ts.isStringLiteral(statement.moduleSpecifier)) continue
+    if (statement.moduleSpecifier.text !== targetSpecifier) continue
+    const clause = statement.importClause
+    if (!clause || clause.isTypeOnly || !clause.namedBindings) continue
+    if (!ts.isNamedImports(clause.namedBindings)) continue
+    for (const element of clause.namedBindings.elements) {
+      if (element.isTypeOnly) continue
+      const importedName = element.propertyName?.text ?? element.name.text
+      if (importedName === symbolName) return true
+    }
+  }
+  return false
+}
+
+function exportsRuntimeSymbol(
+  filePath: string,
+  sourceText: string,
+  symbolName: string,
+): boolean {
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    scriptKindForPath(filePath),
+  )
+  for (const statement of sourceFile.statements) {
+    if (ts.isExportDeclaration(statement) && !statement.isTypeOnly) {
+      if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+        for (const element of statement.exportClause.elements) {
+          if (!element.isTypeOnly && element.name.text === symbolName) return true
+        }
+      }
+    }
+    if (
+      (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) &&
+      statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) &&
+      statement.name?.text === symbolName
+    ) {
+      return true
+    }
+    if (
+      ts.isVariableStatement(statement) &&
+      statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+    ) {
+      for (const decl of statement.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === symbolName) return true
+      }
+    }
+  }
+  return false
+}
+
 test("runtime dependency graph has 0 runtime SCCs across admin, boss, provider, shared, and packages/money", () => {
   const sources = loadWorkspaceSources(WORKSPACE_UNITS)
   const result = analyzeDependencyGraph(sources, { includeTypeOnly: false })
@@ -425,6 +493,8 @@ test("runtime dependency graph has 0 runtime SCCs across admin, boss, provider, 
   const commercePath = normalize(resolve(frontedDir, "boss/src/business/commerce.tsx"))
   const checkoutPath = normalize(resolve(frontedDir, "boss/src/business/checkout.tsx"))
   const appPath = normalize(resolve(frontedDir, "boss/src/App.tsx"))
+  const appSource = sources.get(appPath) ?? ""
+  const commerceSource = sources.get(commercePath) ?? ""
 
   assert.equal(
     result.runtimeEdges.get(commercePath)?.has(checkoutPath) ?? false,
@@ -432,18 +502,23 @@ test("runtime dependency graph has 0 runtime SCCs across admin, boss, provider, 
     "boss/src/business/commerce.tsx must not depend on checkout.tsx",
   )
   assert.equal(
-    result.runtimeEdges.get(checkoutPath)?.has(commercePath) ?? false,
-    true,
-    "boss/src/business/checkout.tsx retains its helper import from commerce.tsx",
+    exportsRuntimeSymbol(commercePath, commerceSource, "CheckoutPage"),
+    false,
+    "boss/src/business/commerce.tsx must not re-export CheckoutPage",
   )
   assert.equal(
-    result.runtimeEdges.get(appPath)?.has(checkoutPath) ?? false,
+    importsNamedSymbolFrom(appPath, appSource, "./business/checkout", "CheckoutPage"),
     true,
     "boss/src/App.tsx must import CheckoutPage directly from ./business/checkout",
   )
+  assert.equal(
+    importsNamedSymbolFrom(appPath, appSource, "./business/commerce", "CheckoutPage"),
+    false,
+    "boss/src/App.tsx must not import CheckoutPage from ./business/commerce",
+  )
 })
 
-test("AST scanner distinguishes admin non-runtime type-only cycles from runtime cycles", () => {
+test("AST scanner allows removing admin legacy type-only cycles while enforcing 0 runtime SCCs", () => {
   const adminOnly = WORKSPACE_UNITS.filter((ws) => ws.name === "admin")
   const sources = loadWorkspaceSources(adminOnly)
 
@@ -457,31 +532,35 @@ test("AST scanner distinguishes admin non-runtime type-only cycles from runtime 
     workspaces: adminOnly,
     includeTypeOnly: true,
   })
-  const cycleKeys = withTypeOnly.sccs.map((group) =>
-    group.map((file) => relative(frontedDir, file)),
+  const allowedLegacyTypeOnlyCycles = new Set([
+    [
+      "admin/src/components/SearchableSelect.tsx",
+      "admin/src/components/business.tsx",
+    ].sort().join(" <-> "),
+    [
+      "admin/src/components/PlatformPassRepaymentActions.tsx",
+      "admin/src/components/PlatformPassRepaymentRead.tsx",
+    ].sort().join(" <-> "),
+  ])
+
+  const observedTypeOnlyKeys = withTypeOnly.sccs.map((group) =>
+    group.map((file) => relative(frontedDir, file)).sort().join(" <-> "),
   )
 
-  assert.equal(
-    cycleKeys.some(
-      (group) =>
-        group.includes("admin/src/components/SearchableSelect.tsx") &&
-        group.includes("admin/src/components/business.tsx"),
-    ),
-    true,
-    "expected SearchableSelect.tsx <-> business.tsx to appear only when type-only edges are included",
+  assert.ok(
+    observedTypeOnlyKeys.length <= 2,
+    `expected at most 2 legacy non-runtime type-only cycles in admin, got ${observedTypeOnlyKeys.length}: ${observedTypeOnlyKeys.join("; ")}`,
   )
-  assert.equal(
-    cycleKeys.some(
-      (group) =>
-        group.includes("admin/src/components/PlatformPassRepaymentActions.tsx") &&
-        group.includes("admin/src/components/PlatformPassRepaymentRead.tsx"),
-    ),
-    true,
-    "expected PlatformPassRepaymentActions.tsx <-> PlatformPassRepaymentRead.tsx to appear only when type-only edges are included",
-  )
+  for (const key of observedTypeOnlyKeys) {
+    assert.equal(
+      allowedLegacyTypeOnlyCycles.has(key),
+      true,
+      `unexpected non-runtime type-only cycle in admin: ${key}`,
+    )
+  }
 })
 
-test("negative self-test: SCC detector catches synthetic runtime cycles and ignores type-only cycles", () => {
+test("negative & refactoring self-tests: catches injected runtime cycles and allows removing type-only cycles or moving private helpers", () => {
   const virtualRoot = "/virtual/src"
   const syntheticResolver = (
     fromFile: string,
@@ -489,7 +568,30 @@ test("negative self-test: SCC detector catches synthetic runtime cycles and igno
     knownFiles: ReadonlySet<string>,
   ) => resolveModuleSpecifier(fromFile, specifier, knownFiles, [{ name: "virtual", rootDir: "/virtual", srcDir: virtualRoot, aliasPrefix: "@/" }])
 
-  // 1. Direct 2-node runtime cycle + 3-node barrel re-export/side-effect runtime cycle + self-loop
+  // 1a. Synthetic reproduction of the original commerce.tsx <-> checkout.tsx runtime cycle
+  const originalBossCycle = new Map<string, string>([
+    [
+      `${virtualRoot}/App.tsx`,
+      `import { CheckoutPage } from "./business/commerce"\nexport const App = () => CheckoutPage\n`,
+    ],
+    [
+      `${virtualRoot}/business/commerce.tsx`,
+      `export { CheckoutPage } from "./checkout"\nexport const providerLimit = () => 1\n`,
+    ],
+    [
+      `${virtualRoot}/business/checkout.tsx`,
+      `import { providerLimit } from "./commerce"\nexport const CheckoutPage = () => providerLimit()\n`,
+    ],
+  ])
+  const caughtBossCycle = analyzeDependencyGraph(originalBossCycle, {
+    includeTypeOnly: false,
+    resolver: syntheticResolver,
+  })
+  assert.deepEqual(caughtBossCycle.sccs, [
+    [`${virtualRoot}/business/checkout.tsx`, `${virtualRoot}/business/commerce.tsx`],
+  ])
+
+  // 1b. Direct 2-node, 3-node barrel/side-effect, mixed-specifier, and self-loop runtime cycles
   const runtimeCycleSources = new Map<string, string>([
     [`${virtualRoot}/a.ts`, `import { b } from "./b"\nexport const a = b + 1\n`],
     [`${virtualRoot}/b.ts`, `import { a } from "@/a"\nexport const b = a + 1\n`],
@@ -512,7 +614,7 @@ test("negative self-test: SCC detector catches synthetic runtime cycles and igno
     [`${virtualRoot}/self.ts`],
   ])
 
-  // 2. Type-only cycles (import type, inline type specifiers, export type, export { type ... })
+  // 2a. Type-only cycles (import type, inline type specifiers, export type, export { type ... })
   const typeOnlyCycleSources = new Map<string, string>([
     [
       `${virtualRoot}/page.tsx`,
@@ -553,4 +655,64 @@ test("negative self-test: SCC detector catches synthetic runtime cycles and igno
   assert.deepEqual(typeAwareCheck.sccs, [
     [`${virtualRoot}/helper.ts`, `${virtualRoot}/page.tsx`],
   ])
+
+  // 2b. Removing a type-only cycle passes both runtime-only and type-aware SCC checks
+  const removedTypeOnlyCycleSources = new Map<string, string>([
+    [
+      `${virtualRoot}/page.tsx`,
+      [
+        `import { helperValue, type HelperModel } from "./helper"`,
+        `export const Page = (model: HelperModel) => helperValue + model.id`,
+      ].join("\n"),
+    ],
+    [
+      `${virtualRoot}/helper.ts`,
+      [
+        `export type HelperModel = { id: number }`,
+        `export const helperValue = 42`,
+      ].join("\n"),
+    ],
+  ])
+  assert.equal(
+    analyzeDependencyGraph(removedTypeOnlyCycleSources, {
+      includeTypeOnly: false,
+      resolver: syntheticResolver,
+    }).sccs.length,
+    0,
+  )
+  assert.equal(
+    analyzeDependencyGraph(removedTypeOnlyCycleSources, {
+      includeTypeOnly: true,
+      resolver: syntheticResolver,
+    }).sccs.length,
+    0,
+  )
+
+  // 2c. Safely moving a private helper out of commerce.tsx into a shared module passes
+  const movedPrivateHelperSources = new Map<string, string>([
+    [
+      `${virtualRoot}/App.tsx`,
+      `import { CheckoutPage } from "./business/checkout"\nimport { CatalogPage } from "./business/commerce"\nexport const App = () => [CatalogPage, CheckoutPage]\n`,
+    ],
+    [
+      `${virtualRoot}/business/provider-helpers.ts`,
+      `export const providerLimit = () => 1\n`,
+    ],
+    [
+      `${virtualRoot}/business/commerce.tsx`,
+      `import { providerLimit } from "./provider-helpers"\nexport const CatalogPage = () => providerLimit()\n`,
+    ],
+    [
+      `${virtualRoot}/business/checkout.tsx`,
+      `import { providerLimit } from "./provider-helpers"\nexport const CheckoutPage = () => providerLimit()\n`,
+    ],
+  ])
+  assert.equal(
+    analyzeDependencyGraph(movedPrivateHelperSources, {
+      includeTypeOnly: false,
+      resolver: syntheticResolver,
+    }).sccs.length,
+    0,
+    "safely moving private helpers out of commerce.tsx must pass with 0 runtime SCCs",
+  )
 })
