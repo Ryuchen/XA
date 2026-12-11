@@ -64,12 +64,15 @@ export function ServicesPage() {
     setParams(search, { replace: true })
   }
   const [draft, setDraft] = useState({ keyword: "", item_id: "" })
-  // 玩法筛选默认取地址栏参数：状态里存地址参数来源，地址参数没变就按它渲染，
-  // 用户自己改过玩法后用状态值，不再用 effect 回写状态。
+  // 玩法筛选本地独立持有，初始化及 URL gameplay 参数变更时同步自地址栏。
   const gameplayParam = params.get("gameplay") || ""
-  const [gameplaySource, setGameplaySource] = useState(gameplayParam)
+  const [prevGameplayParam, setPrevGameplayParam] = useState(gameplayParam)
+  const [gameplay, setGameplay] = useState(gameplayParam)
+  if (prevGameplayParam !== gameplayParam) {
+    setPrevGameplayParam(gameplayParam)
+    setGameplay(gameplayParam)
+  }
   const [query, setQuery] = useState<Row>({ keyword: "", is_active: "" })
-  const gameplay = gameplaySource === gameplayParam ? gameplayParam : String(query.gameplay || "")
   const list = useList("service-items", { ...query, gameplay })
   const [editing, setEditing] = useState<Row | null>(null)
   const [remove, setRemove] = useState<Row | null>(null)
@@ -235,15 +238,15 @@ export function ServicesPage() {
                 </div>
                 <OptionPicker allLabel="全部游戏" resource="game-categories" label="游戏类目" value={query.game_category} onChange={value => setQuery(old => ({ ...old, game_category: value }))} />
                 <div className="space-y-2"><Label htmlFor="service-gameplay">玩法</Label>
-                  <Select name="gameplay_filter" autoComplete="off" value={gameplay || "ALL"} disabled={metadata.loading || !!metadata.error} onValueChange={value => { const next = value === "ALL" ? "" : value; setGameplaySource(gameplayParam); setQuery(old => ({ ...old, gameplay: next })) }}>
+                  <Select name="gameplay_filter" autoComplete="off" value={gameplay || "ALL"} disabled={metadata.loading || !!metadata.error} onValueChange={value => setGameplay(value === "ALL" ? "" : value)}>
                     <SelectTrigger id="service-gameplay" aria-label="玩法筛选"><SelectValue placeholder="全部玩法" /></SelectTrigger>
                     <SelectContent><SelectItem value="ALL">全部玩法</SelectItem>{gameplayOptions.map(row => <SelectItem key={row.id} value={String(row.id)}>{row.name}</SelectItem>)}</SelectContent>
                   </Select>
                 </div>
-              </>} actions={<><Button type="submit">查询</Button><Button type="button" variant="ghost" onClick={() => { setDraft({ keyword: "", item_id: "" }); setQuery({ keyword: "", item_id: "", gameplay: "" }) }}>清除筛选</Button></>}>
+              </>} actions={<><Button type="submit">查询</Button><Button type="button" variant="ghost" onClick={() => { setDraft({ keyword: "", item_id: "" }); setGameplay(""); setQuery({ keyword: "", is_active: "" }) }}>清除筛选</Button></>}>
                 <div className="space-y-2"><Label htmlFor="service-item-id">商品编号</Label><Input id="service-item-id" aria-label="商品编号" placeholder="例如 SL1234567890" inputMode="numeric" maxLength={18} value={draft.item_id} onChange={event => setDraft(old => ({ ...old, item_id: event.target.value }))} /></div>
                 <OptionPicker resource="service-categories" label="服务分类" value={query.service_category} onChange={value => setQuery(old => ({ ...old, service_category: value }))} />
-                <QualificationFilters embedded service value={{ ...query, grade: query.provider_grade }} onChange={value => { setGameplaySource(gameplayParam); setQuery({ ...value, provider_grade: value.grade }) }} />
+                <QualificationFilters embedded service value={{ ...query, grade: query.provider_grade }} onChange={value => setQuery({ ...value, provider_grade: value.grade })} />
               </AdminFilters>
             </form>
           }
@@ -256,7 +259,8 @@ export function ServicesPage() {
           emptyIcon={Boxes}
           clearFilters={() => {
             setDraft({ keyword: "", item_id: "" })
-            setQuery({ keyword: "", item_id: "", gameplay: "" })
+            setGameplay("")
+            setQuery({ keyword: "", is_active: "" })
           }}
           footer={
             <Pagination snapshotAvailable={!!list.data}

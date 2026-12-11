@@ -262,7 +262,7 @@ const servicesPageMod = await server.ssrLoadModule("/src/pages/catalog/ServicesP
 const promotionsPageMod = await server.ssrLoadModule("/src/pages/catalog/PromotionsPage.tsx")
 const couponsPageMod = await server.ssrLoadModule("/src/pages/catalog/CouponsPage.tsx")
 const bannersPageMod = await server.ssrLoadModule("/src/pages/catalog/BannersPage.tsx")
-const { MemoryRouter, Route, Routes, useLocation } = await server.ssrLoadModule("react-router")
+const { MemoryRouter, Route, Routes, useLocation, useNavigate } = await server.ssrLoadModule("react-router")
 
 const doc = fixture.document
 const { flush, settle } = fixture
@@ -613,7 +613,7 @@ test("PromotionsPage enforces read-only permission gating and preserves transfor
   assert.ok(nodeText(dialog).includes("结束时间须晚于开始时间。"))
 })
 
-test("ServicesPage preserves gameplay deep link first request, dual-provider display, read-only gating, and e774 behavior", async () => {
+test("ServicesPage preserves gameplay deep link first request, dual-provider display, read-only gating, and e774 fix", async () => {
   const requests: string[] = []
   const serviceRows = [
     {
@@ -705,15 +705,19 @@ test("ServicesPage preserves gameplay deep link first request, dual-provider dis
     "read-only user must not open games/categories config dialog even when ?config=games is in URL",
   )
 
-  // Preserves pre-existing #52 e774 behavior: selecting gameplay "8" while ?gameplay=7 is in URL keeps gameplay="7"
+  // Fixed #52 e774 behavior: selecting gameplay "8" while ?gameplay=7 is in URL updates local selection and triggers a GET with gameplay=8
   const reqCountBeforeSelect = requests.length
   const gameplayOption8 = allElements(doc.body).find(
     (node) => node.getAttribute("data-slot") === "select-item" && node.getAttribute("data-value") === "8",
   )!
   await click(gameplayOption8)
   const selectTrigger = allElements(doc.body).find((node) => node.getAttribute("id") === "service-gameplay")!
-  assert.equal(nodeText(selectTrigger), "7", "e774 behavior preserved: URL gameplay=7 masks local selection")
-  assert.ok(requests.length >= reqCountBeforeSelect)
+  assert.equal(nodeText(selectTrigger), "8", "selecting gameplay 8 must update displayed selection even with ?gameplay=7 in URL")
+  const serviceReqsAfterSelect = requests.slice(reqCountBeforeSelect).filter((url) => url.includes("/admin/service-items/"))
+  assert.ok(
+    serviceReqsAfterSelect.some((url) => new URL(url, "http://admin.xa.localhost").searchParams.get("gameplay") === "8"),
+    `expected /admin/service-items/ GET with gameplay=8 after selection, got ${JSON.stringify(serviceReqsAfterSelect)}`,
+  )
   await roMount.close()
 })
 
@@ -858,4 +862,236 @@ test("BannersPage preserves read-only permission boundaries", async () => {
   assert.ok(nodeText(doc.body).includes("首页 Banner"))
   assert.ok(nodeText(doc.body).includes("周年庆主图"))
   assert.equal(allElements(doc.body).some((node) => node.tagName === "BUTTON" && nodeText(node).includes("新增 Banner")), false)
+})
+
+test("ServicesPage gameplay filter handles unfiltered selection, prefilled switch/clear, config return, URL change, and back navigation", async () => {
+  const requests: string[] = []
+  const serviceRows = [
+    {
+      id: 21,
+      name: "双陪摸金尊享",
+      description: "双人护航服务",
+      game_category: 1,
+      game_category_name: "三角洲",
+      service_category: 2,
+      service_category_name: "护航",
+      gameplay: 7,
+      gameplay_name: "机密护航",
+      price: 500,
+      coin_units_per_coin: 10,
+      price_unit: "小时",
+      billing_provider_count: 2,
+      purchase_mode: "DIRECT",
+      commission_policy: "REGULAR",
+      commission_override: false,
+      is_active: true,
+      is_gift: false,
+      is_addon: false,
+      sort_order: 1,
+    },
+  ]
+
+  function installServiceFetch() {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      requests.push(url)
+      if (url.includes("/admin/service-items/")) {
+        return jsonResponse({ list: serviceRows, total: 1, page: 1, page_size: 10, coin_units_per_coin: 10 })
+      }
+      if (url.includes("/admin/options/gameplays/")) {
+        return jsonResponse([
+          { id: 7, name: "机密护航" },
+          { id: 8, name: "绝密护航" },
+          { id: 9, name: "摸金校准" },
+        ])
+      }
+      if (url.includes("/admin/options/game-categories/") || url.includes("/admin/game-categories/")) {
+        return jsonResponse({ list: [{ id: 1, name: "三角洲", remark: "FPS", sort_order: 1, is_active: true }], total: 1, page: 1, page_size: 10 })
+      }
+      if (url.includes("/admin/options/service-categories/") || url.includes("/admin/service-categories/")) {
+        return jsonResponse({ list: [{ id: 2, name: "护航", remark: "主类", sort_order: 1, is_active: true }], total: 1, page: 1, page_size: 10 })
+      }
+      if (url.includes("/admin/options/escort-levels/")) {
+        return jsonResponse({ list: [], total: 0, page: 1, page_size: 10 })
+      }
+      if (url.includes("/admin/qualification-options/")) {
+        return jsonResponse({ kinds: [], platforms: [], scopes: [] })
+      }
+      throw new Error(`unexpected fetch: ${url}`)
+    }) as typeof fetch
+  }
+
+  function serviceRequestsSince(offset: number): URL[] {
+    return requests
+      .slice(offset)
+      .filter((url) => url.includes("/admin/service-items/"))
+      .map((url) => new URL(url, "http://admin.xa.localhost"))
+  }
+
+  function gameplaySelectTrigger(): DomElement {
+    const trigger = allElements(doc.body).find((node) => node.getAttribute("id") === "service-gameplay")
+    assert.ok(trigger, "missing #service-gameplay trigger")
+    return trigger
+  }
+
+  function gameplaySelectOption(value: string): DomElement {
+    const option = allElements(doc.body).find(
+      (node) => node.getAttribute("data-slot") === "select-item" && node.getAttribute("data-value") === value,
+    )
+    assert.ok(option, `missing gameplay select option "${value}"`)
+    return option
+  }
+
+  let navigateFn: ((to: string | number) => void) | null = null
+  function NavigateProbe() {
+    navigateFn = useNavigate() as (to: string | number) => void
+    return createElement(LocationProbe)
+  }
+
+  async function navigateTo(to: string | number) {
+    assert.ok(navigateFn, "missing navigate function")
+    await act(async () => {
+      navigateFn!(to)
+      await settle()
+    })
+    await flush(8)
+  }
+
+  // 1. Unfiltered initial URL -> select gameplay -> clear back to unfiltered via ALL
+  loginAdmin(["service:view", "service:edit"])
+  installServiceFetch()
+  const unfilteredMount = await fixture.mount(
+    createElement(
+      MemoryRouter,
+      { initialEntries: ["/service-items"] },
+      createElement(
+        Routes,
+        null,
+        createElement(Route, {
+          path: "/service-items",
+          element: createElement("div", null, createElement(NavigateProbe), createElement(catalogMod.ServicesPage)),
+        }),
+      ),
+    ),
+    8,
+  )
+
+  const initialUnfilteredReqs = serviceRequestsSince(0)
+  assert.ok(initialUnfilteredReqs.length >= 1)
+  assert.equal(initialUnfilteredReqs[0]!.searchParams.has("gameplay"), false)
+  assert.equal(nodeText(gameplaySelectTrigger()), "ALL")
+
+  let cursor = requests.length
+  await click(gameplaySelectOption("8"))
+  assert.equal(nodeText(gameplaySelectTrigger()), "8")
+  assert.ok(
+    serviceRequestsSince(cursor).some((url) => url.searchParams.get("gameplay") === "8"),
+    "selecting gameplay 8 from unfiltered URL must issue GET with gameplay=8",
+  )
+
+  // Config return from unfiltered URL preserves local gameplay selection "8"
+  await click(findButton("服务分类"))
+  const categoriesDialog = allElements(doc.body).find((node) => node.getAttribute("data-slot") === "dialog-content")!
+  assert.ok(nodeText(categoriesDialog).includes("服务分类"))
+  await click(findButton("关闭配置", categoriesDialog))
+  assert.equal(nodeText(gameplaySelectTrigger()), "8", "returning from category config must preserve local gameplay selection")
+
+  // Navigating to a new ?gameplay=9 updates active filter, and navigating back returns to unfiltered
+  cursor = requests.length
+  await navigateTo("/service-items?gameplay=9")
+  assert.equal(nodeText(gameplaySelectTrigger()), "9")
+  assert.ok(
+    serviceRequestsSince(cursor).some((url) => url.searchParams.get("gameplay") === "9"),
+    "navigating to ?gameplay=9 must issue GET with gameplay=9",
+  )
+
+  cursor = requests.length
+  await navigateTo(-1)
+  assert.equal(nodeText(gameplaySelectTrigger()), "ALL", "back navigation to /service-items must reset to unfiltered instead of keeping stale override")
+  assert.ok(
+    serviceRequestsSince(cursor).some((url) => !url.searchParams.has("gameplay")),
+    "back navigation to /service-items must issue unfiltered GET",
+  )
+  await unfilteredMount.close()
+
+  // 2. Prefilled deep link (?gameplay=7) -> switch -> config return -> clear -> URL change -> back navigation
+  requests.length = 0
+  navigateFn = null
+  const prefilledMount = await fixture.mount(
+    createElement(
+      MemoryRouter,
+      { initialEntries: ["/service-items?gameplay=7"] },
+      createElement(
+        Routes,
+        null,
+        createElement(Route, {
+          path: "/service-items",
+          element: createElement("div", null, createElement(NavigateProbe), createElement(catalogMod.ServicesPage)),
+        }),
+      ),
+    ),
+    8,
+  )
+
+  const initialPrefilledReqs = serviceRequestsSince(0)
+  assert.ok(initialPrefilledReqs.length >= 1)
+  assert.equal(initialPrefilledReqs[0]!.searchParams.get("gameplay"), "7")
+  assert.equal(nodeText(gameplaySelectTrigger()), "7")
+
+  // Switch from 7 -> 8
+  cursor = requests.length
+  await click(gameplaySelectOption("8"))
+  assert.equal(nodeText(gameplaySelectTrigger()), "8")
+  assert.ok(
+    serviceRequestsSince(cursor).some((url) => url.searchParams.get("gameplay") === "8"),
+    "switching gameplay from ?gameplay=7 to 8 must issue GET with gameplay=8",
+  )
+
+  // Config return from prefilled URL preserves locally switched gameplay "8"
+  cursor = requests.length
+  await click(findButton("游戏类目"))
+  const gamesDialog = allElements(doc.body).find((node) => node.getAttribute("data-slot") === "dialog-content")!
+  assert.ok(nodeText(gamesDialog).includes("游戏类目"))
+  await click(findButton("关闭配置", gamesDialog))
+  assert.equal(nodeText(gameplaySelectTrigger()), "8", "returning from game config must preserve switched gameplay 8")
+  assert.equal(
+    serviceRequestsSince(cursor).some((url) => url.searchParams.get("gameplay") === "7"),
+    false,
+    "returning from game config must not revert to gameplay=7",
+  )
+
+  // Clear filter ("清除筛选") resets to unfiltered and issues unfiltered GET
+  cursor = requests.length
+  await click(findButton("清除筛选"))
+  assert.equal(nodeText(gameplaySelectTrigger()), "ALL")
+  assert.ok(
+    serviceRequestsSince(cursor).some((url) => !url.searchParams.has("gameplay")),
+    "clearing filter from ?gameplay=7 must issue unfiltered GET",
+  )
+
+  // Navigate to new ?gameplay=9 then back to ?gameplay=7
+  cursor = requests.length
+  await navigateTo("/service-items?gameplay=9")
+  assert.equal(nodeText(gameplaySelectTrigger()), "9")
+  assert.ok(
+    serviceRequestsSince(cursor).some((url) => url.searchParams.get("gameplay") === "9"),
+    "navigating to ?gameplay=9 must update active filter and issue GET with gameplay=9",
+  )
+
+  cursor = requests.length
+  await navigateTo(-1)
+  assert.equal(nodeText(gameplaySelectTrigger()), "7", "back navigation to ?gameplay=7 must restore gameplay=7 instead of stale cleared filter")
+  assert.ok(
+    serviceRequestsSince(cursor).some((url) => url.searchParams.get("gameplay") === "7"),
+    "back navigation to ?gameplay=7 must issue GET with gameplay=7",
+  )
+
+  cursor = requests.length
+  await click(gameplaySelectOption("ALL"))
+  assert.equal(nodeText(gameplaySelectTrigger()), "ALL")
+  assert.ok(
+    serviceRequestsSince(cursor).some((url) => !url.searchParams.has("gameplay")),
+    "selecting ALL option from ?gameplay=7 must issue unfiltered GET",
+  )
+  await prefilledMount.close()
 })
