@@ -3,6 +3,7 @@ import {
   coinUnit,
   HUNDREDTH_COIN_UNIT,
   useCurrentStore as useCheckinStore,
+  useSession,
 } from "@xa/shared"
 import {
   AlertCircle as CheckinAlert,
@@ -17,7 +18,7 @@ import {
   Trophy,
   WalletCards,
 } from "lucide-react"
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Link } from "react-router"
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
@@ -40,14 +41,29 @@ import {
 } from "../ui"
 
 export function CheckinPage() {
-  const store = useCheckinStore()
+  const store = useCheckinStore(), session = useSession("boss")
   const load = useLoad(() => api.get<any>("/users/checkin/")), calendar = load.data
   const [busy, setBusy] = useState(false), [refreshing, setRefreshing] = useState(false), [makeupDay, setMakeupDay] = useState<number | null>(null), [issue, setIssue] = useState(""), [feedback, setFeedback] = useState("")
   const cycle = calendar?.account_business_cycle
   const scope = Number.isSafeInteger(cycle) && cycle > 0 ? `checkin:${cycle}` : ""
-  // 待核对的签到回执挂在当前 scope 上；换 scope 自然落空，不用 effect 同步。
+  const todayDate = calendar ? [calendar.year, calendar.month, calendar.today].map(value => String(value).padStart(2, "0")).join("-") : ""
+  const requestScope = `${store.slug}:${session.revision}:${scope}:${todayDate}`, requestScopeRef = useRef(requestScope), active = useRef(true)
+  useEffect(() => {
+    active.current = true
+    requestScopeRef.current = requestScope
+    return () => { active.current = false }
+  }, [requestScope])
   const [recovery, setRecovery] = useState<{ scope: string; intent: Intent | null }>({ scope: "", intent: null })
-  const pending = recovery.scope === scope ? recovery.intent : null
+  const stored = recovery.scope === scope ? recovery.intent : scope ? readIntent(scope) : null
+  function matchesCalendar(intent: Intent) {
+    if (intent.blocked) return true
+    if (!calendar || intent.path !== "/users/checkin/" || intent.payload.account_business_cycle !== cycle) return false
+    const day = Number(intent.payload.day || calendar.today)
+    const expectedDate = [calendar.year, calendar.month, day].map(value => String(value).padStart(2, "0")).join("-")
+    return Number.isSafeInteger(day) && day > 0 && day <= calendar.days_in_month &&
+      (!intent.payload.day || day < calendar.today) && intent.payload.expected_date === expectedDate
+  }
+  const pending = stored && matchesCalendar(stored) ? stored : null
   const busyRef = useRef(false)
   const checked: number[] = calendar?.checked_days || [], available: number[] = calendar?.makeup_available_days || [], blanks = calendar ? new Date(calendar.year, calendar.month - 1, 1).getDay() : 0
   const spendMissing = calendar ? Math.max(0, calendar.daily_spend_required - calendar.today_spend) : 0
@@ -56,33 +72,40 @@ export function CheckinPage() {
     : "未达到签到门槛"
   const locked = busy || refreshing || load.loading || !!load.error || !!issue || !!pending || !scope
   async function send(original: Intent) {
-    if (busyRef.current || !scope || original.blocked || original.path !== "/users/checkin/" || original.payload.account_business_cycle !== cycle) return
+    if (busyRef.current || !scope || original.blocked || !matchesCalendar(original)) return
+    const originalScope = requestScope, current = () => active.current && requestScopeRef.current === originalScope
     busyRef.current = true
     setBusy(true)
     setIssue("")
     setFeedback("")
     try {
-      const result = await submitIntent(scope, original, row => row.checkin_date === original.payload.expected_date &&
+      const result = await submitIntent(scope, original, row => current() && row.checkin_date === original.payload.expected_date &&
         row.account_business_cycle === cycle &&
         row.is_makeup === !!original.payload.day && Number.isSafeInteger(row.record_id) && row.record_id > 0 &&
         Number.isSafeInteger(row.reward_amount) && [COIN_UNIT, HUNDREDTH_COIN_UNIT].includes(row.coin_units_per_coin))
+      if (!current()) return
       setFeedback(`${result.checkin_date} ${result.is_makeup ? "补签" : "签到"}已登记，获得 ${money(result.reward_amount, result.coin_units_per_coin)} ${coinUnit()}。`)
       if (result.full_attendance_awarded) toast.success("已达成原签到月份的全勤奖励")
     } catch (error: any) {
+      if (!current()) return
       if (error?.errorCode === "CHECKIN_DATE_CHANGED" && readIntent(scope)?.id === original.id) storeIntent(scope, null)
       setIssue(error?.message || "签到结果暂未确认，请按原请求核对。")
     } finally {
-      setRecovery({ scope, intent: readIntent(scope) })
-      busyRef.current = false
-      setBusy(false)
-      setMakeupDay(null)
-      load.reload()
+      if (active.current) {
+        if (current()) {
+          setRecovery({ scope, intent: readIntent(scope) })
+          setMakeupDay(null)
+          load.reload()
+        }
+        busyRef.current = false
+        setBusy(false)
+      }
     }
   }
   async function submit(day?: number) {
     if (busyRef.current || locked || !calendar) return
     const previous = readIntent(scope)
-    if (previous) { setRecovery({ scope, intent: previous }); return }
+    if (previous && matchesCalendar(previous)) { setRecovery({ scope, intent: previous }); return }
     if (day ? !available.includes(day) || !calendar.makeup_cards : calendar.today_checked || !calendar.today_eligible) return
     const expected_date = [calendar.year, calendar.month, day ?? calendar.today]
       .map(value => String(value).padStart(2, "0")).join("-")
