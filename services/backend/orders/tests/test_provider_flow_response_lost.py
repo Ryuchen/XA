@@ -8,6 +8,7 @@ import tempfile
 from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
+from uuid import uuid4
 
 from django.conf import settings
 from django.test import LiveServerTestCase, override_settings
@@ -17,8 +18,10 @@ from rest_framework.test import APIClient
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
+from engagement.models import ClubOperationConfig, PointFundingLot
 from orders.models import Order, OrderApplication
 from orders.tests.factories import make_provider, make_service, make_user, make_wallet
+from users.test_voice_recordings import audio_file
 from wallet.models import ProviderReport, Transaction, Wallet
 
 
@@ -94,13 +97,21 @@ class ProviderFlowResponseLostTest(LiveServerTestCase):
         node = shutil.which('node')
         if not node:
             self.skipTest('Node is required for the provider page')
+        media = tempfile.TemporaryDirectory()
+        self.addCleanup(media.cleanup)
+        override = override_settings(MEDIA_ROOT=media.name)
+        override.enable()
+        self.addCleanup(override.disable)
         boss = make_user()
         boss_account = get_or_create_account_for_legacy_user(boss)
         link_legacy_relations(boss, boss_account)
         wallet = make_wallet(boss, balance=50000)
         wallet.account = boss_account
         wallet.save(update_fields=['account'])
-        service = make_service(price=10000, billing_provider_count=2)
+        ClubOperationConfig.objects.get_or_create(pk=1)
+        PointFundingLot.objects.create(account=boss_account, source_key='lost-team-application-prepaid',
+            kind=PointFundingLot.Kind.PREPAID, remaining=wallet.balance)
+        service = make_service(price=10000, billing_provider_count=2, fulfillment_provider_count=2)
         accounts = []
         for name in ('隔离申请人', '隔离队友'):
             provider = make_provider(display_name=name, deposit_mode='EARNINGS', pass_tier='BLACK',
@@ -112,6 +123,13 @@ class ProviderFlowResponseLostTest(LiveServerTestCase):
             provider.escort_profile.service_items.add(service)
             accounts.append(account)
         client = APIClient()
+        recordings = []
+        for account in accounts:
+            client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
+            uploaded = client.post('/api/users/recordings/', {'audio': audio_file(), 'title': '报名录音',
+                'client_request_id': uuid4().hex}, format='multipart')
+            self.assertEqual(uploaded.data['code'], 0, uploaded.data)
+            recordings.append(uploaded.data['data']['id'])
         client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(boss_account)[0])
         response = client.post('/api/orders/create/', {'service_id': service.pk, 'dispatch_route': 'PUBLIC',
             'dispatch_mode': 'BOSS_SELECT', 'client_request_id': 'lost-team-application'}, format='json')
@@ -123,6 +141,7 @@ class ProviderFlowResponseLostTest(LiveServerTestCase):
             'base': self.live_server_url, 'providerToken': issue_account_tokens(accounts[0])[0],
             'partnerToken': issue_account_tokens(accounts[1])[0], 'bossToken': issue_account_tokens(boss_account)[0],
             'partnerName': '隔离队友', 'orderId': order.pk,
+            'recordingId': recordings[0], 'partnerRecordingId': recordings[1],
         }, ensure_ascii=False)}
         result = subprocess.run([node, '--test', str(repo / 'scripts/fronted-order-contracts.test.mjs')],
                                 env=env, cwd=repo, capture_output=True, text=True, encoding='utf-8', timeout=60)
@@ -141,13 +160,13 @@ class ProviderFlowResponseLostTest(LiveServerTestCase):
         Order.objects.filter(pk=other.pk).update(pool_entered_at=timezone.now() - timedelta(hours=1))
         client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(accounts[0])[0])
         response = client.post(f'/api/orders/orders/{other.pk}/grab/', {
-            'team_size': 2, 'partner_id': accounts[1].pk,
+            'team_size': 2, 'partner_id': accounts[1].pk, 'recording_id': recordings[0],
         }, format='json')
         self.assertEqual(response.data['code'], 0, response.data)
         invitation = OrderApplication.objects.get(order=other, applicant=accounts[0], partner=accounts[1])
         env = {**os.environ, 'XA_TEAM_DETAIL_LOST_HTTP': json.dumps({
             'base': self.live_server_url, 'partnerToken': issue_account_tokens(accounts[1])[0],
-            'orderId': other.pk, 'applicationId': invitation.pk,
+            'orderId': other.pk, 'applicationId': invitation.pk, 'recordingId': recordings[1],
         })}
         result = subprocess.run([node, '--test', str(repo / 'scripts/fronted-application-contracts.test.mjs')],
                                 env=env, cwd=repo, capture_output=True, text=True, encoding='utf-8', timeout=60)
