@@ -36,25 +36,31 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
               │
               ├─── [文档槽位] Ryuchen/xa-52-governance-docs (仅 docs/development/architecture-governance/**)
               │
-              ├─── 【后端候选谱系 — 已于 ba8a2961 全线 QA 闭环（日志审计零修改结单），独立于前端谱系，未合流联测】
+              ├─── 【后端候选谱系 — 已通过独立 QA 推进至 45fad905，独立于前端谱系】
               │      └── [Slice 1] Ryuchen/xa-52-slice1-ci @ 81a171cf1f8ec976a41758f352554fcdfe57a4a5
-              │            └── [Slice 8] Ryuchen/xa-52-slice8-notices @ 5074712411ddb5cecd2cecff3af5928683d7668a
+              │            └── [Slice 8] Ryuchen/xa-52-slice8-notices @ 5074712411ddb5cecd2cecff3af5928683d7668a (+loopback 3/3)
               │                  └── [Slice 5(BE)+6] Ryuchen/xa-52-slice6-canonical @ d79dd841fdf0ff85aab2cea3c661e35e54571a0c
-              │                        └── [Slice 12] ba8a29614955d26df20bc22c5bef58f0df29b9e1 (后端末端 · Done+QA)
-              │                              └── [Logging/Redaction Audit] xa-52-logging-audit @ ba8a2961 (dispatch:ctx_c49cacea9bbd · 0 代码改动，安全边界已记录并封板)
+              │                        └── [Slice 12] ba8a29614955d26df20bc22c5bef58f0df29b9e1 (含日志审计零改动结单)
+              │                              └── [契约夹具 #1] fe6e8f9992c164f5c4aeb7736d28fe69709d5bfa (XA_TRANSFERRED_ORDER_JSON +140L · Done+QA msg_7d5571040447)
+              │                                    └── [契约夹具 #2] 45fad9051d9cb0d79db5b05cf1fb1e1b96adc4f9 (recording_id +31/-7 · 后端末端 Done+QA msg_970bf03364f8)
               │
-              └─── 【前端候选谱系 — 已于 aa6548a4 完成本轮独立 QA 收官，独立于后端谱系（另已通过一次性导出合流预演）】
+              └─── 【前端候选谱系 — 已通过独立 QA 推进至 b959df06；loading-lifecycle 进行中】
                      └── [Slice 2] Ryuchen/xa-52-slice2-shared @ 3d5d0018d7fb1cb7b0ca2f158a674f35331569b4
                            └── [Slice 3] Ryuchen/xa-52-slice3-ui-dedup @ 3be85ff66c6bf65021ab26c2328f12126c0156d0
                                  └── [Slice 4+5(FE)] 3e8f640ef642261f2564e2b57c1cec94a96297a4 (Done+QA)
-                                       └── [Slice 7] 33f7f59bda7f6169ea58106a7485c0c367c8b8c2 (Done+QA · msg_6941b929d6bb)
-                                             └── [Slice 10(boss+provider)] aa6548a48931aaf4731a552bb98bf8f50a2ab753 (前端末端 · Done+QA · msg_fe3c394f1934 §A)
+                                       └── [Slice 7] 820eaf88 -> 33f7f59bda7f6169ea58106a7485c0c367c8b8c2 (Done+QA · msg_6941b929d6bb)
+                                             └── [Slice 10A] aa6548a48931aaf4731a552bb98bf8f50a2ab753 (boss/provider · Done+QA · msg_fe3c394f1934 §A)
+                                                   └── [Slice 9] 4fca868a70719d66f502928c5a1a5c94d84a788f (order-lifecycle · Done+QA · msg_1f25a38c7c10)
+                                                         └── [Slice 11A] 8118b2502c76f10c8c62dde1856975ac91ae7b02 (Support.tsx · Done+QA · msg_85265e9673aa)
+                                                               └── [Slice 10B] 7bf4a523c405bb1cc1fa27adc6edb51ad9f34897 (admin 237->0 · Done+QA · msg_919cd0bc31e3)
+                                                                     └── [Slice 11B] b959df060accdf01f56c470d7f119a8b0c0e0e72 (Financials.tsx · 已验末端 Done+QA · msg_9f5538e9c680)
+                                                                           └── [Active] xa-52-loading-lifecycle (ctx_0717d1a659b0 · 修复浏览器对比 msg_f65a40bfac28 重载循环)
 ```
 
 | 谱系 | 完整祖先链（短 SHA） | 当前末端节点 | 是否合流联测 | 当前总体状态 |
 | --- | --- | --- | --- | --- |
-| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961` | `ba8a29614955d26df20bc22c5bef58f0df29b9e1`（Slice 12） | **未合并分支**（另已通过一次性导出合流预演） | **已于 `ba8a2961` 洁净收官**（Slice 1、8、5(BE)+6、12 均 `Done+QA`；日志/脱敏审计 `xa-52-logging-audit` 0 改动结单） |
-| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 33f7f59b → aa6548a4` | `aa6548a48931aaf4731a552bb98bf8f50a2ab753`（Slice 10 `boss`+`provider`） | **未合并分支**（另已通过一次性导出合流预演） | **已于 `aa6548a4` 完成本轮高价值低风险收官**（Slice 2、3、4+5(FE)、7、10(`boss`+`provider`) 均 `Done+QA`；Slice 9 与 Slice 11 保留在活跃待办中） |
+| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961 → fe6e8f99 → 45fad905` | `45fad9051d9cb0d79db5b05cf1fb1e1b96adc4f9`（契约夹具 `recording_id`） | **最新末端尚未合流联测**（`ba8a2961` 为中期检查点） | **已通过独立 QA 推进至 `45fad905`**（仅测试与契约夹具扩展，未改生产代码与迁移） |
+| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 820eaf88 → 33f7f59b → aa6548a4 → 4fca868a → 8118b250 → 7bf4a523 → b959df06 → xa-52-loading-lifecycle` | 已验末端：`b959df060accdf01f56c470d7f119a8b0c0e0e72`（Slice 11B）；在途：`xa-52-loading-lifecycle` | **最新末端尚未合流联测**（`aa6548a4` 为中期检查点） | Slice 2–11B 已 `Done+QA`（全仓前端 `no-floating-promises` = 0，ESLint 基线降至 398）；`loading-lifecycle` 活跃修复中 |
 
 ---
 
@@ -120,7 +126,30 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | --- | --- |
 | **工作树 / 调度标识** | `xa-52-logging-audit @ ba8a2961`（`dispatch:ctx_c49cacea9bbd`，**0 代码改动**） |
 | **审计范围** | `common/logging_utils.py`、`config/settings.py` `LOGGING` 配置、`wallet/income.py`、`site_messages/tasks.py`、`stores/tasks.py`，以及全仓 `assertLogs` 测试与日志采集器契约。 |
-| **核查结论** | **确认零代码改动洁净结单（Clean No-Edit Determination）**：<br>1. 涉事位置发出的是非资金（non-money）`WARNING`/`ERROR` 诊断日志，使用模块 `__name__` logger，且已被 `assertLogs` 单测与采集器 schema 契约严格锁定；<br>2. 全局 `PlainLogFormatter` 与 `JsonLogFormatter` 均已自动对输出应用 `redact_sensitive_urls` 脱敏。<br>因此，**在未定义新的非资金结构化日志契约并迁移 `assertLogs` 测试之前，不存在等价的安全收敛空间**；该项延后处理，后端谱系洁净停靠在 `ba8a29614955d26df20bc22c5bef58f0df29b9e1`。 |
+| **核查结论** | **确认零代码改动洁净结单（Clean No-Edit Determination）**：<br>1. 涉事位置发出的是非资金（non-money）`WARNING`/`ERROR` 诊断日志，使用模块 `__name__` logger，且已被 `assertLogs` 单测与采集器 schema 契约严格锁定；<br>2. 全局 `PlainLogFormatter` 与 `JsonLogFormatter` 均已自动对输出应用 `redact_sensitive_urls` 脱敏。<br>因此，**在未定义新的非资金结构化日志契约并迁移 `assertLogs` 测试之前，不存在等价的安全收敛空间**；该项延后处理。 |
+
+#### Backend-6：契约夹具补齐 #1 — `XA_TRANSFERRED_ORDER_JSON` 实库夹具生成
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **提交 SHA** | `fe6e8f9992c164f5c4aeb7736d28fe69709d5bfa` |
+| **父提交（Base SHA）** | `ba8a29614955d26df20bc22c5bef58f0df29b9e1`（Slice 12） |
+| **当前状态** | `Done+QA`（独立 QA PASS） |
+| **变更与收敛范围** | 纯测试与夹具生成改动（`+140L`）：新增 `test_transferred_order_contract.py` 以生成并注入 `XA_TRANSFERRED_ORDER_JSON` 实时契约夹具，零生产代码、零数据库迁移。 |
+| **验证与独立 QA 证据** | 独立 QA **PASS**（`msg_7d5571040447`）：在 **3 组前后端配对**（`fe6e8f99+aa6548a4`、`ba8a2961+aa6548a4`、`fe6e8f99+b959df06`）上全部验证通过。 |
+| **Owner 合入门禁** | 需随后端最新末端 `45fad905` 一并重跑最新版隔离合流预演，并待 Owner 审批合入。 |
+
+#### Backend-7：契约夹具补齐 #2 — `recording_id` 夹具生产者更新（后端当前已验末端）
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **提交 SHA** | `45fad9051d9cb0d79db5b05cf1fb1e1b96adc4f9` |
+| **父提交（Base SHA）** | `fe6e8f9992c164f5c4aeb7736d28fe69709d5bfa`（`XA_TRANSFERRED_ORDER_JSON`） |
+| **当前状态** | `Done+QA`（独立 QA PASS；后端候选谱系最新末端） |
+| **变更与收敛范围** | 仅在 `scripts/fronted-provider-contracts.mjs` 与 `test_provider_flow_response_lost.py` 更新夹具生产者的 `recording_id`（`+31/-7`），打通 `XA_TEAM_APPLICATION_LOST_HTTP` 与 `XA_TEAM_DETAIL_LOST_HTTP`；**零生产代码、零断言放宽、零数据库迁移**。 |
+| **验证与独立 QA 证据** | 独立 QA **PASS**（`msg_970bf03364f8`）：**3/3** Django 测试通过 + **4/4** 定向 Node 契约断言通过（对照其父提交 `fe6e8f99` 在该两项 team 用例上为 `0/2` 失败）。 |
+| **剩余风险与未验证边界** | 尚未在 `45fad905 + loading-lifecycle` 后前端末端上重跑全仓合流预演；仍余 5 项遗留政策假设待拍板（见第 4 节）。 |
+| **Owner 合入门禁** | 须在最新双端末端重跑一次性隔离合流预演并获 Owner 批准后才可合并与推送。 |
 
 ---
 
@@ -177,39 +206,108 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **剩余风险与未验证边界** | **真实浏览器与 Node 22 CI 尚未验证**。 |
 | **Owner 合入门禁** | 已随前端完整谱系 `aa6548a4` 通过独立 QA 及一次性导出合流预演，待 Owner 审批合并与推送。 |
 
-#### Frontend-5：Slice 10 — `boss` + `provider` `no-floating-promises` 清零（前端谱系末端）
+#### Frontend-5：Slice 10A — `boss` + `provider` `no-floating-promises` 清零
 
 | 台账项 | 记录内容 |
 | --- | --- |
 | **提交 SHA** | `aa6548a48931aaf4731a552bb98bf8f50a2ab753` |
 | **父提交（Base SHA）** | `33f7f59bda7f6169ea58106a7485c0c367c8b8c2`（Slice 7） |
-| **当前状态** | `Done+QA`（独立 QA PASS；前端候选谱系本轮收官末端） |
-| **变更与收敛范围** | 合计改动 **11 个文件**（`+27/-29`）：<br>1. `boss` 存量 `no-floating-promises` **23 → 0**；<br>2. `provider` 存量 `no-floating-promises` **4 → 0**；<br>3. 同步收紧全仓 ESLint 基线 **662 → 635**，**0 处新增 `eslint-disable`**。 |
-| **验证与独立 QA 证据** | 独立 QA **PASS**（`msg_fe3c394f1934` Section A，日志 `/tmp/xa-52-slice10-qa.zpKxxBir`）：<br>- Typecheck：**4/4** 通过；<br>- ESLint：**635/635** 通过（`662 → 635`，`0 eslint-disable`）；<br>- 前端单测：**543/543** 通过；<br>- 构建：**3/3** 应用构建通过。 |
-| **剩余风险与未验证边界** | **真实浏览器与 Node 22 CI 尚未验证**；`admin`（237 条 `no-floating-promises`）以及 **Slice 9**（前端订单状态枚举联合类型）、**Slice 11**（高价值页面拆 Tab）保留在活跃待办队列，待后续排期批次推进。 |
-| **Owner 合入门禁** | 前端谱系已于 `aa6548a4` 闭环并完成一次性导出合流预演，待补齐真实浏览器/Node 22 CI 及 Owner 审批后方可合并与推送。 |
+| **当前状态** | `Done+QA`（独立 QA PASS；中期合流检查点前端锚点） |
+| **变更与收敛范围** | 合计改动 **11 个文件**（`+27/-29`）：`boss` 存量 `no-floating-promises` **23 → 0**、`provider` **4 → 0**，ESLint 基线 **662 → 635**，**0 处新增 `eslint-disable`**。 |
+| **验证与独立 QA 证据** | 独立 QA **PASS**（`msg_fe3c394f1934` Section A，日志 `/tmp/xa-52-slice10-qa.zpKxxBir`）：`4/4` typecheck、`635/635` lint、`543/543` 单测、`3/3` 构建通过；浏览器与 Node 22 CI 未验。 |
 
----
+#### Frontend-6：Slice 9 — 订单状态单一权威收口至 `shared/order-lifecycle.ts`
 
-## 4. 一次性零引用变更合流预演实证（与第 3 节单分支 QA 严格分列）
-
-> [!NOTE]
-> 本节记录的是在**临时导出目录**上对「后端谱系末端 + 前端谱系末端」进行的**合流预演验证**（`msg_fe3c394f1934` Section B），与第 3 节各自独立分支 QA 严格分开记账；预演未修改任何仓库分支或 Git 引用。
-
-| 核查维度 | 实测结果与完整证据（`msg_fe3c394f1934` Section B · `/tmp/xa-52-combined-evidence.ZLLJXw`） |
+| 台账项 | 记录内容 |
 | --- | --- |
-| **合流锚点** | `BASE_SHA = 4265b51d70071344ae4feedaca34358d5f1d9bbe`；`BACKEND_TIP = ba8a29614955d26df20bc22c5bef58f0df29b9e1`；`FRONTEND_TIP = aa6548a48931aaf4731a552bb98bf8f50a2ab753`。 |
-| **路径互斥与快照一致性** | `comm -12` 比对返回 **0 个重叠路径**（后端改动 101 路径、前端改动 131 路径，含重命名两侧均无重叠）；临时目录内 **5,044/5,044** 个受控 blob 与文件权限模式与源树完全一致。 |
-| **后端合并检查（全部 PASS，exit 0）** | - 规范摘要守卫：**0 违例**（保留 6 处显式棘轮例外）；<br>- 模块分层守卫：**127/127** 通过；<br>- `ruff` 检查：**0 告警**；<br>- 迁移检查：双端 `makemigrations --dry-run` **0 新增变更**；<br>- 定向后端治理单测：**115/115** 项在 **16.246s** 内通过。 |
-| **前端合并检查（全部 PASS，exit 0）** | - Typecheck：**4/4** 通过；<br>- ESLint：**635/635** 通过；<br>- 前端单测：**543/543** 通过；<br>- 生产构建：**3/3** 应用构建通过，且每端构建产物 CSS 均包含全部 **121/121** 个共享 UI Tailwind 选择器；<br>- *跳过项明确标注*：**33 项**依赖实库夹具的 `scripts/fronted-*-contracts.test.mjs` 因未注入 live fixtures 而跳过。 |
-| **现场清理与零引用污染确认** | 临时快照目录已删除；前后核对仓库全部 **48 个 Git 引用（refs）**、**16 个工作树（worktree）注册项**及干净的源工作树均**零变更**。 |
-| **仍未验证的边界（显式保留）** | 1. MySQL / Redis / 容器套件与 MySQL 行级锁（`select_for_update`）并发投递；<br>2. **33 项**依赖实时夹具的 `scripts/fronted-*-contracts.test.mjs`；<br>3. 真实浏览器运行与交互；<br>4. 远端 GitHub Actions runner 与 Node 22 CI 环境；<br>5. Owner 合流、推送与发布审批门禁。 |
+| **提交 SHA** | `4fca868a70719d66f502928c5a1a5c94d84a788f` |
+| **父提交（Base SHA）** | `aa6548a48931aaf4731a552bb98bf8f50a2ab753`（Slice 10A） |
+| **当前状态** | `Done+QA`（独立 QA PASS） |
+| **变更与收敛范围** | 合计改动 **18 个文件**（`+664/-112`）：将分散于多端的订单状态字典与标签映射收敛至 `fronted/shared/src/order-lifecycle.ts` 权威模块。 |
+| **验证与独立 QA 证据** | 独立 QA **PASS**（`msg_1f25a38c7c10`）：全端 **558/558** 前端单测及 typecheck/lint/build 通过；真实浏览器与 Node 22 CI 未验。 |
+
+#### Frontend-7：Slice 11A — 拆分 `admin/src/pages/Support.tsx`
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **提交 SHA** | `8118b2502c76f10c8c62dde1856975ac91ae7b02` |
+| **父提交（Base SHA）** | `4fca868a70719d66f502928c5a1a5c94d84a788f`（Slice 9） |
+| **当前状态** | `Done+QA`（独立 QA PASS） |
+| **变更与收敛范围** | 将 `Support.tsx` 从 **2,021L 拆瘦为 5L** 入口壳，拆出 **9 个子模块**并新增 **82L 结构防回退守卫**。 |
+| **验证与独立 QA 证据** | 独立 QA **PASS**（`msg_85265e9673aa`，日志 `/tmp/xa-52-slice11a-qa.UDmAoWa4`）：**561/561** 前端单测及 typecheck/lint/build 通过；真实浏览器与 Node 22 CI 未验。 |
+
+#### Frontend-8：Slice 10B — `admin` `no-floating-promises` 全量清零（全仓前端清零）
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **提交 SHA** | `7bf4a523c405bb1cc1fa27adc6edb51ad9f34897` |
+| **父提交（Base SHA）** | `8118b2502c76f10c8c62dde1856975ac91ae7b02`（Slice 11A） |
+| **当前状态** | `Done+QA`（独立 QA PASS） |
+| **变更与收敛范围** | 将 `admin` 存量 `no-floating-promises` 从 **237 → 0**（含 **9 处生产代码 + 228 处测试代码**），至此**全仓前端 `no-floating-promises` = 0**，ESLint 总基线由 **635 压降至 398**。 |
+| **验证与独立 QA 证据** | 独立 QA **PASS**（`msg_919cd0bc31e3`，日志 `/tmp/xa-52-slice10b-qa.31Vbq6It`）：ESLint `398/398`、**561/561** 单测及 typecheck/build 通过；真实浏览器与 Node 22 CI 未验。 |
+
+#### Frontend-9：Slice 11B — 拆分 `admin/src/pages/Financials.tsx`（前端当前已验末端）
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **提交 SHA** | `b959df060accdf01f56c470d7f119a8b0c0e0e72` |
+| **父提交（Base SHA）** | `7bf4a523c405bb1cc1fa27adc6edb51ad9f34897`（Slice 10B） |
+| **当前状态** | `Done+QA`（独立 QA PASS；前端当前已验末端） |
+| **变更与收敛范围** | 将 `Financials.tsx` 从 **1,834L 拆瘦为 7L** 入口壳，拆出 **13 个子模块**并新增 **176L 结构防回退守卫**。 |
+| **验证与独立 QA 证据** | 独立 QA **PASS**（`msg_9f5538e9c680`）：**565/565** 前端单测通过、**398/398** ESLint 通过、typecheck/build 通过；真实浏览器与 Node 22 CI 未验。 |
+
+#### Frontend-10（进行中）：`xa-52-loading-lifecycle` — 修复浏览器对比复现的重载循环
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **工作树 / 调度标识** | `xa-52-loading-lifecycle`（`dispatch:ctx_0717d1a659b0`） |
+| **父提交（Base SHA）** | `b959df060accdf01f56c470d7f119a8b0c0e0e72`（Slice 11B） |
+| **当前状态** | `In-Progress`（在 `fronted/**` 推进，与本文档槽位 100% 目录隔离） |
+| **修复范围** | 针对浏览器对比锚点 `msg_f65a40bfac28` 复现的问题，修复 **`admin` 个人资料（profile）与 `boss` 订单列表重载循环（reload loops）**。 |
+| **Owner 合入门禁** | 须完成本地修复 + 独立 QA PASS + 浏览器复核，并与后端最新末端 `45fad905` 执行最新版一次性隔离合流预演后，再报 Owner 审批合并。 |
 
 ---
 
-## 5. 本轮收官收敛总结与 Owner 合入门禁（Owner Merge Gate）
+## 4. 前端契约覆盖清单（28/33 已覆盖 vs 5 项遗留政策假设）
 
-- **本轮（#52）收敛结论**：本轮本地 #52 治理周期已在所有高价值低风险且配守卫的切片上完成收敛——包含 **Slice 1、2、3、4+5(FE)、5(BE)+6、7、8、10(`boss`+`provider`)、12** 以及 **logging/redaction 零改动审计结单**；**Slice 9** 与 **Slice 11** 保留在活跃待办队列供后续排期批次推进，**D-01..D-09** 保持按责任人延后拍板（见 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md)）。
+在后端夹具补齐提交 `fe6e8f99`、`45fad905` 及专项契约验证完成后，`scripts/fronted-*-contracts.test.mjs` 的 **33 项**契约用例实测盘点如下：
+
+| 类别 | 数量 | 覆盖 / 阻塞明细与证据 |
+| --- | --- | --- |
+| **已实库夹具验证覆盖** | **28 / 33** | 1. **初始实测覆盖（25/33）**：`msg_ff260b9bfb94`（日志 `/tmp/xa-52-contract-qa.2S92PA64`）；<br>2. **补齐转单订单夹具（+1 → 26/33）**：`XA_TRANSFERRED_ORDER_JSON`（`fe6e8f99`，独立 QA PASS `msg_7d5571040447`）；<br>3. **补齐团队申请/详情失效响应夹具（+2 → 28/33）**：`XA_TEAM_APPLICATION_LOST_HTTP` 与 `XA_TEAM_DETAIL_LOST_HTTP`（`45fad905`，独立 QA PASS `msg_970bf03364f8`）。 |
+| **剩余遗留政策假设（延后）** | **5 / 33** | **以下 5 项均属旧业务口径/生产策略假设，需产品或业务政策拍板（而非单纯测试夹具问题），不在本轮治理内强改**：<br>1. **3 项旧即时抢单 503 假设**：`XA_PROVIDER_GRAB_LOST_HTTP`、`XA_PROVIDER_STALE_GRAB_HTTP`、`XA_PROVIDER_FLOW_LOST_HTTP`；<br>2. **2 项旧钱包推广收益预期**：`XA_REAL_WALLET_JSON`、`XA_REAL_GIFT_BENEFITS`。 |
+
+---
+
+## 5. 中期检查点、阶段附证与浏览器对比锚点（附合流重跑说明）
+
+> [!IMPORTANT]
+> **中期检查点声明**：`ba8a2961 + aa6548a4` 的一次性合流预演及 Release 预检属于**中期检查点（Interim Checkpoint）**。鉴于后端随后推进至 `45fad905`、前端推进至 `b959df06`（且 `xa-52-loading-lifecycle` 正在修复中），待剩余安全切片收口后，**必须在最新双端末端（`45fad905` + `loading-lifecycle` 后前端末端）重新执行一次零引用变更合流预演**。
+
+### 5.1 中期零引用变更合流预演实证（`ba8a2961 + aa6548a4` · `msg_fe3c394f1934` §B）
+
+| 核查维度 | 实测结果与完整证据（`/tmp/xa-52-combined-evidence.ZLLJXw`） |
+| --- | --- |
+| **中期锚点** | `BASE_SHA = 4265b51d70071344ae4feedaca34358d5f1d9bbe`；`BACKEND_TIP = ba8a29614955d26df20bc22c5bef58f0df29b9e1`；`FRONTEND_TIP = aa6548a48931aaf4731a552bb98bf8f50a2ab753`（**中期检查点**）。 |
+| **路径互斥与快照一致性** | `comm -12` 返回 **0 个重叠路径**（后端 101 路径、前端 131 路径，含重命名两侧均无重叠）；临时目录内 **5,044/5,044** 个受控 blob 与文件权限模式与源树完全一致。 |
+| **后端检查（全部 PASS，exit 0）** | 规范摘要守卫 `0` 违例（6 处棘轮例外）、分层守卫 `127/127`、`ruff` `0` 告警、双端 `makemigrations --dry-run` `0` 变更、定向后端治理单测 `115/115` 耗时 **16.246s**。 |
+| **前端检查（全部 PASS，exit 0）** | `4/4` typecheck、`635/635` lint、`543/543` 单测、`3/3` 生产构建（各端 CSS 均含 `121/121` 共享 UI Tailwind 选择器）；`33` 项实库夹具契约测试于该纯离线快照中跳过（后续已于第 4 节实库覆盖至 `28/33`）。 |
+| **清理与零污染** | 临时快照目录已删除；全部 **48 个 Git 引用**、**16 个 worktree 注册项**与干净源工作树前后一致零变化。 |
+
+### 5.2 附挂 `#52` 的中期 Release 预检、阶段附证 `e585` 与浏览器对比锚点
+
+| 证据项 | 标识符 / 锚点 | 核心实测记录与边界说明 |
+| --- | --- | --- |
+| **中期 Release 预检** | `msg_c7f239ebd430` | 基于中期检查点 `ba8a2961 + aa6548a4` 执行的 Release 预检 **PASS**；随后续 `45fad905` 与前端 `Slice 9–11B` / `loading-lifecycle` 推进，最终放行前须以最新双端末端重跑。 |
+| **`#52` 阶段实库附证** | 阶段附证 `e585` | 附挂在 `#52` 下的临时隔离（disposable）MySQL / Redis 检查与同 ID 跨店隔离（same-ID）/ 结算（settlement）专项用例实测记录，用于补足 SQLite 单测对真实数据库与并发隔离的覆盖。 |
+| **真实浏览器对比锚点** | `msg_f65a40bfac28` | 在真实浏览器中回放真实 Django 响应外壳进行对照：<br>- **对照组（`provider` 端）**：通过；<br>- **复现缺陷（`admin` profile 与 `boss` 订单列表重载死循环）**：在治理前基线 `767fa744` 与当前候选变体上**同样复现**（属既有生命周期缺陷而非 `#52` 治理引入），已定向交由 `xa-52-loading-lifecycle`（`ctx_0717d1a659b0`）修复。 |
+
+---
+
+## 6. 本轮收官状态与 Owner 合入门禁（Owner Merge Gate）
+
+- **当前收敛进展**：后端已通过独立 QA 收敛至 `45fad905`（含 Slice 1 / 8 / 5(BE)+6 / 12 + 日志审计零改动 + 契约夹具补齐 `fe6e8f99` / `45fad905`）；前端已通过独立 QA 收敛至 `b959df06`（含 Slice 2 / 3 / 4+5(FE) / 7 / 10A / 9 / 11A / 10B / 11B，全仓前端 `no-floating-promises` = 0，ESLint 降至 398），当前 `xa-52-loading-lifecycle` 正在修复浏览器复现的重载死循环；其余待拆分页面（按实际耦合度与变更频率重排）及 `D-01`..`D-09`、5 项遗留政策假设见 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md)。
 - **合并、推送与发布门禁**：在未满足下列条件前，**禁止**跨谱系执行 `git merge`、`git push`、提 PR 或部署：
-  1. **补齐未覆盖的真实环境边界**：按需补跑 MySQL 行锁/并发（`TestMySQL` / `TestMulti`）、Redis/容器套件、33 项带实库夹具的契约测试、真实浏览器冒烟以及远端 GitHub Actions / Node 22 CI 验证；
-  2. **Owner 显式授权**：由仓库 Owner 复核本台账（含第 3 节独立 QA 与第 4 节一次性合流预演双份实证）并明确批准后，再按 [AGENTS.md](../../../AGENTS.md#分支与合并) 流程执行合并与推送。
+  1. **完成在途切片并重跑最新合流预演**：待 `xa-52-loading-lifecycle`（`ctx_0717d1a659b0`）通过独立 QA 与浏览器对比验证后，在最新双端末端（`45fad905` + `loading-lifecycle` 后前端末端）重跑一次零引用变更隔离合流预演，刷新最终合流证据（取代中期检查点 `ba8a2961 + aa6548a4`）；
+  2. **补齐未覆盖环境与明确政策保留项**：确认 MySQL/Redis/容器套件复核（接续 `e585`）、远端 GitHub Actions / Node 22 CI 验证，并记录 5 项遗留政策假设仍由业务拍板；
+  3. **Owner 显式授权**：由仓库 Owner 复核本台账与最新双份实证并明确批准后，再按 [AGENTS.md](../../../AGENTS.md#分支与合并) 流程执行合并与推送。

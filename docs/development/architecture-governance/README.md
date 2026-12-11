@@ -8,9 +8,9 @@
 
 | 文档 | 内容 | 基线 / 状态 |
 | --- | --- | --- |
-| [01-baseline-inventory-and-task-pool.md](01-baseline-inventory-and-task-pool.md) | **Batch 1 全仓只读架构盘点与优先任务池**：真实业务/数据/生产约束、架构与依赖地图、状态与数据所有权、重复实现与真实调用方盘点、技术选型与偏离清单、按「价值 × 安全性」排序的可独立验证切片任务池及待拍板项 | 基线 `767fa744`（相对 `develop@6f7337de`）· 已同步 Slice 1–12 最新状态 |
-| [02-progress-and-lineage.md](02-progress-and-lineage.md) | **Batch 2+ 推进台账与双谱系分支谱图**：明确隔离后端候选谱系（Slice 1 / 8 / 5(BE)+6 / 12 至 `ba8a2961` + 日志审计结单）与前端候选谱系（Slice 2 / 3 / 4+5(FE) / 7 / 10 至 `aa6548a4`），记录精确提交 SHA、迁移与删减明细、独立 QA 证据、一次性合流预演实证、未验证边界及 Owner 合入门禁 | 基于 `4265b51d` · 本轮高价值低风险切片收官，一次性隔离合流预演 PASS（未合并/未推送） |
-| [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) | **12 域剩余范围审计与一次性隔离合流验证方案**：逐域盘点 #52 已收敛成果、守卫锁定、剩余可逆安全切片（Slice 9 / 11 保留活跃待办）、延后决策项（`D-01`..`D-09`）及隔离合流预演规程与已执行 PASS 证据 | 后端 `ba8a2961` + 前端 `aa6548a4` · 本轮收官审计与合流预演已验 |
+| [01-baseline-inventory-and-task-pool.md](01-baseline-inventory-and-task-pool.md) | **Batch 1 全仓只读架构盘点与优先任务池**：真实业务/数据/生产约束、架构与依赖地图、状态与数据所有权、重复实现与真实调用方盘点、技术选型与偏离清单、按「价值 × 安全性」排序的可独立验证切片任务池及待拍板项 | 基线 `767fa744`（相对 `develop@6f7337de`）· 已同步 Slice 1–12（含 9 / 10B / 11A / 11B）最新状态 |
+| [02-progress-and-lineage.md](02-progress-and-lineage.md) | **Batch 2+ 推进台账与双谱系分支谱图**：明确隔离后端候选谱系（至 `45fad905`）与前端候选谱系（至 `b959df06`，`loading-lifecycle` 进行中），记录精确提交 SHA、28/33 前端契约覆盖、阶段附证 `e585`、中期预演/Release 预检与浏览器对比锚点及 Owner 合入门禁 | 基于 `4265b51d` · 后端 `45fad905` / 前端 `b959df06` 已验；`loading-lifecycle` 活跃中（需在最新末端重跑一次性合流预演） |
+| [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) | **12 域剩余范围审计与一次性隔离合流验证方案**：逐域盘点 #52 已收敛成果、守卫锁定、按耦合度/变更频率重排的剩余大页拆分顺序、28/33 契约与 5 项遗留政策假设、延后决策项（`D-01`..`D-09`）及隔离合流预演规程 | 后端 `45fad905` / 前端 `b959df06`（`loading-lifecycle` 活跃）· 中期检查点已验，待末端重跑 |
 | [adr/0001-governance-guardrails-and-dual-lineage.md](adr/0001-governance-guardrails-and-dual-lineage.md) | **ADR 0001：架构治理快速守卫、字节兼容棘轮、零迁移深模块与双谱系隔离策略** | 2026-12-11 · 已采纳（本地候选谱系约束） |
 
 ## 关联参考
