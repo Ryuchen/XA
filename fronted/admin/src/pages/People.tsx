@@ -307,9 +307,6 @@ export function UsersPage() {
               onSaved={list.reload}
             />
           )}
-          {operation?.kind === "deposit-topup" && (
-            <CashDepositTopup row={operation.row!} onClose={() => setOperation(null)} onSaved={list.reload} />
-          )}
           {operation?.kind === "retire" && (
             <BossRetirement row={operation.row} onClose={() => setOperation(null)} onSaved={list.reload} />
           )}
@@ -1038,6 +1035,13 @@ export function EscortsPage() {
             <EscortEditor
               row={operation.row}
               storeUnits={list.data?.coin_units_per_coin ?? COIN_UNIT}
+              onClose={() => setOperation(null)}
+              onSaved={list.reload}
+            />
+          )}
+          {operation?.kind === "deposit-topup" && operation.row && (
+            <CashDepositTopup
+              row={operation.row}
               onClose={() => setOperation(null)}
               onSaved={list.reload}
             />
