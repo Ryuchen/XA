@@ -5,7 +5,7 @@ import { errorMessage, requestId } from "@/api/request"
 import { readProviderFeed, writeProviderFeed, type FeedGrant, type FeedReceipt, type FeedRow } from "@/api/provider-feed"
 import { Feedback, MutationDialog } from "@/components/business"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardHeader, CardTitle } from "@xa/shared/ui"
 import { Input } from "@/components/ui/input"
 import { useAdminAuth } from "@/lib/auth"
 

@@ -1,10 +1,10 @@
+import { ORDER_PAYMENTS, ORDER_ROUTES, ORDER_STATES } from "@xa/shared"
 import {
   COUPON_TYPE,
   DISPOSE_TYPE,
   GENDER,
   LINK_TYPE,
   MESSAGE_TYPE,
-  PAYMENT_STATUS,
   PROMOTION_SCOPE,
   TX_STATUS,
   USER_COUPON_STATUS,
@@ -18,7 +18,6 @@ const labels: Record<string, string> = {
       GENDER,
       LINK_TYPE,
       MESSAGE_TYPE,
-      PAYMENT_STATUS,
       PROMOTION_SCOPE,
       TX_STATUS,
       USER_COUPON_STATUS,
@@ -27,14 +26,14 @@ const labels: Record<string, string> = {
       Object.entries(dict).map(([key, value]) => [key, value.label])
     )
   ),
+  ...ORDER_PAYMENTS,
+  ...ORDER_STATES,
+  ...ORDER_ROUTES,
   WAITING: "待整单结算",
   SETTLED: "已结算",
   REVIEW: "收益待核对",
+  // Generic enumLabel fallback preserves "待处理" for claims/withdrawals/logs; order surfaces use ORDER_STATES.PENDING ("待接单").
   PENDING: "待处理",
-  GRABBED: "已接单",
-  IN_SERVICE: "服务中",
-  COMPLETED: "已完成",
-  CANCELLED: "已取消",
   APPROVED: "已通过",
   REJECTED: "已驳回",
   OPEN: "处理中",
@@ -47,8 +46,6 @@ const labels: Record<string, string> = {
   ALL: "全部",
   PC: "端游",
   MOBILE: "手游",
-  PUBLIC: "公开接单",
-  STAFF: "客服派单",
   STANDARD: "常规玩法",
   ROULETTE: "转盘玩法",
   PHYSICAL: "实物寄送",

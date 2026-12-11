@@ -96,7 +96,7 @@ function laterDirectoryPage(overrides: Record<string, unknown> = {}) {
   }
 }
 
-test("规则 JSON 保留字面匹配词并拒绝重复编号", () => {
+void test("规则 JSON 保留字面匹配词并拒绝重复编号", () => {
   assert.deepEqual(parseComplianceRulesJson(JSON.stringify([rule])), [rule])
   assert.throws(() => parseComplianceRules([rule, rule]), /重复/)
   assert.throws(() => parseComplianceRules([{ ...rule, code: "非法 编码" }]), /格式错误/)
@@ -104,7 +104,7 @@ test("规则 JSON 保留字面匹配词并拒绝重复编号", () => {
   assert.deepEqual(parseComplianceRules([{ ...rule, terms: [" ＯＦＦＩＣＩＡＬ "] }])[0]?.terms, ["official"])
 })
 
-test("规则 JSON 拒绝未知字段、非法类别、超限词条和正则式任意配置", () => {
+void test("规则 JSON 拒绝未知字段、非法类别、超限词条和正则式任意配置", () => {
   assert.throws(() => parseComplianceRules([{ ...rule, pattern: ".*" }]), /未知字段/)
   assert.throws(() => parseComplianceRules([{ ...rule, category: "REGEX" }]), /类别无效/)
   assert.throws(() => parseComplianceRules([{ ...rule, applies_to: ["ALL"] }]), /适用字段无效/)
@@ -116,7 +116,7 @@ test("规则 JSON 拒绝未知字段、非法类别、超限词条和正则式�
   assert.throws(() => parseComplianceRulesJson("{"), /JSON 格式无效/)
 })
 
-test("规则词条按服务端口径拒绝归一化后重复和空词", () => {
+void test("规则词条按服务端口径拒绝归一化后重复和空词", () => {
   assert.equal(normalizeComplianceText(" ＡＢ\u200bＣ "), "abc")
   assert.equal(normalizeComplianceText("&lt;b&gt;官方&lt;/b&gt;"), "官方")
   assert.equal(normalizeComplianceText("Straße"), "strasse")
@@ -125,7 +125,7 @@ test("规则词条按服务端口径拒绝归一化后重复和空词", () => {
   }
 })
 
-test("规则目录保留真实总数和服务端最新版本，当前版本可以不在本页", () => {
+void test("规则目录保留真实总数和服务端最新版本，当前版本可以不在本页", () => {
   const parsed = parseComplianceRuleDirectory(laterDirectoryPage(), directoryContext)
   assert.equal(parsed.count, 45)
   assert.equal(parsed.versions.length, 20)
@@ -138,7 +138,7 @@ test("规则目录保留真实总数和服务端最新版本，当前版本可�
   assert.equal(nextComplianceDraftVersion(parsed), 46)
 })
 
-test("空规则目录使用服务端内置版本基准并禁用相邻页", () => {
+void test("空规则目录使用服务端内置版本基准并禁用相邻页", () => {
   const parsed = parseComplianceRuleDirectory({
     current: version,
     versions: [],
@@ -161,7 +161,7 @@ test("空规则目录使用服务端内置版本基准并禁用相邻页", () =>
   assert.equal(nextComplianceDraftVersion(null), 1)
 })
 
-test("规则目录拒绝总数、页长度、最新版本和当前版本漂移", () => {
+void test("规则目录拒绝总数、页长度、最新版本和当前版本漂移", () => {
   const listedCurrent = numberedVersion(25)
   const invalidPages = [
     { current: version, versions: [version] },
@@ -187,7 +187,7 @@ test("规则目录拒绝总数、页长度、最新版本和当前版本漂移",
   assert.throws(() => parseComplianceRuleDirectory(laterDirectoryPage(), { ...directoryContext, pageSize: 0 }), /分页上下文/)
 })
 
-test("规则目录分页链接只接受同源、同端点和相邻页", () => {
+void test("规则目录分页链接只接受同源、同端点和相邻页", () => {
   const invalidLinks = [
     "https://example.com/arbitrary",
     directoryLink(3, 20, "https://example.com"),
@@ -209,7 +209,7 @@ test("规则目录分页链接只接受同源、同端点和相邻页", () => {
   assert.throws(() => parseComplianceRuleDirectory(laterDirectoryPage({ previous: directoryLink(3) }), directoryContext), /分页链接/)
 })
 
-test("规则目录首页和末页严格校验相邻链接边界", () => {
+void test("规则目录首页和末页严格校验相邻链接边界", () => {
   const firstVersions = Array.from({ length: 20 }, (_, index) => numberedVersion(45 - index))
   const first = parseComplianceRuleDirectory({
     current: numberedVersion(1), versions: firstVersions, count: 45, latestVersion: 45,
@@ -234,7 +234,7 @@ test("规则目录首页和末页严格校验相邻链接边界", () => {
   }, { ...directoryContext, page: 3 }), /分页链接/)
 })
 
-test("规则分页组件显示真实总数和页码，并按边界、加载和失败状态禁用按钮", async () => {
+void test("规则分页组件显示真实总数和页码，并按边界、加载和失败状态禁用按钮", async () => {
   const { createServer } = await import("vite")
   const { fileURLToPath } = await import("node:url")
   const { createElement } = await import("react")
@@ -290,7 +290,7 @@ test("规则分页组件显示真实总数和页码，并按边界、加载和�
   }
 })
 
-test("空草稿规则数和内置版本空创建时间可解析，数量漂移被拒绝", () => {
+void test("空草稿规则数和内置版本空创建时间可解析，数量漂移被拒绝", () => {
   const draft = { ...version, status: "DRAFT" as const, rules: [], ruleCount: 0, rulesSha256: complianceRulesSha256([]), createdAt: null, publishedAt: null }
   assert.deepEqual(parseComplianceRuleVersion(draft), draft)
   assert.throws(() => parseComplianceRuleVersion({ ...draft, ruleCount: 1 }), /数量或状态/)
@@ -301,7 +301,7 @@ test("空草稿规则数和内置版本空创建时间可解析，数量漂移�
   }
 })
 
-test("回执列表验证门店归属、摘要并规范化操作者编号", () => {
+void test("回执列表验证门店归属、摘要并规范化操作者编号", () => {
   const parsed = parseComplianceReceiptPage({ count: 1, next: null, previous: null, results: [receipt] }, receiptContext)
   const [parsedReceipt] = parsed.results
   assert.ok(parsedReceipt, "回执列表应包含刚提交的一条")
@@ -322,7 +322,7 @@ test("回执列表验证门店归属、摘要并规范化操作者编号", () =>
   }, receiptContext), /结构待核对/)
 })
 
-test("草稿和发布回执必须与请求的版本、规则、摘要和数量一致", () => {
+void test("草稿和发布回执必须与请求的版本、规则、摘要和数量一致", () => {
   const draft: ComplianceRuleVersion = {
     ...version,
     version: 2,
@@ -348,7 +348,7 @@ test("草稿和发布回执必须与请求的版本、规则、摘要和数量�
   assert.throws(() => parseCompliancePublishResult(changedDraft, draft), /响应与请求不一致/)
 })
 
-test("403 解除未知结果锁并进入拒权状态，其他失败保持原判定", () => {
+void test("403 解除未知结果锁并进入拒权状态，其他失败保持原判定", () => {
   assert.deepEqual(complianceWriteFailure(new PlatformRequestError("denied", 403)), { denied: true, uncertain: false })
   assert.deepEqual(complianceWriteFailure(new PlatformRequestError("invalid", 400)), { denied: false, uncertain: false })
   assert.deepEqual(complianceWriteFailure(new PlatformRequestError("busy", 503)), { denied: false, uncertain: true })
@@ -356,7 +356,7 @@ test("403 解除未知结果锁并进入拒权状态，其他失败保持原判�
   assert.deepEqual(complianceWriteFailure(new Error("contract mismatch")), { denied: false, uncertain: true })
 })
 
-test("回执拒绝非 ISO 时间、重复编号和与当前筛选不一致的字段", () => {
+void test("回执拒绝非 ISO 时间、重复编号和与当前筛选不一致的字段", () => {
   for (const createdAt of ["2026-11-25", "yesterday", "2026-02-30T00:00:00Z", "2026-11-25T00:02:00"]) {
     assert.throws(() => parseComplianceReceiptPage({
       count: 1, next: null, previous: null, results: [{ ...receipt, createdAt }],
@@ -373,7 +373,7 @@ test("回执拒绝非 ISO 时间、重复编号和与当前筛选不一致的字
   }, receiptContext), /门店归属/)
 })
 
-test("回执分页链接只接受同门店、同字段、同 page_size 的相邻页", () => {
+void test("回执分页链接只接受同门店、同字段、同 page_size 的相邻页", () => {
   const first = parseComplianceReceiptPage({
     count: 41, next: receiptLink(2), previous: null, results: [receipt],
   }, receiptContext)

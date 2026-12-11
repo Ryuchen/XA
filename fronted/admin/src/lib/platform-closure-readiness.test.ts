@@ -128,7 +128,7 @@ function invalid(value: unknown) {
   assert.throws(() => parseClosureReadiness(value), /预检|待核|阻断/)
 }
 
-test("严格解析 BLOCKED 契约并转换为 camelCase，保留八项金额和 false 终态门禁", () => {
+void test("严格解析 BLOCKED 契约并转换为 camelCase，保留八项金额和 false 终态门禁", () => {
   const result = parseClosureReadiness(blockedPayload())
   assert.equal(result.status, "BLOCKED")
   assert.equal(result.complete, true)
@@ -156,7 +156,7 @@ test("严格解析 BLOCKED 契约并转换为 camelCase，保留八项金额和 
   assert.equal(Object.hasOwn(result.funds.totals, "wallet_units"), false)
 })
 
-test("UNKNOWN 保持整体金额 null 和义务指标 null，不把未知补成零", () => {
+void test("UNKNOWN 保持整体金额 null 和义务指标 null，不把未知补成零", () => {
   const result = parseClosureReadiness(unknownPayload())
   assert.equal(result.complete, false)
   assert.equal(result.status, "UNKNOWN")
@@ -169,7 +169,7 @@ test("UNKNOWN 保持整体金额 null 和义务指标 null，不把未知补成�
   assert.equal(formatClosureReadinessValue(12345), "12,345")
 })
 
-test("顶级只接受 BLOCKED／UNKNOWN，complete 与分域完整性一致，且永远拒绝可结清标记", () => {
+void test("顶级只接受 BLOCKED／UNKNOWN，complete 与分域完整性一致，且永远拒绝可结清标记", () => {
   for (const value of [
     blockedPayload({ can_finalize: true }),
     blockedPayload({ status: "READY_TO_FINALIZE" }),
@@ -182,7 +182,7 @@ test("顶级只接受 BLOCKED／UNKNOWN，complete 与分域完整性一致，�
   ]) invalid(value)
 })
 
-test("funds 严格校验计数、状态、块项、64 位事实摘要及 totals 完整结构", () => {
+void test("funds 严格校验计数、状态、块项、64 位事实摘要及 totals 完整结构", () => {
   const missingAmount = blockedPayload()
   delete (missingAmount.funds.totals as Record<string, unknown>).paid_fen
   const nullWhenComplete = blockedPayload()
@@ -205,7 +205,7 @@ test("funds 严格校验计数、状态、块项、64 位事实摘要及 totals 
   assert.equal(parseClosureReadiness(nullableAmount).funds.totals?.refundFen, null)
 })
 
-test("obligations 每项严格为 code／count，拒绝重复指标、非整数和缺字段", () => {
+void test("obligations 每项严格为 code／count，拒绝重复指标、非整数和缺字段", () => {
   const base = blockedPayload().obligations
   for (const metrics of [
     [{ code: "OPEN_ORDERS" }],
@@ -219,7 +219,7 @@ test("obligations 每项严格为 code／count，拒绝重复指标、非整数�
   invalid(unknownPayload({ obligations: { ...unknownPayload().obligations, status: "CLEAR" } }))
 })
 
-test("policy 固定 complete=true、费用 PENDING、最终写入屏障 UNAVAILABLE", () => {
+void test("policy 固定 complete=true、费用 PENDING、最终写入屏障 UNAVAILABLE", () => {
   const base = blockedPayload().policy
   for (const policy of [
     { ...base, complete: false },
@@ -230,7 +230,7 @@ test("policy 固定 complete=true、费用 PENDING、最终写入屏障 UNAVAILA
   ]) invalid(blockedPayload({ policy }))
 })
 
-test("统一 blocker 严格脱敏，拒绝额外原文、完整银行资料、URL 和不安全引用", () => {
+void test("统一 blocker 严格脱敏，拒绝额外原文、完整银行资料、URL 和不安全引用", () => {
   const hyphenatedResource = blockedPayload({
     funds: {
       ...blockedPayload().funds,
@@ -250,7 +250,7 @@ test("统一 blocker 严格脱敏，拒绝额外原文、完整银行资料、UR
   }
 })
 
-test("blocking_reasons 必须区分费用、写入屏障、资金、义务和读取不完整", () => {
+void test("blocking_reasons 必须区分费用、写入屏障、资金、义务和读取不完整", () => {
   for (const reasons of [
     ["FUNDS_REVIEW_REQUIRED"],
     ["FEE_RULES_PENDING", "FINAL_WRITE_BARRIER_UNAVAILABLE"],
@@ -270,7 +270,7 @@ test("blocking_reasons 必须区分费用、写入屏障、资金、义务和读
   assert.equal(closureReadinessReasonLabel("SOME_FUTURE_CODE"), "其他阻断")
 })
 
-test("请求路径只绑定门店 ID；请求支持取消且不发送 query／header 切店参数", async () => {
+void test("请求路径只绑定门店 ID；请求支持取消且不发送 query／header 切店参数", async () => {
   assert.equal(
     closureReadinessPath(2),
     "store-management/2/closure/settlement-readiness",
@@ -304,7 +304,7 @@ test("请求路径只绑定门店 ID；请求支持取消且不发送 query／he
   assert.equal(requested, false)
 })
 
-test("作用域 key 绑定门店 ID／slug、平台账号、会话和 scope", () => {
+void test("作用域 key 绑定门店 ID／slug、平台账号、会话和 scope", () => {
   const key = closureReadinessScopeKey(scope)
   assert.equal(closureReadinessScopeKey(scope), key)
   for (const changed of [
@@ -316,7 +316,7 @@ test("作用域 key 绑定门店 ID／slug、平台账号、会话和 scope", ()
   ]) assert.notEqual(closureReadinessScopeKey(changed), key)
 })
 
-test("加载、有数据、异常、空指标和刷新过期快照均有独立状态", () => {
+void test("加载、有数据、异常、空指标和刷新过期快照均有独立状态", () => {
   const key = closureReadinessScopeKey(scope)
   const initial = emptyClosureReadinessState(key)
   assert.equal(closureReadinessMode(initial), "loading")
@@ -347,7 +347,7 @@ test("加载、有数据、异常、空指标和刷新过期快照均有独立�
   assert.equal(closureReadinessMode(emptyState), "empty")
 })
 
-test("门店／会话／scope 变化立即清旧快照，迟到完成和失败均不能改写新状态", () => {
+void test("门店／会话／scope 变化立即清旧快照，迟到完成和失败均不能改写新状态", () => {
   const firstKey = closureReadinessScopeKey(scope)
   const secondKey = closureReadinessScopeKey({ ...scope, storeId: 3, storeSlug: "xinan" })
   const first = completeClosureReadinessLoad(
@@ -360,7 +360,7 @@ test("门店／会话／scope 变化立即清旧快照，迟到完成和失败�
   assert.equal(failClosureReadinessLoad(switched, firstKey, new Error("late")), switched)
 })
 
-test("权限拒绝清除旧快照，安全错误文案不透传原始响应", () => {
+void test("权限拒绝清除旧快照，安全错误文案不透传原始响应", () => {
   const key = closureReadinessScopeKey(scope)
   const ready = completeClosureReadinessLoad(emptyClosureReadinessState(key), key, parseClosureReadiness(blockedPayload()))
   const denied = failClosureReadinessLoad(ready, key, Object.assign(new Error("内部权限细节"), { status: 403 }))
@@ -372,7 +372,7 @@ test("权限拒绝清除旧快照，安全错误文案不透传原始响应", ()
   assert.equal(invalidResponse.error?.message.includes("secret response"), false)
 })
 
-test("只读面板固定安全文案，不包含最终确认、提交或 confirm-final 接线", async () => {
+void test("只读面板固定安全文案，不包含最终确认、提交或 confirm-final 接线", async () => {
   const source = await readFile(new URL("../components/PlatformClosureReadiness.tsx", import.meta.url), "utf8")
   assert.match(source, /预检不是结清/)
   assert.match(source, /当前不可最终停用/)
@@ -381,7 +381,7 @@ test("只读面板固定安全文案，不包含最终确认、提交或 confirm
   assert.equal(source.includes('type="submit"'), false)
 })
 
-test("面板覆盖后端十二类义务，读取不完整时账户计数保持未知", async () => {
+void test("面板覆盖后端十二类义务，读取不完整时账户计数保持未知", async () => {
   const source = await readFile(new URL("../components/PlatformClosureReadiness.tsx", import.meta.url), "utf8")
   for (const code of [
     "ORDERS", "RESERVATIONS", "AFTERSALES", "REPORTS", "INCOME_HOLDS", "WITHDRAWALS",

@@ -72,7 +72,7 @@ function access(role: string, capability = true): PlatformOrderAccess {
   }
 }
 
-test("安全订单投影和完整列表信封通过严格校验", () => {
+void test("安全订单投影和完整列表信封通过严格校验", () => {
   const parsed = parsePlatformOrderPage(page(), {
     pageSize: PLATFORM_ORDER_PAGE_SIZE,
   })
@@ -85,7 +85,7 @@ test("安全订单投影和完整列表信封通过严格校验", () => {
   assert.equal(parsed.complete, true)
 })
 
-test("partial 列表保留已读取总数并明确缺失门店", () => {
+void test("partial 列表保留已读取总数并明确缺失门店", () => {
   const value = {
     ...page(),
     total: 9,
@@ -98,7 +98,7 @@ test("partial 列表保留已读取总数并明确缺失门店", () => {
   assert.deepEqual(parsed.missing_stores, ["xinan"])
 })
 
-test("部分缺失的空页保持未读取，完整的空页才显示正常空态", () => {
+void test("部分缺失的空页保持未读取，完整的空页才显示正常空态", () => {
   assert.equal(platformOrderListAvailable(null), false)
   assert.equal(platformOrderListAvailable(page()), true)
   assert.equal(
@@ -125,7 +125,7 @@ test("部分缺失的空页保持未读取，完整的空页才显示正常空�
   )
 })
 
-test("分页遵守服务端最大可读页，最大页禁用下一页", () => {
+void test("分页遵守服务端最大可读页，最大页禁用下一页", () => {
   assert.equal(platformOrderCanGoNext(0, 1), false)
   assert.equal(platformOrderCanGoNext(41, 1), true)
   assert.equal(platformOrderCanGoNext(41, 3), false)
@@ -135,7 +135,7 @@ test("分页遵守服务端最大可读页，最大页禁用下一页", () => {
   assert.equal(PLATFORM_ORDER_MAX_PAGE, 5001)
 })
 
-test("列表拒绝缺失字段、额外敏感字段、非空动作和未知枚举", () => {
+void test("列表拒绝缺失字段、额外敏感字段、非空动作和未知枚举", () => {
   const invalid: unknown[] = [
     { ...page(), results: {} },
     { ...page(), total: "1" },
@@ -162,14 +162,14 @@ test("列表拒绝缺失字段、额外敏感字段、非空动作和未知枚�
   }
 })
 
-test("指定门店的列表不能混入其他门店订单", () => {
+void test("指定门店的列表不能混入其他门店订单", () => {
   assert.throws(
     () => parsePlatformOrderPage(page(), { store: "xinan", pageSize: 20 }),
     PlatformOrderContractError
   )
 })
 
-test("详情只接受安全 events，并拒绝原因、联系方式等额外字段", () => {
+void test("详情只接受安全 events，并拒绝原因、联系方式等额外字段", () => {
   const detail = {
     ...order(),
     events: [
@@ -199,7 +199,7 @@ test("详情只接受安全 events，并拒绝原因、联系方式等额外字�
   )
 })
 
-test("筛选提交重置页码，只发送白名单字段并编码关键词", () => {
+void test("筛选提交重置页码，只发送白名单字段并编码关键词", () => {
   const draft: PlatformOrderFilters = {
     store: "shenglang",
     source: "BOSS_H5",
@@ -220,7 +220,7 @@ test("筛选提交重置页码，只发送白名单字段并编码关键词", ()
   )
 })
 
-test("未知、重复和损坏的筛选参数 fail closed", () => {
+void test("未知、重复和损坏的筛选参数 fail closed", () => {
   for (const search of [
     "page=0",
     "page=1&page=2",
@@ -246,7 +246,7 @@ test("未知、重复和损坏的筛选参数 fail closed", () => {
   })
 })
 
-test("门店下拉目录拒绝损坏、重复和非法门店值", () => {
+void test("门店下拉目录拒绝损坏、重复和非法门店值", () => {
   assert.deepEqual(
     parsePlatformStoreOptions([
       { slug: "shenglang", name: "声浪电竞", status: "ACTIVE" },
@@ -268,7 +268,7 @@ test("门店下拉目录拒绝损坏、重复和非法门店值", () => {
     )
 })
 
-test("能力与三类只读角色共同门禁，财务角色不能读取订单", () => {
+void test("能力与三类只读角色共同门禁，财务角色不能读取订单", () => {
   for (const role of ["SUPER_ADMIN", "ORDER_VIEWER", "ORDER_OPERATOR"]) {
     assert.equal(hasPlatformOrderReadAccess(access(role)), true)
     assert.equal(canReadPlatformOrderStore(access(role), "shenglang"), true)
@@ -283,7 +283,7 @@ test("能力与三类只读角色共同门禁，财务角色不能读取订单",
   assert.equal(canReadPlatformOrderStore(global, "xinan"), true)
 })
 
-test("读取状态机覆盖加载、成功、失败和重试，同条件保留快照而换条件清空", () => {
+void test("读取状态机覆盖加载、成功、失败和重试，同条件保留快照而换条件清空", () => {
   let state = initialKeyedRead<string>("shenglang:1")
   state = keyedReadReducer(state, { type: "start", key: "shenglang:1" })
   assert.equal(state.phase, "loading")
@@ -319,7 +319,7 @@ test("读取状态机覆盖加载、成功、失败和重试，同条件保留�
   assert.equal(state.error, undefined)
 })
 
-test("旧门店或旧请求的迟到响应不能覆盖当前状态", () => {
+void test("旧门店或旧请求的迟到响应不能覆盖当前状态", () => {
   const ready = { key: "xinan:1", phase: "ready" as const, data: "current" }
   assert.equal(
     keyedReadReducer(ready, {

@@ -26,7 +26,6 @@ import {
   ServicePage,
   CompanionsPage,
   CompanionPage,
-  CheckoutPage,
   OrdersPage,
   OrderPage,
   GiftsPage,
@@ -34,7 +33,7 @@ import {
   ReservationPage,
   ReservationCreatePage,
 } from "./business/commerce"
-import { CheckoutReceiptRecovery } from "./business/checkout"
+import { CheckoutPage, CheckoutReceiptRecovery } from "./business/checkout"
 import {
   MembershipPage,
   CheckinPage,

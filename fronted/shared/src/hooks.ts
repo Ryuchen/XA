@@ -48,7 +48,7 @@ export function useResource<T>(
   }, [reload, ...dependencies]);
   return { data, loading, error, reload };
 }
-export function normalizeList<T = any>(value: unknown): T[] {
+export function normalizeList<T = unknown>(value: unknown): T[] {
   if (Array.isArray(value)) return value;
   if (!value || typeof value !== "object") return [];
   const item = value as Record<string, unknown>;

@@ -97,7 +97,7 @@ afterEach(() => {
   else Reflect.deleteProperty(globalThis, "dispatchEvent")
 })
 
-test("只有已发送后的网络中断、408 和 5xx 被判为写结果未知", () => {
+void test("只有已发送后的网络中断、408 和 5xx 被判为写结果未知", () => {
   assert.equal(platformMutationResultUnknown(new PlatformSessionError("expired")), false)
   assert.equal(platformMutationResultUnknown(new PlatformNetworkError("offline")), true)
   assert.equal(platformMutationResultUnknown(new PlatformRequestError("timeout", 408)), true)
@@ -106,7 +106,7 @@ test("只有已发送后的网络中断、408 和 5xx 被判为写结果未知",
   assert.equal(platformMutationResultUnknown(new PlatformRequestError("invalid", 400)), false)
 })
 
-test("原请求 401 且刷新失败时不锁写，并清除平台会话", async () => {
+void test("原请求 401 且刷新失败时不锁写，并清除平台会话", async () => {
   installSession()
   globalThis.fetch = (async (input) => String(input).endsWith("/auth/refresh")
     ? json({ code: 401, msg: "登录已失效" }, 401)
@@ -117,7 +117,7 @@ test("原请求 401 且刷新失败时不锁写，并清除平台会话", async 
   assert.equal(platformSession(), null)
 })
 
-test("刷新令牌网络失败不改变原 401 的确定性结果", async () => {
+void test("刷新令牌网络失败不改变原 401 的确定性结果", async () => {
   installSession()
   globalThis.fetch = (async (input) => {
     if (String(input).endsWith("/auth/refresh")) throw new TypeError("offline")
@@ -128,7 +128,7 @@ test("刷新令牌网络失败不改变原 401 的确定性结果", async () => 
   assert.equal(platformMutationResultUnknown(error), false)
 })
 
-test("401 刷新成功后使用新令牌重试原请求", async () => {
+void test("401 刷新成功后使用新令牌重试原请求", async () => {
   installSession()
   const authorizations: string[] = []
   globalThis.fetch = (async (input, init) => {
@@ -144,7 +144,7 @@ test("401 刷新成功后使用新令牌重试原请求", async () => {
   assert.deepEqual(authorizations, ["Bearer access", "Bearer renewed"])
 })
 
-test("已发送请求的网络异常和 503 继续保持写锁", async () => {
+void test("已发送请求的网络异常和 503 继续保持写锁", async () => {
   installSession()
   globalThis.fetch = (async () => { throw new TypeError("offline") }) as typeof fetch
   const offline = await failure(() => platformRequest("compliance-rules", { method: "POST", data: { rules: [] } }))
@@ -156,7 +156,7 @@ test("已发送请求的网络异常和 503 继续保持写锁", async () => {
   assert.equal(platformMutationResultUnknown(unavailable), true)
 })
 
-test("平台会话拒绝畸形 profile、授权和能力，且无效保存不覆盖原会话", () => {
+void test("平台会话拒绝畸形 profile、授权和能力，且无效保存不覆盖原会话", () => {
   const values = installSession()
   const previous = platformSession()
   const malformed = [
@@ -182,7 +182,7 @@ test("平台会话拒绝畸形 profile、授权和能力，且无效保存不覆
   assert.equal(platformSession()?.sessionId, previous?.sessionId)
 })
 
-test("profile 请求严格校验身份、授权和能力，并拒绝身份漂移", async () => {
+void test("profile 请求严格校验身份、授权和能力，并拒绝身份漂移", async () => {
   installSession()
   globalThis.fetch = (async () => json({ code: 0, data: profile() })) as typeof fetch
   assert.deepEqual(await platformRequest<PlatformProfile>("profile"), profile())
@@ -208,7 +208,7 @@ test("profile 请求严格校验身份、授权和能力，并拒绝身份漂移
   }
 })
 
-test("stores 请求严格校验结果、门店字段和唯一性", async () => {
+void test("stores 请求严格校验结果、门店字段和唯一性", async () => {
   installSession()
   globalThis.fetch = (async () => json({ code: 0, data: { results: [store()] } })) as typeof fetch
   assert.deepEqual(await platformRequest("stores"), {
@@ -238,7 +238,7 @@ test("stores 请求严格校验结果、门店字段和唯一性", async () => {
   }
 })
 
-test("写请求 403 触发身份刷新事件且不按未知结果锁定，GET 403 不触发", async () => {
+void test("写请求 403 触发身份刷新事件且不按未知结果锁定，GET 403 不触发", async () => {
   installSession()
   let deniedEvents = 0
   Object.defineProperty(globalThis, "dispatchEvent", {

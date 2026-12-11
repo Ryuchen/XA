@@ -1,7 +1,7 @@
 import { privateMediaTicket } from "@xa/shared"
 import { useRef, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Skeleton } from "@xa/shared/ui"
 import {
   Dialog,
   DialogContent,

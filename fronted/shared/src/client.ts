@@ -28,20 +28,21 @@ export class ApiError extends Error {
   status: number;
   code: number | string;
   errorCode?: string;
-  fundResult?: Envelope<any>;
-  body: any;
-  data: any;
+  fundResult?: Envelope<Record<string, unknown>>;
+  body: Record<string, unknown>;
+  data: Record<string, unknown> | undefined;
   retry_after?: number;
-  constructor(message: string, status = 0, body: any = {}) {
+  constructor(message: string, status = 0, body: Record<string, unknown> = {}) {
     super(message);
     this.name = "ApiError";
+    const payload = body && typeof body === "object" ? body : {};
     this.status = status;
-    this.code = body.code ?? status;
-    this.errorCode = body.errorCode;
-    this.fundResult = body.fundResult;
-    this.body = body;
-    this.data = body.data;
-    this.retry_after = body.retry_after;
+    this.code = typeof payload.code === "number" || typeof payload.code === "string" ? payload.code : status;
+    this.errorCode = typeof payload.errorCode === "string" ? payload.errorCode : undefined;
+    this.fundResult = payload.fundResult as Envelope<Record<string, unknown>> | undefined;
+    this.body = payload;
+    this.data = payload.data as Record<string, unknown> | undefined;
+    this.retry_after = typeof payload.retry_after === "number" ? payload.retry_after : undefined;
   }
 }
 export const apiErrorMessage = (error: unknown) =>
@@ -223,22 +224,22 @@ export function createApiClient(role: Role) {
       data?: unknown,
       options: RequestOptions = {},
     ) => request<T>(path, { ...options, method: "POST", data }),
-    put: <T = any>(
+    put: <T = unknown>(
       path: string,
       data?: unknown,
       options: RequestOptions = {},
     ) => request<T>(path, { ...options, method: "PUT", data }),
-    patch: <T = any>(
+    patch: <T = unknown>(
       path: string,
       data?: unknown,
       options: RequestOptions = {},
     ) => request<T>(path, { ...options, method: "PATCH", data }),
-    delete: <T = any>(
+    delete: <T = unknown>(
       path: string,
       data?: unknown,
       options: RequestOptions = {},
     ) => request<T>(path, { ...options, method: "DELETE", data }),
-    upload: <T = any>(
+    upload: <T = unknown>(
       path: string,
       data: FormData,
       options: RequestOptions = {},
@@ -263,7 +264,7 @@ function stable(value: unknown): string {
     );
   return JSON.stringify(value) ?? "null";
 }
-const funds = new Map<string, Promise<any>>();
+const funds = new Map<string, Promise<unknown>>();
 
 export type PendingFundRequest = {
   key: string;
@@ -336,7 +337,7 @@ export function retryPendingFundRequest<T>(role: Role, pending: PendingFundReque
   return fundRequest(role, pending.path, pending.payload, { ...options, acceptsResult: accepts }, pending);
 }
 
-export function fundRequest<T = any>(
+export function fundRequest<T = unknown>(
   role: Role,
   path: string,
   payload: Record<string, unknown>,
@@ -408,7 +409,7 @@ export function fundRequest<T = any>(
     }).then(complete).catch(async (error: ApiError) => {
       requireActive();
       if (error.errorCode === "FUND_ALREADY_PROCESSED" && error.fundResult?.code === 0) {
-        return complete(error.fundResult.data as T);
+        return complete(error.fundResult.data as unknown as T);
       }
       if (!keepOriginalOnFailure && !hadPending && typeof error.code === "number" && error.code >= 400
           && error.code < 500 && error.code !== 409 && error.code !== 429) await discard();

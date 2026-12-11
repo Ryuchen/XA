@@ -33,7 +33,7 @@ import { Link, useNavigate } from "react-router"
 import { toast } from "sonner"
 import { CalendarClock, ChevronRight, Gamepad2, WalletCards, ShieldCheck, Check, Copy, CalendarCheck2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Avatar, AvatarFallback } from "@/components/ui/avatar"
+import { Avatar, AvatarFallback } from "@xa/shared/ui"
 import { ArrowRight, Clock3, CheckCircle2, XCircle } from "lucide-react"
 import {
   api,
@@ -374,7 +374,7 @@ export function ReservationPage() {
       storeIntent(scope, null)
       if (scope === paymentScope && samePaymentRequest(readIntent(paidScope), original)) storeIntent(paidScope, null)
       refreshPayments()
-      navigate("/order-detail?id=" + orderId)
+      void navigate("/order-detail?id=" + orderId)
       return
     }
     // Keep a verified payment available after the current request or page changes.
@@ -837,7 +837,7 @@ export function ReservationCreatePage() {
       setPending("")
       setRequestSnapshot(readReservationRequest(localStorage, requestKey))
       setRequestNotice("")
-      navigate("/reservation-detail?id=" + result.id, { replace: true })
+      void navigate("/reservation-detail?id=" + result.id, { replace: true })
     } catch (error) {
       ordering.showDenial(error)
       const latest = readReservationRequest(localStorage, requestKey)

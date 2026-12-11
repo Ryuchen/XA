@@ -5,7 +5,7 @@ import { Heart, Gamepad2, Headphones, ChevronRight, AudioLines, ShieldCheck, Sli
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Skeleton } from "@xa/shared/ui"
 import { DirectoryCard, DirectoryFilter, DirectoryState } from "./companion-directory"
 import { formatProviderName, ProviderName } from "./provider-name"
 import { ProviderPickerCard } from "./provider-picker-card"
@@ -30,7 +30,6 @@ import {
   useQuery,
   type Row,
 } from "./ui"
-export { CheckoutPage } from "./checkout"
 export { OrdersPage, OrderPage } from "./orders"
 export { GiftsPage } from "./gifts"
 export {
@@ -89,7 +88,7 @@ export function CatalogPage() {
   function clearContext(key: string) {
     const next = new URLSearchParams(query)
     next.delete(key)
-    navigate("/catalog" + (next.size ? "?" + next : ""), { replace: true })
+    void navigate("/catalog" + (next.size ? "?" + next : ""), { replace: true })
   }
   const load = useLoad(async () => {
     const [services, gameplays, categories, provider] = await Promise.all([
@@ -307,7 +306,7 @@ export function ServicePage() {
           ))
     )
   function choose(value: string) {
-    navigate(
+    void navigate(
       queryUrl("/service", {
         id: value,
         provider_id: providerId,
@@ -323,7 +322,7 @@ export function ServicePage() {
   }
   function toggleFavorite() {
     if (!session.token) {
-      navigate("/login?next=" + encodeURIComponent(queryUrl("/service", { id, provider_id: providerId, coupon_id: couponId })))
+      void navigate("/login?next=" + encodeURIComponent(queryUrl("/service", { id, provider_id: providerId, coupon_id: couponId })))
       return
     }
     void run(async () => {
@@ -514,7 +513,7 @@ function CompanionsView({ store, query, navigate, serviceId, couponId, picker, c
       throw new Error(`请选齐 ${providerLimit(service)} 位陪玩，或取消全部选择`)
     if (providers.some((provider) => !provider.can_order))
       throw new Error("所选陪玩接单状态已变化，请重新选择")
-    navigate(
+    void navigate(
       queryUrl("/checkout", {
         service_id: serviceId,
         provider_ids: selected.join(","),

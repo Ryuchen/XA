@@ -34,7 +34,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Skeleton } from "@xa/shared/ui"
 import { Textarea } from "@/components/ui/textarea"
 import {
   Panel,
@@ -168,7 +168,7 @@ export function MessagesPage() {
     if (destination) {
       setTarget(null)
       setDetail(null)
-      navigate(destination)
+      void navigate(destination)
     }
   }
   const visibleRows = (data.data?.messages || []).map((row) =>

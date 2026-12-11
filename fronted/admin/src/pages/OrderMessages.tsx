@@ -2,7 +2,7 @@ import { useState } from "react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Copy, Send, MessageSquareText } from "@/components/ui/icons"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Skeleton } from "@xa/shared/ui"
 import {
   Dialog,
   DialogContent,
@@ -60,7 +60,7 @@ export default function OrderMessages({
 }) {
   const result = useLoad(
     async () =>
-      (await request({ url: `/orders/${order.id}/dispatch-message/` })).data,
+      (await request<Row>({ url: `/orders/${order.id}/dispatch-message/` })).data,
     [order.id]
   )
   const [selected, setSelected] = useState<string[]>([])
@@ -256,7 +256,7 @@ export default function OrderMessages({
               )
               try {
                 const data = (
-                  await request({
+                  await request<Row>({
                     url: `/orders/${order.id}/dispatch-message/`,
                     method: "POST",
                     data: {

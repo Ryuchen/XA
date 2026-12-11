@@ -13,7 +13,7 @@ export default function QualificationFilters({
   embedded?: boolean
 }) {
   const result = useLoad(
-    async () => (await request({ url: "/qualification-options/" })).data
+    async () => (await request<Row>({ url: "/qualification-options/" })).data
   )
   const data = result.data
   const scopes = (data?.scopes || []).filter(

@@ -111,7 +111,7 @@ function receipt(id = 31) {
   }
 }
 
-test("目录严格接受三类后端 camelCase 字段并核对公开身份", () => {
+void test("目录严格接受三类后端 camelCase 字段并核对公开身份", () => {
   const parsed = parseH5PageDirectory(directory())
   assert.equal(parsed.total, 3)
   const [first, second, third] = parsed.list
@@ -132,7 +132,7 @@ test("目录严格接受三类后端 camelCase 字段并核对公开身份", () 
   }), /公开身份/)
 })
 
-test("三类预览保持实际快照字段，拒绝 snake_case、错门店和错类型", () => {
+void test("三类预览保持实际快照字段，拒绝 snake_case、错门店和错类型", () => {
   for (const [kind, snapshot] of [["INTRODUCTION", introduction()], ["ORDER_NOTICE", notice()], ["PRICE_LIST", price()]] as const) {
     const parsed = parseH5Preview(preview(kind, snapshot), { kind, storeName: "声浪电竞" })
     assert.equal(parsed.snapshot.store.name, "声浪电竞")
@@ -148,7 +148,7 @@ test("三类预览保持实际快照字段，拒绝 snake_case、错门店和错
   assert.throws(() => parseH5Preview({ ...preview("INTRODUCTION", introduction()), publishable: false }, { kind: "INTRODUCTION", storeName: "声浪电竞" }), /预览响应/)
 })
 
-test("历史目录和只读详情绑定请求版本、门店及不可变快照", () => {
+void test("历史目录和只读详情绑定请求版本、门店及不可变快照", () => {
   const second = { ...versionSummary(2), contentSha256: otherSha }
   const parsed = parseH5VersionList({ list: [second, versionSummary(1)], total: 2 }, { latestRevision: 2 })
   assert.deepEqual(parsed.list.map(item => item.version), [2, 1])
@@ -162,7 +162,7 @@ test("历史目录和只读详情绑定请求版本、门店及不可变快照",
   assert.throws(() => parseH5VersionDetail({ ...versionSummary(1), snapshot: notice() }, { kind: "INTRODUCTION", storeName: "声浪电竞", version: 1 }), /快照/)
 })
 
-test("合规回执必须属于所选版本的 receipt ids，且不接收额外身份字段", () => {
+void test("合规回执必须属于所选版本的 receipt ids，且不接收额外身份字段", () => {
   const parsed = parseH5ReceiptList({ list: [receipt()], total: 1 }, { receiptIds: [31] })
   assert.equal(parsed.list[0]?.contentType, "h5_page")
   for (const value of [
@@ -174,7 +174,7 @@ test("合规回执必须属于所选版本的 receipt ids，且不接收额外�
   ]) assert.throws(() => parseH5ReceiptList(value, { receiptIds: [31] }), /回执/)
 })
 
-test("发布和撤回回执严格匹配 kind、expected revision 与公开路径", () => {
+void test("发布和撤回回执严格匹配 kind、expected revision 与公开路径", () => {
   const publish = publishIntent()
   const published = parseH5MutationResult(publishResult(), publish)
   assert.equal(published.kind, "INTRODUCTION")
@@ -193,7 +193,7 @@ test("发布和撤回回执严格匹配 kind、expected revision 与公开路径
   assert.throws(() => parseH5MutationResult(withdrawResult({ published: true }), withdraw), /撤回回执/)
 })
 
-test("公开链接只使用当前门店 boss_url 源站", () => {
+void test("公开链接只使用当前门店 boss_url 源站", () => {
   const store = { slug: "shenglang", name: "声浪电竞", bossUrl: "https://sl.esports.club/boss/?campaign=qa" }
   assert.equal(h5PublicUrl(`/h5/pages/${token}/`, store), `https://sl.esports.club/h5/pages/${token}/`)
   assert.equal(h5PublicUrl(`/h5/pages/${token}/`, { ...store, bossUrl: "http://localhost:14101/boss/?store=shenglang" }), `http://localhost:14101/h5/pages/${token}/`)
@@ -206,7 +206,7 @@ test("公开链接只使用当前门店 boss_url 源站", () => {
   ]) assert.throws(() => h5PublicUrl(path ?? "", { ...store, bossUrl: bossUrl ?? "" }), /源站|公开路径/)
 })
 
-test("新操作使用同一目录条目的版本和状态，撤回前后的同一版本状态可区分", () => {
+void test("新操作使用同一目录条目的版本和状态，撤回前后的同一版本状态可区分", () => {
   const rows = directory()
   const online = parseH5PageDirectory(rows).list[2]
   assert.ok(online, "目录应返回第三条记录")
@@ -231,7 +231,7 @@ test("新操作使用同一目录条目的版本和状态，撤回前后的同�
   assert.deepEqual(parseH5WriteIntent(JSON.stringify(withdraw), identity), withdraw)
 })
 
-test("请求写前持久化，网络未知后恢复完全相同的门店、版本、内容和请求号", async () => {
+void test("请求写前持久化，网络未知后恢复完全相同的门店、版本、内容和请求号", async () => {
   let saved: string | null = null
   const sent: H5WriteIntent[] = []
   const storage = {
@@ -266,7 +266,7 @@ test("请求写前持久化，网络未知后恢复完全相同的门店、版�
   for (const value of sent) assert.deepEqual(value, intent)
 })
 
-test("旧发布和撤回按原请求体恢复，回执重放不补发布状态字段", async () => {
+void test("旧发布和撤回按原请求体恢复，回执重放不补发布状态字段", async () => {
   const base = { version: 1 as const, ...identity, kind: "INTRODUCTION" as const }
   const intents: H5WriteIntent[] = [
     { ...base, operation: "publish", payload: { client_request_id: "old-publish", expected_version: 0, copyright_confirmed: true } },
@@ -291,7 +291,7 @@ test("旧发布和撤回按原请求体恢复，回执重放不补发布状态�
   }
 })
 
-test("409 版本冲突不会自动换号重试；首次 403 与恢复中 403 分别处理", async () => {
+void test("409 版本冲突不会自动换号重试；首次 403 与恢复中 403 分别处理", async () => {
   for (const [recovering, code] of [[false, "H5_REVISION_CONFLICT"], [true, "H5_REVISION_CONFLICT"], [false, "H5_PAGE_NOT_PUBLISHED"]] as const) {
     let cleared = 0
     let calls = 0
@@ -311,7 +311,7 @@ test("409 版本冲突不会自动换号重试；首次 403 与恢复中 403 分
   assert.match(h5WriteMessage(new ApiError("离线", 0)), /同号恢复/)
 })
 
-test("错回执或不可解析恢复记录保持待核对，不生成替代发布", async () => {
+void test("错回执或不可解析恢复记录保持待核对，不生成替代发布", async () => {
   const intent = publishIntent()
   let saved: string | null = null
   await assert.rejects(submitH5Write(intent, {
@@ -324,7 +324,7 @@ test("错回执或不可解析恢复记录保持待核对，不生成替代发�
   assert.equal(parseH5WriteIntent(null, identity), null)
 })
 
-test("存储失败时不发送，撤回必须保留原原因且版权确认只能显式为 true", async () => {
+void test("存储失败时不发送，撤回必须保留原原因且版权确认只能显式为 true", async () => {
   let sent = false
   await assert.rejects(submitH5Write(publishIntent(), {
     save() { throw new Error("存储不可用") }, clear() {},

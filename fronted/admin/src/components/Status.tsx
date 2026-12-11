@@ -1,3 +1,4 @@
+import { ORDER_PAYMENTS, ORDER_STATES } from "@xa/shared"
 import { CircleCheck, CircleHelp, CircleMinus, CirclePause, CircleX, Clock3, Info, LoaderCircle, Settings2, TriangleAlert } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { enumLabel } from "@/lib/labels"
@@ -6,9 +7,11 @@ type Tone = "success" | "warning" | "destructive" | "muted" | "primary"
 export type StatusReadState = "loading" | "unread" | "error"
 
 const labels: Record<string, string> = {
-  PENDING: "待处理", GRABBED: "已接单", IN_SERVICE: "服务中", COMPLETED: "已完成",
-  CANCELLED: "已取消", UNPAID: "未支付", PAID: "已支付", PARTIALLY_REFUNDED: "部分退款",
-  REFUNDED: "已退款", APPROVED: "已通过", REJECTED: "已驳回", OPEN: "处理中",
+  ...ORDER_STATES,
+  ...ORDER_PAYMENTS,
+  // Without an explicit order label, PENDING keeps "待处理" for generic admin badges (reports, withdrawals, claims).
+  PENDING: "待处理",
+  APPROVED: "已通过", REJECTED: "已驳回", OPEN: "处理中",
   RESOLVED: "已结案", FULFILLING: "交付中", AVAILABLE: "空闲", BUSY: "忙碌",
   OFFLINE: "离线", SUCCESS: "成功", FAILED: "失败", ACTIVE: "已启用",
   ENABLED: "已启用", DISABLED: "已停用", UNCONFIGURED: "未配置",

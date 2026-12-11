@@ -1,4 +1,4 @@
-type NoticeOrder = {
+export type NoticeOrder = {
   id?: number
   dispatch_route?: string
   status?: string

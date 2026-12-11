@@ -5,7 +5,7 @@ import { cn } from "cn"
 import { AlertDialog as AlertDialogPrimitive } from "radix-ui"
 
 import { Button } from "@/components/ui/button"
-import { dialogRegions, dialogContentStyle, dialogFooterStyle } from "./dialog-layout"
+import { dialogRegions, dialogContentStyle, dialogFooterStyle } from "@xa/shared/ui"
 
 function AlertDialog({
   ...props

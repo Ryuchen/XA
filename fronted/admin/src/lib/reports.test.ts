@@ -3,7 +3,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { reportPayoutDisplay, reportSettlementLabel } from "./reports.ts"
 
-test("an exact zero settlement has a known outcome without an income posting", () => {
+void test("an exact zero settlement has a known outcome without an income posting", () => {
   const row = {
     status: "APPROVED",
     order_payment_status: "REFUNDED",

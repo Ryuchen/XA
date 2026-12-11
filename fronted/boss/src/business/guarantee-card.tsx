@@ -1,15 +1,15 @@
 import {
-  createApiClient,
   getSession,
   getStoreSlug,
   useCurrentStore,
   useSession,
 } from "@xa/shared"
+import { api as guaranteeApi } from "./api"
 import { useEffect, useState } from "react"
 import { AlertCircle, RefreshCw, ShieldCheck } from "lucide-react"
 import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
-import { Skeleton } from "../components/ui/skeleton"
+import { Skeleton } from "@xa/shared/ui"
 import {
   completeStoreGuaranteeLoad,
   emptyStoreGuaranteeState,
@@ -20,8 +20,6 @@ import {
   storeGuaranteeScope,
   type StoreGuaranteeState,
 } from "./guarantee"
-
-const guaranteeApi = createApiClient("boss")
 
 export function StoreGuaranteeCardView({
   state,

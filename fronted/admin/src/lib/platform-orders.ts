@@ -1,27 +1,20 @@
+import {
+  ORDER_PAYMENTS,
+  ORDER_SOURCES,
+  ORDER_STATES,
+  type OrderSourceKind,
+  type OrderStatus,
+  type PaymentStatus,
+} from "@xa/shared"
+
 export const PLATFORM_ORDER_PAGE_SIZE = 20
 export const PLATFORM_ORDERS_CAPABILITY = "PLATFORM_ORDERS_V1"
 export const PLATFORM_ORDER_MAX_PAGE =
   Math.floor(100000 / PLATFORM_ORDER_PAGE_SIZE) + 1
 
-export const PLATFORM_ORDER_STATUS_LABELS = {
-  PENDING: "待接单",
-  GRABBED: "已接单",
-  IN_SERVICE: "服务中",
-  COMPLETED: "已完成",
-  CANCELLED: "已取消",
-} as const
-export const PLATFORM_PAYMENT_STATUS_LABELS = {
-  UNPAID: "未支付",
-  PAID: "已支付",
-  PARTIALLY_REFUNDED: "部分退款",
-  REFUNDED: "已退款",
-} as const
-export const PLATFORM_ORDER_SOURCE_LABELS = {
-  STAFF_MANUAL: "客服代下单",
-  BOSS_H5: "老板 H5 下单",
-  RESERVATION: "预约转单",
-  GIFT: "礼物单",
-} as const
+export const PLATFORM_ORDER_STATUS_LABELS = ORDER_STATES
+export const PLATFORM_PAYMENT_STATUS_LABELS = ORDER_PAYMENTS
+export const PLATFORM_ORDER_SOURCE_LABELS = ORDER_SOURCES
 export const PLATFORM_DISPATCH_ROUTE_LABELS = {
   PUBLIC: "公开接单",
   STAFF: "客服派单",
@@ -38,9 +31,9 @@ export const PLATFORM_SETTLEMENT_STATUS_LABELS = {
   SETTLED: "已结算",
 } as const
 
-export type PlatformOrderStatus = keyof typeof PLATFORM_ORDER_STATUS_LABELS
-export type PlatformPaymentStatus = keyof typeof PLATFORM_PAYMENT_STATUS_LABELS
-export type PlatformOrderSource = keyof typeof PLATFORM_ORDER_SOURCE_LABELS
+export type PlatformOrderStatus = OrderStatus
+export type PlatformPaymentStatus = PaymentStatus
+export type PlatformOrderSource = OrderSourceKind
 export type PlatformDispatchRoute = keyof typeof PLATFORM_DISPATCH_ROUTE_LABELS
 export type PlatformAftersaleStatus =
   keyof typeof PLATFORM_AFTERSALE_STATUS_LABELS

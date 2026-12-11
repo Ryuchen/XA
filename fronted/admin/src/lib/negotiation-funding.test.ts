@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { fundingQuery, matchesFundingPreview, canExecuteFundingPreview } from "./negotiation-funding"
 
-test("funding uses the current book while an old proposal keeps its original integer amount", () => {
+void test("funding uses the current book while an old proposal keeps its original integer amount", () => {
   assert.deepEqual(fundingQuery(5000, 10, 100), {refund_units: 50000, coin_units_per_coin: 100})
   assert.deepEqual(fundingQuery(5000, 10, 10), {refund_units: 5000, coin_units_per_coin: 10})
   assert.deepEqual(fundingQuery(5000, 10), {refund_units: 5000})
@@ -12,7 +12,7 @@ test("funding uses the current book while an old proposal keeps its original int
   }
 })
 
-test("funding proves the signed assets in the book unit and honors an exact tail shortage", () => {
+void test("funding proves the signed assets in the book unit and honors an exact tail shortage", () => {
   const query = fundingQuery(5000, 10, 100)
   const signed = {refund_coin_units: 3000, refund_points_hundredths: 5000, provider_terms: [{account_id: 23, burden_units: 5000}]}
   const result = { ...query, refund_coin_units: 30000, refund_points_hundredths: 5000,

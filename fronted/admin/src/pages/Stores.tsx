@@ -5,7 +5,7 @@ import { useCurrentStore, type StoreInfo } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { PlatformStoreStatus } from "@/components/PlatformStoreStatus"
-import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card"
+import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@xa/shared/ui"
 import { Copy, Plus } from "@/components/ui/icons"
 import { StoreLogo } from "@/components/StoreLogo"
 import {

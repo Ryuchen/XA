@@ -22,8 +22,8 @@ import {
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
-import { Card } from "@/components/ui/card"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Card } from "@xa/shared/ui"
+import { Skeleton } from "@xa/shared/ui"
 import { Badge } from "@/components/ui/badge"
 import {
   Dialog,

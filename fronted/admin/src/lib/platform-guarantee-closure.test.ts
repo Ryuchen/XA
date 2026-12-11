@@ -122,7 +122,7 @@ function profile(grants: PlatformProfile["grants"]): PlatformProfile {
 const unusedClosure = async () => { throw new Error("不应读取闭店") }
 const unusedGuarantee = async () => { throw new Error("不应读取保证金") }
 
-test("平台角色和门店 scope 分别控制查看、合同配置、收退登记和闭店管理", () => {
+void test("平台角色和门店 scope 分别控制查看、合同配置、收退登记和闭店管理", () => {
   const globalSuper = platformGuaranteeClosureAccess(profile([{ role: "SUPER_ADMIN", scope_slug: "*" }]), "shenglang")
   assert.deepEqual([globalSuper.guaranteeView, globalSuper.guaranteeConfigure, globalSuper.guaranteeRecord, globalSuper.closureView, globalSuper.closureManage], [true, true, true, true, true])
   const finance = platformGuaranteeClosureAccess(profile([{ role: "FINANCE", scope_slug: "shenglang" }]), "shenglang")
@@ -136,7 +136,7 @@ test("平台角色和门店 scope 分别控制查看、合同配置、收退登�
   assert.notEqual(finance.scopeSignature, wrongStore.scopeSignature)
 })
 
-test("保证金摘要验证门店、合同版本、净额守恒和逐笔事件合计", () => {
+void test("保证金摘要验证门店、合同版本、净额守恒和逐笔事件合计", () => {
   const summary = guaranteeSummary()
   assert.equal(summary.contract?.net_received_fen, 5000)
   assert.equal(summary.events[0]?.channel_status, "NOT_REQUESTED")
@@ -150,7 +150,7 @@ test("保证金摘要验证门店、合同版本、净额守恒和逐笔事件�
   ]) assert.throws(() => parseGuaranteeSummary(value, { storeSlug: "shenglang" }), /保证金|合同/)
 })
 
-test("无合同与异常证据保持待核，null 金额不补零，NOT_REQUESTED 不可冒充渠道成功", () => {
+void test("无合同与异常证据保持待核，null 金额不补零，NOT_REQUESTED 不可冒充渠道成功", () => {
   const pending = pendingSummary()
   assert.equal(pending.contract, null)
   assert.equal(pending.public_status.amount_due_fen, null)
@@ -164,7 +164,7 @@ test("无合同与异常证据保持待核，null 金额不补零，NOT_REQUESTE
   ]) assert.throws(() => parseGuaranteeSummary(value, { storeSlug: "shenglang" }), /待核|证据|金额|状态/)
 })
 
-test("补偿事件必须指向先存在的原事件，方向相反且金额相同", () => {
+void test("补偿事件必须指向先存在的原事件，方向相反且金额相同", () => {
   const original = event({ amount_fen: 5000 })
   const compensation = refund({ amount_fen: 5000, compensates_event_id: original.id })
   const summary = parseGuaranteeSummary({
@@ -178,7 +178,7 @@ test("补偿事件必须指向先存在的原事件，方向相反且金额相�
   }, { storeSlug: "shenglang" }), /补偿事件/)
 })
 
-test("合同请求写前保存本地请求号与完整版本参数，但不向 PUT 添加未知字段", () => {
+void test("合同请求写前保存本地请求号与完整版本参数，但不向 PUT 添加未知字段", () => {
   const value = contractIntent()
   assert.equal(value.client_request_id, "contract-request-1")
   assert.equal(Object.hasOwn(value.payload, "client_request_id"), false)
@@ -190,7 +190,7 @@ test("合同请求写前保存本地请求号与完整版本参数，但不向 P
   assert.throws(() => parseContractResult(contract({ store_slug: "xinan" }), value), /门店/)
 })
 
-test("收退请求规范化时间和摘要，回执严格匹配同号同内容与凭证", () => {
+void test("收退请求规范化时间和摘要，回执严格匹配同号同内容与凭证", () => {
   const value = eventIntent()
   assert.equal(value.payload.occurred_at, "2026-11-20T02:00:00.000Z")
   assert.equal(value.payload.evidence_sha256, sha)
@@ -208,7 +208,7 @@ test("收退请求规范化时间和摘要，回执严格匹配同号同内容�
   assert.notEqual(changedIntent.payload.amount_fen, value.payload.amount_fen)
 })
 
-test("闭店摘要严格校验 30 天政策、门店 slug、到期事件和门店实际状态", () => {
+void test("闭店摘要严格校验 30 天政策、门店 slug、到期事件和门店实际状态", () => {
   assert.equal(closureSummary("NOT_STARTED").new_activity_allowed, true)
   assert.equal(closureSummary("NOTICE_ACTIVE").expiry_event, null)
   const pending = closureSummary("SETTLEMENT_PENDING")
@@ -224,7 +224,7 @@ test("闭店摘要严格校验 30 天政策、门店 slug、到期事件和门�
   ]) assert.throws(() => parseClosureSummary(value, { storeSlug: "shenglang" }), /闭店|公示|到期/)
 })
 
-test("闭店发起与到期回执不推造停用、退款或重复事件", () => {
+void test("闭店发起与到期回执不推造停用、退款或重复事件", () => {
   const start = parseClosureStartResult({ closure_id: noticeId, started_at: startedAt, notice_policy_version: "SA02_NOTICE_30D_V1", notice_days: 30, earliest_settlement_at: earliestAt, outcome: "CREATED", replayed: false, already_started: false })
   assert.equal(start.outcome, "CREATED")
   assert.throws(() => parseClosureStartResult({ closure_id: noticeId, started_at: startedAt, notice_policy_version: "SA02_NOTICE_30D_V1", notice_days: 30, earliest_settlement_at: earliestAt, outcome: "EXISTING", replayed: true, already_started: false }), /标记/)
@@ -236,7 +236,7 @@ test("闭店发起与到期回执不推造停用、退款或重复事件", () =>
   assert.equal(existing.already_confirmed, true)
 })
 
-test("四类恢复记录绑定门店 ID/slug、平台账号和会话，损坏记录阻止新写入", () => {
+void test("四类恢复记录绑定门店 ID/slug、平台账号和会话，损坏记录阻止新写入", () => {
   for (const value of [contractIntent(), eventIntent(), startIntent(), expiryIntent()]) {
     const raw = JSON.stringify(value)
     assert.deepEqual(parsePlatformWriteIntent(raw, context), value)
@@ -249,7 +249,7 @@ test("四类恢复记录绑定门店 ID/slug、平台账号和会话，损坏记
   assert.equal(parsePlatformWriteIntent(null, context), null)
 })
 
-test("写前持久化失败不发送，网络／5xx 保留原请求，首次与恢复中 403 分别处理", async () => {
+void test("写前持久化失败不发送，网络／5xx 保留原请求，首次与恢复中 403 分别处理", async () => {
   let sent = false
   await assert.rejects(submitPlatformWrite(eventIntent(), {
     save() { throw new Error("存储不可用") }, clear() {},
@@ -273,7 +273,7 @@ test("写前持久化失败不发送，网络／5xx 保留原请求，首次与�
   assert.deepEqual(parsePlatformWriteIntent(saved, context), eventIntent())
 })
 
-test("收退未知结果先只读恢复原号，找到后不再次 POST，异内容则冲突", async () => {
+void test("收退未知结果先只读恢复原号，找到后不再次 POST，异内容则冲突", async () => {
   const sent: PlatformWriteIntent[] = []
   let saved: string | null = null
   await assert.rejects(submitPlatformWrite(eventIntent(), {
@@ -288,7 +288,7 @@ test("收退未知结果先只读恢复原号，找到后不再次 POST，异内
   assert.equal(conflict.status, "CONFLICT")
 })
 
-test("查不到收退事件后只能同号同内容重试，409 和版本冲突有明确状态", async () => {
+void test("查不到收退事件后只能同号同内容重试，409 和版本冲突有明确状态", async () => {
   const value = eventIntent(), sent: PlatformWriteIntent[] = []
   const empty: GuaranteeSummary = { ...guaranteeSummary(), events: [] }
   const missing = await recoverPlatformWrite(value, { guarantee: async () => empty, closure: unusedClosure })
@@ -311,7 +311,7 @@ test("查不到收退事件后只能同号同内容重试，409 和版本冲突�
   assert.match(platformWriteMessage(revision), /合同版本已变化/)
 })
 
-test("合同未知恢复区分未找到、版本候选待审计和字段冲突，不伪称按请求号恢复", async () => {
+void test("合同未知恢复区分未找到、版本候选待审计和字段冲突，不伪称按请求号恢复", async () => {
   const value = contractIntent()
   const audit = await recoverPlatformWrite(value, { guarantee: async () => guaranteeSummary(), closure: unusedClosure })
   assert.equal(audit.status, "NEEDS_AUDIT")
@@ -322,7 +322,7 @@ test("合同未知恢复区分未找到、版本候选待审计和字段冲突�
   assert.equal(conflict.status, "CONFLICT")
 })
 
-test("闭店恢复找回原申请／到期事件，已有其他请求不重置倒计时，到期前只允许只读核对", async () => {
+void test("闭店恢复找回原申请／到期事件，已有其他请求不重置倒计时，到期前只允许只读核对", async () => {
   const started = await recoverPlatformWrite(startIntent(), { guarantee: unusedGuarantee, closure: async () => closureSummary("NOTICE_ACTIVE") })
   assert.equal(started.status, "FOUND")
   const existing = await recoverPlatformWrite(createClosureStartIntent(context, { reasonCategory: "OTHER", reason: "另一申请" }, "closure-other"), { guarantee: unusedGuarantee, closure: async () => closureSummary("NOTICE_ACTIVE") })
@@ -336,7 +336,7 @@ test("闭店恢复找回原申请／到期事件，已有其他请求不重置�
   assert.equal(notStarted.status, "CONFLICT")
 })
 
-test("页面状态区分加载、首次失败、刷新旧快照过期和就绪", () => {
+void test("页面状态区分加载、首次失败、刷新旧快照过期和就绪", () => {
   assert.equal(platformSnapshotMode({ hasSnapshot: false, loading: true, error: "" }), "loading")
   assert.equal(platformSnapshotMode({ hasSnapshot: false, loading: false, error: "读取失败" }), "error")
   assert.equal(platformSnapshotMode({ hasSnapshot: true, loading: false, error: "刷新失败" }), "stale")

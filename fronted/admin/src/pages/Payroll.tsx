@@ -9,7 +9,7 @@ import { ApiError, fundRequest } from "@xa/shared"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
-import { Label } from "@/components/ui/label"
+import { Label } from "@xa/shared/ui"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   DataPageState,
