@@ -38,21 +38,30 @@ export function OperationConfigPage() {
   const result = useLoad(
     async () => (await request<Row>({ url: "/club-config/" })).data
   )
-  // 未编辑时表单直接取最新读取结果（含金额换算）；保存被拦下后强制以本地草稿为准
-  const [edited, setEdited] = useState<Row | null>(null)
-  const [saveBlocked, setSaveBlocked] = useState(false)
-  const loadedForm = result.data && {
-    ...result.data,
+  const snapshot = result.data
+  // 草稿与待核对拦截状态均绑定当前成功读取的快照标识；重新读取成功后自动切换为新快照
+  const [edited, setEdited] = useState<{ source: Row; form: Row } | null>(null)
+  const [blockedSource, setBlockedSource] = useState<Row | null>(null)
+  const loadedForm = snapshot && {
+    ...snapshot,
     vip_min_single_recharge: amountToCoinNumber(
-      result.data.vip_min_single_recharge
+      snapshot.vip_min_single_recharge
     ),
   }
-  const form: Row = saveBlocked && edited ? edited : loadedForm ?? edited ?? {}
-  const setForm = (update: Row | ((draft: Row) => Row)) =>
+  const saveBlocked = !!snapshot && blockedSource === snapshot
+  const draft =
+    edited && snapshot && edited.source === snapshot ? edited.form : null
+  const form: Row = draft ?? loadedForm ?? {}
+  const setForm = (update: Row | ((draft: Row) => Row)) => {
+    if (!snapshot || !loadedForm) return
     setEdited((old) => {
-      const draft = old ?? loadedForm ?? {}
-      return typeof update === "function" ? update(draft) : update
+      const current = old && old.source === snapshot ? old.form : loadedForm
+      return {
+        source: snapshot,
+        form: typeof update === "function" ? update(current) : update,
+      }
     })
+  }
   const resuming =
     result.data?.vip_enabled === false &&
     form.vip_enabled === true &&
@@ -417,7 +426,7 @@ export function OperationConfigPage() {
                   ? Number((cause as { status?: unknown }).status)
                   : undefined
               if (!status || status >= 500 || [408, 409, 429].includes(status))
-                setSaveBlocked(true)
+                setBlockedSource(snapshot)
               throw cause
             }
             toast.success(

@@ -215,6 +215,7 @@ const operationsShellMod = await server.ssrLoadModule("/src/pages/operations/Ope
 const checkinPageMod = await server.ssrLoadModule("/src/pages/operations/CheckinPage.tsx")
 const opNavMod = await server.ssrLoadModule("/src/lib/operation-navigation.ts")
 const reviewsMod = await server.ssrLoadModule("/src/lib/reviews.ts")
+const pendingReviewsMod = await server.ssrLoadModule("/src/components/PendingReviews.tsx")
 const { MemoryRouter, Route, Routes, useLocation } = await server.ssrLoadModule("react-router")
 
 const doc = fixture.document
@@ -258,6 +259,10 @@ function isCheckbox(node: DomElement): boolean {
     node.tagName === "INPUT" &&
     ((node as unknown as { type?: string }).type === "checkbox" || node.getAttribute("type") === "checkbox")
   )
+}
+
+function isDisabled(node: DomElement): boolean {
+  return node.hasAttribute("disabled") || Boolean((node as unknown as { disabled?: boolean }).disabled)
 }
 
 function findById(id: string, root: DomNode = doc.body): DomElement {
@@ -353,6 +358,38 @@ function renderAllOperationRoutes(initialEntry: string) {
         path: "/403",
         element: createElement("div", { "data-testid": "forbidden-page" }, "403 无权访问"),
       }),
+    ),
+  )
+}
+
+function baseClubConfigSnapshot(overrides: Record<string, unknown> = {}) {
+  return {
+    points_enabled: true,
+    vip_enabled: true,
+    birthday_multiplier: 2,
+    base_points_rate: 100,
+    vip_min_single_recharge: 1000,
+    coupon_stacking: false,
+    season_code: "S1",
+    season_ends_at: "2027-01-01T00:00",
+    updated_at: "2026-12-01T00:00:00Z",
+    vip_coupon_protection_enabled: true,
+    vip_threshold_recalculation_enabled: false,
+    vip_coupon_terms_config_enabled: false,
+    vip_deferred: false,
+    ...overrides,
+  }
+}
+
+function renderMemberSettingsWithReviews() {
+  return createElement(
+    "div",
+    null,
+    createElement(
+      MemoryRouter,
+      { initialEntries: ["/member-settings"] },
+      createElement(pendingReviewsMod.default),
+      createElement(operationsMod.OperationPage, { section: "settings" }),
     ),
   )
 }
@@ -638,15 +675,15 @@ test("MutationInline caller parity: ExternalPointsPage, OperationConfigPage, and
   assert.equal(mutations[0].body.source_id, "kook-evt-1")
   await extMount.close()
 
-  // 2) OperationConfigPage caller: preserves pre-existing draft expression (saveBlocked && edited ? edited : loadedForm ?? edited)
+  // 2) OperationConfigPage caller: snapshot-bound draft updates rendered value and enables save
   const cfgMount = await fixture.mount(renderAllOperationRoutes("/member-settings"), 8)
   assert.ok(nodeText(doc.body).includes("配置已与读取快照一致"))
   const birthdayInput = findById("operation-birthday") as unknown as { value?: string | number }
   assert.equal(String(birthdayInput.value), "2")
   await triggerChange(findById("operation-birthday"), { value: "3" })
-  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "2")
-  assert.ok(nodeText(doc.body).includes("配置已与读取快照一致"))
-  assert.equal(findButton("保存运营设置").hasAttribute("disabled") || Boolean((findButton("保存运营设置") as unknown as { disabled?: boolean }).disabled), true)
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "3")
+  assert.ok(nodeText(doc.body).includes("有未保存的修改"))
+  assert.equal(findButton("保存运营设置").hasAttribute("disabled") || Boolean((findButton("保存运营设置") as unknown as { disabled?: boolean }).disabled), false)
   await cfgMount.close()
 
   // 3) CheckinPage caller (unit conversion + threshold validation + tab switching)
@@ -666,4 +703,205 @@ test("MutationInline caller parity: ExternalPointsPage, OperationConfigPage, and
   await click(findButton("签到礼物"))
   assert.ok(nodeText(doc.body).includes("按月签到天数配置礼物与钱包奖励"))
   await checkinMount.close()
+})
+
+test("OperationConfigPage authorized editing updates rendered value, submits unchanged PUT payload, and reload resets draft", async () => {
+  loginAdmin(["engagement:view", "engagement:edit"])
+
+  let serverSnapshot = baseClubConfigSnapshot()
+  let getCount = 0
+  const putCalls: Array<Record<string, unknown>> = []
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = (init?.method || "GET").toUpperCase()
+    if (method === "GET" && url.includes("/admin/club-config/")) {
+      getCount += 1
+      return jsonResponse(serverSnapshot)
+    }
+    if (method === "PUT" && url.includes("/admin/club-config/")) {
+      const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>
+      putCalls.push(body)
+      serverSnapshot = baseClubConfigSnapshot({
+        ...serverSnapshot,
+        ...body,
+        vip_min_single_recharge: Number(body.vip_min_single_recharge),
+        updated_at: "2026-12-02T00:00:00Z",
+      })
+      return jsonResponse(serverSnapshot)
+    }
+    throw new Error(`unexpected fetch: ${method} ${url}`)
+  }) as typeof fetch
+
+  await fixture.mount(renderMemberSettingsWithReviews(), 8)
+  assert.equal(getCount, 1)
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "2")
+  assert.ok(nodeText(doc.body).includes("配置已与读取快照一致"))
+  assert.equal(isDisabled(findButton("保存运营设置")), true)
+
+  await triggerChange(findById("operation-birthday"), { value: "3" })
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "3")
+  assert.ok(nodeText(doc.body).includes("有未保存的修改"))
+  assert.equal(isDisabled(findButton("保存运营设置")), false)
+
+  await click(findButton("保存运营设置"))
+  const dialog = allElements(doc.body).find((el) => el.getAttribute("role") === "dialog")!
+  assert.ok(dialog, "save confirmation dialog must open")
+  await submitDialogForm(dialog)
+
+  assert.equal(putCalls.length, 1)
+  assert.deepEqual(putCalls[0], {
+    points_enabled: true,
+    vip_enabled: true,
+    birthday_multiplier: 3,
+    base_points_rate: 100,
+    vip_min_single_recharge: 1000,
+    coupon_stacking: false,
+    season_code: "S1",
+    season_ends_at: "2027-01-01T00:00",
+  })
+
+  assert.equal(getCount, 2)
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "3")
+  assert.ok(nodeText(doc.body).includes("配置已与读取快照一致"))
+  assert.equal(isDisabled(findButton("保存运营设置")), true)
+
+  await triggerChange(findById("operation-birthday"), { value: "5" })
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "5")
+  await click(findButton("重置"))
+  const resetDialog = allElements(doc.body).find((el) => el.getAttribute("role") === "dialog" && nodeText(el).includes("重置未保存的修改"))!
+  assert.ok(resetDialog, "reset dialog must open")
+  await submitDialogForm(resetDialog)
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "3")
+  assert.equal(putCalls.length, 1)
+})
+
+test("OperationConfigPage reset restores the loaded snapshot without making any write request", async () => {
+  loginAdmin(["engagement:view", "engagement:edit"])
+
+  const putCalls: Array<Record<string, unknown>> = []
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = (init?.method || "GET").toUpperCase()
+    if (method === "GET" && url.includes("/admin/club-config/")) {
+      return jsonResponse(baseClubConfigSnapshot({ birthday_multiplier: 2, season_code: "S1" }))
+    }
+    if (method === "PUT") {
+      putCalls.push(JSON.parse(String(init?.body || "{}")))
+      return jsonResponse({})
+    }
+    throw new Error(`unexpected fetch: ${method} ${url}`)
+  }) as typeof fetch
+
+  await fixture.mount(renderMemberSettingsWithReviews(), 8)
+  await triggerChange(findById("operation-birthday"), { value: "6" })
+  await triggerChange(findById("field-season_code"), { value: "S2" })
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "6")
+  assert.equal(String((findById("field-season_code") as unknown as { value?: string }).value), "S2")
+  assert.ok(nodeText(doc.body).includes("有未保存的修改"))
+
+  await click(findButton("重置"))
+  const resetDialog = allElements(doc.body).find((el) => el.getAttribute("role") === "dialog" && nodeText(el).includes("重置未保存的修改"))!
+  assert.ok(resetDialog)
+  await submitDialogForm(resetDialog)
+
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "2")
+  assert.equal(String((findById("field-season_code") as unknown as { value?: string }).value), "S1")
+  assert.ok(nodeText(doc.body).includes("配置已与读取快照一致"))
+  assert.equal(isDisabled(findButton("保存运营设置")), true)
+  assert.equal(putCalls.length, 0)
+})
+
+test("OperationConfigPage 503 uncertain commit retains draft & locks save, failed reread keeps draft & lock, successful reread applies saved snapshot until 核对后解除", async () => {
+  loginAdmin(["engagement:view", "engagement:edit"])
+
+  let getAttempt = 0
+  const putCalls: Array<Record<string, unknown>> = []
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = (init?.method || "GET").toUpperCase()
+    if (method === "GET" && url.includes("/admin/club-config/")) {
+      getAttempt += 1
+      if (getAttempt === 1) {
+        return jsonResponse(baseClubConfigSnapshot({ birthday_multiplier: 2 }))
+      }
+      if (getAttempt === 2) {
+        return new Response(JSON.stringify({ code: 500, msg: "读取配置失败" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      return jsonResponse(baseClubConfigSnapshot({ birthday_multiplier: 4, updated_at: "2026-12-03T00:00:00Z" }))
+    }
+    if (method === "PUT" && url.includes("/admin/club-config/")) {
+      putCalls.push(JSON.parse(String(init?.body || "{}")))
+      return new Response(JSON.stringify({ code: 503, msg: "保存结果待确认" }), {
+        status: 503,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    throw new Error(`unexpected fetch: ${method} ${url}`)
+  }) as typeof fetch
+
+  await fixture.mount(renderMemberSettingsWithReviews(), 8)
+  await triggerChange(findById("operation-birthday"), { value: "3" })
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "3")
+
+  // Post-commit 503/uncertain response retains draft & locks save (pending review)
+  await click(findButton("保存运营设置"))
+  const saveDialog = allElements(doc.body).find((el) => el.getAttribute("role") === "dialog")!
+  await submitDialogForm(saveDialog)
+  assert.equal(putCalls.length, 1)
+
+  await click(findButton("返回", saveDialog))
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "3")
+  assert.ok(nodeText(doc.body).includes("保存结果待核对，请重新读取当前配置后再操作。"))
+  assert.equal(isDisabled(findById("operation-birthday")), true)
+  assert.equal(isDisabled(findButton("保存运营设置")), true)
+  assert.equal(reviewsMod.pendingReviews().length, 1)
+  assert.ok(nodeText(doc.body).includes("运营设置 保存 · 结果待核对"))
+
+  // Failed reread retains draft and locks
+  const pendingAlert1 = allElements(doc.body).find(
+    (el) => el.getAttribute("role") === "alert" && nodeText(el).includes("保存结果待核对"),
+  )!
+  assert.ok(pendingAlert1, "expected 保存结果待核对 alert")
+  await click(findButton("重试", pendingAlert1))
+  assert.equal(getAttempt, 2)
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "3")
+  assert.ok(nodeText(doc.body).includes("读取配置失败"))
+  assert.ok(nodeText(doc.body).includes("保存结果待核对，请重新读取当前配置后再操作。"))
+  assert.equal(isDisabled(findById("operation-birthday")), true)
+  assert.equal(isDisabled(findButton("保存运营设置")), true)
+
+  // Successful reread applies the saved snapshot while retaining shared pending-review block
+  const pendingAlert2 = allElements(doc.body).find(
+    (el) => el.getAttribute("role") === "alert" && nodeText(el).includes("保存结果待核对"),
+  )!
+  assert.ok(pendingAlert2, "expected 保存结果待核对 alert")
+  await click(findButton("重试", pendingAlert2))
+  assert.equal(getAttempt, 3)
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "4")
+  assert.equal(nodeText(doc.body).includes("保存结果待核对，请重新读取当前配置后再操作。"), false)
+  assert.ok(nodeText(doc.body).includes("配置已与读取快照一致"))
+  assert.equal(reviewsMod.pendingReviews().length, 1)
+  assert.equal(isDisabled(findById("operation-birthday")), true)
+  assert.equal(isDisabled(findButton("保存运营设置")), true)
+
+  // Explicit 核对后解除 unlocks without issuing another PUT
+  await click(findButton("核对后解除"))
+  const ackDialog = allElements(doc.body).find((el) => el.getAttribute("role") === "dialog" && nodeText(el).includes("解除结果待核对限制"))!
+  assert.ok(ackDialog, "acknowledge review dialog must open")
+  const ackCheckbox = allElements(ackDialog).find(isCheckbox)!
+  await triggerChange(ackCheckbox, { checked: true })
+  await submitDialogForm(ackDialog)
+
+  assert.equal(putCalls.length, 1, "核对后解除 must not issue another PUT")
+  assert.equal(reviewsMod.pendingReviews().length, 0)
+  assert.equal(isDisabled(findById("operation-birthday")), false)
+
+  await triggerChange(findById("operation-birthday"), { value: "5" })
+  assert.equal(String((findById("operation-birthday") as unknown as { value?: string | number }).value), "5")
+  assert.equal(isDisabled(findButton("保存运营设置")), false)
 })
