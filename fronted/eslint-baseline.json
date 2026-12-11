@@ -1,7 +1,7 @@
 {
   "admin": {
     "no-empty": 7,
-    "@typescript-eslint/no-explicit-any": 118,
+    "@typescript-eslint/no-explicit-any": 116,
     "react-hooks/error-boundaries": 13,
     "no-irregular-whitespace": 6,
     "react-hooks/refs": 13,
