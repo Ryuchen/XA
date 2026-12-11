@@ -160,7 +160,7 @@
 >     - **全部 PASS 项**：零引用变更组装、`107 BE + 266 FE = 373` 条互不相交路径、`5,137` 份追踪文件核验、全套静态守卫、定向后端（**`128/130`**，`2` 项 MySQL 跳过）、前端（**`609/609`** 单测、**`393`** lint、**`3/3`** 构建）、精确冻结 **`28/33`** 契约（**`22/22`** 生产者、**`30`** 项 Node 断言）**ALL PASS**；
 >     - **显式保留原始严格离线全量 SQLite 门禁 FAIL**：发现 **`7,512`** 项、执行 **`7,347`** 项，原始 **`677` 失败 / `417` 错误 / `2,005` 跳过**；与已清洗前轮 **`msg_ab8950b0be64`（`#52 e751`）** 仅作计数对比：**`949 -> 949`** 冻结清单项、已执行测试中 **`0 -> 0`** 非冻结业务失败、**`89 -> 89`** 沙箱 `LiveServer` `socket.bind PermissionError`、以及该原始 run 中 **`165` 个未执行测试体 `UNVERIFIED`**；
 >     - **独立配置的预绑定补充（`#52 e768`，按 `#52 e785` 严格与 `e767`/`msg_5e06516a7c03` 分列）**：在 **`a1f288b8 + 271d2331` 与 `a3cbeb7d + 7ca00d05` 两对组合**上分别单独执行的预绑定补充：每对均收集/运行 **`165`** 项（含 **`35`** 跳过）、**`42`** 通过、**`86`** 失败、**`2`** 错误；全部 **`88`** 个失败 ID（`86 + 2`）均命中冻结已知失败清单，**原始全量门禁仍为 FAIL**。
->   - **最新已收终 combined QA receipt: `a1f288b8 + 0605aa5d` on `4265b51d`: `msg_7843b466d9ec` / `#52 e843` (ALL PASS)**:
+>   - **最新已收终 combined QA receipt: `a1f288b8 + 0605aa5d` on `4265b51d`: `msg_7843b466d9ec` / `#52 e843`**:
 >     - Assembly/static/targeted BE (`128/130`, 2 MySQL skips)/FE (`622/622`, `383` lint, `3/3` builds)/frozen `28-of-33` contracts (`22/22` producers, `30` Node assertions) ALL PASS; `107 BE + 284 FE = 391` disjoint paths, `5,155` tracked files verified.
 >     - Preserves raw strict-offline full SQLite gate FAIL (`7,512` discovered, `7,347` executed, `677` failures / `417` errors / `2,005` skipped; vs `msg_5e06516a7c03`: `949->949` frozen, `0->0` non-frozen business failures, `89->89` sandbox LiveServer bind PermissionErrors, `165->165` unexecuted bodies UNVERIFIED).
 >     - Keep the #52 e768 prebound supplement strictly separate.
