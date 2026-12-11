@@ -530,8 +530,8 @@ function ClaimsPage() {
   const [query, setQuery] = useState<Row>({
     status: params.get("status") || "",
     kind: "",
-    search: "",
-    needs_tag_review: "",
+    search: params.get("search") || "",
+    needs_tag_review: params.get("needs_tag_review") || "",
   })
   const list = useList("club-claims", query)
   const [id, setId] = useState<number | null>(null)
