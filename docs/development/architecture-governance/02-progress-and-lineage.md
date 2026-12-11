@@ -8,8 +8,8 @@
 
 > [!IMPORTANT]
 > **双谱系隔离、QA 分级与合流门禁声明**：
-> 1. 自 `4265b51d` 起，**后端候选谱系**与**前端候选谱系**在各自独立的本地分支串行推进；本台账**严格按精确 SHA 与回执 ID 区分「已通过独立 QA（`Done+QA`）」与「仅实现 / 进行中 / 待独立 QA（`In-Progress` / `Pending-QA`）」**，不将待 QA 候选视作已验证定案。
-> 2. 任一分支上的**独立 QA 通过**仅证明该分支在其所属谱系基线上的局部正确性，**不等同于**最新双端合流验证通过。目前最新双端合流实证为 **`a3cbeb7d + 4309c3b8` 阶段性（interim）合流检查点**（实际合流跑测 **`#52 e664`**；另 `#52 e666`、`#52 e668` 与 `#52 e684` 分别为独立的 People 失效浏览器基线、本地预检与 `a3cbeb7d` API 契约基线）。为避免冗余重复派单，下一次合流检查点计划跑在 **`a3cbeb7d` + 下一个通过 QA 的生产代码改动前端末端（完成 People 弹窗接线修复之后）** 上，以一次性纳入 People 浏览器覆盖，同时**在证据缺口或环境要求下始终保留合法复跑资格**；在此之前的全量静态+双端测试零引用变更预演基准为 `45fad905 + f13bd87c`（`msg_589c7af1548d` §B）。
+> 1. 自 `4265b51d` 起，**后端候选谱系**与**前端候选谱系**在各自独立的本地分支串行推进；本台账**严格按精确 SHA 与回执 ID 区分「已通过独立 QA（`Done+QA`）」、「待最终裁决（`Pending Final Verdict`）」与「仅实现 / 进行中 / 待独立 QA（`In-Progress` / `Pending-QA`）」**，不将待决合流或待 QA 候选视作已验证定案。
+> 2. 任一分支上的**独立 QA 通过**仅证明该分支在其所属谱系基线上的局部正确性，**不等同于**最新双端合流验证通过。目前**已结单**的最新双端合流实证为 **`a3cbeb7d + 4309c3b8` 阶段性（interim）合流检查点**（实际合流跑测 **`#52 e664`**；另 `#52 e666`、`#52 e668` 与 `#52 e684` 分别为独立的 People 失效浏览器基线、本地预检与 `a3cbeb7d` API 契约基线）。针对 `a3cbeb7d + 7ca00d05` 已派发一次性零引用变更合流 QA（**`msg_e53cfa2c291c`**），当前处于**待最终全量 SQLite 裁决**状态（阶段回执 `msg_e71355af1ad4`），**在最终裁决回执落定前与已结单实证严格分开记账**。在 **Slot 2 P1 `People.tsx` 边界拆分（`xa-52-p1-people` · `ctx_f857c01275b8`）** 完成并通过 QA 后，下一次合流验证将使用届时已验收的后端末端（**`a1f288b8`**）与已验收前端末端；此前全量静态+双端测试零引用变更预演历史基准为 `45fad905 + f13bd87c`（`msg_589c7af1548d` §B）。
 > 3. 任何将双谱系合流、合并回基线、推送远端、提 PR 或部署的行为，均必须由 **Owner 单独审批** 后方可放行（`#38` 维持 `Canceled`）。
 
 ---
@@ -36,16 +36,17 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
               │
               ├─── [文档槽位] Ryuchen/xa-52-governance-docs (仅 docs/development/architecture-governance/**)
               │
-              ├─── 【后端候选谱系 — 已通过独立 QA 末端：a3cbeb7d】
+              ├─── 【后端候选谱系 — 已通过独立 QA 末端：a1f288b8】
               │      └── [Slice 1] Ryuchen/xa-52-slice1-ci @ 81a171cf1f8ec976a41758f352554fcdfe57a4a5 (Done+QA)
               │            └── [Slice 8] Ryuchen/xa-52-slice8-notices @ 5074712411ddb5cecd2cecff3af5928683d7668a (Done+QA +loopback 3/3)
               │                  └── [Slice 5(BE)+6] Ryuchen/xa-52-slice6-canonical @ d79dd841fdf0ff85aab2cea3c661e35e54571a0c (Done+QA)
               │                        └── [Slice 12] ba8a29614955d26df20bc22c5bef58f0df29b9e1 (Done+QA · 含日志审计零改动结单)
               │                              └── [契约夹具 #1] fe6e8f9992c164f5c4aeb7736d28fe69709d5bfa (Done+QA msg_7d5571040447)
               │                                    └── [契约夹具 #2] Ryuchen/xa-52-contract-fixtures @ 45fad9051d9cb0d79db5b05cf1fb1e1b96adc4f9 (Done+QA msg_970bf03364f8)
-              │                                          └── [MySQL 夹具] Ryuchen/xa-52-mysql-fixtures @ a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd (已验末端 · Done+QA msg_8990735a7967 · #52 e657)
+              │                                          └── [MySQL 夹具] Ryuchen/xa-52-mysql-fixtures @ a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd (Done+QA msg_8990735a7967 · #52 e657)
+              │                                                └── [ASGI Chat 驱动] Ryuchen/xa-52-redis-chat-driver @ a1f288b88fa3d206652a1629e050da55580138ba (已验末端 · Done+QA msg_9861a972e804 · #52 e738)
               │
-              └─── 【前端候选谱系 — 已通过独立 QA 末端：9dfa869e；进行中：xa-52-people-deposit-dialog】
+              └─── 【前端候选谱系 — 已通过独立 QA 末端：7ca00d05；进行中：xa-52-p1-people】
                      └── [Slice 2] Ryuchen/xa-52-slice2-shared @ 3d5d0018d7fb1cb7b0ca2f158a674f35331569b4 (Done+QA)
                            └── [Slice 3] Ryuchen/xa-52-slice3-ui-dedup @ 3be85ff66c6bf65021ab26c2328f12126c0156d0 (Done+QA)
                                  └── [Slice 4+5(FE)] 3e8f640ef642261f2564e2b57c1cec94a96297a4 (Done+QA)
@@ -62,14 +63,15 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
                                                                                                    └── [Boss Cycle] Ryuchen/xa-52-boss-checkout-cycle @ d2d13c81ce2204ef4de95180a375a22398c9a741 (ef999a0c->d2d13c81 · Done+QA · msg_9160e94eeb1e · #52 e656)
                                                                                                          └── [Admin Narrowing] 4309c3b81130e0f21357ae1099774909555e17f2 (Done+QA · msg_c5f3758a612c · #52 e657)
                                                                                                                └── [Page-Boundary Guards] 27072a2d76796d153b72f53c819a7d76fceb1638 (Done+QA · msg_f29bc09e9377)
-                                                                                                                     └── [DOM-Fixture Dedup] 9dfa869e225db85c0a7c881eee72a456bb129775 (已验末端 · Done+QA · msg_464941b8ed17)
-                                                                                                                           └── [In-Progress / Pending-QA] xa-52-people-deposit-dialog (ctx_2031957ce0ea · People CashDepositTopup 弹窗接线)
+                                                                                                                     └── [DOM-Fixture Dedup] 9dfa869e225db85c0a7c881eee72a456bb129775 (Done+QA · msg_464941b8ed17)
+                                                                                                                           └── [People Deposit Dialog] Ryuchen/xa-52-people-deposit-dialog @ 7ca00d05c95a6da224590df490452806dc01682e (已验末端 · Done+QA · msg_2491e6797f81 · #52 e723)
+                                                                                                                                 └── [In-Progress / Pending-QA] xa-52-p1-people (ctx_f857c01275b8 · Slot 2 P1 People 边界拆分)
 ```
 
 | 谱系 | 已通过独立 QA 祖先链 | 已验末端 | 进行中 / 待 QA 延伸（未定案） | 合流状态 |
 | --- | --- | --- | --- | --- |
-| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961 → fe6e8f99 → 45fad905 → a3cbeb7d` | `a3cbeb7d` | 无待 QA 后端分支（附 `#52 e684` API 契约基线） | 已于 `a3cbeb7d + 4309c3b8` 通过阶段性合流检查点（`#52 e664`；`#52 e666`/`e668`/`e684` 为独立基线与预检）；下一轮合流验证计划在 `a3cbeb7d` + 下一个通过 QA 的生产代码改动前端末端（完成 People 弹窗接线后）上执行（如有证据或环境需要仍可合理复跑） |
-| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 820eaf88 → 33f7f59b → aa6548a4 → 4fca868a → 8118b250 → 7bf4a523 → b959df06 → f13bd87c → 7abe1201 → 11b2ed8f → b99a2760 → d2d13c81 → 4309c3b8 → 27072a2d → 9dfa869e` | `9dfa869e` | `xa-52-people-deposit-dialog`（`dispatch:ctx_2031957ce0ea`，基于 `9dfa869e`，进行中/待 QA） | `a3cbeb7d + 4309c3b8` 已通过阶段性合流检查点（`#52 e664`）；`27072a2d`/`9dfa869e` 及进行中的 `xa-52-people-deposit-dialog` 将随下次生产改动末端一并合流验证 |
+| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961 → fe6e8f99 → 45fad905 → a3cbeb7d → a1f288b8` | `a1f288b8` | 无待 QA 后端分支（`a1f288b8` 附 WSL/Docker 本地未验标注；`a3cbeb7d` 附 `#52 e684` API 契约基线） | 已结单：`a3cbeb7d + 4309c3b8`（`#52 e664`）；**待决合流**：`a3cbeb7d + 7ca00d05`（`msg_e53cfa2c291c`，阶段回执 `msg_e71355af1ad4`，全量 7,512 SQLite 在途）；下一轮（P1 后）合流将用 **`a1f288b8`** + 届时已验前端末端 |
+| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 820eaf88 → 33f7f59b → aa6548a4 → 4fca868a → 8118b250 → 7bf4a523 → b959df06 → f13bd87c → 7abe1201 → 11b2ed8f → b99a2760 → d2d13c81 → 4309c3b8 → 27072a2d → 9dfa869e → 7ca00d05` | `7ca00d05` | Slot 2 `xa-52-p1-people`（`dispatch:ctx_f857c01275b8`，基于 `7ca00d05`，P1 People 边界拆分进行中/待 QA） | 已结单：`a3cbeb7d + 4309c3b8`（`#52 e664`）；**待决合流**：`a3cbeb7d + 7ca00d05`（`msg_e53cfa2c291c`，阶段回执 `msg_e71355af1ad4`，待最终全量 SQLite 裁决）；Slot 2 P1 过 QA 后将与 **`a1f288b8`** 一并跑下一轮合流 |
 
 ---
 
@@ -170,6 +172,17 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **变更内容** | 合计改动 **2 个测试文件**（`+96/-26`）：<br>1. `site_messages/test_manual_push_recovery.py`：注入确定性 `id=90003`，同时保留真实 `stage_campaign` + `assertTrue(created)` + replay 校验；<br>2. `orders/tests/test_report_settlement_concurrency.py`：使用真实合成结账/履约/报单接口 + `settlement_time` / `mysql_settlement_time`。 |
 | **独立 QA 验证结果** | - 临时隔离 `/tmp` MySQL 8.0.46：**9/9 PASS**（对比父提交 `45fad905` 同环境 **6/9，3/9 FAIL**）；<br>- SQLite：双端均 **7 OK + 2 skipped**；<br>- 实库观察：真实线程 `SELECT ... FOR UPDATE`、同 ID `90003` 跨店隔离及 `+73h` 时钟结算均被实测验证。 |
 | **未验证与独立记录边界** | 1. exact 端口 `13306` 未由独立 QA 复用验证（为保持 Workplace 只读隔离）；<br>2. 未触碰的 `deploy/local-validation.sh:67-70` Compose 配置（`XA_TEST_MYSQL_USER=xa_verify` vs `common/mysql_test_support.py:23-26` `xa_test*` 守卫错配）另行保留待处理；<br>3. 未观察到另一种混合并发结算交错路径（即结算线程启动时订单已被另一并发请求先行结清的场景）。 |
+
+#### Backend-9（Done+QA）：ASGI 聊天网络测试驱动收口（`a1f288b8`）
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **分支与提交 SHA** | `Ryuchen/xa-52-redis-chat-driver @ a1f288b88fa3d206652a1629e050da55580138ba`（当前已通过独立 QA 的后端末端） |
+| **父提交（Base SHA）** | `a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd`（`Ryuchen/xa-52-mysql-fixtures`） |
+| **独立 QA 回执** | **PASS** — `msg_9861a972e804`（`#52 e738`） |
+| **变更内容** | **单文件纯测试 diff**：仅改动 `scripts/asgi-chat-network.cjs`（`+108/-22`），**零生产代码、零数据库迁移、零前端改动**，按认领所有权（reception ownership）更新 ASGI 跨进程聊天网络驱动测试。 |
+| **独立 QA 验证结果** | - **真实跨进程组网**：在文件型 SQLite（`config.asgi_network_test_settings`，执行全部 **827** 个迁移）+ 本地真实 **Redis 8.12.2** + **两个真实 Daphne 4.2.3 进程**下实测：<br>  - **父提交对照 `a3cbeb7d`**：**0/1 预期基线失败**（未认领的 actor 1 收到了不带 `last_message` 的 `chat_session_update`，且 `can_read=false`、`claim_version=0`）；<br>  - **候选提交 `a1f288b8`**：**1/1 PASS**——覆盖真实认领（claim）与两次转单（transfer）API、**9 次 HTTP 403**、消息脱敏（redaction）、**2 次 HTTP 404** 吊销旧图片 URL、无关账号与无 `chat:view` 账号隔离排除、未读失效通知（unread invalidations）、老板重连 HTTP 历史恢复以及按账号区分的私有图片 URL；<br>- **语法与单元测试**：`node --check` 退出码 `0`；`chat.test_reception` **7/7 PASS**。 |
+| **显式未验证边界** | **WSL / Docker 容器启动器（container launcher）在 macOS 本地显式标注为 UNVERIFIED**（本地无 `wsl.exe`）；合流与跨端联测须在后续合流验证中与最新前端末端一并覆盖。 |
 
 ---
 
@@ -358,14 +371,24 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **刻意保留独立的第 5 份套组** | **`fronted/boss/tests/addon-refund-proposals.test.ts`（逐字节一致、明确保留独立不合入 `dom-fixture.ts`）**——因为其不能在不引入额外模拟层或断言回归风险的前提下与 `dom-fixture.ts` 合一：<br>- 设置 `DomDocument.hidden = true`（`dom-fixture.ts` 为 `false`）；<br>- `DomComment.textContent` 返回 `this.data`（`dom-fixture.ts` 为 `""`）；<br>- `preventDefault()` 按 `cancelable` 门控且 `stopPropagation()` 清空 `bubbles`；<br>- 无条件覆写 `event.target`；<br>- 新增 `DomNode` 遍历/重挂接（`firstChild`、`lastChild`、`nextSibling`、`parentElement`、`contains`、`getRootNode`）及 `DomElement` 表单/命名空间/焦点 API（`localName`、`namespaceURI`、`checked`、`value`、`type`、`children`、`style.setProperty`、`setAttributeNS`、`removeAttributeNS`、`focus`、`blur`）；<br>- 在 `renderToStaticMarkup`/`createRoot` 之前直接安装全局对象且不做 teardown。 |
 | **独立 QA 实测结果** | **4/4** typecheck、**396/396** lint、**600/600** 单测、**3/3** 构建全部 PASS。 |
 
-#### Frontend-18（In-Progress / Pending-QA）：People `CashDepositTopup` 弹窗连线修复（`xa-52-people-deposit-dialog`）
+#### Frontend-18（Done+QA）：People `CashDepositTopup` 弹窗连线修复（`7ca00d05`）
 
 | 台账项 | 记录内容 |
 | --- | --- |
-| **工作树 / 调度** | `xa-52-people-deposit-dialog`（`dispatch:ctx_2031957ce0ea`） |
+| **分支与提交 SHA** | `Ryuchen/xa-52-people-deposit-dialog @ 7ca00d05c95a6da224590df490452806dc01682e`（当前已通过独立 QA 的前端末端） |
 | **父提交（Base SHA）** | `9dfa869e225db85c0a7c881eee72a456bb129775`（`9dfa869e`） |
-| **当前状态** | **`In-Progress / Pending-QA`**（独立复现 `msg_07890fff9816`，采用 `#52 e666` 失效浏览器基线与 `#52 e684` `a3cbeb7d` API 契约基线） |
-| **目标范围** | 将 `CashDepositTopup` 弹窗重新接回 `EscortsPage` 下，并在确认后退役不可达的 `UsersPage` 挂载点；与后续 `People.tsx` 大页拆解严格解耦实施。 |
+| **独立 QA 回执** | **PASS** — `msg_2491e6797f81`（`#52 e723`） |
+| **变更与迁移范围** | 合计改动 **2 个文件**（`+528/-3`），**零后端/迁移/ESLint 基线扩张**：<br>1. `fronted/admin/src/pages/People.tsx`（`+7/-3`，SHA-256 `ea480f65261400e6d37630e4a6faba6d60e90811bb22a47f955fb481058c5c01`）：依据 `#52 e666` 失效浏览器基线与 `#52 e684` `a3cbeb7d` API 契约基线，将 `CashDepositTopup` 弹窗接回 `EscortsPage` 下并退役不可达的 `UsersPage` 挂载点（与 `People.tsx` 大页拆分解耦独立交付）；<br>2. 新增 `fronted/admin/tests/people-deposit-dialog.test.ts`（`+521`）。 |
+| **独立 QA 实测结果** | - **静态与单测**：**4/4** typecheck、**396** 基线 lint（`0` 新增、`0` `no-floating-promises`）、**604/604** 前端单测（含 **4/4** People 测试，且父提交 `9dfa869e` 负对照按预期失败）、**3/3** 构建均 PASS；<br>- **真实 Chrome / Django（基于后端 `a3cbeb7d`）**：<br>  1. **只读授权与隔离验证 PASS**：授权角色 **13 次 GET / 0 写操作**；只读（view-only）账号无弹窗入口且直接 GET 返回 **403**；<br>  2. **独立合成提交 / post-commit-503 恢复验证 PASS**：产生 **1 份回执**、**1 个请求键**、**1 笔 `DEPOSIT_INCOME`（1234 原始单位）**、**0 笔订单**。 |
+
+#### Frontend-19（In-Progress / Pending-QA）：Slot 2 P1 `People.tsx` 边界拆分（`xa-52-p1-people`）
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **工作树 / 调度** | `xa-52-p1-people`（`dispatch:ctx_f857c01275b8` · **Slot 2**） |
+| **父提交（Base SHA）** | `7ca00d05c95a6da224590df490452806dc01682e`（`Ryuchen/xa-52-people-deposit-dialog`） |
+| **当前状态** | **`In-Progress / Pending-QA`** |
+| **目标范围** | 在保留 `#52 e686` 核实的精确公开导出边界（`UsersPage`、`EscortsPage`、`RegistrationsPage`）与 `7ca00d05` `CashDepositTopup` 弹窗回归验证的前提下，拆分 `fronted/admin/src/pages/People.tsx`（3,008L）为同目录私有子模块并配置 `ts-module-graph.ts` 路由边界守卫。 |
 
 ---
 
@@ -383,18 +406,26 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 ## 5. 合流预演实证、阶段附证与浏览器对比锚点（严格区分单分支 QA）
 
 > [!IMPORTANT]
-> 本节严格分列 **最新阶段性合流检查点（`a3cbeb7d + 4309c3b8` · `#52 e664`）**、**全量静态+双端测试零引用变更合流预演基准（`45fad905 + f13bd87c`）** 与 **早期历史检查点**；严禁将单分支独立 QA 等同于合流结果。
+> 本节严格分列 **已结单的最新阶段性合流检查点（`a3cbeb7d + 4309c3b8` · `#52 e664`）**、**在途待决的合流 QA（`a3cbeb7d + 7ca00d05` · `msg_e53cfa2c291c` · Pending Final Verdict）**、**历史全量静态+双端测试零引用变更合流预演基准（`45fad905 + f13bd87c`）** 与 **早期历史检查点**；严禁将单分支独立 QA 或尚未收到最终全量裁决的阶段回执等同于已结单合流 PASS。
 
-### 5.1 最新阶段性合流检查点 PASS（`a3cbeb7d + 4309c3b8` · `#52 e664`）
+### 5.1 最新已结单阶段性合流检查点 PASS（`a3cbeb7d + 4309c3b8` · `#52 e664`）
 
 | 核查维度 | 实测结果与执行策略 |
 | --- | --- |
 | **合流锚点对** | `BACKEND_TIP = a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd`（`Ryuchen/xa-52-mysql-fixtures`） + `FRONTEND_TIP = 4309c3b81130e0f21357ae1099774909555e17f2`（Admin Narrowing）。 |
 | **阶段性合流验证内容** | 实际合流跑测 **`#52 e664`** 在 `a3cbeb7d + 4309c3b8` 组合下**已完成并通过**：真实合成浏览器（synthetic browser）发起全新结账下单创建（fresh checkout create）及响应丢失恢复（response-loss recovery），实测仅生成 **1 笔 `Order` / `PAY`** 记录与 **1 笔扣款**（无重复创建、无重复扣款）。<br>*分项关联说明*：**`#52 e666`** 与 **`#52 e668`** 分别为独立的 People 失效浏览器基线与本地预检，**`#52 e684`** 为 `a3cbeb7d` API 契约基线，与 `#52 e664` 合流实测分开记账。 |
-| **下一次检查点计划与复跑策略** | 为避免冗余重复派单，下一次一次性隔离合流检查点计划跑在 **`a3cbeb7d` + 下一个通过 QA 的生产代码改动前端末端（完成 People 弹窗接线修复 `xa-52-people-deposit-dialog` 之后）** 上，以便将 People 浏览器覆盖一次性纳入已验栈；同时**只要证据缺口或环境变化需要，始终保留在对应配对上合理复跑的资格**。 |
-| **显式保留的未验证边界** | 1. 刚通过独立 QA 的 `27072a2d` 与 `9dfa869e` 尚未合流验证，且活跃中的 `xa-52-people-deposit-dialog`（`ctx_2031957ce0ea`）及后续排队大页尚未并入；<br>2. 后端 `a3cbeb7d` 仍保留 exact 端口 `13306` QA 未复验、`deploy/local-validation.sh:67-70` (`xa_verify` vs `xa_test*`) 错配未修、以及“订单先已结清”的另一种并发交错未观察；<br>3. 5 项遗留政策假设与 `D-01`..`D-09`、Owner 合并/推送/发布审批门禁。 |
+| **下一轮已排合流策略** | 在完成 `xa-52-people-deposit-dialog`（`7ca00d05`）并按 `msg_e53cfa2c291c` 对 `a3cbeb7d + 7ca00d05` 派发隔离合流 QA 之后，**待 Slot 2 P1 `People.tsx` 边界拆分（`xa-52-p1-people`）通过独立 QA**，下一次合流验证将使用届时已验收的后端末端（**`a1f288b8`**）与已验收前端末端。 |
+| **显式保留的未验证边界** | 1. 刚通过独立 QA 的后端末端 `a1f288b8`（WSL/Docker 容器启动器在 macOS 本地无 `wsl.exe` 未验）、前端 `27072a2d`/`9dfa869e`/`7ca00d05` 的最终合流全量裁决（`msg_e53cfa2c291c` 尚在等待全量 SQLite 结果）以及在途 Slot 2 `xa-52-p1-people`（`ctx_f857c01275b8`）与 P2–P4 排队项均尚未并入已结单合流基线；<br>2. 后端 `a3cbeb7d` 仍保留 exact 端口 `13306` QA 未复验、`deploy/local-validation.sh:67-70` (`xa_verify` vs `xa_test*`) 错配未修、以及“订单先已结清”的另一种并发交错未观察；<br>3. 5 项遗留政策假设与 `D-01`..`D-09`、Owner 合并/推送/发布审批门禁。 |
 
-### 5.2 先前一次性零引用变更合流预演 PASS（`45fad905 + f13bd87c` · `msg_589c7af1548d` §B）
+### 5.2 在途待决合流预演：`a3cbeb7d + 7ca00d05`（Pending Final Verdict · `msg_e53cfa2c291c`）
+
+| 核查维度 | 在途状态与阶段回执（**未结单，与 5.1 严格分列**） |
+| --- | --- |
+| **合流锚点对与派单** | `BACKEND_TIP = a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd` + `FRONTEND_TIP = 7ca00d05c95a6da224590df490452806dc01682e`；一次性零引用变更合流 QA 派单 **`msg_e53cfa2c291c`**。 |
+| **当前裁决状态** | **`Pending Final Verdict`（仍在等待全量 7,512 项 SQLite 套件最终裁决；暂不视作已结单 PASS）**。 |
+| **阶段实测回执（`msg_e71355af1ad4`）** | 1. **路径互斥与守卫**：`106` 后端路径 / `247` 前端路径 **`0` 重叠**；**`27/27`** 守卫 PASS；<br>2. **前端与契约**：**`604/604`** 前端单测 PASS、**`28/33`** 实库契约 PASS；<br>3. **浏览器与恢复**：首次结账创建+重试（fresh checkout create+retry）及 **People Chrome/Django** 实测 PASS；<br>4. **仍在运行**：全量 **7,512** 项 SQLite 套件尚在执行中，最终结果待后续终审回执补录。 |
+
+### 5.3 先前一次性零引用变更合流预演 PASS（`45fad905 + f13bd87c` · `msg_589c7af1548d` §B）
 
 | 核查维度 | 实测结果与完整证据（`msg_589c7af1548d` Section B） |
 | --- | --- |
@@ -404,7 +435,7 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **前端检查（全部 PASS）** | Typecheck **4/4**、ESLint **398/398**（`no-floating-promises = 0`）、单测 **572/572**、生产构建 **3/3**（**363/363** 共享 UI Tailwind 选择器）、实库夹具 Node 契约断言 **4/4** PASS。 |
 | **现场清理与零污染确认** | 临时导出目录已删除；全部 **65 个 Git 引用（refs）**、**22 个 worktree 注册项**及干净源工作树前后核对零变化。 |
 
-### 5.3 早期中期检查点与浏览器实测锚点（仅供历史追溯）
+### 5.4 早期中期检查点与浏览器实测锚点（仅供历史追溯）
 
 | 证据项 | 标识符 / 锚点 | 核心实测记录与边界说明 |
 | --- | --- | --- |
@@ -417,12 +448,14 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 
 ## 6. 当前在研与排队后续（Backlog）及 Owner 合入门禁
 
-- **当前已通过 QA 收官基线**：后端 **`a3cbeb7d`**（`msg_8990735a7967`，另附 `#52 e684` API 契约基线） + 前端 **`9dfa869e`**（`msg_464941b8ed17`），此前并在 `a3cbeb7d + 4309c3b8` 上通过 `#52 e664` 阶段性合成浏览器结账创建与丢失恢复验证（`#52 e666` / `#52 e668` 分别为独立的 People 失效浏览器基线与本地预检）。
+- **当前已通过 QA 收官基线**：后端 **`a1f288b8`**（`Ryuchen/xa-52-redis-chat-driver`，`msg_9861a972e804`，`#52 e738`，基于 `a3cbeb7d` `msg_8990735a7967` + `#52 e684` API 契约基线；WSL/Docker 容器启动器本地无 `wsl.exe` 显式标注 UNVERIFIED） + 前端 **`7ca00d05`**（`Ryuchen/xa-52-people-deposit-dialog`，`msg_2491e6797f81`，`#52 e723`）；已结单阶段性合流检查点为 `a3cbeb7d + 4309c3b8`（`#52 e664`），另有 `a3cbeb7d + 7ca00d05` 一次性合流 QA（`msg_e53cfa2c291c`，阶段回执 `msg_e71355af1ad4`）尚待最终 7,512 项 SQLite 裁决。
 - **当前进行中与紧接排队事项**：
-  - **进行中**：`xa-52-people-deposit-dialog`（`dispatch:ctx_2031957ce0ea`，基于 `9dfa869e`，使用 `#52 e666` 失效浏览器基线 + `#52 e684` `a3cbeb7d` API 契约基线）— 独立复现的 People `CashDepositTopup` 弹窗连线修复（接回 `EscortsPage` 下并在确认后退役不可达的 `UsersPage` 挂载点，与 `People.tsx` 大页拆分解耦）。
-  - **紧接排队**：
-    1. **按耦合度与 `#52 e686` 精确公开边界排序的剩余大页拆分**：`People.tsx` -> `Operations.tsx` -> `Catalog.tsx` -> `boss/community.tsx`（边界详见 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) 第 3 节）。
+  - **进行中（Slot 2）**：`xa-52-p1-people`（`dispatch:ctx_f857c01275b8`，基于 `7ca00d05`）— P1 `People.tsx` 边界拆分（保持 `#52 e686` `UsersPage`/`EscortsPage`/`RegistrationsPage` 公开边界及 `CashDepositTopup` 行为）。
+  - **紧接排队（含 P2–P4 实测基线与独立修补候选）**：
+    1. **P2 `Operations.tsx`**（3,924L）：已补齐 **`#52 e721` / `e722`**（`ClaimsPage` 实际筛选行为与独立 feed 授权边界）及独立候选 **`#52 e737`**（两初始值 `ClaimsPage` 筛选预填修复：首轮 GET 应用 `search` 与 `needs_tag_review`，403 对照不变；**保持与 P2 页面拆分独立验证**）；
+    2. **P3 `Catalog.tsx`**（4,706L）：除 `#52 e686` 10 值 + 2 类型导出外，已补齐 **`#52 e725`**（`/promotions` 精确路由与审核状态所有权基线）；
+    3. **P4 `boss/community.tsx`**（1,915L）：已补齐 **`#52 e728`**（9 条 Boss 社区路由读取）及紧邻 P4 的独立候选 **`#52 e732`**（受限抽奖标记修复：拼接舞台类名 token 缺陷与空白修正，恢复基础网格与独立 `reduced-motion` 类，**与 P4 页面拆分保持区分**，保留抽奖回执恢复、已存/系统动效偏好、CSS 行为与可访问性检查）。（完整边界详见 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) 第 3 节）。
 - **合并、推送与发布门禁**：在未满足下列条件前，**禁止**跨谱系执行 `git merge`、`git push`、提 PR 或部署（`#38` 维持 `Canceled`）：
-  1. 完成 `xa-52-people-deposit-dialog`（`ctx_2031957ce0ea`）并计划基于 `a3cbeb7d` + 下一个通过 QA 的生产代码改动前端末端运行下一次一次性零引用变更全量合流预演，以便将 People 浏览器覆盖一次性纳入已验栈（避免冗余重复派单，同时在证据或环境需要时保留合理复跑资格）；
-  2. 显式记录与复核未覆盖环境（`13306` 端口与 `deploy/local-validation.sh:67-70` 配置对齐、另一种混合并发交错、5 项遗留政策假设、`D-01`..`D-09`、`admin/Orders.tsx` `enumLabel` 文案评审）；
+  1. 收回 `a3cbeb7d + 7ca00d05` 合流 QA（`msg_e53cfa2c291c`）的最终全量 SQLite 裁决；在 Slot 2 P1 `People.tsx`（`xa-52-p1-people`）通过独立 QA 后，基于届时已验收的后端末端（**`a1f288b8`**）与已验收前端末端运行下一次一次性零引用变更全量合流预演；
+  2. 显式记录与复核未覆盖环境（`a1f288b8` 在 macOS 本地未验的 WSL/Docker 容器启动器、`13306` 端口与 `deploy/local-validation.sh:67-70` 配置对齐、另一种混合并发交错、5 项遗留政策假设、`D-01`..`D-09`、`admin/Orders.tsx` `enumLabel` 文案评审）；
   3. 由仓库 **Owner 显式批准**后，再按 [AGENTS.md](../../../AGENTS.md#分支与合并) 流程执行合并与推送。
