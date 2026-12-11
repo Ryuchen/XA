@@ -46,8 +46,7 @@ export function CheckinPage() {
   const [busy, setBusy] = useState(false), [refreshing, setRefreshing] = useState(false), [makeupDay, setMakeupDay] = useState<number | null>(null), [issue, setIssue] = useState(""), [feedback, setFeedback] = useState("")
   const cycle = calendar?.account_business_cycle
   const scope = Number.isSafeInteger(cycle) && cycle > 0 ? `checkin:${cycle}` : ""
-  const todayDate = calendar ? [calendar.year, calendar.month, calendar.today].map(value => String(value).padStart(2, "0")).join("-") : ""
-  const requestScope = `${store.slug}:${session.revision}:${scope}:${todayDate}`, requestScopeRef = useRef(requestScope), active = useRef(true)
+  const requestScope = `${store.slug}:${session.revision}:${scope}`, requestScopeRef = useRef(requestScope), active = useRef(true)
   useEffect(() => {
     active.current = true
     requestScopeRef.current = requestScope

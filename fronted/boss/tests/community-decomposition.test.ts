@@ -742,6 +742,106 @@ test("CheckinPage mounted hydration isolates store/account/business-cycle seeds"
   assert.equal(postedCheckins.length, 0)
 })
 
+test("CheckinPage accepts an original receipt when the calendar crosses midnight in flight", async () => {
+  loginBoss(101)
+  const postedCheckins: Array<Record<string, unknown>> = []
+  let businessDay = 11
+  let calendarReads = 0
+  let releaseOriginal!: () => void
+  const originalResponse = new Promise<Response>((resolve) => {
+    releaseOriginal = () => resolve(new Response(JSON.stringify({
+      code: 0,
+      msg: "ok",
+      data: {
+        checkin_date: "2026-12-11",
+        account_business_cycle: 1,
+        is_makeup: false,
+        record_id: 701,
+        reward_amount: 50,
+        coin_units_per_coin: 10,
+        full_attendance_awarded: false,
+      },
+    }), { status: 200, headers: { "content-type": "application/json" } }))
+  })
+
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    const method = (init?.method || "GET").toUpperCase()
+    if (url.includes("/stores/current/")) return storeResponse()
+    if (method === "GET" && url.includes("/users/checkin/")) {
+      calendarReads += 1
+      return new Response(JSON.stringify({ code: 0, msg: "ok", data: {
+        account_business_cycle: 1,
+        year: 2026,
+        month: 12,
+        today: businessDay,
+        days_in_month: 31,
+        checked_days: [],
+        makeup_available_days: [],
+        checked_count: 0,
+        continuous_days: 0,
+        makeup_cards: 0,
+        max_makeup_cards: 3,
+        daily_spend_required: 1000,
+        makeup_card_spend_required: 2000,
+        today_spend: 1200,
+        today_eligible: true,
+        today_checked: false,
+        coin_units_per_coin: 10,
+        rewards: [],
+        full_attendance_reward: null,
+        full_attendance: false,
+      } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    if (method === "POST" && url.includes("/users/checkin/")) {
+      postedCheckins.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>)
+      return originalResponse
+    }
+    throw new Error(`unexpected fetch: ${method} ${url}`)
+  }
+
+  const mounted = await fixture.mount(
+    createElement(
+      MemoryRouter,
+      { initialEntries: ["/checkin"] },
+      createElement(StoreGate, { role: "boss" }, createElement(communityMod.CheckinPage)),
+    ),
+    6,
+  )
+  await click(findButton(mounted.container, "立即签到"))
+  assert.equal(postedCheckins.length, 1)
+  const intentKey = "xa:store:shenglang:xa:boss:web:intent:101:checkin:1"
+  const storedRaw = fixture.localStorage?.getItem(intentKey)
+  assert.ok(storedRaw)
+  const originalId = (JSON.parse(storedRaw) as { id: string }).id
+
+  businessDay = 12
+  await act(async () => {
+    window.dispatchEvent(new DomEvent("boss:changed"))
+    await fixture.settle()
+  })
+  await fixture.flush(4)
+  assert.ok(calendarReads >= 2, "calendar must advance while the original POST is in flight")
+  assert.match(mounted.container.textContent, /正在提交签到/)
+
+  await act(async () => {
+    releaseOriginal()
+    await originalResponse
+    await new Promise(resolve => setTimeout(resolve, 20))
+    await fixture.settle()
+  })
+  await fixture.flush(4)
+
+  assert.deepEqual(postedCheckins, [{
+    expected_date: "2026-12-11",
+    account_business_cycle: 1,
+    client_request_id: originalId,
+  }])
+  assert.equal(fixture.localStorage?.getItem(intentKey), null, "valid original receipt must clear its pending credential after midnight")
+  assert.match(mounted.container.textContent, /2026-12-11 签到已登记，获得 5 浪花。/)
+  assert.doesNotMatch(mounted.container.textContent, /2026-12-11 的签到结果待核对/)
+})
+
 test("CheckinPage ignores delayed old-account success without clearing new credentials or feedback", async () => {
   loginBoss(101)
   const postedCheckins: Array<Record<string, unknown>> = []
