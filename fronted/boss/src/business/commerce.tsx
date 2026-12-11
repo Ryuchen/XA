@@ -30,7 +30,6 @@ import {
   useQuery,
   type Row,
 } from "./ui"
-export { CheckoutPage } from "./checkout"
 export { OrdersPage, OrderPage } from "./orders"
 export { GiftsPage } from "./gifts"
 export {
