@@ -34,5 +34,5 @@
 
 ## 后果与后续队列
 
-- **证明状态**：`b99a2760`（`msg_45138f16f33e`）、`d2d13c81`（`msg_9160e94eeb1e`）、`4309c3b8`（`msg_c5f3758a612c`）与路由边界守卫精炼 `27072a2d`（`msg_f29bc09e9377`）均已完成独立 QA PASS，且 `a3cbeb7d + 4309c3b8` 已通过中期合成浏览器合流检查点（`#52 e664`；`#52 e666`/`e668` 分别为独立的 People 基线与本地预检）。
-- **活跃与后续队列**：当前正活跃推进基于 `27072a2d` 的测试专用 DOM-Shim 去重（`xa-52-test-dom-fixture`，含退役未使用的 `authSnapshots`/`authMod` 探针），其后依次为：独立复现的 People `CashDepositTopup` 弹窗连线修复（`msg_07890fff9816`，与 People 拆分分离），再推进按耦合度排序的 `People.tsx` / `Operations.tsx` / `Catalog.tsx` / `boss/community.tsx`。
+- **证明状态**：`b99a2760`（`msg_45138f16f33e`）、`d2d13c81`（`msg_9160e94eeb1e`）、`4309c3b8`（`msg_c5f3758a612c`）、路由边界守卫精炼 `27072a2d`（`msg_f29bc09e9377`）与仅测试 DOM-Fixture 去重 `9dfa869e`（`msg_464941b8ed17`，已退役 `authSnapshots`/`authMod` 探针并刻意保留第 5 份 `boss/tests/addon-refund-proposals.test.ts`）均已完成独立 QA PASS，且 `a3cbeb7d + 4309c3b8` 已通过中期合成浏览器合流检查点（`#52 e664`；`#52 e666`/`e668`/`e684` 分别为独立的 People 失效基线、本地预检与 `a3cbeb7d` API 契约基线）。
+- **活跃与后续队列**：当前正活跃推进基于 `9dfa869e` 的 People `CashDepositTopup` 弹窗连线修复（`xa-52-people-deposit-dialog`，`dispatch:ctx_2031957ce0ea`，与 People 拆分分离），其后推进按 `#52 e686` 核实边界并按耦合度排序的 `People.tsx` / `Operations.tsx` / `Catalog.tsx` / `boss/community.tsx`。

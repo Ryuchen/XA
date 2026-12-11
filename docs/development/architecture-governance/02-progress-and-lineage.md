@@ -9,7 +9,7 @@
 > [!IMPORTANT]
 > **双谱系隔离、QA 分级与合流门禁声明**：
 > 1. 自 `4265b51d` 起，**后端候选谱系**与**前端候选谱系**在各自独立的本地分支串行推进；本台账**严格按精确 SHA 与回执 ID 区分「已通过独立 QA（`Done+QA`）」与「仅实现 / 进行中 / 待独立 QA（`In-Progress` / `Pending-QA`）」**，不将待 QA 候选视作已验证定案。
-> 2. 任一分支上的**独立 QA 通过**仅证明该分支在其所属谱系基线上的局部正确性，**不等同于**最新双端合流验证通过。目前最新双端合流实证为 **`a3cbeb7d + 4309c3b8` 阶段性（interim）合流检查点**（实际合流跑测 **`#52 e664`**；另 `#52 e666` 与 `#52 e668` 分别为独立的 People 基线与本地预检）。为避免冗余重复派单，下一次合流检查点计划跑在 **`a3cbeb7d` + 下一个已验收前端末端** 上，同时**在证据缺口或环境要求下始终保留合法复跑资格**；在此之前的全量静态+双端测试零引用变更预演基准为 `45fad905 + f13bd87c`（`msg_589c7af1548d` §B）。
+> 2. 任一分支上的**独立 QA 通过**仅证明该分支在其所属谱系基线上的局部正确性，**不等同于**最新双端合流验证通过。目前最新双端合流实证为 **`a3cbeb7d + 4309c3b8` 阶段性（interim）合流检查点**（实际合流跑测 **`#52 e664`**；另 `#52 e666`、`#52 e668` 与 `#52 e684` 分别为独立的 People 失效浏览器基线、本地预检与 `a3cbeb7d` API 契约基线）。为避免冗余重复派单，下一次合流检查点计划跑在 **`a3cbeb7d` + 下一个通过 QA 的生产代码改动前端末端（完成 People 弹窗接线修复之后）** 上，以一次性纳入 People 浏览器覆盖，同时**在证据缺口或环境要求下始终保留合法复跑资格**；在此之前的全量静态+双端测试零引用变更预演基准为 `45fad905 + f13bd87c`（`msg_589c7af1548d` §B）。
 > 3. 任何将双谱系合流、合并回基线、推送远端、提 PR 或部署的行为，均必须由 **Owner 单独审批** 后方可放行（`#38` 维持 `Canceled`）。
 
 ---
@@ -45,7 +45,7 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
               │                                    └── [契约夹具 #2] Ryuchen/xa-52-contract-fixtures @ 45fad9051d9cb0d79db5b05cf1fb1e1b96adc4f9 (Done+QA msg_970bf03364f8)
               │                                          └── [MySQL 夹具] Ryuchen/xa-52-mysql-fixtures @ a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd (已验末端 · Done+QA msg_8990735a7967 · #52 e657)
               │
-              └─── 【前端候选谱系 — 已通过独立 QA 末端：27072a2d；进行中：xa-52-test-dom-fixture】
+              └─── 【前端候选谱系 — 已通过独立 QA 末端：9dfa869e；进行中：xa-52-people-deposit-dialog】
                      └── [Slice 2] Ryuchen/xa-52-slice2-shared @ 3d5d0018d7fb1cb7b0ca2f158a674f35331569b4 (Done+QA)
                            └── [Slice 3] Ryuchen/xa-52-slice3-ui-dedup @ 3be85ff66c6bf65021ab26c2328f12126c0156d0 (Done+QA)
                                  └── [Slice 4+5(FE)] 3e8f640ef642261f2564e2b57c1cec94a96297a4 (Done+QA)
@@ -61,14 +61,15 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
                                                                                              └── [Admin Dispatch] Ryuchen/xa-52-admin-dispatch-notice @ b99a2760516a5e6159fa257dec0f293ebf698e3c (Done+QA · msg_45138f16f33e)
                                                                                                    └── [Boss Cycle] Ryuchen/xa-52-boss-checkout-cycle @ d2d13c81ce2204ef4de95180a375a22398c9a741 (ef999a0c->d2d13c81 · Done+QA · msg_9160e94eeb1e · #52 e656)
                                                                                                          └── [Admin Narrowing] 4309c3b81130e0f21357ae1099774909555e17f2 (Done+QA · msg_c5f3758a612c · #52 e657)
-                                                                                                               └── [Page-Boundary Guards] 27072a2d76796d153b72f53c819a7d76fceb1638 (已验末端 · Done+QA · msg_f29bc09e9377)
-                                                                                                                     └── [In-Progress / Pending-QA] xa-52-test-dom-fixture (仅测试 DOM-Shim 去重 + 退役 authSnapshots/authMod 探针)
+                                                                                                               └── [Page-Boundary Guards] 27072a2d76796d153b72f53c819a7d76fceb1638 (Done+QA · msg_f29bc09e9377)
+                                                                                                                     └── [DOM-Fixture Dedup] 9dfa869e225db85c0a7c881eee72a456bb129775 (已验末端 · Done+QA · msg_464941b8ed17)
+                                                                                                                           └── [In-Progress / Pending-QA] xa-52-people-deposit-dialog (ctx_2031957ce0ea · People CashDepositTopup 弹窗接线)
 ```
 
 | 谱系 | 已通过独立 QA 祖先链 | 已验末端 | 进行中 / 待 QA 延伸（未定案） | 合流状态 |
 | --- | --- | --- | --- | --- |
-| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961 → fe6e8f99 → 45fad905 → a3cbeb7d` | `a3cbeb7d` | 无待 QA 后端分支 | 已于 `a3cbeb7d + 4309c3b8` 通过阶段性合流检查点（`#52 e664`；`#52 e666`/`e668` 为独立基线与本地预检）；下一轮合流验证计划在 `a3cbeb7d` + 下一个已验收前端末端上执行（如有证据或环境需要仍可合理复跑） |
-| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 820eaf88 → 33f7f59b → aa6548a4 → 4fca868a → 8118b250 → 7bf4a523 → b959df06 → f13bd87c → 7abe1201 → 11b2ed8f → b99a2760 → d2d13c81 → 4309c3b8 → 27072a2d` | `27072a2d` | `xa-52-test-dom-fixture`（基于 `27072a2d`，进行中/待 QA） | `a3cbeb7d + 4309c3b8` 已通过阶段性合流检查点（`#52 e664`）；`27072a2d` 及进行中的 `xa-52-test-dom-fixture` 尚待合流验证 |
+| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961 → fe6e8f99 → 45fad905 → a3cbeb7d` | `a3cbeb7d` | 无待 QA 后端分支（附 `#52 e684` API 契约基线） | 已于 `a3cbeb7d + 4309c3b8` 通过阶段性合流检查点（`#52 e664`；`#52 e666`/`e668`/`e684` 为独立基线与预检）；下一轮合流验证计划在 `a3cbeb7d` + 下一个通过 QA 的生产代码改动前端末端（完成 People 弹窗接线后）上执行（如有证据或环境需要仍可合理复跑） |
+| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 820eaf88 → 33f7f59b → aa6548a4 → 4fca868a → 8118b250 → 7bf4a523 → b959df06 → f13bd87c → 7abe1201 → 11b2ed8f → b99a2760 → d2d13c81 → 4309c3b8 → 27072a2d → 9dfa869e` | `9dfa869e` | `xa-52-people-deposit-dialog`（`dispatch:ctx_2031957ce0ea`，基于 `9dfa869e`，进行中/待 QA） | `a3cbeb7d + 4309c3b8` 已通过阶段性合流检查点（`#52 e664`）；`27072a2d`/`9dfa869e` 及进行中的 `xa-52-people-deposit-dialog` 将随下次生产改动末端一并合流验证 |
 
 ---
 
@@ -340,20 +341,31 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 
 | 台账项 | 记录内容 |
 | --- | --- |
-| **提交 SHA** | `27072a2d76796d153b72f53c819a7d76fceb1638`（当前已通过独立 QA 的前端末端） |
+| **提交 SHA** | `27072a2d76796d153b72f53c819a7d76fceb1638` |
 | **父提交（Base SHA）** | `4309c3b81130e0f21357ae1099774909555e17f2`（`4309c3b8`） |
-| **独立 QA 回执** | **PASS** — `msg_f29bc09e9377`（`/tmp/xa-52-page-boundary-qa.3Ul92giE/`） |
+| **独立 QA 回执** | **PASS** — `msg_f29bc09e9377`（`/tmp/xa-52-page-boundary-qa.3Ul92giE/`）；并于 `#52 e686` 核实 `People`/`Operations`/`Catalog` 精确公开导出边界（见 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) 第 3 节） |
 | **变更内容** | 仅改动 **8 个测试文件**（`+1260/-631`），**零生产代码、零依赖、零 ESLint 基线变更**；抽取共享 TS AST 模块图引擎 `ts-module-graph.ts` 并与 `runtime-dependency-cycles.test.ts` 协同，以路由门面 / 公共导出 / 依赖边界守卫替代 admin Support/Financials/Orders 与 provider Orders 测试中脆性的 `readdirSync`/`deepEqual` 私有文件清单断言。 |
 | **独立 QA 实测结果** | - **全量门禁**：**4/4** typecheck、**396/396** lint、**597/597** 单测、**3/3** 构建均 PASS；<br>- **行为等价**：全部 **14 项**既有非结构测试及 **143 条**断言逐字节一致；<br>- **双向变异证明**：正向变异（嵌套私有 `.ts`/`.tsx` 辅助模块）**6/6** 通过；**6 项**负向变异全部拒止（包含门面膨胀、缺失导出、直接静态/动态私有导入、静态运行时循环，以及**通过可解析字符串字面量 `import()` 形成的运行时循环——页面边界与工作区依赖两类守卫现已双双拒止**，仅计算型/非字面量动态 `import(expr)` 留在静态图之外）。 |
 
-#### Frontend-17（In-Progress / Pending-QA）：仅测试 DOM-Shim 去重（`xa-52-test-dom-fixture`）
+#### Frontend-17（Done+QA）：仅测试 DOM-Fixture 去重（`9dfa869e`）
 
 | 台账项 | 记录内容 |
 | --- | --- |
-| **工作树 / 分支** | `xa-52-test-dom-fixture` |
+| **提交 SHA** | `9dfa869e225db85c0a7c881eee72a456bb129775`（当前已通过独立 QA 的前端末端） |
 | **父提交（Base SHA）** | `27072a2d76796d153b72f53c819a7d76fceb1638`（`27072a2d`） |
-| **当前状态** | **`In-Progress / Pending-QA`**（实现与独立 QA 尚未完成） |
-| **目标范围** | 合并 `admin`/`boss`/`shared` 测试间重叠的 4 份 `DomNode/DomText/DomComment/DomEvent/DomElement/DomDocument` 模拟，保留各场景特有的 WS/observer/storage 局部变量并在 teardown 恢复全局环境，同步退役 `dispatch-notice-lifecycle.test.ts` 中未使用的 `authSnapshots`/`authMod` 探针。 |
+| **独立 QA 回执** | **PASS** — `msg_464941b8ed17`（`/tmp/xa-52-dom-fixture-qa.QYFrex3r/`） |
+| **变更与迁移范围** | 仅改动 **6 个测试文件**（`+896/-1,246`，整体净减 **-350 LOC**；4 套被迁移测试共净减 **-1,104 LOC**），**零生产代码、零依赖、零 ESLint 基线变更**：<br>1. 抽取共享 `dom-fixture.ts` 并附带 **3 项回滚测试**（普通恢复、多根抛出清理续行及首错原样抛出保持、不可配置 `Infinity` 属性安装回滚 + QA 独立 3-root 双抛探针）；<br>2. 在 `dispatch-notice-lifecycle.test.ts` 退役未使用的 `authSnapshots`/`authMod` 探针，同时保留全部 **6 条**行为测试体逐字节一致。 |
+| **刻意保留独立的第 5 份套组** | **`fronted/boss/tests/addon-refund-proposals.test.ts`（逐字节一致、明确保留独立不合入 `dom-fixture.ts`）**——因为其不能在不引入额外模拟层或断言回归风险的前提下与 `dom-fixture.ts` 合一：<br>- 设置 `DomDocument.hidden = true`（`dom-fixture.ts` 为 `false`）；<br>- `DomComment.textContent` 返回 `this.data`（`dom-fixture.ts` 为 `""`）；<br>- `preventDefault()` 按 `cancelable` 门控且 `stopPropagation()` 清空 `bubbles`；<br>- 无条件覆写 `event.target`；<br>- 新增 `DomNode` 遍历/重挂接（`firstChild`、`lastChild`、`nextSibling`、`parentElement`、`contains`、`getRootNode`）及 `DomElement` 表单/命名空间/焦点 API（`localName`、`namespaceURI`、`checked`、`value`、`type`、`children`、`style.setProperty`、`setAttributeNS`、`removeAttributeNS`、`focus`、`blur`）；<br>- 在 `renderToStaticMarkup`/`createRoot` 之前直接安装全局对象且不做 teardown。 |
+| **独立 QA 实测结果** | **4/4** typecheck、**396/396** lint、**600/600** 单测、**3/3** 构建全部 PASS。 |
+
+#### Frontend-18（In-Progress / Pending-QA）：People `CashDepositTopup` 弹窗连线修复（`xa-52-people-deposit-dialog`）
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **工作树 / 调度** | `xa-52-people-deposit-dialog`（`dispatch:ctx_2031957ce0ea`） |
+| **父提交（Base SHA）** | `9dfa869e225db85c0a7c881eee72a456bb129775`（`9dfa869e`） |
+| **当前状态** | **`In-Progress / Pending-QA`**（独立复现 `msg_07890fff9816`，采用 `#52 e666` 失效浏览器基线与 `#52 e684` `a3cbeb7d` API 契约基线） |
+| **目标范围** | 将 `CashDepositTopup` 弹窗重新接回 `EscortsPage` 下，并在确认后退役不可达的 `UsersPage` 挂载点；与后续 `People.tsx` 大页拆解严格解耦实施。 |
 
 ---
 
@@ -378,9 +390,9 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | 核查维度 | 实测结果与执行策略 |
 | --- | --- |
 | **合流锚点对** | `BACKEND_TIP = a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd`（`Ryuchen/xa-52-mysql-fixtures`） + `FRONTEND_TIP = 4309c3b81130e0f21357ae1099774909555e17f2`（Admin Narrowing）。 |
-| **阶段性合流验证内容** | 实际合流跑测 **`#52 e664`** 在 `a3cbeb7d + 4309c3b8` 组合下**已完成并通过**：真实合成浏览器（synthetic browser）发起全新结账下单创建（fresh checkout create）及响应丢失恢复（response-loss recovery），实测仅生成 **1 笔 `Order` / `PAY`** 记录与 **1 笔扣款**（无重复创建、无重复扣款）。<br>*分项关联说明*：**`#52 e666`** 与 **`#52 e668`** 分别为独立的 People 基线与本地预检，与 `#52 e664` 合流实测分开记账。 |
-| **下一次检查点计划与复跑策略** | 为避免冗余重复派单，下一次合流检查点计划跑在 **`a3cbeb7d` + 下一个已验收前端末端**（例如 `xa-52-test-dom-fixture` 完成独立 QA 后的前端末端，或按需基于已验 `27072a2d`）上；同时**只要证据缺口或环境变化需要，始终保留在任意已验配对上合理复跑的资格**。 |
-| **显式保留的未验证边界** | 1. 刚通过独立 QA 的 `27072a2d` 尚未合流验证，且进行中的 `xa-52-test-dom-fixture` 及后续排队前端项尚未并入；<br>2. 后端 `a3cbeb7d` 仍保留 exact 端口 `13306` QA 未复验、`deploy/local-validation.sh:67-70` (`xa_verify` vs `xa_test*`) 错配未修、以及“订单先已结清”的另一种并发交错未观察；<br>3. 5 项遗留政策假设与 `D-01`..`D-09`、Owner 合并/推送/发布审批门禁。 |
+| **阶段性合流验证内容** | 实际合流跑测 **`#52 e664`** 在 `a3cbeb7d + 4309c3b8` 组合下**已完成并通过**：真实合成浏览器（synthetic browser）发起全新结账下单创建（fresh checkout create）及响应丢失恢复（response-loss recovery），实测仅生成 **1 笔 `Order` / `PAY`** 记录与 **1 笔扣款**（无重复创建、无重复扣款）。<br>*分项关联说明*：**`#52 e666`** 与 **`#52 e668`** 分别为独立的 People 失效浏览器基线与本地预检，**`#52 e684`** 为 `a3cbeb7d` API 契约基线，与 `#52 e664` 合流实测分开记账。 |
+| **下一次检查点计划与复跑策略** | 为避免冗余重复派单，下一次一次性隔离合流检查点计划跑在 **`a3cbeb7d` + 下一个通过 QA 的生产代码改动前端末端（完成 People 弹窗接线修复 `xa-52-people-deposit-dialog` 之后）** 上，以便将 People 浏览器覆盖一次性纳入已验栈；同时**只要证据缺口或环境变化需要，始终保留在对应配对上合理复跑的资格**。 |
+| **显式保留的未验证边界** | 1. 刚通过独立 QA 的 `27072a2d` 与 `9dfa869e` 尚未合流验证，且活跃中的 `xa-52-people-deposit-dialog`（`ctx_2031957ce0ea`）及后续排队大页尚未并入；<br>2. 后端 `a3cbeb7d` 仍保留 exact 端口 `13306` QA 未复验、`deploy/local-validation.sh:67-70` (`xa_verify` vs `xa_test*`) 错配未修、以及“订单先已结清”的另一种并发交错未观察；<br>3. 5 项遗留政策假设与 `D-01`..`D-09`、Owner 合并/推送/发布审批门禁。 |
 
 ### 5.2 先前一次性零引用变更合流预演 PASS（`45fad905 + f13bd87c` · `msg_589c7af1548d` §B）
 
@@ -405,13 +417,12 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 
 ## 6. 当前在研与排队后续（Backlog）及 Owner 合入门禁
 
-- **当前已通过 QA 收官基线**：后端 **`a3cbeb7d`**（`msg_8990735a7967`） + 前端 **`27072a2d`**（`msg_f29bc09e9377`），此前并在 `a3cbeb7d + 4309c3b8` 上通过 `#52 e664` 阶段性合成浏览器结账创建与丢失恢复验证（`#52 e666` / `#52 e668` 分别为独立的 People 基线与本地预检）。
+- **当前已通过 QA 收官基线**：后端 **`a3cbeb7d`**（`msg_8990735a7967`，另附 `#52 e684` API 契约基线） + 前端 **`9dfa869e`**（`msg_464941b8ed17`），此前并在 `a3cbeb7d + 4309c3b8` 上通过 `#52 e664` 阶段性合成浏览器结账创建与丢失恢复验证（`#52 e666` / `#52 e668` 分别为独立的 People 失效浏览器基线与本地预检）。
 - **当前进行中与紧接排队事项**：
-  - **进行中**：`xa-52-test-dom-fixture`（基于 `27072a2d`）— 仅测试专用 DOM-Shim 去重（收拢 4 份重叠 `DomNode/DomText/DomComment/DomEvent/DomElement/DomDocument`、保留局部 WS/observer/storage stub 并确保 teardown 恢复全局环境，同时退役 `dispatch-notice-lifecycle.test.ts` 中未使用的 `authSnapshots`/`authMod` 探针）。
+  - **进行中**：`xa-52-people-deposit-dialog`（`dispatch:ctx_2031957ce0ea`，基于 `9dfa869e`，使用 `#52 e666` 失效浏览器基线 + `#52 e684` `a3cbeb7d` API 契约基线）— 独立复现的 People `CashDepositTopup` 弹窗连线修复（接回 `EscortsPage` 下并在确认后退役不可达的 `UsersPage` 挂载点，与 `People.tsx` 大页拆分解耦）。
   - **紧接排队**：
-    1. **People `CashDepositTopup` 弹窗接线修复（`msg_07890fff9816` 独立复现）**：在 `EscortsPage` 下重新接回 `CashDepositTopup` 弹窗，若确认 `UsersPage` 挂载点不可达则予以下线清理；与 `People.tsx` 大页拆分严格分开实施；
-    2. **按耦合度排序的剩余大页拆分**：`People.tsx` -> `Operations.tsx` -> `Catalog.tsx` -> `boss/community.tsx`。
+    1. **按耦合度与 `#52 e686` 精确公开边界排序的剩余大页拆分**：`People.tsx` -> `Operations.tsx` -> `Catalog.tsx` -> `boss/community.tsx`（边界详见 [03-remaining-scope-and-combined-validation-plan.md](03-remaining-scope-and-combined-validation-plan.md) 第 3 节）。
 - **合并、推送与发布门禁**：在未满足下列条件前，**禁止**跨谱系执行 `git merge`、`git push`、提 PR 或部署（`#38` 维持 `Canceled`）：
-  1. 完成 `xa-52-test-dom-fixture` 等预定安全切片并计划基于 `a3cbeb7d` + 下一个已验收前端末端运行下一次一次性零引用变更全量合流预演（避免冗余重复派单，同时在证据或环境需要时保留合理复跑资格）；
+  1. 完成 `xa-52-people-deposit-dialog`（`ctx_2031957ce0ea`）并计划基于 `a3cbeb7d` + 下一个通过 QA 的生产代码改动前端末端运行下一次一次性零引用变更全量合流预演，以便将 People 浏览器覆盖一次性纳入已验栈（避免冗余重复派单，同时在证据或环境需要时保留合理复跑资格）；
   2. 显式记录与复核未覆盖环境（`13306` 端口与 `deploy/local-validation.sh:67-70` 配置对齐、另一种混合并发交错、5 项遗留政策假设、`D-01`..`D-09`、`admin/Orders.tsx` `enumLabel` 文案评审）；
   3. 由仓库 **Owner 显式批准**后，再按 [AGENTS.md](../../../AGENTS.md#分支与合并) 流程执行合并与推送。
