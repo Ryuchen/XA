@@ -9,7 +9,7 @@
 > [!IMPORTANT]
 > **双谱系隔离、QA 分级与合流门禁声明**：
 > 1. 自 `4265b51d` 起，**后端候选谱系**与**前端候选谱系**在各自独立的本地分支串行推进；本台账**严格按精确 SHA 与回执 ID 区分「已通过独立 QA（`Done+QA`）」与「仅实现 / 进行中 / 待独立 QA（`In-Progress` / `Pending-QA`）」**，不将待 QA 候选视作已验证定案。
-> 2. 任一分支上的**独立 QA 通过**仅证明该分支在其所属谱系基线上的局部正确性，**不等同于**最新双端合流验证通过。目前最新双末端合流实证为 **`a3cbeb7d + 4309c3b8` 阶段性（interim）合流检查点**（`#52 e664/e666/e668/e669`；严禁在同对 `a3cbeb7d + 4309c3b8` 上重复执行；下一次正式零引用变更合流预演将在 `a3cbeb7d` + 页面边界守卫之后最新 QA 通过的前端末端上执行），在此之前的独立零引用变更全量守卫预演基准为 `45fad905 + f13bd87c`（`msg_589c7af1548d` §B）。
+> 2. 任一分支上的**独立 QA 通过**仅证明该分支在其所属谱系基线上的局部正确性，**不等同于**最新双端合流验证通过。目前最新双端合流实证为 **`a3cbeb7d + 4309c3b8` 阶段性（interim）合流检查点**（实际合流跑测 **`#52 e664`**；另 `#52 e666` 与 `#52 e668` 分别为独立的 People 基线与本地预检）。为避免冗余重复派单，下一次合流检查点计划跑在 **`a3cbeb7d` + 下一个已验收前端末端** 上，同时**在证据缺口或环境要求下始终保留合法复跑资格**；在此之前的全量静态+双端测试零引用变更预演基准为 `45fad905 + f13bd87c`（`msg_589c7af1548d` §B）。
 > 3. 任何将双谱系合流、合并回基线、推送远端、提 PR 或部署的行为，均必须由 **Owner 单独审批** 后方可放行（`#38` 维持 `Canceled`）。
 
 ---
@@ -45,7 +45,7 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
               │                                    └── [契约夹具 #2] Ryuchen/xa-52-contract-fixtures @ 45fad9051d9cb0d79db5b05cf1fb1e1b96adc4f9 (Done+QA msg_970bf03364f8)
               │                                          └── [MySQL 夹具] Ryuchen/xa-52-mysql-fixtures @ a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd (已验末端 · Done+QA msg_8990735a7967 · #52 e657)
               │
-              └─── 【前端候选谱系 — 已通过独立 QA 末端：4309c3b8；进行中：xa-52-page-boundary-guards】
+              └─── 【前端候选谱系 — 已通过独立 QA 末端：27072a2d；进行中：xa-52-test-dom-fixture】
                      └── [Slice 2] Ryuchen/xa-52-slice2-shared @ 3d5d0018d7fb1cb7b0ca2f158a674f35331569b4 (Done+QA)
                            └── [Slice 3] Ryuchen/xa-52-slice3-ui-dedup @ 3be85ff66c6bf65021ab26c2328f12126c0156d0 (Done+QA)
                                  └── [Slice 4+5(FE)] 3e8f640ef642261f2564e2b57c1cec94a96297a4 (Done+QA)
@@ -60,14 +60,15 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
                                                                                        └── [Slice 11D] Ryuchen/xa-52-slice11d-provider-orders @ 11b2ed8f4d00a79b95f4ffd8572640eb37d45d0e (5bd8b7ab->11b2ed8f · Done+QA · msg_ad38ba07ee0e)
                                                                                              └── [Admin Dispatch] Ryuchen/xa-52-admin-dispatch-notice @ b99a2760516a5e6159fa257dec0f293ebf698e3c (Done+QA · msg_45138f16f33e)
                                                                                                    └── [Boss Cycle] Ryuchen/xa-52-boss-checkout-cycle @ d2d13c81ce2204ef4de95180a375a22398c9a741 (ef999a0c->d2d13c81 · Done+QA · msg_9160e94eeb1e · #52 e656)
-                                                                                                         └── [Admin Narrowing] 4309c3b81130e0f21357ae1099774909555e17f2 (已验末端 · Done+QA · msg_c5f3758a612c · #52 e657)
-                                                                                                               └── [In-Progress / Pending-QA] xa-52-page-boundary-guards (ctx_447dfae22caa · 页面边界守卫精炼)
+                                                                                                         └── [Admin Narrowing] 4309c3b81130e0f21357ae1099774909555e17f2 (Done+QA · msg_c5f3758a612c · #52 e657)
+                                                                                                               └── [Page-Boundary Guards] 27072a2d76796d153b72f53c819a7d76fceb1638 (已验末端 · Done+QA · msg_f29bc09e9377)
+                                                                                                                     └── [In-Progress / Pending-QA] xa-52-test-dom-fixture (仅测试 DOM-Shim 去重 + 退役 authSnapshots/authMod 探针)
 ```
 
 | 谱系 | 已通过独立 QA 祖先链 | 已验末端 | 进行中 / 待 QA 延伸（未定案） | 合流状态 |
 | --- | --- | --- | --- | --- |
-| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961 → fe6e8f99 → 45fad905 → a3cbeb7d` | `a3cbeb7d` | 无待 QA 后端分支 | 已于 `a3cbeb7d + 4309c3b8` 通过阶段性合流检查点（`#52 e664/e666/e668/e669`）；下一轮正式合流验证将在 `a3cbeb7d` + 页面边界守卫后已验前端末端上运行 |
-| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 820eaf88 → 33f7f59b → aa6548a4 → 4fca868a → 8118b250 → 7bf4a523 → b959df06 → f13bd87c → 7abe1201 → 11b2ed8f → b99a2760 → d2d13c81 → 4309c3b8` | `4309c3b8` | `xa-52-page-boundary-guards`（`ctx_447dfae22caa`，进行中/待 QA） | 已于 `a3cbeb7d + 4309c3b8` 通过阶段性合流检查点（`#52 e664/e666/e668/e669`）；未涵盖进行中的 `xa-52-page-boundary-guards` 及排队项 |
+| **后端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 81a171cf → 50747124 → d79dd841 → ba8a2961 → fe6e8f99 → 45fad905 → a3cbeb7d` | `a3cbeb7d` | 无待 QA 后端分支 | 已于 `a3cbeb7d + 4309c3b8` 通过阶段性合流检查点（`#52 e664`；`#52 e666`/`e668` 为独立基线与本地预检）；下一轮合流验证计划在 `a3cbeb7d` + 下一个已验收前端末端上执行（如有证据或环境需要仍可合理复跑） |
+| **前端候选谱系** | `6f7337de → 767fa744 → 4265b51d → 3d5d0018 → 3be85ff6 → 3e8f640e → 820eaf88 → 33f7f59b → aa6548a4 → 4fca868a → 8118b250 → 7bf4a523 → b959df06 → f13bd87c → 7abe1201 → 11b2ed8f → b99a2760 → d2d13c81 → 4309c3b8 → 27072a2d` | `27072a2d` | `xa-52-test-dom-fixture`（基于 `27072a2d`，进行中/待 QA） | `a3cbeb7d + 4309c3b8` 已通过阶段性合流检查点（`#52 e664`）；`27072a2d` 及进行中的 `xa-52-test-dom-fixture` 尚待合流验证 |
 
 ---
 
@@ -324,7 +325,7 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **父提交（Base SHA）** | `b99a2760516a5e6159fa257dec0f293ebf698e3c`（`b99a2760`） |
 | **独立 QA 回执** | **PASS** — `msg_9160e94eeb1e`（`#52 e656`，`/tmp/xa-52-checkout-cycle-qa.CjzySeOz/`） |
 | **变更与非运行时环台账** | 合计改动 **3 个文件**（`+719/-3`）：`boss/src/App.tsx`、`boss/src/business/commerce.tsx`、`shared/tests/runtime-dependency-cycles.test.ts`。<br>*依赖台账精准标注*：`admin` 内保留未改的 2 处循环（`SearchableSelect/business` 与 `PlatformPassRepaymentActions/PlatformPassRepaymentRead`）属于 **type-only-return（仅类型返回）非运行时环**，单独评估、**不标记为运行时循环**。 |
-| **独立 QA 验证与守卫边界** | 扫描 **343 个文件 / 1,583 条静态运行时边**，**0 运行时 SCC 环**；变更植入（mutation）破坏证明通过；真实 Chrome 158 + Django `45fad905` 报价（quote）与解析（resolve）冒烟 PASS（0 次浏览器创建写入）。<br>*显式守卫边界*：当前守卫仅强制检查**静态 import 边**；现有 **3 处局部字面量动态 `import()` 边**已单独扫描确认 **0 循环**，未来新增动态循环不在此静态守卫覆盖范围内。 |
+| **独立 QA 验证与守卫边界** | 扫描 **343 个文件 / 1,583 条静态运行时边**，**0 运行时 SCC 环**；变更植入（mutation）破坏证明通过；真实 Chrome 158 + Django `45fad905` 报价（quote）与解析（resolve）冒烟 PASS（0 次浏览器创建写入）。<br>*显式守卫演进边界*：`d2d13c81` 当时仅强制检查**静态 import 边**（并对当时 3 处字面量 `import()` 单独扫描确认 0 循环）；**随后 `27072a2d` 已引入共享 TS AST 图引擎 `ts-module-graph.ts`，使 `runtime-dependency-cycles.test.ts` 与页面边界守卫现均已同时捕获静态边与字面量 `import()` 运行时循环**（仅非常量动态 `import(expr)` 仍在静态 AST 解析之外）。 |
 
 #### Frontend-15（Done+QA）：管理端 `Notifications.tsx` 最小收窄（`4309c3b8`）
 
@@ -335,14 +336,24 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 | **独立 QA 回执** | **PASS** — `msg_c5f3758a612c`（`#52 e657`，`/tmp/xa-52-narrow-qa.FHsHZtDQ/`） |
 | **变更与验证结果** | `admin/src/lib/auth.ts` 与 `11b2ed8f` 字节一致；`admin/src/components/Notifications.tsx` 与浏览器实测通过的 `b99a2760` 字节一致；移除 `dispatch-notice-lifecycle.test.ts` 中 2 条 auth 引用相等性断言并保留全部 6/6 行为生命周期检查。<br>QA 实测：**4/4** typecheck、**396/396** lint、**592/592** 单测（含 6/6 dispatch 行为检查）、**3/3** 构建均 PASS。 |
 
-#### Frontend-16（In-Progress / Pending-QA）：稳定路由边界页面守卫精炼
+#### Frontend-16（Done+QA）：稳定路由边界页面守卫精炼（`27072a2d`）
 
 | 台账项 | 记录内容 |
 | --- | --- |
-| **工作树 / 调度** | `xa-52-page-boundary-guards`（`ctx_447dfae22caa`） |
+| **提交 SHA** | `27072a2d76796d153b72f53c819a7d76fceb1638`（当前已通过独立 QA 的前端末端） |
 | **父提交（Base SHA）** | `4309c3b81130e0f21357ae1099774909555e17f2`（`4309c3b8`） |
+| **独立 QA 回执** | **PASS** — `msg_f29bc09e9377`（`/tmp/xa-52-page-boundary-qa.3Ul92giE/`） |
+| **变更内容** | 仅改动 **8 个测试文件**（`+1260/-631`），**零生产代码、零依赖、零 ESLint 基线变更**；抽取共享 TS AST 模块图引擎 `ts-module-graph.ts` 并与 `runtime-dependency-cycles.test.ts` 协同，以路由门面 / 公共导出 / 依赖边界守卫替代 admin Support/Financials/Orders 与 provider Orders 测试中脆性的 `readdirSync`/`deepEqual` 私有文件清单断言。 |
+| **独立 QA 实测结果** | - **全量门禁**：**4/4** typecheck、**396/396** lint、**597/597** 单测、**3/3** 构建均 PASS；<br>- **行为等价**：全部 **14 项**既有非结构测试及 **143 条**断言逐字节一致；<br>- **双向变异证明**：正向变异（嵌套私有 `.ts`/`.tsx` 辅助模块）**6/6** 通过；**6 项**负向变异全部拒止（包含门面膨胀、缺失导出、直接静态/动态私有导入、静态运行时循环，以及**字面量 `import()` 运行时循环——两类守卫现均已拦截**）。 |
+
+#### Frontend-17（In-Progress / Pending-QA）：仅测试 DOM-Shim 去重（`xa-52-test-dom-fixture`）
+
+| 台账项 | 记录内容 |
+| --- | --- |
+| **工作树 / 分支** | `xa-52-test-dom-fixture` |
+| **父提交（Base SHA）** | `27072a2d76796d153b72f53c819a7d76fceb1638`（`27072a2d`） |
 | **当前状态** | **`In-Progress / Pending-QA`**（实现与独立 QA 尚未完成） |
-| **目标范围** | 将 admin Support/Financials/Orders 与 provider Orders 测试中脆性的 `readdirSync`/`deepEqual` 私有文件清单断言，替换为与 `runtime-dependency-cycles.test.ts` 协同的路由外观（route facade）/ 公开导出 / 依赖边界守卫。 |
+| **目标范围** | 合并 `admin`/`boss`/`shared` 测试间重叠的 4 份 `DomNode/DomText/DomComment/DomEvent/DomElement/DomDocument` 模拟，保留各场景特有的 WS/observer/storage 局部变量并在 teardown 恢复全局环境，同步退役 `dispatch-notice-lifecycle.test.ts` 中未使用的 `authSnapshots`/`authMod` 探针。 |
 
 ---
 
@@ -360,16 +371,16 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 ## 5. 合流预演实证、阶段附证与浏览器对比锚点（严格区分单分支 QA）
 
 > [!IMPORTANT]
-> 本节严格分列 **最新阶段性合流检查点（`a3cbeb7d + 4309c3b8`）**、**全量静态+双端测试零引用变更合流预演基准（`45fad905 + f13bd87c`）** 与 **早期历史检查点**；严禁将单分支独立 QA 等同于合流结果。
+> 本节严格分列 **最新阶段性合流检查点（`a3cbeb7d + 4309c3b8` · `#52 e664`）**、**全量静态+双端测试零引用变更合流预演基准（`45fad905 + f13bd87c`）** 与 **早期历史检查点**；严禁将单分支独立 QA 等同于合流结果。
 
-### 5.1 最新阶段性合流检查点 PASS（`a3cbeb7d + 4309c3b8` · `#52 e664/e666/e668/e669`）
+### 5.1 最新阶段性合流检查点 PASS（`a3cbeb7d + 4309c3b8` · `#52 e664`）
 
 | 核查维度 | 实测结果与执行策略 |
 | --- | --- |
 | **合流锚点对** | `BACKEND_TIP = a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd`（`Ryuchen/xa-52-mysql-fixtures`） + `FRONTEND_TIP = 4309c3b81130e0f21357ae1099774909555e17f2`（Admin Narrowing）。 |
-| **阶段性合流验证内容** | 在 `a3cbeb7d + 4309c3b8` 组合下**已完成并通过**：真实合成浏览器（synthetic browser）发起全新结账下单创建（fresh checkout create）及响应丢失恢复（response-loss recovery），实测仅生成 **1 笔 `Order` / `PAY`** 记录与 **1 笔扣款**（无重复创建、无重复扣款）。 |
-| **复跑防重与下一次检查点安排** | **禁止**在同对 `a3cbeb7d + 4309c3b8` 上重复执行合流检查点；下一次一次性零引用变更全量合流预演将在 **`a3cbeb7d` + 页面边界守卫（`xa-52-page-boundary-guards`）完成后最新 QA 通过的前端末端** 上执行。 |
-| **显式保留的未验证边界** | 1. 尚在进行中的 `xa-52-page-boundary-guards`（`ctx_447dfae22caa`）及后续排队前端项尚未并入；<br>2. 后端 `a3cbeb7d` 仍保留 exact 端口 `13306` QA 未复验、`deploy/local-validation.sh:67-70` (`xa_verify` vs `xa_test*`) 错配未修、以及“订单先已结清”的另一种并发交错未观察；<br>3. 5 项遗留政策假设与 `D-01`..`D-09`、Owner 合并/推送/发布审批门禁。 |
+| **阶段性合流验证内容** | 实际合流跑测 **`#52 e664`** 在 `a3cbeb7d + 4309c3b8` 组合下**已完成并通过**：真实合成浏览器（synthetic browser）发起全新结账下单创建（fresh checkout create）及响应丢失恢复（response-loss recovery），实测仅生成 **1 笔 `Order` / `PAY`** 记录与 **1 笔扣款**（无重复创建、无重复扣款）。<br>*分项关联说明*：**`#52 e666`** 与 **`#52 e668`** 分别为独立的 People 基线与本地预检，与 `#52 e664` 合流实测分开记账。 |
+| **下一次检查点计划与复跑策略** | 为避免冗余重复派单，下一次合流检查点计划跑在 **`a3cbeb7d` + 下一个已验收前端末端**（例如 `xa-52-test-dom-fixture` 完成独立 QA 后的前端末端，或按需基于已验 `27072a2d`）上；同时**只要证据缺口或环境变化需要，始终保留在任意已验配对上合理复跑的资格**。 |
+| **显式保留的未验证边界** | 1. 刚通过独立 QA 的 `27072a2d` 尚未合流验证，且进行中的 `xa-52-test-dom-fixture` 及后续排队前端项尚未并入；<br>2. 后端 `a3cbeb7d` 仍保留 exact 端口 `13306` QA 未复验、`deploy/local-validation.sh:67-70` (`xa_verify` vs `xa_test*`) 错配未修、以及“订单先已结清”的另一种并发交错未观察；<br>3. 5 项遗留政策假设与 `D-01`..`D-09`、Owner 合并/推送/发布审批门禁。 |
 
 ### 5.2 先前一次性零引用变更合流预演 PASS（`45fad905 + f13bd87c` · `msg_589c7af1548d` §B）
 
@@ -394,14 +405,13 @@ develop / origin/develop @ 6f7337deaa1607e1cdc412416f9df27925b0993e
 
 ## 6. 当前在研与排队后续（Backlog）及 Owner 合入门禁
 
-- **当前已通过 QA 收官基线**：后端 **`a3cbeb7d`**（`msg_8990735a7967`） + 前端 **`4309c3b8`**（`msg_c5f3758a612c`），并已在 `a3cbeb7d + 4309c3b8` 上通过 `#52 e664/e666/e668/e669` 阶段性合成浏览器结账创建与丢失恢复验证。
+- **当前已通过 QA 收官基线**：后端 **`a3cbeb7d`**（`msg_8990735a7967`） + 前端 **`27072a2d`**（`msg_f29bc09e9377`），此前并在 `a3cbeb7d + 4309c3b8` 上通过 `#52 e664` 阶段性合成浏览器结账创建与丢失恢复验证（`#52 e666` / `#52 e668` 分别为独立的 People 基线与本地预检）。
 - **当前进行中与紧接排队事项**：
-  - **进行中**：`xa-52-page-boundary-guards`（`ctx_447dfae22caa`，基于 `4309c3b8`）— 稳定路由边界页面守卫精炼（与 `runtime-dependency-cycles.test.ts` 协同）。
+  - **进行中**：`xa-52-test-dom-fixture`（基于 `27072a2d`）— 仅测试专用 DOM-Shim 去重（收拢 4 份重叠 `DomNode/DomText/DomComment/DomEvent/DomElement/DomDocument`、保留局部 WS/observer/storage stub 并确保 teardown 恢复全局环境，同时退役 `dispatch-notice-lifecycle.test.ts` 中未使用的 `authSnapshots`/`authMod` 探针）。
   - **紧接排队**：
-    1. **仅测试 DOM-shim 去重**：收拢 `admin`/`boss`/`shared` 测试中的 4 份重复 DOM-shim（`DomNode`/`DomText`/`DomComment`/`DomEvent`/`DomElement`/`DomDocument`），保留各用例特有的 WS/observer/storage stub 并确保 teardown 恢复全局环境，同时清理 `dispatch-notice-lifecycle.test.ts` 中未使用的 `authSnapshots`/`authMod` 探针；
-    2. **People `CashDepositTopup` 弹窗接线修复（`msg_07890fff9816` 独立复现）**：在 `EscortsPage` 下重新接回 `CashDepositTopup` 弹窗，若确认 `UsersPage` 挂载点不可达则予以下线清理；与 `People.tsx` 大页拆分严格分开实施；
-    3. **按耦合度排序的剩余大页拆分**：`People.tsx` -> `Operations.tsx` -> `Catalog.tsx` -> `boss/community.tsx`。
+    1. **People `CashDepositTopup` 弹窗接线修复（`msg_07890fff9816` 独立复现）**：在 `EscortsPage` 下重新接回 `CashDepositTopup` 弹窗，若确认 `UsersPage` 挂载点不可达则予以下线清理；与 `People.tsx` 大页拆分严格分开实施；
+    2. **按耦合度排序的剩余大页拆分**：`People.tsx` -> `Operations.tsx` -> `Catalog.tsx` -> `boss/community.tsx`。
 - **合并、推送与发布门禁**：在未满足下列条件前，**禁止**跨谱系执行 `git merge`、`git push`、提 PR 或部署（`#38` 维持 `Canceled`）：
-  1. 完成 `xa-52-page-boundary-guards` 等预定安全切片并基于 `a3cbeb7d` + 最新已验前端末端运行下一次一次性零引用变更全量合流预演；
+  1. 完成 `xa-52-test-dom-fixture` 等预定安全切片并计划基于 `a3cbeb7d` + 下一个已验收前端末端运行下一次一次性零引用变更全量合流预演（避免冗余重复派单，同时在证据或环境需要时保留合理复跑资格）；
   2. 显式记录与复核未覆盖环境（`13306` 端口与 `deploy/local-validation.sh:67-70` 配置对齐、另一种混合并发交错、5 项遗留政策假设、`D-01`..`D-09`、`admin/Orders.tsx` `enumLabel` 文案评审）；
   3. 由仓库 **Owner 显式批准**后，再按 [AGENTS.md](../../../AGENTS.md#分支与合并) 流程执行合并与推送。

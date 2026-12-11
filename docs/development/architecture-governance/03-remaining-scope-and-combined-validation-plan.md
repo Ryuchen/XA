@@ -2,8 +2,8 @@
 
 > **审计基准与适用边界（严格区分已 QA 与在途切片）**
 > - **后端已通过独立 QA 末端**：`Ryuchen/xa-52-mysql-fixtures @ a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd`（Slice 1 → 8 → 5(BE)+6 → 12 `ba8a2961` + 日志零改动审计 → `fe6e8f99` → `45fad905` → **`a3cbeb7d`** `msg_8990735a7967` `#52 e657`）
-> - **前端已通过独立 QA 末端**：`4309c3b81130e0f21357ae1099774909555e17f2`（Slice 2 → ... → `f13bd87c` → **11C** `7abe1201` → **11D** `11b2ed8f` → `b99a2760` → **Boss 结账去环** `d2d13c81` `msg_9160e94eeb1e` `#52 e656` → **Admin 收窄** `4309c3b8` `msg_c5f3758a612c` `#52 e657`）；**当前活跃切片**：`xa-52-page-boundary-guards`（`ctx_447dfae22caa`，基于 `4309c3b8`）
-> - **中期合成浏览器合流检查点**：`a3cbeb7d + 4309c3b8` 已通过完整合成浏览器新下单与断线恢复验证（`#52 e664/e666/e668/e669`）；**不在同一配对上重复验证**，下一轮合流预演将跑在 **`a3cbeb7d` + 路由边界守卫完成后下一个已验前端末端** 上
+> - **前端已通过独立 QA 末端**：`27072a2d76796d153b72f53c819a7d76fceb1638`（Slice 2 → ... → `f13bd87c` → **11C** `7abe1201` → **11D** `11b2ed8f` → `b99a2760` → **Boss 结账去环** `d2d13c81` → **Admin 收窄** `4309c3b8` → **路由边界守卫精炼** `27072a2d` `msg_f29bc09e9377`）；**当前活跃切片**：`xa-52-test-dom-fixture`（基于 `27072a2d`，仅测试 DOM-Shim 去重与退役 `authSnapshots`/`authMod` 探针）
+> - **中期合成浏览器合流检查点**：`a3cbeb7d + 4309c3b8` 已通过合成浏览器新下单与断线恢复合流实测（**`#52 e664`**；`#52 e666` / `#52 e668` 分别为独立的 People 基线与本地预检）。为避免冗余重复派单，下一次合流预演计划跑在 **`a3cbeb7d` + 下一个已验收前端末端** 上，同时**在证据或环境需要下保留合理复跑资格**
 > - **前置台账**：[01-baseline-inventory-and-task-pool.md](01-baseline-inventory-and-task-pool.md) · [02-progress-and-lineage.md](02-progress-and-lineage.md) · [ADR 0001](adr/0001-governance-guardrails-and-dual-lineage.md) · [ADR 0002](adr/0002-frontend-loading-lifecycle-ownership.md) · [ADR 0003](adr/0003-admin-dispatch-narrowing-and-runtime-cycles.md)
 
 ---
@@ -14,18 +14,18 @@
 
 | 序号 | 覆盖域 | #52 已收敛内容与自动化守卫 | 剩余可逆安全切片（按证据排序） | 显式延后与需拍板项（含决策 Owner） |
 | --- | --- | --- | --- | --- |
-| **1** | **UI 与设计系统**<br>*(UI & design system)* | **Slice 3 / 7 / 11A / 11B / 11C（`7abe1201`）/ 11D（`11b2ed8f`）**：均 `Done+QA`。<br>**Boss 结账去环（`d2d13c81` · QA PASS `msg_9160e94eeb1e`）**：`boss/App.tsx` 与 `commerce.tsx` 去环（Chrome 158 + Django `45fad905` 冒烟 PASS）。 | 1. **活跃中**：`xa-52-page-boundary-guards`（`ctx_447dfae22caa`，基于 `4309c3b8`），将脆弱的 `readdirSync`/`deepEqual` 守卫替换为路由门面/公共导出/依赖边界规则。<br>2. **排队 (b) — 独立复现的 People `CashDepositTopup` 弹窗连线修复（`msg_07890fff9816`）**：接回 `EscortsPage` 下，并在确认后退役不可达的 `UsersPage` 挂载（**与 People 页面拆分解耦**）。<br>3. **排队 (c) — Slice 11 剩余大页（第 3 节）**：`People.tsx`、`Operations.tsx`、`Catalog.tsx`、`boss/community.tsx`。 | **D-08**：`boss` 与 `provider` 间其余 14 个同构但与 `admin` 桌面密度不同的 UI 组件是否收口共享。<br>**决策 Owner**：前端团队负责人 + 产品负责人。 |
+| **1** | **UI 与设计系统**<br>*(UI & design system)* | **Slice 3 / 7 / 11A / 11B / 11C（`7abe1201`）/ 11D（`11b2ed8f`）**：均 `Done+QA`。<br>**Boss 结账去环（`d2d13c81` · QA PASS `msg_9160e94eeb1e`）**：`boss/App.tsx` 与 `commerce.tsx` 去环（Chrome 158 + Django `45fad905` 冒烟 PASS）。<br>**路由边界守卫精炼（`27072a2d` · QA PASS `msg_f29bc09e9377`）**：8 个测试文件（`+1260/-631`），抽取共享 TS AST 图引擎 `ts-module-graph.ts`，与 `runtime-dependency-cycles.test.ts` 协同取代脆弱 `readdirSync`/`deepEqual` 清单断言；14 项既有非结构测试（143 断言）逐字节一致，6/6 正向变异通过，6 项负向变异全拒（4/4 typecheck、396/396 lint、597/597 单测、3/3 构建）。 | 1. **排队 (a) — 独立复现的 People `CashDepositTopup` 弹窗连线修复（`msg_07890fff9816`）**：接回 `EscortsPage` 下，并在确认后退役不可达的 `UsersPage` 挂载（**与 People 页面拆分解耦**）。<br>2. **排队 (b) — Slice 11 剩余大页（第 3 节）**：`People.tsx`、`Operations.tsx`、`Catalog.tsx`、`boss/community.tsx`。 | **D-08**：`boss` 与 `provider` 间其余 14 个同构但与 `admin` 桌面密度不同的 UI 组件是否收口共享。<br>**决策 Owner**：前端团队负责人 + 产品负责人。 |
 | **2** | **领域模型**<br>*(Domain models)* | **Slice 8（`50747124`）**：在**零迁移**前提下提取 `site_messages/delivery.py` 深模块，清理 39 个 `*_notice.py` 重复投递骨架并加 AST 守卫。<br>**Slice 5(BE)（`d79dd841`）**：将 `orders/refund_math.py` 与 `orders/points_redemption_math.py` 的 `COIN_UNIT` 收敛至 `wallet.money.LEGACY_COIN_UNITS`。 | **无剩余低风险安全切片**。剩余领域重复均紧贴核心资金口径、三轨契约或大规模表合并，无法在不做迁移或长篇特性测试前提下安全合并。 | **D-02**：合并 `site_messages/models.py` 51 张同构表；<br>**D-04**：抽取 `common/money_kernel/` 并解除 `orders↔wallet`（923+275 边）双向耦合；<br>**D-09**：`orders/` 三轨实现（83/155/20 文件）与零调用契约函数（已拍板冻结保留）。<br>**决策 Owner**：仓库 Owner + 后端负责人（D-04 资金口径需产品复核）。 |
 | **3** | **API 契约**<br>*(API contracts)* | **Slice 4+5(FE)（`3e8f640e`）**：`LEGACY_AMOUNT_LIMIT` 收敛至 `@xa/money`，`boss`/`provider` 单例 `createApiClient`。<br>**Slice 1（`81a171cf`）**：响应外壳/错误体守卫纳入 CI。<br>**后端契约夹具（`fe6e8f99` / `45fad905`）**：覆盖率提升至 **28/33**（初始 25/33 `msg_ff260b9bfb94` + `XA_TRANSFERRED_ORDER_JSON` + `XA_TEAM_APPLICATION_LOST_HTTP` & `XA_TEAM_DETAIL_LOST_HTTP`）。 | **无剩余安全契约/夹具切片**。其余 5 项均属遗留业务口径假设，不能靠修改夹具绕过。 | **D-08**：`/api/v1/` 前缀切换。<br>**5 项遗留政策假设（需业务/产品决定）**：3 项旧即时抢单 503（`XA_PROVIDER_GRAB_LOST_HTTP`、`XA_PROVIDER_STALE_GRAB_HTTP`、`XA_PROVIDER_FLOW_LOST_HTTP`）+ 2 项旧钱包推广收益预期（`XA_REAL_WALLET_JSON`、`XA_REAL_GIFT_BENEFITS`）。<br>**决策 Owner**：产品负责人 + 前后端负责人 + 仓库 Owner。 |
-| **4** | **状态与数据流**<br>*(State & data flow)* | **Slice 4 / 7 / 9 / 10A / 10B / `loading-lifecycle`（`f13bd87c`）/ `b99a2760`**：均 `Done+QA`。<br>**Boss 结账去环（`d2d13c81` · QA PASS `msg_9160e94eeb1e`）**：343 文件 / 1,583 静态边 / 0 运行时 SCC（3 条本地字面量 `import()` 边单独扫描 0 循环；未来动态循环在静态守卫之外；`admin` 2 处 `SearchableSelect/business` 与 `PlatformPassRepaymentActions/PlatformPassRepaymentRead` 记为非运行时 `type-only-return` 环）。<br>**Admin 收窄（`4309c3b8` · QA PASS `msg_c5f3758a612c`）**：`auth.ts` 与 `11b2ed8f` 一致、`Notifications.tsx` 与 `b99a2760` 一致、592/592 单测含 6/6 派单行为检查。 | 1. **排队 (b)**：People `CashDepositTopup` 弹窗连线修复（`msg_07890fff9816`，接回 `EscortsPage`、确认退役不可达 `UsersPage` 挂载，独立于 People 拆分）。<br>2. **排队 (c)**：`People.tsx` 等后续大页（详见第 3 节）。 | **D-01**：拆分 `orders/views.py`（3,878L / 28 类）；<br>前端 113 处 `localStorage`/`sessionStorage` 与主题键跨版本用户态治理；<br>**`admin/Orders.tsx` 状态日志 `enumLabel` 文案复核**与状态展示口径。<br>**决策 Owner**：仓库 Owner + 产品/前后端负责人。 |
+| **4** | **状态与数据流**<br>*(State & data flow)* | **Slice 4 / 7 / 9 / 10A / 10B / `loading-lifecycle`（`f13bd87c`）/ `b99a2760`**：均 `Done+QA`。<br>**Boss 结账去环（`d2d13c81`）+ 共享图守卫升级（`27072a2d` · QA PASS `msg_f29bc09e9377`）**：两类守卫共享 `ts-module-graph.ts`，**现均已同时拦截静态依赖边与字面量 `import()` 运行时环**（仅非常量动态 `import(expr)` 在静态 AST 解析之外）；`admin` 2 处 `SearchableSelect/business` 与 `PlatformPassRepaymentActions/PlatformPassRepaymentRead` 记为非运行时 `type-only-return` 环。<br>**Admin 收窄（`4309c3b8` · QA PASS `msg_c5f3758a612c`）**：`auth.ts` 与 `11b2ed8f` 一致、`Notifications.tsx` 与 `b99a2760` 一致、592/592 单测含 6/6 派单行为检查。 | 1. **排队 (a)**：People `CashDepositTopup` 弹窗连线修复（`msg_07890fff9816`，接回 `EscortsPage`、确认退役不可达 `UsersPage` 挂载，独立于 People 拆分）。<br>2. **排队 (b)**：`People.tsx` 等后续大页（详见第 3 节）。 | **D-01**：拆分 `orders/views.py`（3,878L / 28 类）；<br>前端 113 处 `localStorage`/`sessionStorage` 与主题键跨版本用户态治理；<br>**`admin/Orders.tsx` 状态日志 `enumLabel` 文案复核**与状态展示口径。<br>**决策 Owner**：仓库 Owner + 产品/前后端负责人。 |
 | **5** | **数据访问与缓存**<br>*(Data access & caching)* | **Slice 5(BE)+6（`d79dd841`）**：40 处分步 `json.dumps` 指纹/HMAC（28 模块）迁移至 `common.canonical_json`，`check_canonical_digests.py` 升级 AST 守卫与 6 处棘轮并附字节等价测试；<br>**Slice 8（`50747124`）**：统一 `site_messages` 事务锁与提交后推送入口。 | **无剩余零迁移安全切片**。数据库路由、控制库故障降级快照与行锁并发均强依赖真实 MySQL/Redis 环境。 | **D-03**：打通 `stores/context.py` 无上下文 fail-fast（移除静默回落 `'default'`）与生产常开 `ISOLATED_CONTROL_PLANE`；<br>**未验证边界补课**：Slice 8 在 MySQL 实库下的行锁与并发投递回归（`TestMySQL`）。<br>**决策 Owner**：后端架构负责人 + 仓库 Owner。 |
 | **6** | **配置**<br>*(Config)* | **Slice 12（`ba8a2961`）**：收敛碎片化 `*settings*.py` 继承链，保留 39/39 旧模块导入等价（38/39 零有效配置差异，仅 `fronted_acceptance_settings` 因随机 `mkdtemp MEDIA_ROOT` 预期不同），且 `msg_6f731fcc4e06` 复核 37 模块 74 对成对配置 0 导入失败、100% 保留值与 `CELERY_BEAT_SCHEDULE` 等价（`PRODUCTION_SCHEDULE` 全仓 0 外部调用方），并新增守卫禁止新增 5 行以内克隆文件。 | **无剩余安全切片**。其余配置复杂度主要来自运行期功能开关与 License 权益裁决耦合。 | **D-05**：治理 `config/settings.py` 中 143 处 `env_bool()`（含 47 个 `*RECOVERY*` 开关），建立 `stores/entitlements` 统一权益裁决与三层开关体系。<br>**决策 Owner**：产品/架构负责人 + 仓库 Owner（对应 R3 / M5）。 |
 | **7** | **错误与重试**<br>*(Errors & retries)* | **Slice 1（`81a171cf`）**：旧错误体/布尔判定基线测试转为 CI 快速阻断。<br>**Slice 8（`50747124`）**：集中收口 39 个站内通知投递异常封装。<br>**Slice 10A（`aa6548a4`）+ 10B（`7bf4a523`）**：**三端 `no-floating-promises` 全量清零**（`boss` 23→0、`provider` 4→0、`admin` 237→0）。<br>**`loading-lifecycle`（`f13bd87c`）**：`useLoad` 世代守卫与错误态/错误文案保持已获 7/7 生命周期单测锁定。 | **无剩余安全切片**（前端 `no-floating-promises` 已全仓归零，`useLoad` 重载循环与过期结果回写已收口）。 | **D-02**：收口 `CELERY_BEAT_SCHEDULE` 中 27 条 `site_messages.tasks.recover_*` 定时恢复扫描为统一 outbox 调度。<br>**决策 Owner**：后端负责人 + 运维/仓库 Owner。 |
 | **8** | **日志与可观测性**<br>*(Logging & observability)* | **Slice 8（`50747124`）**：`site_messages/delivery.py` 已在统一深模块内收敛了 39 个通知路径的投递日志与脱敏异常处理。<br>**只读专项审计（`xa-52-logging-audit @ ba8a2961` · `dispatch:ctx_c49cacea9bbd` · 0 代码改动）**：全面核查 `common/logging_utils.py`、`config/settings.py` `LOGGING`、`wallet/income.py`、`site_messages/tasks.py`、`stores/tasks.py` 及全部 `assertLogs` / 采集器契约。实证表明：全局 `PlainLogFormatter` 与 `JsonLogFormatter` 已自动执行 `redact_sensitive_urls` 脱敏，而涉事点发出的是非资金 `WARNING`/`ERROR` 诊断日志，其模块 `__name__` logger 受 `assertLogs` 测试与采集器 schema 契约严格锁定。 | **无安全等价收敛切片（审计零改动关闭）**。在未定义新的非资金结构化日志契约并迁移对应 `assertLogs` 测试之前，直接替换 logger 名称或格式会破坏测试与采集器契约，因此不再强行拆片，后端谱系洁净封板于 `ba8a2961`。 | 定义新的非资金结构化日志契约（含 `assertLogs` 测试体系同步迁移与 `trace_id`/`request_id`/`store_slug` 规范）。<br>**决策 Owner**：后端与运维负责人。 |
 | **9** | **认证与权限**<br>*(Auth & permissions)* | **Slice 4（`3e8f640e`）**：将 `admin/src/lib/auth.ts` 从 `any` 收紧为强类型会话模型，避免权限字段拼写错误静默传播至 37 个后台页面。 | **无剩余低风险安全切片**。鉴权兼容桥接与跨层权限下沉均会大面积牵动测试基座和领域边界。 | **D-07**：退役 `LEGACY_FORCE_AUTH_COMPAT`（涉及 758 个后端文件与 24 个生产/基类文件），并将 `console/permissions.py` 权限表下沉至 L0/L1 以解除 `orders->console` 反向依赖。<br>**决策 Owner**：安全/后端负责人 + 仓库 Owner。 |
-| **10** | **命名与目录结构**<br>*(Naming & directory structure)* | **Slice 3 / 7 / 11A–11D / 12 / `d2d13c81` / `4309c3b8`**：已完成 4 个超大页拆解，且回退冗余 `lib/auth.ts` 改动保持范围最小。 | 1. **活跃中**：`xa-52-page-boundary-guards`（`ctx_447dfae22caa`，基于 `4309c3b8`），替代脆弱 `readdirSync`/`deepEqual` 清单守卫。<br>2. **排队 (c)**：`People.tsx`、`Operations.tsx`、`Catalog.tsx`、`boss/community.tsx`。 | **保留不动（第 20 轮已拍板）**：`common/` 内惰性逆向依赖、`common/` 根目录既有测试文件与 `admin/boss/provider` 三端不对称目录格局不作无 Deletion Test 支撑的强行搬迁。<br>**决策 Owner**：仓库 Owner。 |
-| **11** | **共享基础设施**<br>*(Shared infrastructure)* | **Slice 2 / 3 / 4+5(FE) / 5(BE)+6 / 7 / 9 / `d2d13c81`**：权威共享设施与静态依赖单向守卫（343 文件 / 1,583 静态边 / 0 SCC）已打通。 | **排队 (a) — 测试专用 DOM-Shim 去重**：合并 `admin`/`boss`/`shared` 在 `loading-lifecycle` 与 `dispatch-notice` 测试间重叠的 4 份 `DomNode/DomText/DomComment/DomEvent/DomElement/DomDocument` 模拟代码，保持各场景专有 WS/observer/storage 局部独立并在 teardown 恢复全局对象，并**顺带退役 `dispatch-notice-lifecycle.test.ts` 中未使用的 `authSnapshots`/`authMod` 探针**。 | **D-04**（`common/money_kernel/`）与 **D-08**（仓库根 `pnpm@9` vs `fronted/` `npm` 双包管理器统一）；以及 `admin` 2 处非运行时 `type-only-return` 循环单独评估。<br>**决策 Owner**：前端/工具链负责人 + 仓库 Owner。 |
-| **12** | **测试与构建工具链**<br>*(Test / build toolchain)* | **Slice 1 / 2 → `4309c3b8`**：ESLint 基线降至 **396**（全仓 `no-floating-promises = 0`），单测达 **592/592**（`4309c3b8` QA PASS `msg_c5f3758a612c`）；<br>**MySQL 夹具（`a3cbeb7d` · QA PASS `msg_8990735a7967`）**：`/tmp` MySQL 8.0.46 **9/9 PASS**（vs 父提交 `6/9`），SQLite `7 OK + 2 skipped`；<br>**中期合成浏览器合流**：`a3cbeb7d + 4309c3b8` PASS（`#52 e664/e666/e668/e669`）。 | 1. **活跃中**：`xa-52-page-boundary-guards`（`ctx_447dfae22caa`）。<br>2. **排队 (a)**：测试 DOM-Shim 去重（含退役 `authSnapshots`/`authMod` 探针）。<br>3. **下一轮合流预演**：在 `a3cbeb7d` + 路由守卫完成后下一个已验前端末端上运行（不重复跑 `a3cbeb7d + 4309c3b8`）。 | **D-06**：修复 `.github/workflows/ci.yml` 中 `Migration chain`（缺 `ClubOperationConfig pk=1` 种子）与 `backend-mysql`（`store_b` 线程局部连接缺陷）两条 `continue-on-error: true` 门禁，并清偿 1,053 条已知失败基线；<br>**未改动错配记录**：`deploy/local-validation.sh:67-70` `XA_TEST_MYSQL_USER=xa_verify` vs `xa_test*` 守卫错配；`a3cbeb7d` 端口 `13306` QA 未直连与替代混赛交错；5 项遗留政策假设契约用例。<br>**决策 Owner**：CI/测试负责人 + 产品负责人 + 仓库 Owner。 |
+| **10** | **命名与目录结构**<br>*(Naming & directory structure)* | **Slice 3 / 7 / 11A–11D / 12 / `d2d13c81` / `4309c3b8` / `27072a2d`**：已完成 4 个超大页拆解，回退冗余 `lib/auth.ts` 改动保持范围最小，并在 `27072a2d` 完成路由边界守卫与共享 `ts-module-graph.ts` 对齐。 | **排队 (b)**：`People.tsx`、`Operations.tsx`、`Catalog.tsx`、`boss/community.tsx`（排在 DOM-Shim 去重与 `CashDepositTopup` 之后）。 | **保留不动（第 20 轮已拍板）**：`common/` 内惰性逆向依赖、`common/` 根目录既有测试文件与 `admin/boss/provider` 三端不对称目录格局不作无 Deletion Test 支撑的强行搬迁。<br>**决策 Owner**：仓库 Owner。 |
+| **11** | **共享基础设施**<br>*(Shared infrastructure)* | **Slice 2 / 3 / 4+5(FE) / 5(BE)+6 / 7 / 9 / `d2d13c81` / `27072a2d`**：权威共享设施与共享 TS AST 图引擎 `ts-module-graph.ts` 守卫（静态边与字面量 `import()` 均拦截）已打通。 | **活跃中 — 仅测试专用 DOM-Shim 去重（`xa-52-test-dom-fixture`，基于 `27072a2d`）**：合并 `admin`/`boss`/`shared` 在 `loading-lifecycle` 与 `dispatch-notice` 测试间重叠的 4 份 `DomNode/DomText/DomComment/DomEvent/DomElement/DomDocument` 模拟代码，保持各场景专有 WS/observer/storage 局部独立并在 teardown 恢复全局对象，并**同步退役 `dispatch-notice-lifecycle.test.ts` 中未使用的 `authSnapshots`/`authMod` 探针**。 | **D-04**（`common/money_kernel/`）与 **D-08**（仓库根 `pnpm@9` vs `fronted/` `npm` 双包管理器统一）；以及 `admin` 2 处非运行时 `type-only-return` 循环单独评估。<br>**决策 Owner**：前端/工具链负责人 + 仓库 Owner。 |
+| **12** | **测试与构建工具链**<br>*(Test / build toolchain)* | **Slice 1 / 2 → `27072a2d`**：ESLint 基线维持 **396**（全仓 `no-floating-promises = 0`），单测达 **597/597**，共享 TS AST 引擎与 4 组页面边界守卫完成（`27072a2d` QA PASS `msg_f29bc09e9377`）；<br>**MySQL 夹具（`a3cbeb7d` · QA PASS `msg_8990735a7967`）**：`/tmp` MySQL 8.0.46 **9/9 PASS**（vs 父提交 `6/9`），SQLite `7 OK + 2 skipped`；<br>**中期合成浏览器合流**：`a3cbeb7d + 4309c3b8` PASS（`#52 e664`；另 `#52 e666` / `#52 e668` 为独立基线与本地预检）。 | 1. **活跃中**：`xa-52-test-dom-fixture`（基于 `27072a2d`，仅测试 DOM-Shim 去重与退役 `authSnapshots`/`authMod` 探针）。<br>2. **下一轮合流预演**：计划在 `a3cbeb7d` + 下一个已验收前端末端上运行（避免对 `a3cbeb7d + 4309c3b8` 冗余重复派单，在证据或环境需要时保留合理复跑资格）。 | **D-06**：修复 `.github/workflows/ci.yml` 中 `Migration chain`（缺 `ClubOperationConfig pk=1` 种子）与 `backend-mysql`（`store_b` 线程局部连接缺陷）两条 `continue-on-error: true` 门禁，并清偿 1,053 条已知失败基线；<br>**未改动错配记录**：`deploy/local-validation.sh:67-70` `XA_TEST_MYSQL_USER=xa_verify` vs `xa_test*` 守卫错配；`a3cbeb7d` 端口 `13306` QA 未直连与替代混赛交错；5 项遗留政策假设契约用例。<br>**决策 Owner**：CI/测试负责人 + 产品负责人 + 仓库 Owner。 |
 
 ---
 
@@ -35,20 +35,19 @@
 
 1. **已通过独立 QA 的最新末端**：
    - **后端（`a3cbeb7d`）**：**Slice 1 / 8 / 5(BE)+6 / 12**、`xa-52-logging-audit`（0 改动）、契约夹具 `fe6e8f99` / `45fad905`（实库累计覆盖 **28/33**），以及 MySQL 夹具可重复性 **`a3cbeb7d`**（`msg_8990735a7967`，`#52 e657`，`/tmp` MySQL `9/9` PASS）全部 `Done+QA`。
-   - **前端（`4309c3b8`）**：**Slice 2 → 11B → `loading-lifecycle`（`f13bd87c`）→ Slice 11C（`7abe1201`）→ Slice 11D（`11b2ed8f`）→ `b99a2760` → Boss 结账去环（`d2d13c81`，`msg_9160e94eeb1e`，`#52 e656`）→ Admin 收窄（`4309c3b8`，`msg_c5f3758a612c`，`#52 e657`）** 全部 `Done+QA`。
-2. **中期合成浏览器合流检查点（`a3cbeb7d + 4309c3b8`）**：已完成全链路合成浏览器新下单与响应丢失恢复验证 PASS（`#52 e664/e666/e668/e669`）；**不在同一配对上重复验证**。
+   - **前端（`27072a2d`）**：**Slice 2 → 11B → `loading-lifecycle`（`f13bd87c`）→ Slice 11C（`7abe1201`）→ Slice 11D（`11b2ed8f`）→ `b99a2760` → Boss 结账去环（`d2d13c81`，`msg_9160e94eeb1e`，`#52 e656`）→ Admin 收窄（`4309c3b8`，`msg_c5f3758a612c`，`#52 e657`）→ 路由边界守卫精炼（`27072a2d`，`msg_f29bc09e9377`，8 个测试文件 `+1260/-631`，零生产/ESLint 改动，共享 `ts-module-graph.ts`，597/597 单测）** 全部 `Done+QA`。
+2. **中期合成浏览器合流检查点（`a3cbeb7d + 4309c3b8`）**：实际合流跑测 **`#52 e664`** 已完成全链路合成浏览器新下单与响应丢失恢复验证 PASS（另 `#52 e666` 与 `#52 e668` 分别为独立的 People 基线与本地预检）。为避免冗余重复派单，下一次合流检查点计划跑在 **`a3cbeb7d` + 下一个已验收前端末端** 上，同时在证据缺口或环境变化需要时保留合理复跑资格。
 3. **当前活跃与排队队列**：
-   - **活跃中**：`xa-52-page-boundary-guards`（`ctx_447dfae22caa`，基于 `4309c3b8`），取代脆弱的 `readdirSync`/`deepEqual` 清单守卫；完成后将与 `a3cbeb7d` 配对执行下一轮合流预演。
-   - **排队 (a) — 测试专用 DOM-Shim 去重**：合并 4 份重叠的 `DomNode/DomText/DomComment/DomEvent/DomElement/DomDocument` 模拟并恢复全局对象，**同步退役 `dispatch-notice-lifecycle.test.ts` 中未使用的 `authSnapshots`/`authMod` 探针**。
-   - **排队 (b) — 独立复现的 People `CashDepositTopup` 弹窗连线修复（`msg_07890fff9816`）**：接回 `EscortsPage` 下并在确认后退役不可达的 `UsersPage` 挂载，**与 People 页面拆分解耦独立推进**。
-   - **排队 (c) — 剩余耦合度重排大页（第 3 节）**：`People.tsx` → `Operations.tsx` → `Catalog.tsx` → `boss/community.tsx`。
+   - **活跃中**：`xa-52-test-dom-fixture`（基于 `27072a2d`），仅测试专用 DOM-Shim 去重（合并 4 份重叠的 `DomNode/DomText/DomComment/DomEvent/DomElement/DomDocument` 模拟并在 teardown 恢复全局对象，**同步退役 `dispatch-notice-lifecycle.test.ts` 中未使用的 `authSnapshots`/`authMod` 探针**）。
+   - **排队 (a) — 独立复现的 People `CashDepositTopup` 弹窗连线修复（`msg_07890fff9816`）**：接回 `EscortsPage` 下并在确认后退役不可达的 `UsersPage` 挂载，**与 People 页面拆分解耦独立推进**。
+   - **排队 (b) — 剩余耦合度重排大页（第 3 节）**：`People.tsx` → `Operations.tsx` → `Catalog.tsx` → `boss/community.tsx`。
 4. **显式延后决策**：**`D-01`..`D-09`**、**5 项遗留政策假设**、**`admin/Orders.tsx` 状态日志 `enumLabel` 文案复核**、port `13306` / `deploy/local-validation.sh:67-70` / 替代混赛已结算交错边界以及 Owner 合入/推送/发布审批门禁（`#38` 维持 `Canceled`）均继续显式延后。
 
 ---
 
 ## 3. 剩余大页拆分重排（按耦合度与变更频率，而非纯行数）
 
-继 **Slice 11A**（`Support.tsx`）、**Slice 11B**（`Financials.tsx`）、**Slice 11C**（`admin/Orders.tsx` `7abe1201`）与 **Slice 11D**（`provider/Orders.tsx` `11b2ed8f`）依次完成并独立 QA PASS 后，**在完成活跃中的路由边界守卫、测试 DOM-Shim 去重以及独立的 `CashDepositTopup` 弹窗连线修复（`msg_07890fff9816`）之后**，剩余 4 个大页按实际领域耦合、共享弹窗交织与变更频率排序如下：
+继 **Slice 11A**（`Support.tsx`）、**Slice 11B**（`Financials.tsx`）、**Slice 11C**（`admin/Orders.tsx` `7abe1201`）、**Slice 11D**（`provider/Orders.tsx` `11b2ed8f`）与 **路由边界守卫精炼（`27072a2d`）** 依次完成并独立 QA PASS 后，**在完成活跃中的测试 DOM-Shim 去重以及独立的 `CashDepositTopup` 弹窗连线修复（`msg_07890fff9816`）之后**，剩余 4 个大页按实际领域耦合、共享弹窗交织与变更频率排序如下：
 
 | 重排优先级 | 页面文件（Batch 1 实测行数） | 实际领域耦合、共享状态/弹窗交织与变更频率依据 | 建议拆解策略（不改路由与契约） |
 | --- | --- | --- | --- |
@@ -62,21 +61,21 @@
 ## 4. 一次性零引用变更合流验证规程（下一轮锚点规程）
 
 > [!NOTE]
-> `a3cbeb7d + 4309c3b8` 的中期合成浏览器全链路检查点已 PASS（`#52 e664/e666/e668/e669`，见第 5.1 节）。**不在同一 `a3cbeb7d + 4309c3b8` 配对上重复验证**；下一轮一次性导出合流预演将在 **`a3cbeb7d` + 路由边界守卫（`xa-52-page-boundary-guards`）完成后下一个已验前端末端** 上执行，全程零仓库引用变更：
+> `a3cbeb7d + 4309c3b8` 的中期合成浏览器全链路检查点已 PASS（`#52 e664`，见第 5.1 节；另 `#52 e666` / `#52 e668` 为独立的 People 基线与本地预检）。为避免冗余重复派单，下一轮一次性导出合流预演计划跑在 **`a3cbeb7d` + 下一个已验收前端末端**（例如 `xa-52-test-dom-fixture` 独立 QA PASS 后的提交，或按需基于 `27072a2d`），同时只要证据或环境变化需要，始终保留合理复跑资格，全程零仓库引用变更：
 
 ### 4.1 严格前置条件
 
 1. **公共基线与后端末端**：`BASE_SHA=4265b51d70071344ae4feedaca34358d5f1d9bbe`，`BACKEND_TIP=a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd`。
-2. **前端末端显式校验**：`FRONTEND_TIP` 必须显式传入并校验为**已完成独立 QA 且结果为 PASS** 的下一代前端末端（即 `xa-52-page-boundary-guards` 取得独立 QA PASS 后的提交）。
-3. **证据分离原则**：**独立分支 QA 证据**、**中期合成浏览器检查点（`a3cbeb7d + 4309c3b8`）**、**更早历史检查点（`45fad905 + f13bd87c`、`ba8a2961 + aa6548a4`）**与**下一轮末端合流预演证据**必须分节独立记录。
+2. **前端末端显式校验**：`FRONTEND_TIP` 必须显式传入并校验为**已完成独立 QA 且结果为 PASS** 的已验收前端末端（例如 `xa-52-test-dom-fixture` 通过独立 QA 后的提交，或现已通过 QA 的 `27072a2d76796d153b72f53c819a7d76fceb1638`）。
+3. **证据分离原则**：**独立分支 QA 证据**、**中期合成浏览器检查点（`a3cbeb7d + 4309c3b8` `#52 e664`）**、**分项基线/预检（`#52 e666` / `#52 e668`）**、**更早历史检查点（`45fad905 + f13bd87c`、`ba8a2961 + aa6548a4`）**与**下一轮末端合流预演证据**必须分节独立记录。
 
 ### 4.2 操作步骤（含路径互斥预检，零仓库引用变更）
 
 ```sh
-# 0. 在只读源仓库锁定公共基线、后端末端与下一轮待验前端末端（显式校验，禁止未赋值运行）
+# 0. 在只读源仓库锁定公共基线、后端末端与待验前端末端（显式校验，禁止未赋值运行）
 BASE_SHA="4265b51d70071344ae4feedaca34358d5f1d9bbe"
 BACKEND_TIP="a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd"
-FRONTEND_TIP="${FRONTEND_TIP:?set verified post-page-boundary-guard frontend tip SHA}"
+FRONTEND_TIP="${FRONTEND_TIP:?set verified accepted frontend tip SHA (e.g. post-dom-shim or 27072a2d)}"
 
 git rev-parse --verify "${BASE_SHA}^{commit}"
 git rev-parse --verify "${BACKEND_TIP}^{commit}"
@@ -115,7 +114,7 @@ git diff "$BASE_SHA..$FRONTEND_TIP" > "$TMP_COMBINED/.frontend-lineage.patch"
 | **后端静态与守卫** | `python3 scripts/check_canonical_digests.py`、`python3 scripts/check_backend_layering.py`、`ruff check`、双端 `makemigrations --check --dry-run` | 0 违例、0 新增迁移 |
 | **后端基线与治理套** | `python manage.py test config.test_architecture_baseline --settings=config.test_settings --noinput`，以及治理/夹具单测与 `#51` 双店结账冒烟 | 100% PASS |
 | **前端类型、Lint 与守卫** | `shared`/`admin`/`boss`/`provider` 4/4 `typecheck`、全端 `eslint-baseline` 校验（`no-floating-promises` = 0）、`ui-dedup`、`@xa/money`、`Support`/`Financials` 结构守卫与单实例守卫 | 4/4 typecheck、0 基线回退 |
-| **前端全量单测与构建** | 前端全量单元测试（572 项）+ 三端构建 + 构建产物 Tailwind 工具类完整度检查 + 定向实库夹具契约 | 全量 PASS、3/3 build 完整 |
+| **前端全量单测与构建** | 前端全量单元测试（597 项）+ 三端构建 + 构建产物 Tailwind 工具类完整度检查 + 共享 `ts-module-graph.ts` 守卫 + 定向实库夹具契约 | 全量 PASS、3/3 build 完整 |
 | **补充真实环境（按环境可用性标注）** | 真实浏览器 E2E、MySQL 行锁与并发（`TestMySQL` / `TestMulti`）、Redis/容器套件、远端 GitHub Actions / Node 22 CI | 实测通过；未执行项须明确标注 `Unverified` |
 
 ### 4.4 清理与留证收尾
@@ -136,13 +135,13 @@ git branch --list 'xa-52-*' 'Ryuchen/xa-52-*'
 ## 5. 已执行的合流预演实证、中期检查点与阶段附证（独立于单分支 QA）
 
 > [!IMPORTANT]
-> 本节严格分列记录：**(5.1) `a3cbeb7d + 4309c3b8` 最新中期合成浏览器合流检查点**（`#52 e664/e666/e668/e669`）、**(5.2) 更早历史合流预演（`45fad905 + f13bd87c`、`ba8a2961 + aa6548a4`）与补充实证**；所有实证均与单分支独立 QA 分开记账，下一轮合流预演将在 **`a3cbeb7d` + 路由守卫后下一个已验前端末端** 上运行。
+> 本节严格分列记录：**(5.1) `a3cbeb7d + 4309c3b8` 最新中期合成浏览器合流检查点**（`#52 e664`，并与独立的 `#52 e666`/`e668` 分列）、**(5.2) 更早历史合流预演（`45fad905 + f13bd87c`、`ba8a2961 + aa6548a4`）与补充实证**；所有实证均与单分支独立 QA 分开记账，下一次合流预演计划跑在 **`a3cbeb7d` + 下一个已验收前端末端** 上。
 
-### 5.1 最新中期合成浏览器合流检查点 PASS（`a3cbeb7d + 4309c3b8` · `#52 e664/e666/e668/e669`）
+### 5.1 最新中期合成浏览器合流检查点 PASS（`a3cbeb7d + 4309c3b8` · `#52 e664`）
 
 - **检查点锚点**：`BACKEND_TIP = a3cbeb7df46fe5ff7558e031ff31a2a91f4b6ffd`，`FRONTEND_TIP = 4309c3b81130e0f21357ae1099774909555e17f2`。
-- **实测成果**：在完整合成浏览器环境下通过**首次结账下单创建（fresh checkout create）**与**响应丢失恢复（response-loss recovery）**，仅产生 **1 笔 `Order`/`PAY` 与 1 笔扣款**（幂等与账实一致成立）。
-- **不重复验证与下一轮计划**：**不在同一 `a3cbeb7d + 4309c3b8` 配对上重复跑合流**；下一轮合流预演将于 **`a3cbeb7d` + `xa-52-page-boundary-guards`（`ctx_447dfae22caa`）通过独立 QA 后的下一个前端末端** 上执行。
+- **实测成果**：实际合流跑测 **`#52 e664`** 在完整合成浏览器环境下通过**首次结账下单创建（fresh checkout create）**与**响应丢失恢复（response-loss recovery）**，仅产生 **1 笔 `Order`/`PAY` 与 1 笔扣款**（幂等与账实一致成立）；另 **`#52 e666`** 与 **`#52 e668`** 分别为独立的 People 基线与本地预检。
+- **下一轮计划与合理复跑策略**：为避免冗余重复派单，下一次合流预演计划跑在 **`a3cbeb7d` + 下一个已验收前端末端**（例如 `xa-52-test-dom-fixture` 通过独立 QA 后的末端）上；同时**只要证据缺口或环境变化需要，始终保留在对应配对上合理复跑的资格**。
 
 ### 5.2 更早历史检查点、阶段附证与真机浏览器对照（历史与补充基准）
 
@@ -152,6 +151,6 @@ git branch --list 'xa-52-*' 'Ryuchen/xa-52-*'
 - **真机浏览器对比实证**：`msg_f65a40bfac28`（复现并由 `f13bd87c` 修复重载循环）、`msg_ad38ba07ee0e`（Chrome 158 复核 `11b2ed8f` 4/4 PASS / 29/29 GET）、`msg_45138f16f33e`（`#52 e647` Chrome/Django 双店 9/9 PASS / 89/89 HTTP）、`msg_9160e94eeb1e`（`#52 e656` Chrome 158 + Django `45fad905` 报价/核验 PASS / 0 浏览器下单）。
 - **显式保留的未验证 / 独立边界**：
   - 后端 `a3cbeb7d` 端口 `13306` QA 未直连（为保 Workplace 只读）、未触碰的 `deploy/local-validation.sh:67-70`（`XA_TEST_MYSQL_USER=xa_verify` vs `xa_test*` 守卫错配）、未观测的替代混赛已结算交错路径；
-  - 前端 `d2d13c81` 静态边守卫之外的未来动态 `import()` 循环；
+  - 前端 `27072a2d` 的 `ts-module-graph.ts` 现已覆盖静态边与字面量 `import()` 运行时环；仅非常量动态 `import(expr)` 仍在静态 AST 解析之外；
   - 实库契约累计覆盖 **28/33**，余 **5 项遗留政策假设**（`XA_PROVIDER_GRAB_LOST_HTTP`、`XA_PROVIDER_STALE_GRAB_HTTP`、`XA_PROVIDER_FLOW_LOST_HTTP`、`XA_REAL_WALLET_JSON`、`XA_REAL_GIFT_BENEFITS`）；
   - 远端 GitHub Actions / Node 22 CI、`admin/Orders.tsx` `enumLabel` 文案复核、`D-01`..`D-09` 及 Owner 合入/推送/发布门禁（`#38` 维持 `Canceled`）。

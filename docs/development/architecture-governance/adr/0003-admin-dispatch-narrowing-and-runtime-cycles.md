@@ -22,8 +22,7 @@
 
 ### (b) 区分「运行时 SCC 环」与「仅类型返回（type-only-return）环」
 
-- **运行时循环消除（`Ryuchen/xa-52-boss-checkout-cycle @ d2d13c81`，`#52 e656` 独立 QA PASS）**：通过调整 `boss/src/App.tsx` 与 `boss/src/business/commerce.tsx` 边界并在 `shared/tests/runtime-dependency-cycles.test.ts` 加单向依赖守卫，已获 **独立 QA PASS**（`msg_9160e94eeb1e`，`/tmp/xa-52-checkout-cycle-qa.CjzySeOz/`）：全仓 **343 个文件 / 1,583 条静态运行时边 / 0 个运行时 SCC**，变异证明（mutation proofs）通过，且在真实 Chrome 158 + Django `45fad905` 上通过报价与下单核验冒烟（`0` 浏览器下单写入）。
-  - **显式守卫边界**：当前守卫强制检查静态依赖边；现有 **3 条**本地字面量 `import()` 边已单独扫描确认 **0 循环**，但未来新增动态加载引入的环不在本静态守卫覆盖范围内。
+- **运行时循环消除（`Ryuchen/xa-52-boss-checkout-cycle @ d2d13c81`，`#52 e656` 独立 QA PASS；并在 `27072a2d` 升级双端字面量 `import()` 拦截）**：通过调整 `boss/src/App.tsx` 与 `boss/src/business/commerce.tsx` 边界并在 `shared/tests/runtime-dependency-cycles.test.ts` 加单向依赖守卫，`d2d13c81` 已获 **独立 QA PASS**（`msg_9160e94eeb1e`，`/tmp/xa-52-checkout-cycle-qa.CjzySeOz/`：343 文件 / 1,583 静态运行时边 / 0 运行时 SCC、变异证明通过、Chrome 158 + Django `45fad905` 冒烟 PASS）。随后 **`27072a2d`**（`msg_f29bc09e9377`）引入共享 TS AST 图引擎 `ts-module-graph.ts`，使 `runtime-dependency-cycles.test.ts` 与页面边界守卫**现均已同时拦截静态依赖边与字面量 `import()` 运行时环**（仅非常量动态 `import(expr)` 仍在静态 AST 解析之外）。
 - **非运行时类型环单列台账**：`admin` 内的 `SearchableSelect/business` 与 `PlatformPassRepaymentActions/PlatformPassRepaymentRead` 属于 **type-only-return**（编译擦除后无运行时互相引用），在依赖台账中显式标注为**非运行时环**、单独评估，不贴「运行时环」标签，也不强行混入本轮运行期去环切片。
 
 ## 被否决的方案
@@ -35,5 +34,5 @@
 
 ## 后果与后续队列
 
-- **证明状态**：`b99a2760`（`msg_45138f16f33e`）、`d2d13c81`（`msg_9160e94eeb1e`）与 `4309c3b8`（`msg_c5f3758a612c`）均已完成独立 QA PASS，且 `a3cbeb7d + 4309c3b8` 已通过中期合成浏览器全链路结账与断线恢复检查点（`#52 e664/e666/e668/e669`）。
-- **活跃与后续队列**：当前正活跃推进 `xa-52-page-boundary-guards`（`ctx_447dfae22caa`，基于 `4309c3b8`），其后依次为：测试专用 DOM-Shim 去重（含退役未使用的 `authSnapshots`/`authMod` 探针）、独立复现的 People `CashDepositTopup` 弹窗连线修复（`msg_07890fff9816`，与 People 拆分分离），再推进按耦合度排序的 `People.tsx` / `Operations.tsx` / `Catalog.tsx` / `boss/community.tsx`。
+- **证明状态**：`b99a2760`（`msg_45138f16f33e`）、`d2d13c81`（`msg_9160e94eeb1e`）、`4309c3b8`（`msg_c5f3758a612c`）与路由边界守卫精炼 `27072a2d`（`msg_f29bc09e9377`）均已完成独立 QA PASS，且 `a3cbeb7d + 4309c3b8` 已通过中期合成浏览器合流检查点（`#52 e664`；`#52 e666`/`e668` 分别为独立的 People 基线与本地预检）。
+- **活跃与后续队列**：当前正活跃推进基于 `27072a2d` 的测试专用 DOM-Shim 去重（`xa-52-test-dom-fixture`，含退役未使用的 `authSnapshots`/`authMod` 探针），其后依次为：独立复现的 People `CashDepositTopup` 弹窗连线修复（`msg_07890fff9816`，与 People 拆分分离），再推进按耦合度排序的 `People.tsx` / `Operations.tsx` / `Catalog.tsx` / `boss/community.tsx`。
