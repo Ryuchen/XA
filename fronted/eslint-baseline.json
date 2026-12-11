@@ -12,7 +12,7 @@
   },
   "boss": {
     "@typescript-eslint/no-explicit-any": 124,
-    "react-hooks/refs": 61,
+    "react-hooks/refs": 24,
     "preserve-caught-error": 2
   },
   "provider": {
