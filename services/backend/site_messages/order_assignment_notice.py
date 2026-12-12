@@ -1,8 +1,9 @@
 """Recover notices for a buyer's paid, directly selected assignment."""
 from django.conf import settings
-from django.utils import timezone
 from stores.db import transaction
 from wallet.money import LEGACY_COIN_UNITS, convert_coin_units
+
+from .delivery import DeliveryDecision, account_matches_cycle, deliver_intent, require_atomic
 
 
 def enabled():
@@ -12,8 +13,7 @@ def enabled():
 
 def record_all(order, payment, log, provider_ids):
     from .models import OrderAssignmentNotice
-    if not transaction.get_connection().in_atomic_block:
-        raise RuntimeError('指定订单通知须与付款和安排同事务保存')
+    require_atomic('指定订单通知须与付款和安排同事务保存')
     assignments = list(order.providers.filter(released_at__isnull=True).order_by('pk'))
     if {row.provider_account_id for row in assignments} != set(provider_ids) or len(assignments) != len(provider_ids):
         raise ValueError('指定订单通知席位待核对')
@@ -53,56 +53,71 @@ def deliver(intent_id):
     from club_accounts.models import ClubAccount
     from orders.models import Order, OrderProvider, OrderStatusLog
     from wallet.models import Transaction
-    from .models import Message, OrderAssignmentNotice
-    from .notifier import notify_messages_after_commit
-    initial = OrderAssignmentNotice.objects.filter(pk=intent_id).values('account_id', 'status_log__order_id').first()
-    if not initial:
-        return
-    with transaction.atomic():
+    from .models import OrderAssignmentNotice
+
+    def lock_targets(initial):
         # Match the payment / retirement order before locking the receiver.
         order = Order.objects.select_for_update().filter(pk=initial['status_log__order_id']).first()
         account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
         intent = OrderAssignmentNotice.objects.select_for_update().filter(pk=intent_id).first()
-        if not intent or intent.status != 'PENDING':
-            return
+        return intent, (order, account)
+
+    def evaluate(intent, ctx):
+        order, account = ctx
         log = OrderStatusLog.objects.filter(pk=intent.status_log_id, order=order).first() if order else None
         payment = Transaction.objects.select_related('wallet').filter(pk=intent.payment_id, order=order).first() if order else None
         assignment = OrderProvider.objects.filter(pk=intent.assignment_id, order=order).first() if intent.assignment_id else None
         cycle = intent.business_cycle
-        proof = bool(order and log and log.action == 'ASSIGN' and log.from_status == 'PENDING'
+        proof = bool(
+            order and log and log.action == 'ASSIGN' and log.from_status == 'PENDING'
             and log.to_status == 'GRABBED' and log.reason == '老板指定陪玩'
             and log.operator_account_id == order.customer_account_id and payment
             and payment.wallet.account_id == order.customer_account_id and payment.tx_type == 'PAY'
             and payment.status == 'SUCCESS'
             and payment.amount == -convert_coin_units(order.amount, LEGACY_COIN_UNITS, payment.coin_units_per_coin)
             and payment.balance_after == payment.balance_before + payment.amount
-            and not payment.reversal_of_id and not payment.reversals.exists())
+            and not payment.reversal_of_id and not payment.reversals.exists()
+        )
         if intent.account_type == 'BOSS':
-            proof = bool(proof and intent.slot == 0 and not intent.assignment_id
-                         and order.customer_account_id == intent.account_id and order.business_cycle == cycle
-                         and order.customer_id == intent.legacy_user_id)
+            proof = bool(
+                proof and intent.slot == 0 and not intent.assignment_id
+                and order.customer_account_id == intent.account_id and order.business_cycle == cycle
+                and order.customer_id == intent.legacy_user_id
+            )
         elif intent.account_type == 'PROVIDER':
-            proof = bool(proof and assignment and intent.slot == assignment.pk
-                         and assignment.provider_account_id == intent.account_id
-                         and assignment.provider_business_cycle == cycle
-                         and assignment.provider_id == intent.legacy_user_id)
+            proof = bool(
+                proof and assignment and intent.slot == assignment.pk
+                and assignment.provider_account_id == intent.account_id
+                and assignment.provider_business_cycle == cycle
+                and assignment.provider_id == intent.legacy_user_id
+            )
         else:
             proof = False
         if not proof or type(cycle) is not int or cycle <= 0:
-            intent.status, intent.note = 'REVIEW', '付款、安排或原业务周期待核对'
-        elif (not account or account.account_type != intent.account_type or not account.license_membership_active
-              or account.business_cycle != cycle or order.payment_status != Order.PaymentStatus.PAID
-              or order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE)
-              or order.status_logs.filter(pk__gt=log.pk, action__in=('REJECT', 'TRANSFER', 'CANCEL', 'REFUND')).exists()
-              or (assignment and (assignment.released_at or order.status != Order.Status.GRABBED))):
-            intent.status, intent.note = 'SKIPPED', '订单、席位或原账号周期已变化'
-        else:
-            alert = intent.account_type == 'PROVIDER'
-            intent.message = Message.objects.create(recipient_account=account, recipient_id=intent.legacy_user_id,
-                recipient_business_cycle=cycle, type='ORDER', title=intent.title, preview=intent.preview,
-                related_order_id=order.pk, action_url=f'/pages/orderList/index?orderId={order.pk}', assignment_alert=alert)
-            notify_messages_after_commit(account.pk, business_cycle=cycle,
-                                         assignment_message_id=intent.message_id if alert else None)
-            intent.status = 'SENT'
-        intent.completed_at = timezone.now()
-        intent.save(update_fields=['message', 'status', 'note', 'completed_at'])
+            return DeliveryDecision.review('付款、安排或原业务周期待核对')
+        if (not account_matches_cycle(account, cycle, account_type=intent.account_type)
+                or order.payment_status != Order.PaymentStatus.PAID
+                or order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE)
+                or order.status_logs.filter(pk__gt=log.pk, action__in=('REJECT', 'TRANSFER', 'CANCEL', 'REFUND')).exists()
+                or (assignment and (assignment.released_at or order.status != Order.Status.GRABBED))):
+            return DeliveryDecision.skip('订单、席位或原账号周期已变化')
+        return DeliveryDecision.send(
+            account=account,
+            business_cycle=cycle,
+            msg_type='ORDER',
+            recipient_id=intent.legacy_user_id,
+            title=intent.title,
+            preview=intent.preview,
+            related_order_id=order.pk,
+            action_url=f'/pages/orderList/index?orderId={order.pk}',
+            assignment_alert=intent.account_type == 'PROVIDER',
+        )
+
+    deliver_intent(
+        intent_id,
+        model=OrderAssignmentNotice,
+        initial_fields=('account_id', 'status_log__order_id'),
+        lock_targets=lock_targets,
+        evaluate=evaluate,
+        status_tracked=True,
+    )

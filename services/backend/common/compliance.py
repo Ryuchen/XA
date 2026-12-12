@@ -20,6 +20,7 @@ from django.db import DatabaseError, InterfaceError
 from django.utils.html import strip_tags
 from rest_framework.exceptions import APIException, ValidationError
 
+from .canonical_json import canonical_json, digest as canonical_digest
 from .compliance_defaults import DEFAULT_RULES_V1
 
 
@@ -183,11 +184,11 @@ def normalize_rules(rules, *, require_publishable=False):
 
 
 def serialize_rules(rules) -> str:
-    return json.dumps(rules, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return canonical_json(rules, ascii_safe=False)
 
 
 def rules_sha256(rules) -> str:
-    return hashlib.sha256(serialize_rules(rules).encode('utf-8')).hexdigest()
+    return canonical_digest(rules, ascii_safe=False)
 
 
 BUILTIN_RULES_V1 = tuple(normalize_rules(copy.deepcopy(DEFAULT_RULES_V1), require_publishable=True))

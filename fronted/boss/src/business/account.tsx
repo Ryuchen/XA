@@ -1,4 +1,4 @@
-import { coinText, coinUnit } from "@xa/shared"
+import { coinText, coinUnit, orderStatusText } from "@xa/shared"
 import { useBossBrand } from "./h5-module"
 import { WalletRecharge } from "./wallet-recharge"
 import { WalletStoreCards } from "./wallet-store-cards"
@@ -49,8 +49,8 @@ import {
 } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Avatar, AvatarFallback, AvatarImage } from "@xa/shared/ui"
+import { Skeleton } from "@xa/shared/ui"
 import {
   Dialog,
   DialogClose,
@@ -72,7 +72,6 @@ import {
   Info,
   money,
   Panel,
-  queryUrl,
   RichContent,
   rows,
   State,
@@ -86,6 +85,7 @@ import {
   useQuery,
   type Row,
 } from "./ui"
+import { loadWalletInfo, loadWalletTransactions, walletTxTypeLabels } from "./trial-flow"
 import { WechatBindingButton } from "./wechat-binding"
 import { OtpSetupPanel } from "@xa/shared"
 import { PasswordSecurityForm } from "./password-security"
@@ -116,10 +116,10 @@ export function LoginPage() {
       return
     }
     persistSession("boss", result)
-    if (verifyPhone) navigate("/security", { replace: true })
+    if (verifyPhone) void navigate("/security", { replace: true })
     else {
       const next = query.get("next") || "/home"
-      navigate(
+      void navigate(
         next.startsWith("/") &&
           !next.startsWith("//") &&
           !next.startsWith("/login")
@@ -134,7 +134,7 @@ export function LoginPage() {
   useEffect(() => {
     if (session?.token && !verifyPhone) {
       const next = new URLSearchParams(queryKey).get("next") || "/home"
-      navigate(
+      void navigate(
         next.startsWith("/") &&
           !next.startsWith("//") &&
           !next.startsWith("/login")
@@ -332,13 +332,13 @@ export function HomePage() {
         throw new Error("活动内容已更新，请重新查看")
       }
       const value = String(current.link_value || "")
-      if (current.link_type === "PRODUCT") navigate("/service?id=" + value)
+      if (current.link_type === "PRODUCT") void navigate("/service?id=" + value)
       else if (current.link_type === "GAMEPLAY")
-        navigate("/catalog?gameplay=" + value)
+        void navigate("/catalog?gameplay=" + value)
       else if (current.link_type === "CONTENT")
-        navigate("/club-content?id=" + value)
+        void navigate("/club-content?id=" + value)
       else if (current.link_type === "ANNOUNCEMENT")
-        navigate("/announcement-detail?id=" + value)
+        void navigate("/announcement-detail?id=" + value)
       else if (
         current.link_type === "PAGE" &&
         [
@@ -352,7 +352,7 @@ export function HomePage() {
           "support",
         ].includes(value)
       )
-        navigate("/" + value)
+        void navigate("/" + value)
       else if (current.link_type === "URL" && value.startsWith("https://"))
         window.open(value, "_blank", "noopener,noreferrer")
     } catch (error) {
@@ -396,7 +396,7 @@ export function HomePage() {
   return (
     <>
       <Title title={store.name} description="找到合拍的队友，现在开局" support />
-      <form className="boss-filter boss-home-search" onSubmit={event => { event.preventDefault(); navigate("/catalog?keyword=" + encodeURIComponent(keyword)) }}><SearchField label="搜索服务" value={keyword} onChange={setKeyword} placeholder="游戏、玩法或服务名称" /><Button><Search size={16} />搜索</Button></form>
+      <form className="boss-filter boss-home-search" onSubmit={event => { event.preventDefault(); void navigate("/catalog?keyword=" + encodeURIComponent(keyword)) }}><SearchField label="搜索服务" value={keyword} onChange={setKeyword} placeholder="游戏、玩法或服务名称" /><Button><Search size={16} />搜索</Button></form>
       {initial ? <section className="boss-home-hero-skeleton" aria-busy="true" aria-label="正在加载首页"><Skeleton className="h-5 w-28" /><Skeleton className="h-9 w-4/5" /><Skeleton className="h-4 w-full" /><Skeleton className="h-11 w-full rounded-lg" /></section> : <section className="boss-home-hero" aria-labelledby="boss-home-hero-title"><div className="boss-home-hero-content"><Badge>游戏陪伴</Badge><h2 id="boss-home-hero-title">{brand?.welcome || <>先听听声音，<br />再决定和谁组队</>}</h2><p>从轻松体验到默契陪伴，找到合拍的队友。</p><Button asChild><Link to="/companions">看看谁在线<ArrowRight size={16} /></Link></Button></div><span className="boss-home-hero-ring first" aria-hidden="true" /><span className="boss-home-hero-ring second" aria-hidden="true" /><AudioLines className="boss-home-hero-art" aria-hidden="true" strokeWidth={1.2} /></section>}
       {data && <HomeCarousel announcements={data.announcements} activities={data.activities} content={data.content} />}
       {!!data?.banners.length && <section className="boss-home-banners" aria-label="门店推荐">{data.banners.map((item: Row) => <button key={item.id} type="button" onClick={() => void banner(item)} aria-label={item.title || "查看活动"}><Image src={item.image_url} alt={item.title || "活动"} className="boss-banner" /></button>)}</section>}
@@ -405,7 +405,7 @@ export function HomePage() {
         {data && (load.error || data.contentError) && <section className="boss-home-refresh-error" role="alert"><AlertCircle size={20} /><div><h2>{load.error ? "首页暂时无法更新" : "入场说明暂时没有加载成功"}</h2><p>{load.error ? "当前显示上次读取的内容。" : "入场说明尚未读取完整。"}{load.error || data.contentError}</p></div><Button variant="outline" disabled={load.loading} onClick={load.reload}>重新读取</Button></section>}
         {!session?.token && <section className="boss-home-guest"><UserRound size={24} /><div><h2>登录，继续你的游戏生活</h2><p>查看钱包、服务进度与专属权益</p></div><Button asChild><Link to="/login">微信登录</Link></Button></section>}
         {session?.token && initial && <section className="boss-home-progress-skeleton" aria-busy="true" aria-label="正在加载服务进度"><Skeleton className="h-5 w-40" /><Skeleton className="h-4 w-52" /><div>{[1, 2, 3].map(key => <Skeleton className="h-14 w-full" key={key} />)}</div></section>}
-        {data?.stats && <section className="boss-service-progress"><div className="boss-service-progress-heading"><div><h2>你的服务有新进度</h2><p>接单与履约状态，随时掌握</p></div><Button asChild variant="ghost"><Link to="/orders">全部<ChevronRight size={14} /></Link></Button></div><div className="boss-stats">{[["pending", "待接单"], ["grabbed", "已接单"], ["in_service", "服务中"]].map(([key = "", title]) => <Link key={key} to={"/orders?status=" + (key === "in_service" ? "in_progress" : key)}><strong>{data.stats[key] || 0}</strong><span>{title}</span></Link>)}</div></section>}
+        {data?.stats && <section className="boss-service-progress"><div className="boss-service-progress-heading"><div><h2>你的服务有新进度</h2><p>接单与履约状态，随时掌握</p></div><Button asChild variant="ghost"><Link to="/orders">全部<ChevronRight size={14} /></Link></Button></div><div className="boss-stats">{[["pending", orderStatusText("PENDING", "boss")], ["grabbed", orderStatusText("GRABBED", "boss")], ["in_service", orderStatusText("IN_SERVICE", "boss")]].map(([key = "", title]) => <Link key={key} to={"/orders?status=" + (key === "in_service" ? "in_progress" : key)}><strong>{data.stats[key] || 0}</strong><span>{title}</span></Link>)}</div></section>}
         <section className="boss-home-shortcuts"><h2>快捷入口</h2><div className="boss-quick-grid">{[{ title: "每日签到", path: "checkin", icon: CalendarDays }, { title: "领券中心", path: "coupons", icon: Ticket }, { title: "门店榜单", path: "rankings", icon: Trophy }, { title: "心意礼物", path: "gifts", icon: Heart }].map(item => <Link key={item.path} to={"/" + item.path}><item.icon size={20} strokeWidth={1.8} />{item.title}</Link>)}</div></section>
         <section className="boss-home-gameplays" id="home-gameplays">{sectionHeading("今天，想怎么玩", "/catalog", "全部服务", "从轻松体验到默契陪伴")}
           {initial ? <div className="boss-home-gameplay-loading" aria-busy="true" aria-label="正在加载玩法"><Skeleton className="h-40 w-full rounded-lg" /><Skeleton className="h-40 w-full rounded-lg" /></div> : data?.gameplaysError || (!data && load.error) ? moduleError("服务内容暂时没有加载成功", data?.gameplaysError || load.error) : filteredGameplays.length ? <div className="boss-home-gameplay-grid" role="region" tabIndex={0} aria-label="玩法列表，可左右滑动或使用方向键滚动">{filteredGameplays.slice(0, 4).map((item: Row) => <Link key={item.id} to={"/catalog?gameplay=" + item.id} className="boss-home-gameplay-card"><span className="boss-home-gameplay-art"><HomeGameplayIcon name={item.name} /></span><span className="boss-home-gameplay-copy"><strong>{item.name}</strong><small>{item.subtitle || item.description}</small><span>{item.starting_price != null ? <>{money(item.starting_price, item.coin_units_per_coin)}<small>{coinUnit()}{item.starting_price_unit ? " / " + item.starting_price_unit : ""}起</small></> : <>—<small>价格待公布</small></>}</span></span></Link>)}</div> : <div className="boss-home-module-empty"><Search size={24} /><h3>{keyword.trim() ? "没有找到相关玩法" : "玩法正在准备中"}</h3><p>{keyword.trim() ? "试试其他关键词，或查看全部服务。" : "暂未上架玩法，请稍后查看或联系客服。"}</p>{keyword.trim() && <Button variant="outline" onClick={() => setKeyword("")}>清空搜索</Button>}</div>}
@@ -443,7 +443,7 @@ export function MinePage() {
   const load = useLoad(async () => {
     const [profile, wallet, stats, member] = await Promise.all([
       api.get<any>("/users/me/"),
-      api.get<any>("/wallet/info/"),
+      loadWalletInfo(),
       api.get<any>("/orders/stats/"),
       api.get<any>("/club/me/"),
     ])
@@ -503,7 +503,7 @@ export function MinePage() {
             <Panel className="boss-mine-orders">
               <div className="boss-section-heading"><div><h2>我的订单</h2><p>服务进度一目了然</p></div><Link to="/orders">全部订单<ChevronRight size={16} /></Link></div>
               <div className="boss-stats">
-                {[["pending", "待接单"], ["grabbed", "已接单"], ["in_service", "服务中"]].map(([key = "", label]) => <Link key={key} to={"/orders?status=" + (key === "in_service" ? "in_progress" : key)}><strong>{guest ? "—" : data.stats[key] || 0}</strong><span>{label}</span></Link>)}
+                {[["pending", orderStatusText("PENDING", "boss")], ["grabbed", orderStatusText("GRABBED", "boss")], ["in_service", orderStatusText("IN_SERVICE", "boss")]].map(([key = "", label]) => <Link key={key} to={"/orders?status=" + (key === "in_service" ? "in_progress" : key)}><strong>{guest ? "—" : data.stats[key] || 0}</strong><span>{label}</span></Link>)}
               </div>
             </Panel>
             <section className="boss-mine-shortcuts" aria-labelledby="mine-shortcuts-title"><div><h2 id="mine-shortcuts-title">常用功能</h2><span>优惠与成长记录</span></div><div className="boss-quick-grid">{quickLinks.map(item => <Link key={item.path} to={"/" + item.path}><span><item.icon size={20} /></span>{item.title}</Link>)}</div></section>
@@ -714,14 +714,7 @@ export function WalletPage() {
     [filter, setFilter] = useState(query.get("tx_type") || ""),
     [page, setPage] = useState(1),
     load = useLoad(
-      () =>
-        api.get<any>(
-          queryUrl("/wallet/transactions/", {
-            page,
-            page_size: 20,
-            tx_type: filter,
-          })
-        ),
+      () => loadWalletTransactions({ page, page_size: 20, tx_type: filter }),
       [filter, page]
     )
   // 数据读取完成后再把当前筛选按钮滚到可见位置
@@ -734,18 +727,7 @@ export function WalletPage() {
     if (left < nav.scrollLeft) nav.scrollLeft = left
     else if (left + selected.offsetWidth > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = left + selected.offsetWidth - nav.clientWidth
   }, [filter, walletLoaded])
-  const labels: Row = {
-    TOPUP: "充值入账",
-    PAY: "订单支付",
-    REFUND: "订单退款",
-    INCOME: "收入",
-    WITHDRAW: "提现",
-    DEPOSIT: "押金",
-    REWARD: "奖励",
-    ADJUST: "账务调整",
-    GIFT: "赠送",
-  }
-  const filters = [{ value: "", label: "全部", title: "全部流水" }, ...Object.entries(labels).map(([value, title]) => ({ value, title, label: ({ TOPUP: "充值", PAY: "支付", REFUND: "退款", ADJUST: "调整" } as Record<string, string>)[value] || title }))]
+  const filters = [{ value: "", label: "全部", title: "全部流水" }, ...Object.entries(walletTxTypeLabels).map(([value, title]) => ({ value, title, label: ({ TOPUP: "充值", PAY: "支付", REFUND: "退款", ADJUST: "调整" } as Record<string, string>)[value] || title }))]
   return (
     <>
       <BackLink to="/mine">个人中心</BackLink>
@@ -791,7 +773,7 @@ export function WalletPage() {
                               : item.amount < 0
                                 ? "赠送支出"
                                 : "赠送"
-                            : labels[item.tx_type] || item.tx_type}
+                            : walletTxTypeLabels[item.tx_type] || item.tx_type}
                       </h3><p>{date(item.created_at)}</p></div>
                       <strong className={Number(item.amount) > 0 ? "income" : undefined}>
                         {item.amount > 0 ? "+" : ""}

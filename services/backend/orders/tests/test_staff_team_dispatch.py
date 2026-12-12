@@ -29,6 +29,8 @@ def screenshot():
                    REQUIRE_ORDER_EVIDENCE_IMAGES=True, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class StaffTeamDispatchTest(APITestCase):
     def setUp(self):
+        from engagement.services import config as membership_config
+        membership_config()
         self.media = TemporaryDirectory()
         self.addCleanup(self.media.cleanup)
         self.enterContext(override_settings(MEDIA_ROOT=self.media.name))

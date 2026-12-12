@@ -1,8 +1,8 @@
 """Recover the customer's exact points-order after-sale refund notice."""
 from django.conf import settings
 from django.db.models import F
-from django.utils import timezone
-from stores.db import transaction
+
+from .delivery import DeliveryDecision, account_matches_cycle, deliver_intent, record_intent
 
 
 def enabled():
@@ -44,14 +44,16 @@ def record(posting, *, order, cycle, legacy_user_id):
     if proof.points_hundredths:
         parts.append(f'{_decimal(proof.points_hundredths, 100)} 积分')
     preview = '售后退款已处理，退回' + '、'.join(parts) + '。' if parts else '售后退款已处理，请查看订单。'
-    expected = {'account_id': order.customer_account_id, 'business_cycle': cycle, 'legacy_user_id': legacy_user_id,
-                'coin_units': proof.coin_units, 'points_hundredths': proof.points_hundredths,
-                'case_history_index': len(case.history) - 1, 'case_history_fingerprint': _fingerprint(case.history[-1]),
-                'preview': preview[:255]}
-    intent, created = PointsAftersaleRefundNotice.objects.get_or_create(posting=posting, defaults=expected)
-    if not created and any(getattr(intent, key) != value for key, value in expected.items()):
-        raise ValueError('积分售后退款通知来源不一致')
-    transaction.on_commit(lambda: deliver(intent.pk), robust=True)
+    record_intent(
+        PointsAftersaleRefundNotice,
+        lookup={'posting': posting},
+        defaults={'account_id': order.customer_account_id, 'business_cycle': cycle, 'legacy_user_id': legacy_user_id,
+                  'coin_units': proof.coin_units, 'points_hundredths': proof.points_hundredths,
+                  'case_history_index': len(case.history) - 1, 'case_history_fingerprint': _fingerprint(case.history[-1]),
+                  'preview': preview[:255]},
+        mismatch_error='积分售后退款通知来源不一致',
+        schedule=lambda pk: deliver(pk),
+    )
 
 
 def deliver(intent_id):
@@ -60,24 +62,23 @@ def deliver(intent_id):
     from orders.models import AfterSale, Order, PointsNegotiationPosting
     from wallet.models import Transaction
     from .aftersale_closure_notice import _fingerprint
-    from .models import Message, PointsAftersaleRefundNotice
-    from .notifier import notify_messages_after_commit
+    from .models import PointsAftersaleRefundNotice
 
-    initial = PointsAftersaleRefundNotice.objects.filter(pk=intent_id).values('account_id', 'posting_id').first()
-    if not initial:
-        return
-    with transaction.atomic():
+    def lock_targets(initial):
         account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
         source = PointsNegotiationPosting.objects.filter(pk=initial['posting_id']).values(
             'proposal__case_id', 'proposal__case__order_id').first()
         order = Order.objects.select_for_update().filter(pk=source['proposal__case__order_id']).first() if source else None
-        case = AfterSale.objects.select_for_update().filter(pk=source['proposal__case_id'], order=order).first() if order else None
-        posting = PointsNegotiationPosting.objects.select_for_update().filter(pk=initial['posting_id'],
-            proposal__case=case).first() if case else None
-        intent = PointsAftersaleRefundNotice.objects.select_for_update().filter(pk=intent_id,
-            account_id=initial['account_id'], posting_id=initial['posting_id']).first()
-        if not intent or intent.completed_at:
-            return
+        case = AfterSale.objects.select_for_update().filter(
+            pk=source['proposal__case_id'], order=order).first() if order else None
+        posting = PointsNegotiationPosting.objects.select_for_update().filter(
+            pk=initial['posting_id'], proposal__case=case).first() if case else None
+        intent = PointsAftersaleRefundNotice.objects.select_for_update().filter(
+            pk=intent_id, account_id=initial['account_id'], posting_id=initial['posting_id']).first()
+        return intent, (account, order, case, posting)
+
+    def evaluate(intent, ctx):
+        account, order, case, posting = ctx
         entry = (case.history[intent.case_history_index] if case and isinstance(case.history, list)
                  and intent.case_history_index < len(case.history) else None)
         proof = posting.points_refund if posting else None
@@ -95,7 +96,8 @@ def deliver(intent_id):
             (proof.points_hundredths > 0 and PointLedger.objects.filter(pk=proof.points_ledger_id, order=order,
                 account_id=order.customer_account_id, kind='ORDER_POINTS_RETURN', amount=proof.points_hundredths,
                 event_key=f'order:{order.pk}:points-return:{proof.refund_id}').exists())))
-        payment_valid = bool(redemption and order and redemption.order_id == order.pk
+        payment_valid = bool(
+            redemption and order and redemption.order_id == order.pk
             and redemption.payment.order_id == order.pk and redemption.payment.wallet.account_id == order.customer_account_id
             and redemption.payment.wallet.user_id == order.customer_id and redemption.payment.tx_type == 'PAY'
             and redemption.payment.status == 'SUCCESS' and redemption.payment.amount == -redemption.paid_units
@@ -103,27 +105,41 @@ def deliver(intent_id):
             and not redemption.payment.reversal_of_id and not redemption.payment.reversals.exists()
             and redemption.ledger.order_id == order.pk and redemption.ledger.account_id == order.customer_account_id
             and redemption.ledger.kind == 'ORDER_POINTS_REDEEM' and redemption.ledger.amount == -redemption.points_hundredths
-            and redemption.ledger.event_key == f'order:{order.pk}:points-redemption')
-        event_valid = bool(case and proposal and posting and posting.termination_processed_at and proposal.status == 'ACCEPTED'
+            and redemption.ledger.event_key == f'order:{order.pk}:points-redemption'
+        )
+        event_valid = bool(
+            case and proposal and posting and posting.termination_processed_at and proposal.status == 'ACCEPTED'
             and proposal.case_opened_at == case.created_at and proposal.case_request_id == case.client_request_id
             and isinstance(entry, dict) and intent.case_history_index == len(case.history) - 1
             and _fingerprint(entry) == intent.case_history_fingerprint and entry.get('status') == case.status
             and case.resolved_at and entry.get('resolved_at') == case.resolved_at.isoformat()
-            and case.status in ('REFUNDED', 'PARTIALLY_REFUNDED'))
-        valid = bool(event_valid and proof and refund and proof.coin_units == intent.coin_units
+            and case.status in ('REFUNDED', 'PARTIALLY_REFUNDED')
+        )
+        valid = bool(
+            event_valid and proof and refund and proof.coin_units == intent.coin_units
             and proof.points_hundredths == intent.points_hundredths
             and refund.order_id == order.pk and refund.amount == proof.coin_units
             and proof.equivalent_units == proposal.refund_units and proof.is_final == (case.status == 'REFUNDED')
             and proof.coin_units + proof.points_hundredths > 0 and wallet_valid and points_valid and payment_valid
-            and account and account.account_type == 'BOSS' and account.license_membership_active
             and intent.account_id == order.customer_account_id and intent.legacy_user_id == order.customer_id
-            and type(cycle) is int and cycle > 0 and account.business_cycle == cycle and order.business_cycle == cycle)
+            and order.business_cycle == cycle and account_matches_cycle(account, cycle, account_type='BOSS')
+        )
         if not valid:
-            intent.skipped_reason = '售后退款或原账号周期无法核验'
-        else:
-            intent.message = Message.objects.create(recipient_account=account, recipient_id=intent.legacy_user_id,
-                recipient_business_cycle=cycle, type='ORDER', title='售后退款已处理', preview=intent.preview,
-                related_order_id=order.pk)
-            notify_messages_after_commit(account.pk, business_cycle=cycle)
-        intent.completed_at = timezone.now()
-        intent.save(update_fields=['message', 'skipped_reason', 'completed_at'])
+            return DeliveryDecision.skip('售后退款或原账号周期无法核验')
+        return DeliveryDecision.send(
+            account=account,
+            business_cycle=cycle,
+            msg_type='ORDER',
+            recipient_id=intent.legacy_user_id,
+            title='售后退款已处理',
+            preview=intent.preview,
+            related_order_id=order.pk,
+        )
+
+    deliver_intent(
+        intent_id,
+        model=PointsAftersaleRefundNotice,
+        initial_fields=('account_id', 'posting_id'),
+        lock_targets=lock_targets,
+        evaluate=evaluate,
+    )

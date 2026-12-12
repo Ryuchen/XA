@@ -4,9 +4,9 @@ import { toast } from "sonner"
 import { request } from "@/api/request"
 import { Feedback, MutationDialog, RefreshButton, useLoad } from "@/components/business"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@xa/shared/ui"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import { Label } from "@xa/shared/ui"
 import { useAdminAuth } from "@/lib/auth"
 import { DataRegion, ReadErrorNotice } from "@/components/page-data-state"
 
@@ -15,6 +15,13 @@ function hundredths(value: string): number | null {
   const [whole, fraction = ""] = value.split(".")
   const result = Number(whole) * 100 + Number((fraction + "00").slice(0, 2))
   return Number.isSafeInteger(result) ? result : null
+}
+
+type PointsRedemptionData = {
+  group_point_hundredths: number | null
+  group_coin_units: number | null
+  max_ratio_basis_points: number | null
+  version: number
 }
 
 function emptyDraft(source: { group_point_hundredths: number | null; group_coin_units: number | null; max_ratio_basis_points: number | null } | null) {
@@ -28,7 +35,7 @@ function emptyDraft(source: { group_point_hundredths: number | null; group_coin_
 
 export default function PointsRedemptionConfig() {
   const auth = useAdminAuth()
-  const result = useLoad(async () => (await request({ url: "/config/points-redemption/" })).data)
+  const result = useLoad(async () => (await request<PointsRedemptionData>({ url: "/config/points-redemption/" })).data)
   const [confirm, setConfirm] = useState(false)
   const [blocked, setBlocked] = useState("")
   // 编辑草稿与读取到的版本绑定：版本一变就回落到服务端值，等同原来在 effect 里回填。
@@ -65,9 +72,9 @@ export default function PointsRedemptionConfig() {
         </div>
       {confirm && result.data && <MutationDialog title="确认积分抵扣规则" description={`本店每 ${points} 积分抵 ${coins} ${coinUnit()}，单笔最高抵扣 ${ratio}%。保存不会开放积分支付。`} onClose={() => setConfirm(false)} onSubmit={async () => {
         try {
-          const response = await request({ url: "/config/points-redemption/", method: "PUT", data: {
+          const response = await request<PointsRedemptionData>({ url: "/config/points-redemption/", method: "PUT", data: {
             group_point_hundredths: pointUnits, group_coin_units: coinUnits,
-            max_ratio_basis_points: cap, version: result.data.version,
+            max_ratio_basis_points: cap, version: result.data?.version,
           } })
           result.setData(response.data)
           toast.success("积分抵扣规则已保存")

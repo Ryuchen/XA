@@ -6,7 +6,7 @@ import { adminClient, errorMessage, request } from "@/api/request"
 import { DataTable, Feedback, MutationDialog, PageHeader, Pagination, useList, useLoad } from "@/components/business"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import { Label } from "@xa/shared/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useAdminAuth } from "@/lib/auth"
 

@@ -36,6 +36,8 @@ FEE = {'policy_id': 'test-rate', 'rate_numerator': 6, 'rate_denominator': 1000,
 class ClearingFixture:
     def make_completed(self, *, count=2, price=5010, fee_policy=FEE, conversion=None,
                        inviter=False, rates=None, request_id='clear-req-1'):
+        from engagement.services import config as membership_config
+        membership_config()
         boss = make_user()
         account = get_or_create_account_for_legacy_user(boss)
         account.openid, account.wechat_appid, account.is_openid_bound = f'openid-{boss.pk}', 'wx-test', True

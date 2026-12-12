@@ -17,14 +17,14 @@ const confirmation: NonNullable<StaffAuditionDetail["confirmation"]> = {
 }
 const reviewed = reviewStaffAudition(confirmation)!
 
-test("dispatch registration sends the group name and unique local account IDs", () => {
+void test("dispatch registration sends the group name and unique local account IDs", () => {
   assert.deepEqual(parseStaffAuditionGroup("  夜班组 ", "12，18\n12、20"), {
     name: "夜班组", member_ids: [12, 18, 20],
   })
   assert.deepEqual(parseStaffAuditionGroup("  夜班组 ", "12"), { name: "夜班组", member_ids: [12] })
 })
 
-test("dispatch registration refuses incomplete or ambiguous input", () => {
+void test("dispatch registration refuses incomplete or ambiguous input", () => {
   assert.throws(() => parseStaffAuditionGroup(" ", "12"), /组名/)
   assert.throws(() => parseStaffAuditionGroup("a".repeat(81), "12"), /组名/)
   for (const members of ["", "0", "-1", "3.5", "1e2", "XA807001", "9007199254740992"]) {
@@ -33,21 +33,21 @@ test("dispatch registration refuses incomplete or ambiguous input", () => {
   assert.throws(() => parseStaffAuditionGroup("夜班组", Array.from({ length: 51 }, (_, index) => index + 1).join(",")), /50 名/)
 })
 
-test("the reviewed boss confirmation keeps the exact server amount and unit", () => {
+void test("the reviewed boss confirmation keeps the exact server amount and unit", () => {
   assert.deepEqual(reviewed, { confirmationId: 8, candidateId: 3, amount: 9907, units: 100 })
   const legacy = { ...confirmation, quote: { amount: 1200, payment_method: "WALLET" as const } }
   assert.equal(reviewStaffAudition(legacy)?.units, 10)
   assert.equal(reviewStaffAudition({ ...confirmation, quote: null }), null)
 })
 
-test("a later confirmation or a changed payment amount must be reviewed again", () => {
+void test("a later confirmation or a changed payment amount must be reviewed again", () => {
   assert.equal(sameStaffAuditionReview(reviewed, { ...reviewed }), true)
   assert.equal(sameStaffAuditionReview(reviewed, { ...reviewed, confirmationId: 9 }), false)
   assert.equal(sameStaffAuditionReview(reviewed, { ...reviewed, amount: 9908 }), false)
   assert.equal(sameStaffAuditionReview(reviewed, null), false)
 })
 
-test("exact replay must return the original order and matching payment evidence", () => {
+void test("exact replay must return the original order and matching payment evidence", () => {
   const receipt: StaffAuditionReceipt = {
     id: 42, status: "EXECUTED", order_id: 7,
     payment: { amount: 9907, coin_units_per_coin: 100, transaction_id: 5 },

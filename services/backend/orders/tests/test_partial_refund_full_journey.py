@@ -31,6 +31,8 @@ from wallet.models import ProviderReport, Transaction, Wallet
                    REQUIRE_RECHARGE_PROOF=True, LEGACY_FORCE_AUTH_COMPAT=False)
 class PartialRefundFullJourneyTest(APITestCase):
     def setUp(self):
+        from engagement.services import config as membership_config
+        membership_config()
         media = tempfile.TemporaryDirectory()
         self.addCleanup(media.cleanup)
         setting = override_settings(MEDIA_ROOT=media.name)

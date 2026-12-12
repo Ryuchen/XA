@@ -4,31 +4,40 @@ import logging
 from django.utils import timezone
 from stores.db import transaction
 
+from .delivery import (
+    DeliveryDecision,
+    account_matches_cycle,
+    deliver_delivery_record,
+    deliver_intent_batch,
+)
+
 log = logging.getLogger(__name__)
 
 
 def _deliver_one(state_id, position, intent):
     from club_accounts.models import ClubAccount
     from orders.models import Order, OrderGrabSingleAdmission, OrderGrabSingleRoundState
-    from .models import GrabResultNoticeDelivery, Message
-    from .notifier import notify_messages_after_commit
+    from .models import GrabResultNoticeDelivery
 
     hint = OrderGrabSingleRoundState.objects.filter(pk=state_id).values('round__pool__order_id').first()
     if not hint:
         return
-    with transaction.atomic():
+
+    def lock_and_get_or_create():
         order = Order.objects.select_for_update().filter(pk=hint['round__pool__order_id']).first()
         account_id = intent.get('account_id') if isinstance(intent, dict) else None
         account = (ClubAccount.objects.select_for_update().filter(pk=account_id).first()
                    if type(account_id) is int and account_id > 0 else None)
-        state = OrderGrabSingleRoundState.objects.select_for_update().filter(pk=state_id,
-            status__in=('ASSIGNED', 'REOPENED')).first()
+        state = OrderGrabSingleRoundState.objects.select_for_update().filter(
+            pk=state_id, status__in=('ASSIGNED', 'REOPENED')).first()
         if (not state or not isinstance(state.notification_intents, list)
                 or position >= len(state.notification_intents) or state.notification_intents[position] != intent):
-            return
+            return None, False, None
         delivery, created = GrabResultNoticeDelivery.objects.get_or_create(state=state, position=position)
-        if not created:
-            return
+        return delivery, created, (order, account_id, account, state)
+
+    def evaluate(ctx):
+        order, account_id, account, state = ctx
         cycle = intent.get('business_cycle') if isinstance(intent, dict) else None
         role = intent.get('account_type') if isinstance(intent, dict) else None
         source_ok = False
@@ -36,19 +45,18 @@ def _deliver_one(state_id, position, intent):
             from .grab_cycle import receipt_cycle
             admission = OrderGrabSingleAdmission.objects.select_related('receipt').filter(
                 receipt_id=intent.get('receipt_id'), round_id=state.round_id, account_id=account_id).first()
-            source_ok = bool(admission and receipt_cycle(admission.receipt, account_id,
-                round_id=state.round_id, kind='SINGLE') == cycle and
-                bool(intent.get('assignment_alert')) == bool(state.winner_id == admission.receipt_id))
+            source_ok = bool(
+                admission and receipt_cycle(admission.receipt, account_id, round_id=state.round_id, kind='SINGLE') == cycle
+                and bool(intent.get('assignment_alert')) == bool(state.winner_id == admission.receipt_id)
+            )
         elif role == 'BOSS':
-            source_ok = bool(order and state.status == 'ASSIGNED' and state.winner_id
+            source_ok = bool(
+                order and state.status == 'ASSIGNED' and state.winner_id
                 and order.customer_account_id == account_id and order.customer_id == intent.get('user_id')
-                and order.business_cycle == cycle)
-        if (not source_ok or not account or type(cycle) is not int or cycle <= 0
-                or account.account_type != role or not account.license_membership_active
-                or account.business_cycle != cycle or not order):
-            delivery.skipped_reason = '原抢单来源不可核验或收件账号周期已变化'
-            delivery.save(update_fields=['skipped_reason'])
-            return
+                and order.business_cycle == cycle
+            )
+        if not source_ok or not order or not account_matches_cycle(account, cycle, account_type=role):
+            return DeliveryDecision.skip('原抢单来源不可核验或收件账号周期已变化')
         if state.status == 'ASSIGNED' and (role == 'BOSS' or intent.get('assignment_alert') is True):
             from .grab_cycle import receipt_cycle
             winner = state.winner
@@ -56,34 +64,37 @@ def _deliver_one(state_id, position, intent):
             assignments = list(order.providers.filter(released_at__isnull=True).values_list(
                 'provider_account_id', 'provider_business_cycle'))
             logs = list(order.status_logs.filter(created_at__lte=state.updated_at).order_by('-pk')[:1])
-            proof = bool(winner and winner_cycle and len(logs) == 1
-                         and logs[0].action == 'GRAB' and logs[0].from_status == 'PENDING'
-                         and logs[0].to_status == 'GRABBED' and logs[0].operator_account_id == winner.actor_id
-                         and assignments == [(winner.actor_id, winner_cycle)])
-            changed = bool(logs and order.status_logs.filter(pk__gt=logs[0].pk,
-                action__in=('REJECT', 'TRANSFER', 'CANCEL', 'REFUND')).exists())
+            proof = bool(
+                winner and winner_cycle and len(logs) == 1
+                and logs[0].action == 'GRAB' and logs[0].from_status == 'PENDING'
+                and logs[0].to_status == 'GRABBED' and logs[0].operator_account_id == winner.actor_id
+                and assignments == [(winner.actor_id, winner_cycle)]
+            )
+            changed = bool(logs and order.status_logs.filter(
+                pk__gt=logs[0].pk, action__in=('REJECT', 'TRANSFER', 'CANCEL', 'REFUND')).exists())
             if (not proof or changed or order.status not in (Order.Status.GRABBED, Order.Status.IN_SERVICE)
                     or order.payment_status != Order.PaymentStatus.PAID
                     or (role == 'PROVIDER' and order.status != Order.Status.GRABBED)):
-                delivery.skipped_reason = '分配事实、原席位或当前订单状态待核对'
-                delivery.save(update_fields=['skipped_reason'])
-                return
+                return DeliveryDecision.skip('分配事实、原席位或当前订单状态待核对')
         elif state.status == 'REOPENED':
             latest = OrderGrabSingleRoundState.objects.filter(round__pool_id=state.round.pool_id).order_by(
                 '-round__number').first()
             if (order.status != Order.Status.PENDING or order.payment_status != Order.PaymentStatus.PAID
                     or not latest or latest.round.number <= state.round.number
                     or latest.status not in ('OPEN', 'PARKED')):
-                delivery.skipped_reason = '重开轮次已结束或订单状态已变化'
-                delivery.save(update_fields=['skipped_reason'])
-                return
-        delivery.message = Message.objects.create(recipient_account=account, recipient_id=intent.get('user_id'),
-            recipient_business_cycle=cycle, type='ORDER', title=str(intent.get('title', ''))[:100],
-            preview=str(intent.get('preview', ''))[:255], related_order_id=order.pk,
-            assignment_alert=intent.get('assignment_alert') is True)
-        delivery.save(update_fields=['message'])
-        notify_messages_after_commit(account.pk, business_cycle=cycle,
-            assignment_message_id=delivery.message_id if intent.get('assignment_alert') is True else None)
+                return DeliveryDecision.skip('重开轮次已结束或订单状态已变化')
+        return DeliveryDecision.send(
+            account=account,
+            business_cycle=cycle,
+            msg_type='ORDER',
+            recipient_id=intent.get('user_id'),
+            title=str(intent.get('title', '')),
+            preview=str(intent.get('preview', '')),
+            related_order_id=order.pk,
+            assignment_alert=intent.get('assignment_alert') is True,
+        )
+
+    deliver_delivery_record(lock_and_get_or_create=lock_and_get_or_create, evaluate=evaluate)
 
 
 def deliver(state_id):
@@ -92,26 +103,28 @@ def deliver(state_id):
 
     state = OrderGrabSingleRoundState.objects.filter(pk=state_id, status__in=('ASSIGNED', 'REOPENED')).first()
     intents = state.notification_intents if state else None
-    if not isinstance(intents, list) or not intents:
-        return
-    for position, intent in enumerate(intents):
-        try:
-            _deliver_one(state_id, position, intent)
-        except Exception:
-            log.exception('抢单结果通知待恢复 state=%s position=%s', state_id, position)
-    try:
-        with transaction.atomic():
-            state = OrderGrabSingleRoundState.objects.select_for_update().filter(pk=state_id).first()
-            if not state or state.notification_intents != intents:
-                return
-            positions = set(GrabResultNoticeDelivery.objects.filter(state=state).values_list('position', flat=True))
-            if positions == set(range(len(intents))):
-                batch, _ = GrabResultNoticeBatch.objects.get_or_create(state=state)
-                if not batch.completed_at:
-                    batch.completed_at = timezone.now()
-                    batch.save(update_fields=['completed_at'])
-    except Exception:
-        log.exception('抢单结果通知批次待恢复 state=%s', state_id)
+
+    def finalize_batch():
+        locked = OrderGrabSingleRoundState.objects.select_for_update().filter(pk=state_id).first()
+        if not locked or locked.notification_intents != intents:
+            return
+        positions = set(GrabResultNoticeDelivery.objects.filter(state=locked).values_list('position', flat=True))
+        if positions == set(range(len(intents))):
+            batch, _ = GrabResultNoticeBatch.objects.get_or_create(state=locked)
+            if not batch.completed_at:
+                batch.completed_at = timezone.now()
+                batch.save(update_fields=['completed_at'])
+
+    deliver_intent_batch(
+        intents=intents,
+        deliver_item=lambda position, intent: _deliver_one(state_id, position, intent),
+        finalize_batch=finalize_batch,
+        logger=log,
+        item_error_message='抢单结果通知待恢复 state=%s position=%s',
+        item_error_args=lambda position, _intent: (state_id, position),
+        batch_error_message='抢单结果通知批次待恢复 state=%s',
+        batch_error_args=(state_id,),
+    )
 
 
 def schedule(state_id):

@@ -14,13 +14,13 @@ const approved = {
   },
 }
 
-test("retirement preserves the signed facts and negative points", () => {
+void test("retirement preserves the signed facts and negative points", () => {
   assert.equal(parseBossRetirementPreview(approved, 7), approved)
   assert.throws(() => parseBossRetirementPreview(approved, 8), /记录不完整/)
   assert.throws(() => parseBossRetirementPreview({ ...approved, confirmation_token: "" }, 7), /记录不完整/)
 })
 
-test("a displayed zero does not allow retirement with a nonzero hundredth", () => {
+void test("a displayed zero does not allow retirement with a nonzero hundredth", () => {
   const blocked = {
     ...approved, coin_units_per_coin: HUNDREDTH_COIN_UNIT, can_retire: false,
     facts: { ...approved.facts, wallet_balance: 9, blocking_reasons: ["钱包余额或冻结资金未结清"] },
@@ -32,7 +32,7 @@ test("a displayed zero does not allow retirement with a nonzero hundredth", () =
   assert.throws(() => parseBossRetirementPreview({ ...blocked, can_retire: true }, 7), /记录不完整/)
 })
 
-test("missing or contradictory money and entitlement data cannot be confirmed", () => {
+void test("missing or contradictory money and entitlement data cannot be confirmed", () => {
   assert.throws(() => parseBossRetirementPreview({ ...approved, coin_units_per_coin: undefined }, 7), /记录不完整/)
   assert.throws(() => parseBossRetirementPreview({ ...approved, facts: { ...approved.facts, wallet_frozen: null } }, 7), /记录不完整/)
   assert.throws(() => parseBossRetirementPreview({ ...approved, facts: { ...approved.facts, active_tags: [null] } }, 7), /记录不完整/)

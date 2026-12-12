@@ -5,13 +5,14 @@ its configured database identity and a monotonic control-plane revision; it is
 never an authentication credential or a source of domain bindings.
 """
 import hmac
-import json
 import logging
 
 from django.conf import settings
 from django.db import DatabaseError, InterfaceError, transaction
 from django.utils.crypto import salted_hmac
 from django.utils.dateparse import parse_datetime
+
+from common.canonical_json import canonical_json
 
 from .database_identity import database_identity, identity_fingerprint
 from .dynamic_database import ensure_store_connection
@@ -26,7 +27,7 @@ TIMES = frozenset({'initialized_at', 'created_at', 'updated_at'})
 
 
 def _signature(payload, secret):
-    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(',', ':'), allow_nan=False)
+    canonical = canonical_json(payload, allow_nan=False)
     return salted_hmac(SALT, canonical, secret=secret, algorithm='sha256').hexdigest()
 
 

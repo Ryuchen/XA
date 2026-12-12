@@ -6,12 +6,12 @@ empty query is the only way a reliable category can report zero.
 """
 from __future__ import annotations
 
-import hashlib
-import json
 from collections import Counter
 
 from django.db import DatabaseError, InterfaceError
 from django.db.models import Exists, OuterRef, Q
+
+from common.canonical_json import digest
 
 from console.models import AdminAuditLog
 from console.payroll_calculation import fingerprint, verified_payroll_run_lines
@@ -685,15 +685,12 @@ def closure_obligation_readiness(store):
         status = 'BLOCKED'
     else:
         status = 'CLEAR'
-    canonical = json.dumps(
-        facts, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
-    ).encode('utf-8')
     return {
         'complete': complete,
         'status': status,
         'metrics': metrics,
         'blockers': blockers,
-        'facts_sha256': hashlib.sha256(canonical).hexdigest(),
+        'facts_sha256': digest(facts, ascii_safe=False),
     }
 
 

@@ -5,10 +5,12 @@ import {
   loadAddonRefundProposal,
   loadAddonRefundProposalTargets,
   ownAddonRefundDecision,
-  readAddonRefundDecision,
+  proposalScope,
+  proposalScopeKey,
+  readPendingAddonRefundDecision,
   recordAddonRefundDecision,
   type AddonRefundProposal,
-} from "../src/addon-refund-decision.ts"
+} from "../src/addon-refund-scope.ts"
 
 function fixture() {
   const values = new Map<string, string>()
@@ -18,73 +20,102 @@ function fixture() {
     removeItem: (key: string) => { values.delete(key) },
   }
   const proposal: AddonRefundProposal = {
-    id: 8, payment_id: 5, addon_name: "独立加购", amount_raw: 500,
-    provider_burden_raw: 500, provider_income_raw: 800, provider_income_retained_raw: 300,
-    explanation: "退还本次未履行的加购", status: "PENDING", refund_executed: false,
-    decisions: [{ account_id: 9, role: "BOSS", accepted: null, decided_at: null },
-      { account_id: 12, role: "PROVIDER", accepted: true, decided_at: "2026-11-24" }],
+    id: 8,
+    order_id: 7,
+    payment_id: 5,
+    case_id: 15,
+    addon_name: "独立加购",
+    amount_raw: 500,
+    provider_burden_raw: 500,
+    provider_income_retained_raw: 300,
+    explanation: "退还本次未履行的加购",
+    status: "PENDING",
+    refund_executed: false,
+    decisions: [
+      { account_id: 9, role: "BOSS", accepted: null, decided_at: null },
+      { account_id: 12, role: "PROVIDER", accepted: true, decided_at: "2026-11-24" },
+    ],
+    participants: [
+      { account_id: 12, share_plan: [{ segment_id: 101, basis: 800, refund_basis: 500, burden: 500 }] },
+    ],
   }
   const decision = { paymentId: 5, proposalId: 8, accepted: true }
-  const options = { storage, key: "this-store:boss:9:order7", orderId: 7, accountId: 9, role: "boss" as const, decision }
-  return { storage, values, proposal, decision, options }
+  const bossScopeKey = proposalScopeKey(proposalScope(proposal, "boss", 9))
+  const providerScopeKey = proposalScopeKey(proposalScope(proposal, "provider", 12))
+  const options = {
+    storage,
+    key: "this-store:boss:9:order7",
+    orderId: 7,
+    accountId: 9,
+    role: "boss" as const,
+    decision,
+    scopeKey: bossScopeKey,
+  }
+  return { storage, values, proposal, decision, bossScopeKey, providerScopeKey, options }
 }
 
 test("signs only the selected payment and proposal using the exact accepted payload", async () => {
-  const { storage, proposal, decision, options } = fixture()
+  const { storage, proposal, decision, bossScopeKey, options } = fixture()
   const path = addonRefundProposalPath(7, 5, 8)
   const calls: unknown[] = []
   const client = {
     async get<T>(url: string) {
       assert.equal(url, path)
-      assert.deepEqual(readAddonRefundDecision(storage, options.key), decision)
+      assert.deepEqual(readPendingAddonRefundDecision(storage, options.key), { ...decision, scopeKey: bossScopeKey })
       calls.push(["GET", url])
       return proposal as T
     },
     async post<T>(url: string, payload: unknown) {
       calls.push(["POST", url, payload])
-      proposal.decisions[0].accepted = true
+      proposal.decisions[0]!.accepted = true
+      proposal.status = "ACCEPTED"
       return proposal as T
     },
   }
   const result = await recordAddonRefundDecision({ ...options, client })
   assert.equal(result.refund_executed, false)
   assert.deepEqual(calls, [["GET", path], ["POST", path, { accepted: true }]])
-  assert.equal(readAddonRefundDecision(storage, options.key), null)
+  assert.equal(readPendingAddonRefundDecision(storage, options.key), null)
 })
 
 test("a lost successful response is recovered by reading the original own decision", async () => {
-  const { storage, proposal, decision, options } = fixture()
+  const { storage, proposal, decision, bossScopeKey, options } = fixture()
   let posts = 0
   const client = {
     async get<T>() { return proposal as T },
     async post<T>(): Promise<T> {
       posts++
-      proposal.decisions[0].accepted = true
+      proposal.decisions[0]!.accepted = true
       throw new Error("回包丢失")
     },
   }
   await assert.rejects(recordAddonRefundDecision({ ...options, client }), /回包丢失/)
-  assert.deepEqual(readAddonRefundDecision(storage, options.key), decision)
+  assert.deepEqual(readPendingAddonRefundDecision(storage, options.key), {
+    ...decision,
+    caseId: 15,
+    scopeKey: bossScopeKey,
+  })
   await recordAddonRefundDecision({ ...options, client })
   assert.equal(posts, 1)
-  assert.equal(readAddonRefundDecision(storage, options.key), null)
+  assert.equal(readPendingAddonRefundDecision(storage, options.key), null)
 })
 
 test("pending recovery keeps the original accepted value and target", async () => {
-  const { storage, decision, options } = fixture()
-  storage.setItem(options.key, JSON.stringify(decision))
+  const { storage, decision, bossScopeKey, options } = fixture()
+  const stored = { ...decision, scopeKey: bossScopeKey }
+  storage.setItem(options.key, JSON.stringify(stored))
   const client = {
     async get<T>(): Promise<T> { throw new Error("must not read another target") },
     async post<T>(): Promise<T> { throw new Error("must not reverse the decision") },
   }
-  await assert.rejects(recordAddonRefundDecision({ ...options, client, decision: { ...decision, accepted: false } }), /原方案和原决定/)
-  await assert.rejects(recordAddonRefundDecision({ ...options, client, decision: { ...decision, paymentId: 6 } }), /原方案和原决定/)
-  assert.deepEqual(readAddonRefundDecision(storage, options.key), decision)
+  await assert.rejects(recordAddonRefundDecision({ ...options, client, decision: { ...decision, accepted: false } }), /原付款、原方案和原决定/)
+  await assert.rejects(recordAddonRefundDecision({ ...options, client, decision: { ...decision, paymentId: 6 } }), /原付款、原方案和原决定/)
+  assert.deepEqual(readPendingAddonRefundDecision(storage, options.key), stored)
 })
 
 test("provider signs only their own decision and server errors preserve the original intent", async () => {
-  const { storage, proposal, decision, options } = fixture()
-  proposal.decisions[1].accepted = null
+  const { storage, proposal, decision, providerScopeKey, options } = fixture()
+  proposal.decisions[1]!.accepted = null
   const client = {
     async get<T>() { return proposal as T },
     async post<T>(path: string, payload: unknown): Promise<T> {
@@ -93,46 +124,63 @@ test("provider signs only their own decision and server errors preserve the orig
       throw new Error("加购退款金额已变化，请联系客服")
     },
   }
-  await assert.rejects(recordAddonRefundDecision({ ...options, role: "provider", accountId: 12,
-    decision: { ...decision, accepted: false }, client }), /金额已变化/)
-  assert.deepEqual(readAddonRefundDecision(storage, options.key), { ...decision, accepted: false })
+  await assert.rejects(recordAddonRefundDecision({
+    ...options,
+    role: "provider",
+    accountId: 12,
+    scopeKey: providerScopeKey,
+    decision: { ...decision, accepted: false },
+    client,
+  }), /金额已变化/)
+  assert.deepEqual(readPendingAddonRefundDecision(storage, options.key), {
+    ...decision,
+    accepted: false,
+    caseId: 15,
+    scopeKey: providerScopeKey,
+  })
   assert.throws(() => ownAddonRefundDecision(proposal, 13, "provider"), /本人确认记录/)
 })
 
 test("an unknown refund amount in the latest pending proposal keeps the original decision without posting", async () => {
-  const { proposal, storage, decision, options } = fixture()
+  const { proposal, storage, decision, bossScopeKey, options } = fixture()
   Object.assign(proposal, { amount_raw: null })
   let posts = 0
   const client = {
     async get<T>() { return proposal as T },
     async post<T>() {
       posts++
-      proposal.decisions[0].accepted = true
+      proposal.decisions[0]!.accepted = true
       return proposal as T
     },
   }
   await assert.rejects(recordAddonRefundDecision({ ...options, client }), /方案金额暂无法核对/)
   assert.equal(posts, 0)
-  assert.deepEqual(readAddonRefundDecision(storage, options.key), decision)
+  assert.deepEqual(readPendingAddonRefundDecision(storage, options.key), { ...decision, scopeKey: bossScopeKey })
 })
 
 test("a provider cannot sign when their latest burden or retained income is unknown", async () => {
   for (const field of ["provider_burden_raw", "provider_income_retained_raw"]) {
-    const { proposal, storage, decision, options } = fixture()
-    proposal.decisions[1].accepted = null
+    const { proposal, storage, decision, providerScopeKey, options } = fixture()
+    proposal.decisions[1]!.accepted = null
     Object.assign(proposal, { [field]: null })
     let posts = 0
     const client = {
       async get<T>() { return proposal as T },
       async post<T>() {
         posts++
-        proposal.decisions[1].accepted = true
+        proposal.decisions[1]!.accepted = true
         return proposal as T
       },
     }
-    await assert.rejects(recordAddonRefundDecision({ ...options, role: "provider", accountId: 12, client }), /方案金额暂无法核对/)
+    await assert.rejects(recordAddonRefundDecision({
+      ...options,
+      role: "provider",
+      accountId: 12,
+      scopeKey: providerScopeKey,
+      client,
+    }), /方案金额暂无法核对/)
     assert.equal(posts, 0)
-    assert.deepEqual(readAddonRefundDecision(storage, options.key), decision)
+    assert.deepEqual(readPendingAddonRefundDecision(storage, options.key), { ...decision, scopeKey: providerScopeKey })
   }
 })
 
@@ -143,51 +191,51 @@ test("missing or unknown own decision, wrong proposal and damaged stored intents
     if (variant === "wrong") proposal.payment_id = 6
     if (variant === "damaged") storage.setItem(options.key, "bad json")
     if (variant === "unknownStatus") Object.assign(proposal, { status: "UNKNOWN" })
-    if (variant === "unknownDecision") Object.assign(proposal.decisions[0], { accepted: undefined })
+    if (variant === "unknownDecision") Object.assign(proposal.decisions[0]!, { accepted: undefined })
     const client = {
       async get<T>() { return proposal as T },
       async post<T>(): Promise<T> { throw new Error("POST must not run") },
     }
     await assert.rejects(recordAddonRefundDecision({ ...options, client }), /本人确认记录|原加购退款方案|原确认凭证/)
-    assert.notEqual(readAddonRefundDecision(storage, options.key), null)
+    assert.notEqual(readPendingAddonRefundDecision(storage, options.key), null)
   }
 })
 
 test("an opposite decision recorded by another tab clears the obsolete local intent without posting", async () => {
-  const { proposal, storage, decision, options } = fixture()
+  const { proposal, storage, decision, bossScopeKey, options } = fixture()
   proposal.status = "REJECTED"
-  proposal.decisions[0].accepted = false
+  proposal.decisions[0]!.accepted = false
   Object.assign(proposal, { amount_raw: null })
-  storage.setItem(options.key, JSON.stringify(decision))
+  storage.setItem(options.key, JSON.stringify({ ...decision, scopeKey: bossScopeKey }))
   const client = {
     async get<T>() { return proposal as T },
     async post<T>(): Promise<T> { throw new Error("must not repeat an opposite recorded decision") },
   }
   await assert.rejects(recordAddonRefundDecision({ ...options, client }), /本人已记录相反决定/)
-  assert.equal(readAddonRefundDecision(storage, options.key), null)
-  assert.equal(proposal.decisions[0].accepted, false)
+  assert.equal(readPendingAddonRefundDecision(storage, options.key), null)
+  assert.equal(proposal.decisions[0]!.accepted, false)
 })
 
 test("a terminated proposal with no own decision clears the obsolete intent without posting", async () => {
   for (const status of ["ACCEPTED", "REJECTED", "SUPERSEDED"] as const) {
-    const { proposal, storage, decision, options } = fixture()
+    const { proposal, storage, decision, bossScopeKey, options } = fixture()
     proposal.status = status
     Object.assign(proposal, { amount_raw: null })
-    storage.setItem(options.key, JSON.stringify(decision))
+    storage.setItem(options.key, JSON.stringify({ ...decision, scopeKey: bossScopeKey }))
     const client = {
       async get<T>() { return proposal as T },
       async post<T>(): Promise<T> { throw new Error("must not post to a terminated proposal") },
     }
     await assert.rejects(recordAddonRefundDecision({ ...options, client }), /方案已结束或被替换/)
-    assert.equal(readAddonRefundDecision(storage, options.key), null)
-    assert.equal(proposal.decisions[0].accepted, null)
+    assert.equal(readPendingAddonRefundDecision(storage, options.key), null)
+    assert.equal(proposal.decisions[0]!.accepted, null)
   }
 })
 
 test("a recorded refusal is read back without changing to agreement or executing a refund", async () => {
   const { proposal, options } = fixture()
   proposal.status = "REJECTED"
-  proposal.decisions[0].accepted = false
+  proposal.decisions[0]!.accepted = false
   Object.assign(proposal, { amount_raw: null })
   const client = {
     async get<T>() { return proposal as T },
@@ -223,7 +271,7 @@ test("discovery stays lightweight and a failed historical detail does not preven
   await assert.rejects(loadAddonRefundProposal(client, 7, 4, 6, 9, "boss"), /历史付款方案已结束/)
   assert.equal((await loadAddonRefundProposal(client, 7, 5, 8, 9, "boss")).id, 8)
   assert.deepEqual(calls, [discovery, oldPath, currentPath])
-  assert.equal(listed[0].status, "PENDING")
+  assert.equal(listed[0]?.status, "PENDING")
 })
 
 test("selected detail always uses the new order, target and account scope", async () => {
@@ -232,7 +280,7 @@ test("selected detail always uses the new order, target and account scope", asyn
   const client = {
     async get<T>(path: string): Promise<T> {
       calls.push(path)
-      return { ...proposal, id: 20, payment_id: 12,
+      return { ...proposal, id: 20, order_id: 19, payment_id: 12,
         decisions: [{ account_id: 22, role: "PROVIDER", accepted: null, decided_at: null }] } as T
     },
   }

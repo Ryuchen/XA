@@ -6,28 +6,24 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from stores.db import transaction
 
+from common.canonical_json import digest
+
 
 class PendingHoldObservation(ValidationError):
     """The locked worker may be able to complete the commit evidence."""
 
 
 def case_snapshot(case):
-    import hashlib
-    import json
-    body = json.dumps(case.history, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     return {'id': case.pk, 'status': case.status, 'created_at': case.created_at.isoformat(),
         'resolved_at': case.resolved_at.isoformat() if case.resolved_at else None,
         'operator_id': case.operator_id, 'scope': case.affected_provider_account_ids,
-        'history_sha256': hashlib.sha256(body.encode('utf-8')).hexdigest()}
+        'history_sha256': digest(case.history, ascii_safe=False)}
 
 
 def episode_snapshot(case, entry):
     """Keep the observed closed episode stable when the case is reopened."""
-    import hashlib
-    import json
-    body = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     return {'id': case.pk, 'episode': entry.get('created_at'),
-            'entry_sha256': hashlib.sha256(body.encode('utf-8')).hexdigest()}
+            'entry_sha256': digest(entry, ascii_safe=False)}
 
 
 def _episode_applies(entry, account_id):

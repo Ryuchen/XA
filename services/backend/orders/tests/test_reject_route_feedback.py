@@ -15,6 +15,8 @@ from wallet.models import SystemConfig, Wallet
                    WECOM_DISPATCH_ENABLED=False, CELERY_TASK_ALWAYS_EAGER=False)
 class RejectRouteFeedbackTest(APITransactionTestCase):
     def setUp(self):
+        from engagement.services import config as membership_config
+        membership_config()
         self.boss = make_user()
         self.staff = make_console_user(['order:view', 'order:dispatch'])
         self.provider = make_provider()

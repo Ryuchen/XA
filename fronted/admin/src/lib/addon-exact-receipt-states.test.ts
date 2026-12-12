@@ -7,7 +7,7 @@ const target = { orderId: 3, paymentId: 8, caseId: 12, caseRequestId: "case-1", 
 const exact = { order_id: 3, payment_id: 8, proposal_id: 50, case_id: 12, case_request_id: "case-1", refund_executed: true,
   execution_receipt: { refund_id: 60, buyer_transaction_id: 70, amount_raw: 500, executed_at: "2026-11-25T10:00:00Z" } }
 
-test("精确回执状态矩阵：已验证、未执行、未知和异常均不附带执行资格", () => {
+void test("精确回执状态矩阵：已验证、未执行、未知和异常均不附带执行资格", () => {
   const verified = lookupExactAddonReceipt(exact, 50, target, undefined)
   assert.equal(verified.status, "verified")
   assert.equal("execution_available" in verified, false)
@@ -25,6 +25,6 @@ test("精确回执状态矩阵：已验证、未执行、未知和异常均不�
   }
 })
 
-test("空响应不能由精确回执校验器推断为未执行，页面须单独显示空状态", () => {
+void test("空响应不能由精确回执校验器推断为未执行，页面须单独显示空状态", () => {
   assert.throws(() => lookupExactAddonReceipt(null as unknown as Record<string, unknown>, 50, target, undefined), /凭证|范围|核对/)
 })

@@ -7,7 +7,9 @@ or order state and must be called with verified payment/participant snapshots.
 from dataclasses import dataclass
 from typing import Mapping
 
-COIN_UNIT = 10
+from wallet.money import LEGACY_COIN_UNITS
+
+COIN_UNIT = LEGACY_COIN_UNITS
 
 
 class RefundCalculationError(ValueError):

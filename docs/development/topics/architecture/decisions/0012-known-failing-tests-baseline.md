@@ -4,6 +4,10 @@
 - 日期：2026-12-08
 - 关联：`scripts/check_test_baseline.py`、`scripts/known-failing-tests.txt`、`.github/workflows/ci.yml`
 
+## 2026-12-12 更新
+
+空库迁移用例已补齐会员规则与钱包前置条件，迁移检查恢复为必须通过。SQLite 仍按原名单拦截新增失败，同时核对进程退出码、发现及执行数量、失败明细和汇总。日常 MySQL 专项与手动诊断见[测试说明](../../../10-测试发布与回滚.md#github-actions)。下文保留最初的决定。
+
 ## 背景
 
 CI 合进来之后暴露出一件事：`config.test_settings` 的全量套件里有 778 个失败 + 331 个错误，

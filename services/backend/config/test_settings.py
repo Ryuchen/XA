@@ -1,6 +1,11 @@
 from .settings import *  # noqa: F403
-from .test_isolation import (in_memory_channel_backend, in_memory_channel_layers,
-                              sqlite_memory_databases)
+from .test_isolation import (
+    fast_migration_modules,
+    in_memory_celery_settings,
+    in_memory_channel_backend,
+    in_memory_channel_layers,
+    sqlite_memory_databases,
+)
 
 
 # 显式钉死安全基线相关配置，避免测试环境被 config.checks 的生产 fail-fast 打死：
@@ -28,8 +33,7 @@ STORE_DATABASE_ALIASES = ()
 # 生产 settings 的 Redis 后端，任何打开门店 Channel 的用例都会去连 Redis。
 STORE_CHANNEL_LAYER = in_memory_channel_backend()
 CHANNEL_LAYERS = in_memory_channel_layers()
-CELERY_BROKER_URL = 'memory://'
-CELERY_RESULT_BACKEND = 'cache+memory://'
+globals().update(in_memory_celery_settings())
 LICENSE_NOTICE_DISPATCH_ENABLED = False
 LICENSE_ACCOUNT_ADMISSION_ENABLED = False
 LICENSE_BENEFIT_ENFORCEMENT_ENABLED = False
@@ -55,25 +59,7 @@ REST_FRAMEWORK = {
 
 # Fast unit tests sync current local-app models. Migration and MySQL settings
 # separately exercise the complete migration chain against an empty database.
-MIGRATION_MODULES = {
-    app: None
-    for app in (
-        'announcements',
-        'audition',
-        'banners',
-        'chat',
-        'club_accounts',
-        'console',
-        'coupons',
-        'orders',
-        'promotions',
-        'site_messages',
-        'support',
-        'users',
-        'wallet',
-        'engagement',
-    )
-}
+MIGRATION_MODULES = fast_migration_modules()
 
 # Most historical API tests use DRF's force_authenticate(CustomUser).  Keep
 # that fixture style working while production accepts business-account JWTs

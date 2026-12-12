@@ -1,7 +1,7 @@
-from config.test_isolation import in_memory_channel_backend, store_channel_layers, store_isolated_cache
 """Real MySQL tenant regression for local Docker and the historical preview."""
-from copy import deepcopy
 import os
+
+from config.test_isolation import clone_mysql_databases, store_isolation_settings
 
 if os.environ.get('XA_DOCKER_MYSQL_TESTS') == '1':
     from .container_test_settings import *  # noqa: F403
@@ -18,17 +18,11 @@ else:
 
     _schemas = {'default': 'xa_test_stores_a_20261104', 'store_b': 'xa_test_stores_b_20261104'}
 
-_template = DATABASES['default']  # noqa: F405
-DATABASES = {alias: deepcopy(_template) for alias in _schemas}
-for _alias, _name in _schemas.items():
-    DATABASES[_alias]['NAME'] = _name
-    DATABASES[_alias]['TEST']['NAME'] = f'test_{_name}'
-
-DATABASE_ROUTERS = ['stores.router.StoreRouter']
-STORE_DATABASE_ALIASES = tuple(alias for alias in _schemas if alias != 'default')
-STORE_CHANNEL_LAYER = in_memory_channel_backend()
-CHANNEL_LAYERS = store_channel_layers()
-CACHES = store_isolated_cache()
+DATABASES = clone_mysql_databases(DATABASES['default'], _schemas)  # noqa: F405
+globals().update(
+    store_isolation_settings(
+        tuple(alias for alias in _schemas if alias != 'default'),
+        disable_external_webhooks=False,
+    )
+)
 LOGIN_OTP_REQUIRED = False
-LEGACY_FORCE_AUTH_COMPAT = False
-CELERY_TASK_ALWAYS_EAGER = False

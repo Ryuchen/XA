@@ -9,6 +9,7 @@ export declare const COIN_UNIT: 10;
 export declare const HUNDREDTH_COIN_UNIT: 100;
 export type CoinUnitsPerCoin = typeof COIN_UNIT | typeof HUNDREDTH_COIN_UNIT;
 export declare const RMB_TO_COIN_RATE: number;
+export declare const LEGACY_AMOUNT_LIMIT: 2147483647;
 export declare function parseCoinAmount(coins: string, units?: CoinUnitsPerCoin): number;
 /** 人民币元文本转人民币分；仅接受非负、最多两位小数，非法或不安全整数返回 0。 */
 export declare function parseRmbFen(yuan: number | string | null | undefined): number;

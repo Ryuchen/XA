@@ -10,7 +10,7 @@ import {
   useLocation,
   useNavigate,
 } from "react-router"
-import { clearSession, useRealtime, updateProfile } from "@xa/shared"
+import { clearSession, useRealtime, updateProfile, type SessionUser } from "@xa/shared"
 import { ChevronDown, ChevronRight, CircleHelp, LogOut, Moon, ShieldCheck, Sun } from "@/components/ui/icons"
 import { Button } from "@/components/ui/button"
 import {
@@ -272,7 +272,7 @@ function AdminApplication() {
   }, [dark])
   const profile = useLoad(async () => {
     if (!auth.token) return null
-    const value = (await request({ url: "/auth/profile" })).data
+    const value = (await request<Partial<SessionUser>>({ url: "/auth/profile" })).data
     updateProfile("admin", value)
     return value
   }, [auth.token ? auth.revision : "signed-out"])
@@ -361,7 +361,7 @@ function AdminApplication() {
   const openQuickDispatch = () => {
     const params = new URLSearchParams(location.search)
     params.set("dispatch", "quick")
-    navigate({ pathname: "/orders", search: `?${params.toString()}` })
+    void navigate({ pathname: "/orders", search: `?${params.toString()}` })
   }
   return (
     <div
@@ -545,7 +545,7 @@ function AdminApplication() {
               onClick={() => {
                 clearSession("admin")
                 setLogoutOpen(false)
-                navigate("/login")
+                void navigate("/login")
               }}
             >
               确认退出

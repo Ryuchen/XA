@@ -2,14 +2,21 @@ import { useSyncExternalStore } from "react";
 import { DEFAULT_STORE_SLUG, bindAdminStore, clearAdminStore, getStoreSlug, isAdminEntry, storeStorageKey, validStoreSlug } from "./store.ts";
 
 export type Role = "admin" | "boss" | "provider";
+export interface SessionUserRole {
+  id?: string | number;
+  code?: string;
+  name?: string;
+  [key: string]: unknown;
+}
 export interface SessionUser {
   id: string | number;
   username?: string;
   nickname?: string;
   role?: string;
+  roles?: SessionUserRole[];
   permissions?: string[];
   is_superuser?: boolean;
-  [key: string]: any;
+  [key: string]: unknown;
 }
 export interface Session {
   token: string;

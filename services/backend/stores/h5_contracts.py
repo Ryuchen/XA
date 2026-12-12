@@ -1,7 +1,5 @@
 """One store's H5 contract, offline payment verification, and time-based entitlement."""
 
-import hashlib
-import json
 import re
 from collections.abc import Mapping
 from datetime import timezone as utc_timezone
@@ -12,6 +10,8 @@ from django.utils import timezone
 from django.utils.connection import ConnectionDoesNotExist
 from django.utils.dateparse import parse_datetime
 from rest_framework.exceptions import APIException
+
+from common.canonical_json import digest
 
 from .context import store_context
 from .guarantee import MAX_FEN, GuaranteeError, _evidence
@@ -76,8 +76,7 @@ def _proof(data):
 
 
 def _fingerprint(action, terms):
-    body = json.dumps([action, terms], sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-    return hashlib.sha256(body.encode()).hexdigest()
+    return digest([action, terms], ascii_safe=False)
 
 
 def platform_store(store_slug, *, lock=False):

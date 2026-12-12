@@ -1,4 +1,5 @@
 import { request, type ApiResult, type PageResult } from "./request"
+import type { Row } from "@/components/business"
 
 /** 通用 CRUD 工厂：对应后端 DRF ViewSet 的 RESTful 路由。 */
 export function createCrudApi<T = any>(resource: string) {
@@ -75,9 +76,9 @@ export const withdrawApi = createCrudApi("withdrawals")
 export const walletApi = createCrudApi("wallets")
 export const passPurchaseApi = createCrudApi("pass-purchases")
 export const providerPassConfigApi = {
-  get: () => request({ url: "/config/provider-pass", method: "get" }),
+  get: () => request<Row>({ url: "/config/provider-pass", method: "get" }),
   update: (data: Record<string, any>) =>
-    request({ url: "/config/provider-pass", method: "put", data }),
+    request<Row>({ url: "/config/provider-pass", method: "put", data }),
 }
 export const transactionApi = createCrudApi("transactions")
 export const couponApi = {
@@ -139,16 +140,16 @@ export const auditApi = createCrudApi("audit-logs")
 
 export const dashboardApi = {
   stats: (silent = false) =>
-    request({ url: "/dashboard/stats", method: "get", silent }),
+    request<Row>({ url: "/dashboard/stats", method: "get", silent }),
 }
 
 export const playerDashboardApi = {
   stats: (params?: Record<string, any>, silent = false) =>
-    request({ url: "/dashboard/player", method: "get", params, silent }),
+    request<Row>({ url: "/dashboard/player", method: "get", params, silent }),
 }
 
 export const permissionApi = {
-  tree: () => request({ url: "/permissions", method: "get" }),
+  tree: () => request<Row[]>({ url: "/permissions", method: "get" }),
 }
 
 export const commissionApi = {
@@ -195,14 +196,14 @@ export const withdrawConfigApi = {
 }
 
 export const checkinConfigApi = {
-  get: () => request({ url: "/config/checkin", method: "get" }),
+  get: () => request<Row>({ url: "/config/checkin", method: "get" }),
   update: (data: Record<string, any>) =>
-    request({ url: "/config/checkin", method: "put", data }),
+    request<Row>({ url: "/config/checkin", method: "put", data }),
 }
 
 export const chatApi = {
   list: (params?: Record<string, any>) =>
-    request<PageResult>({ url: "/chat-sessions/", method: "get", params }),
+    request<PageResult<Row>>({ url: "/chat-sessions/", method: "get", params }),
   detail: (id: number) =>
     request<any>({ url: `/chat-sessions/${id}/`, method: "get", silent: true }),
   messages: (id: number | string, params?: { cursor: 1; before_id?: number }) =>

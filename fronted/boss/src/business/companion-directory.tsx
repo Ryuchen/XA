@@ -4,7 +4,7 @@ import { AlertCircle, AudioLines, CircleOff, LoaderCircle, MapPin, Play, Refresh
 import { coinUnit, useCurrentStore } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Skeleton } from "@/components/ui/skeleton"
+import { Skeleton } from "@xa/shared/ui"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Image, money, rows, type Row } from "./ui"
 import { formatProviderName, ProviderName } from "./provider-name"

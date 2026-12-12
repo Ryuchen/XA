@@ -20,7 +20,14 @@ RULES_KEYS = (MIN_WITHDRAW_AMOUNT_KEY, WITHDRAW_TAX_RATE_KEY, BALANCE_THRESHOLD_
 def lock_withdraw_rules():
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError('提现配置锁须在事务内使用')
-    SystemConfig.objects.get_or_create(key=LOCK_KEY, defaults={'value': '', 'remark': '提现配置并发锁'})
+    # get_or_create's locking fallback can deadlock two first withdrawals on an
+    # absent unique key. Only insert (ignoring a concurrent winner) when a plain
+    # read misses: INSERT IGNORE on an existing key takes a shared lock, and two
+    # shared holders both upgrading to FOR UPDATE would deadlock every time.
+    if not SystemConfig.objects.filter(key=LOCK_KEY).exists():
+        SystemConfig.objects.bulk_create(
+            [SystemConfig(key=LOCK_KEY, value='', remark='提现配置并发锁')], ignore_conflicts=True,
+        )
     return SystemConfig.objects.select_for_update().get(key=LOCK_KEY)
 
 

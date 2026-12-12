@@ -38,6 +38,8 @@ def prepare_checkout():
 @override_settings(LEGACY_FORCE_AUTH_COMPAT=False)
 class OrderRequestResolutionTest(APITestCase):
     def setUp(self):
+        from engagement.services import config as membership_config
+        membership_config()
         self.boss, self.account, self.checkout = prepare_checkout()
         token, _ = issue_account_tokens(self.account)
         self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + token)

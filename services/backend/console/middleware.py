@@ -6,6 +6,8 @@
 import hashlib
 import json
 
+from common.canonical_json import digest
+
 from .models import AdminAuditLog
 from .permissions import is_console_account
 
@@ -21,10 +23,9 @@ MAX_BODY_CHARS = 4000
 
 
 def _content_sha256(value):
-    content = value if isinstance(value, str) else json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(',', ':'),
-    )
-    return hashlib.sha256(content.encode('utf-8')).hexdigest()
+    if isinstance(value, str):
+        return hashlib.sha256(value.encode('utf-8')).hexdigest()
+    return digest(value, ascii_safe=False)
 
 
 def _mask(value):

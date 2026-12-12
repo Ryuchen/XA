@@ -7,7 +7,7 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
-} from "@/components/ui/card"
+} from "@xa/shared/ui"
 import { Switch } from "@/components/ui/switch"
 import { Input } from "@/components/ui/input"
 import { Field, type Row } from "@/components/business"

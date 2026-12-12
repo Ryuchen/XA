@@ -5,7 +5,7 @@ import { formatDateTime } from "@/lib/format"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import { Label } from "@xa/shared/ui"
 import { DataTable, Feedback, Pagination, Status, useLoad } from "@/components/business"
 
 const receipts = "/wallets/wechat-recharge-receipts/"

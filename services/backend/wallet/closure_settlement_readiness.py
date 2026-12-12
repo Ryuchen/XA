@@ -1,8 +1,6 @@
 """Read-only, store-local E3 funds preflight; never a finalization grant."""
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from collections import defaultdict
 
@@ -11,6 +9,7 @@ from django.db import DatabaseError, InterfaceError
 from django.utils import timezone
 
 from club_accounts.models import ClubAccount
+from common.canonical_json import digest
 from engagement.models import PointFundingLot
 from stores.context import store_context
 from stores.db import transaction
@@ -52,8 +51,7 @@ def _blocker(code, *, case=None, account_id=None, business_cycle=None):
 
 
 def _digest(value):
-    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
-    return hashlib.sha256(raw).hexdigest()
+    return digest(value, ascii_safe=False)
 
 
 def _read_failure(store):

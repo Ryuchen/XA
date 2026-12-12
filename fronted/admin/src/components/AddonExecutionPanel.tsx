@@ -3,7 +3,7 @@ import { coinUnit, getStoreSlug } from "@xa/shared"
 import { errorMessage, request } from "@/api/request"
 import { Feedback, type Row } from "@/components/business"
 import { Button } from "@/components/ui/button"
-import { Label } from "@/components/ui/label"
+import { Label } from "@xa/shared/ui"
 import { Input } from "@/components/ui/input"
 import { useAdminAuth } from "@/lib/auth"
 import { amountToXaCoin, formatDateTime } from "@/lib/format"
@@ -74,7 +74,7 @@ export default function AddonExecutionPanel({ target, history, proposals, loadin
   target: AddonProposalTarget; history?: unknown; proposals: Row[] | null; loading: boolean; readError?: string; blocked: boolean; onLoaded: (rows: Row[]) => void
 }) {
   const auth = useAdminAuth()
-  const key = `xa:store:${getStoreSlug()}:admin:addon-execute:${auth.profile.id}:${target.orderId}:${target.paymentId}:${target.caseId}`
+  const key = `xa:store:${getStoreSlug()}:admin:addon-execute:${auth.profile?.id}:${target.orderId}:${target.paymentId}:${target.caseId}`
   const [restored] = useState(() => {
     try { return { intent: parseAddonExecution(sessionStorage.getItem(key), target), error: "" } }
     catch (cause) { return { intent: null, error: errorMessage(cause) } }
@@ -112,15 +112,15 @@ export default function AddonExecutionPanel({ target, history, proposals, loadin
     setReadState(pending || checkOnly ? "loading" : "idle")
     const endpoint = `/orders/${current.target.orderId}/addons/payments/${current.target.paymentId}/refund-proposals/`
     const read = async () => {
-      const rows = (await request({ url: endpoint })).data
+      const rows = (await request<Row[]>({ url: endpoint })).data
       if (Array.isArray(rows)) onLoaded(rows)
       return rows
     }
-    const readExact = async () => (await request({ url: `${endpoint}${current.proposalId}/execution-receipt/` })).data
+    const readExact = async () => (await request<Row>({ url: `${endpoint}${current.proposalId}/execution-receipt/` })).data
     try {
       const io = { read, readExact, clear,
         save: (value: AddonExecutionIntent) => { try { sessionStorage.setItem(key, JSON.stringify(value)) } catch { throw new Error("无法保存原方案执行凭证，请检查浏览器存储后重试。") }; setPending(value) },
-        send: async (value: AddonExecutionIntent) => (await request({ url: `${endpoint}${value.proposalId}/execute/`, method: "POST", data: {} })).data }
+        send: async (value: AddonExecutionIntent) => (await request<Row>({ url: `${endpoint}${value.proposalId}/execute/`, method: "POST", data: {} })).data }
       let value: Row
       if (checkOnly || pending) {
         const outcome = checkOnly ? await checkExactAddonExecution(current, io) : await resumeAddonExecution(current, io)

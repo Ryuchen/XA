@@ -2,13 +2,13 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone as dt_timezone
 import hashlib
-import json
 from itertools import islice
 
 from django.conf import settings
 from django.db import DatabaseError
 from django.db.models import Q
 from stores.db import connection, transaction
+from common.canonical_json import canonical_json
 from club_accounts.models import ClubAccount
 from club_accounts.provider_lifecycle import ProviderLifecycleError
 from users.models import EscortProfile
@@ -229,7 +229,7 @@ def _payload(kind, payload, actor_id):
         value = next(iter(payload.values()))
         if type(value) is not int or value <= 0 or (kind == 'INVITE' and value == actor_id):
             raise ValueError('登记对象无效')
-    return json.dumps({'kind': kind, 'payload': payload}, ensure_ascii=True, sort_keys=True, separators=(',', ':'))
+    return canonical_json({'kind': kind, 'payload': payload})
 
 
 def _lock_round(round_id):

@@ -103,7 +103,7 @@ export default function DispatchDialog({
       const selected = fundingEnabled && fundingUnits
         ? serviceFundingSelection(form.giftBalance, form.compensationBalance, fundingUnits) : undefined
       const data = (
-        await request({
+        await request<Row>({
           url: "/orders/dispatch-quote/",
           params: {
             customer_id: form.customer_id,

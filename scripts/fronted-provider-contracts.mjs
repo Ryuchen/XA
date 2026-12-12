@@ -137,12 +137,14 @@ async function run(key, data, family) {
     const teammates = rows(await client.get(`/orders/orders/${data.orderId}/teammates/`));
     const partner = teammates.find(row => (row.nickname || row.display_name || '').includes(data.partnerName));
     assert.ok(partner, 'the actual teammate is eligible');
-    await lost(client, `/orders/orders/${data.orderId}/grab/`, { team_size: 2, partner_id: partner.id }, pool);
+    await lost(client, `/orders/orders/${data.orderId}/grab/`,
+      { team_size: 2, partner_id: partner.id, ...(data.recordingId ? { recording_id: data.recordingId } : {}) }, pool);
     let bossOrder = await raw(data.bossToken, `/orders/orders/${data.orderId}/`);
     assert.equal(bossOrder.applications.length, 1); assert.equal(bossOrder.applications[0].ready, false);
     const application = bossOrder.applications[0];
     const partnerClient = login(data.partnerToken);
-    await lost(partnerClient, `/orders/orders/${data.orderId}/applications/${application.id}/action/`, { action: 'CONFIRM_TEAM' }, pool);
+    await lost(partnerClient, `/orders/orders/${data.orderId}/applications/${application.id}/action/`,
+      { action: 'CONFIRM_TEAM', ...(data.partnerRecordingId ? { recording_id: data.partnerRecordingId } : {}) }, pool);
     bossOrder = await raw(data.bossToken, `/orders/orders/${data.orderId}/`);
     assert.equal(bossOrder.applications.length, 1); assert.equal(bossOrder.applications[0].ready, true);
     const selected = await raw(data.bossToken, `/orders/orders/${data.orderId}/applications/${application.id}/select/`, 'POST', {});
@@ -173,9 +175,12 @@ async function run(key, data, family) {
     const path = `/orders/orders/${data.orderId}/applications/${data.applicationId}/mine/`;
     const action = `/orders/orders/${data.orderId}/applications/${data.applicationId}/action/`;
     if (key === 'XA_TEAM_DETAIL_LOST_HTTP' || key === 'XA_TEAM_DETAIL_WITHDRAW_LOST_HTTP') {
-      await lost(client, action, { action: key.includes('WITHDRAW') ? 'WITHDRAW' : 'CONFIRM_TEAM' }, () => client.get(path));
+      const withdraw = key.includes('WITHDRAW');
+      await lost(client, action,
+        { action: withdraw ? 'WITHDRAW' : 'CONFIRM_TEAM', ...(!withdraw && data.recordingId ? { recording_id: data.recordingId } : {}) },
+        () => client.get(path));
       const current = await client.get(path);
-      if (key.includes('WITHDRAW')) assert.equal(current.application.status, 'WITHDRAWN');
+      if (withdraw) assert.equal(current.application.status, 'WITHDRAWN');
       else assert.equal(current.application.partner_confirmed, true);
       assert.equal(current.can_confirm, false); return;
     }

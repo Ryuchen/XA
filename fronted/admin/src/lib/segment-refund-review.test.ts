@@ -3,7 +3,7 @@ import test from "node:test"
 import { amountToXaCoin } from "./format"
 import { matchesSegmentRefundPreview, segmentRefundPreviewBody, segmentRefundPreviewUnits } from "./segment-refund-review"
 
-test("普通逐段试算按服务端确认的账本单位提交整店币", () => {
+void test("普通逐段试算按服务端确认的账本单位提交整店币", () => {
   assert.equal(segmentRefundPreviewUnits({ segment_refund_preview: {kind: "ORDINARY", coin_units_per_coin: 100} }), 100)
   assert.equal(segmentRefundPreviewUnits({ segment_refund_preview: {kind: "ORDINARY", coin_units_per_coin: 10} }), 10)
   assert.equal(segmentRefundPreviewUnits({ segment_refund_preview: {kind: "POINTS", coin_units_per_coin: 10} }), null)
@@ -18,7 +18,7 @@ test("普通逐段试算按服务端确认的账本单位提交整店币", () =>
   }
 })
 
-test("逐段试算校验原值和只读边界后才向下取整展示", () => {
+void test("逐段试算校验原值和只读边界后才向下取整展示", () => {
   const request = segmentRefundPreviewBody("600", 100, [42])
   const quote = {order_id: 19, refund_amount: 60000, coin_units_per_coin: 100, executable: false,
     candidates: [{account_id: 42, original_share: 60000}], scope: [42], scope_locked: false,

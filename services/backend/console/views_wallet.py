@@ -12,6 +12,7 @@ from club_accounts.provider_lifecycle import (
     provider_membership_current,
 )
 from common.api_envelope import error_response, error_from_status
+from common.logging_utils import log_money_event, new_trace_id
 from console.catalog_write_lock import lock_catalog
 from console.models import AdminAuditLog
 from console.payroll_event_barrier import lock_payment_refund_events
@@ -726,6 +727,14 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
         except RechargeReplayError as exc:
             return error_from_status(409, str(exc))
         if prior:
+            log_money_event(
+                "wallet.recharge.duplicate",
+                account_id=request.account.pk,
+                amount=prior.amount,
+                trace_id=new_trace_id(),
+                idempotent_hit=True,
+                reason="收款流水号已入账，恢复原充值结果",
+            )
             return replay_response(prior)
 
         # 原成功回执已在上方恢复；从这里开始才属于新增充值。
@@ -805,6 +814,14 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
                 except RechargeReplayError as exc:
                     return error_from_status(409, str(exc))
                 if prior:
+                    log_money_event(
+                        "wallet.recharge.duplicate",
+                        account_id=request.account.pk,
+                        amount=prior.amount,
+                        trace_id=new_trace_id(),
+                        idempotent_hit=True,
+                        reason="收款流水号已入账，恢复原充值结果",
+                    )
                     return replay_response(prior)
                 raise
             if getattr(settings, "PAYROLL_EVENT_BARRIER_INTEGRATION_ENABLED", False):
@@ -817,6 +834,14 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             except RechargeReplayError as exc:
                 return error_from_status(409, str(exc))
             if prior:
+                log_money_event(
+                    "wallet.recharge.duplicate",
+                    account_id=request.account.pk,
+                    amount=prior.amount,
+                    trace_id=new_trace_id(),
+                    idempotent_hit=True,
+                    reason="收款流水号已入账，恢复原充值结果",
+                )
                 return replay_response(prior)
             if (
                 trade_no
@@ -939,6 +964,20 @@ class WalletViewSet(WalletBookReadViewSetMixin, ReadOnlyModelViewSet):
             record_recharge(record)
             save_recharge_receipt(request.account, key, request_fingerprint, record)
             transaction.on_commit(lambda: notify_wallet_update(wallet))
+            log_values = dict(
+                account_id=record.account_id,
+                user_id=record.user_id,
+                tx_type=Transaction.TxType.TOPUP,
+                amount=record.amount,
+                coin_units_per_coin=units,
+                balance_before=record.recharge_tx.balance_before,
+                balance_after=record.recharge_tx.balance_after,
+                trace_id=new_trace_id(),
+                request_id=normalize_request_id(key),
+                operator_id=request.account.pk,
+                reason="企微客服充值",
+            )
+            transaction.on_commit(lambda: log_money_event("wallet.recharge", **log_values), robust=True)
             # Bind the notice to this recharge's membership and currency.
             # A delayed callback must not deliver an old recharge to a boss
             # who has since left and rejoined the store.

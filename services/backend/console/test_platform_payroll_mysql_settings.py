@@ -1,9 +1,11 @@
 """Only the per-run loopback MySQL container is admitted by these test settings."""
 import os
 import re
+
 from django.core.exceptions import ImproperlyConfigured
+
 from config.migration_test_settings import *  # noqa: F403
-from config.test_isolation import in_memory_channel_backend, store_channel_layers, store_isolated_cache
+from config.test_isolation import mysql_test_databases, store_isolation_settings
 
 _run = os.environ.get('XA_PLATFORM_PAYROLL_MYSQL_RUN', '')
 _port = os.environ.get('XA_PLATFORM_PAYROLL_MYSQL_PORT', '')
@@ -14,19 +16,11 @@ if os.environ.get('DJANGO_SETTINGS_MODULE') == 'console.test_platform_payroll_my
         or not re.fullmatch(r'[0-9a-f]{12}', _run)
         or not _port.isdigit() or not 1024 <= int(_port) <= 65535):
     raise ImproperlyConfigured('平台工资测试仅允许随机隔离 MySQL')
-DATABASES = {}
-for _alias, _suffix in (('default', 'a'), ('store_b', 'b')):
-    _name = f'xa_test_payroll_{_run}_{_suffix}'
-    DATABASES[_alias] = {'ENGINE': 'django.db.backends.mysql', 'NAME': _name, 'USER': 'xa_test_payroll',
-        'PASSWORD': 'payroll-isolated-user', 'HOST': '127.0.0.1', 'PORT': _port,
-        'OPTIONS': {'charset': 'utf8mb4', 'isolation_level': 'read committed'},
-        'TEST': {'NAME': f'test_{_name}', 'CHARSET': 'utf8mb4'}}
-DATABASE_ROUTERS = ['stores.router.StoreRouter']
-STORE_DATABASE_ALIASES = ('store_b',)
-STORE_CHANNEL_LAYER = in_memory_channel_backend()
-CHANNEL_LAYERS = store_channel_layers()
-CACHES = store_isolated_cache()
-LEGACY_FORCE_AUTH_COMPAT = False
-CELERY_TASK_ALWAYS_EAGER = False
-KOOK_ENABLED = False
-WECOM_DISPATCH_ENABLED = False
+DATABASES = mysql_test_databases(
+    {'default': f'xa_test_payroll_{_run}_a', 'store_b': f'xa_test_payroll_{_run}_b'},
+    user='xa_test_payroll',
+    password='payroll-isolated-user',
+    host='127.0.0.1',
+    port=_port,
+)
+globals().update(store_isolation_settings(('store_b',)))

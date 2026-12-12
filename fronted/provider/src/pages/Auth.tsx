@@ -188,7 +188,7 @@ export function LoginPage() {
       return
     }
     persistSession("provider", data)
-    navigate(destination, { replace: true })
+    void navigate(destination, { replace: true })
   }
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -961,7 +961,7 @@ export function AuditionPage() {
     event.preventDefault()
     const currentView = guardView()
     if (!session.token) {
-      navigate(
+      void navigate(
         `/login?redirect=${encodeURIComponent(`/audition?token=${encodeURIComponent(token)}&role=provider`)}`
       )
       return

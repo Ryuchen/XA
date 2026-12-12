@@ -1,9 +1,9 @@
 """Project paid customer cancellation notices from the committed refund."""
 from django.conf import settings
 from django.db.models import Q
-from django.utils import timezone
-from stores.db import transaction
 from wallet.money import COIN_HUNDREDTHS, LEGACY_COIN_UNITS, convert_coin_units
+
+from .delivery import DeliveryDecision, account_matches_cycle, deliver_intent, record_intent
 
 
 def enabled():
@@ -38,15 +38,18 @@ def prepare(order, *, refund, receipt=None, review_audit=None):
     preview = ('订单已取消，退款已退回' + current_currency_name() + '余额。' if wallet_units else '订单已取消。')
     if points_units:
         preview += '抵扣积分已退回。'
-    expected = {'refund_id': refund.pk, 'receipt_id': receipt.pk if receipt else None,
-                'review_audit_id': review_audit.pk if review_audit else None,
-                'wallet_transaction_id': wallet_tx_id, 'account_id': order.customer_account_id,
-                'business_cycle': order.business_cycle, 'legacy_user_id': order.customer_id,
-                'refunded_to_wallet': bool(wallet_units), 'refunded_points': bool(points_units), 'preview': preview[:255]}
-    intent, created = CustomerCancellationNotice.objects.get_or_create(order=order, defaults=expected)
-    if not created and any(getattr(intent, key) != value for key, value in expected.items()):
-        raise ValueError('客户取消通知来源不一致')
-    transaction.on_commit(lambda: deliver(intent.pk), robust=True)
+    record_intent(
+        CustomerCancellationNotice,
+        lookup={'order': order},
+        defaults={'refund_id': refund.pk, 'receipt_id': receipt.pk if receipt else None,
+                  'review_audit_id': review_audit.pk if review_audit else None,
+                  'wallet_transaction_id': wallet_tx_id, 'account_id': order.customer_account_id,
+                  'business_cycle': order.business_cycle, 'legacy_user_id': order.customer_id,
+                  'refunded_to_wallet': bool(wallet_units), 'refunded_points': bool(points_units),
+                  'preview': preview[:255]},
+        mismatch_error='客户取消通知来源不一致',
+        schedule=lambda pk: deliver(pk),
+    )
 
 
 def _review_operator_id(intent, order, refund, points):
@@ -111,33 +114,35 @@ def deliver(intent_id):
     from rest_framework.exceptions import ValidationError
     from wallet.models import Transaction
     from django.db.models import F
-    from .models import CustomerCancellationNotice, Message
-    from .notifier import notify_messages_after_commit
+    from .models import CustomerCancellationNotice
 
-    initial = CustomerCancellationNotice.objects.filter(pk=intent_id).values('account_id', 'order_id').first()
-    if not initial:
-        return
-    with transaction.atomic():
+    def lock_targets(initial):
         order = Order.objects.select_for_update().filter(pk=initial['order_id']).first()
         account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
-        intent = CustomerCancellationNotice.objects.select_for_update().filter(pk=intent_id,
-            account_id=initial['account_id'], order_id=initial['order_id']).first()
-        if not intent or intent.completed_at:
-            return
+        intent = CustomerCancellationNotice.objects.select_for_update().filter(
+            pk=intent_id, account_id=initial['account_id'], order_id=initial['order_id']).first()
+        return intent, (order, account)
+
+    def evaluate(intent, ctx):
+        order, account = ctx
         refund = OrderRefund.objects.filter(pk=intent.refund_id, order=order).first() if order else None
         points = OrderPointsRefund.objects.filter(refund=refund).first() if refund else None
         wallet_units = points.coin_units if points else (refund.amount if refund else 0)
         points_units = points.points_hundredths if points else 0
-        wallet_valid = (not wallet_units and intent.wallet_transaction_id is None) or bool(wallet_units and
-            Transaction.objects.filter(_posting_amount(wallet_units), pk=intent.wallet_transaction_id,
-                order=order, wallet__account_id=intent.account_id, tx_type='REFUND', status='SUCCESS', reversal_of__isnull=True,
-                balance_after=F('balance_before') + F('amount'), reversals__isnull=True).exists()
+        wallet_valid = (not wallet_units and intent.wallet_transaction_id is None) or bool(
+            wallet_units and Transaction.objects.filter(
+                _posting_amount(wallet_units), pk=intent.wallet_transaction_id, order=order,
+                wallet__account_id=intent.account_id, tx_type='REFUND', status='SUCCESS',
+                reversal_of__isnull=True, balance_after=F('balance_before') + F('amount'),
+                reversals__isnull=True).exists()
             and (points.coin_transaction_id == intent.wallet_transaction_id if points
-                 else order.refund_records.count() == 1))
-        points_valid = (not points or (points.is_final and points.redemption.order_id == order.pk
-            and ((not points_units and points.points_ledger_id is None)
-            or (points_units and PointLedger.objects.filter(pk=points.points_ledger_id, order=order,
-                account_id=intent.account_id, amount=points_units, kind='ORDER_POINTS_RETURN',
+                 else order.refund_records.count() == 1)
+        )
+        points_valid = (not points or (points.is_final and points.redemption.order_id == order.pk and (
+            (not points_units and points.points_ledger_id is None)
+            or (points_units and PointLedger.objects.filter(
+                pk=points.points_ledger_id, order=order, account_id=intent.account_id,
+                amount=points_units, kind='ORDER_POINTS_RETURN',
                 event_key=f'order:{order.pk}:points-return:{refund.pk}').exists()))))
         if points and points_valid and refund.pk in points_cutover_refund_ids([refund]):
             try:
@@ -172,19 +177,32 @@ def deliver(intent_id):
         if intent.review_audit_id and refund:
             log_facts['reason'] = refund.reason
         cycle = intent.business_cycle
-        valid = bool(order and order.status == Order.Status.CANCELLED and order.payment_status == Order.PaymentStatus.REFUNDED
+        valid = bool(
+            order and order.status == Order.Status.CANCELLED and order.payment_status == Order.PaymentStatus.REFUNDED
             and operator_id and order.status_logs.filter(**log_facts).exists()
             and refund and receipt_valid and wallet_valid and points_valid
             and intent.refunded_to_wallet == bool(wallet_units) and intent.refunded_points == bool(points_units)
             and intent.account_id == order.customer_account_id and intent.legacy_user_id == order.customer_id
-            and type(cycle) is int and cycle > 0 and cycle == order.business_cycle and account
-            and account.account_type == 'BOSS' and account.license_membership_active and account.business_cycle == cycle)
+            and cycle == order.business_cycle
+            and account_matches_cycle(account, cycle, account_type='BOSS')
+        )
         if not valid:
-            intent.skipped_reason = '取消退款来源不可核验或收件账号周期已变化'
-        else:
-            intent.message = Message.objects.create(recipient_account=account, recipient_id=intent.legacy_user_id,
-                recipient_business_cycle=cycle, type='ORDER', title='订单已取消', preview=intent.preview,
-                action_url=f'/pages/orderList/index?orderId={order.pk}', related_order_id=order.pk)
-            notify_messages_after_commit(account.pk, business_cycle=cycle)
-        intent.completed_at = timezone.now()
-        intent.save(update_fields=['message', 'skipped_reason', 'completed_at'])
+            return DeliveryDecision.skip('取消退款来源不可核验或收件账号周期已变化')
+        return DeliveryDecision.send(
+            account=account,
+            business_cycle=cycle,
+            msg_type='ORDER',
+            recipient_id=intent.legacy_user_id,
+            title='订单已取消',
+            preview=intent.preview,
+            action_url=f'/pages/orderList/index?orderId={order.pk}',
+            related_order_id=order.pk,
+        )
+
+    deliver_intent(
+        intent_id,
+        model=CustomerCancellationNotice,
+        initial_fields=('account_id', 'order_id'),
+        lock_targets=lock_targets,
+        evaluate=evaluate,
+    )

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import re
 import unicodedata
 from contextlib import contextmanager
@@ -20,6 +19,7 @@ from django.db import DatabaseError, IntegrityError, InterfaceError
 from django.utils import timezone
 
 from club_accounts.models import ClubAccount
+from common.canonical_json import digest
 from engagement.models import MemberProfile, PointFundingLot, PointLedger
 from engagement.recharge_pricing import lock_recharge_packages
 from orders.financial_lock import lock_order_money
@@ -74,10 +74,10 @@ def _integer(value, label, *, positive=False, maximum=MAX_UNITS):
 
 
 def _fingerprint(store_id, actor_id, operation, values):
-    raw = json.dumps({
-        'store_id': store_id, 'actor_id': str(actor_id), 'operation': operation, 'values': values,
-    }, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
-    return hashlib.sha256(raw).hexdigest()
+    return digest(
+        {'store_id': store_id, 'actor_id': str(actor_id), 'operation': operation, 'values': values},
+        ascii_safe=False,
+    )
 
 
 def mask_external_reference(value):

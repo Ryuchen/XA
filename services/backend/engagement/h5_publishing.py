@@ -1,7 +1,6 @@
 """Publish immutable, text-only H5 snapshots from existing store content sources."""
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from html import escape
@@ -12,6 +11,7 @@ from rest_framework.exceptions import APIException, PermissionDenied, Validation
 from rest_framework.response import Response
 
 from club_accounts.models import ClubAccount
+from common.canonical_json import digest
 from common.compliance import (
     SERVICE_DETAILS, SERVICE_RULES, STORE_INTRODUCTION, STORE_NAME,
     actor_label_for_account, check_content, record_content_receipt,
@@ -135,8 +135,7 @@ def plain_text(value):
 
 
 def snapshot_digest(snapshot):
-    raw = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    return digest(snapshot, ascii_safe=False)
 
 
 def format_price(units, currency_name):

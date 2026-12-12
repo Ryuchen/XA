@@ -6,13 +6,13 @@ here. Fake data must never be treated as real WeChat evidence in production.
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
-import json
 import re
 import uuid
 
 from stores.db import transaction
 from django.utils import timezone
 
+from common.canonical_json import canonical_json
 from .direct_payment import DirectPaymentError, VerifiedPayment, _require_test_domain, confirm_verified_payment
 from .direct_payment_evidence_compare import contradicts_saved_payment, flag_payment_evidence_risk
 from .direct_payment_delivery_models import DirectPaymentOutbox
@@ -82,8 +82,9 @@ def _fake_payment_payload(payment):
         if not isinstance(payment.promotion_detail, list):
             return None
         try:
-            encoded = json.dumps(payment.promotion_detail, sort_keys=True, separators=(',', ':'),
-                                 ensure_ascii=False, allow_nan=False).encode('utf-8')
+            encoded = canonical_json(
+                payment.promotion_detail, ascii_safe=False, allow_nan=False,
+            ).encode('utf-8')
         except (TypeError, ValueError, UnicodeError):
             return None
         if len(encoded) > 256 * 1024:

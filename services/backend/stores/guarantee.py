@@ -1,9 +1,7 @@
 """Store guarantee terms and append-only offline CNY receipt/refund evidence."""
 from __future__ import annotations
 
-import hashlib
 import hmac
-import json
 import re
 import uuid
 from datetime import datetime, timezone as datetime_timezone
@@ -11,6 +9,7 @@ from datetime import datetime, timezone as datetime_timezone
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
+from common.canonical_json import digest
 from common.errors import DomainError
 from .models import (
     PlatformAuditEvent, Store, StoreGuaranteeContract, StoreGuaranteeEvent,
@@ -231,10 +230,7 @@ def configure_contract(actor, *, store_id, amount_due_fen, expected_version, rea
 
 
 def _fingerprint(store_id, values):
-    raw = json.dumps(
-        {'store_id': store_id, **values}, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
-    ).encode('utf-8')
-    return hashlib.sha256(raw).hexdigest()
+    return digest({'store_id': store_id, **values}, ascii_safe=False)
 
 
 def record_event(actor, *, store_id, business_key, client_request_id, direction, amount_fen,

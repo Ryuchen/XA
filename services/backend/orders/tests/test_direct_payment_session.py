@@ -22,6 +22,8 @@ from orders.tests.factories import make_service, make_user, make_wallet
 
 class SessionFixture:
     def setUp(self):
+        from engagement.services import config as membership_config
+        membership_config()
         super().setUp()
         user = make_user()
         self.account = get_or_create_account_for_legacy_user(user)

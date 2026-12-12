@@ -1,7 +1,7 @@
 """Recover a provider's actual double-reservation seat timeout notice."""
 from django.conf import settings
-from django.utils import timezone
-from stores.db import transaction
+
+from .delivery import DeliveryDecision, account_matches_cycle, deliver_intent, record_intent
 
 
 def enabled():
@@ -15,37 +15,39 @@ def record(event, *, cycle, legacy_user_id):
     previous = (ReservationSeatEvent.objects.filter(reservation_id=event.reservation_id,
         seat_number=event.seat_number, pk__lt=event.pk).order_by('-pk').first())
     invited = previous if previous and previous.action == 'INVITED' else None
-    expected = {'invitation_event_id': invited.pk if invited else None, 'account_id': event.provider_account_id,
-                'business_cycle': cycle, 'legacy_user_id': legacy_user_id}
-    intent, created = ReservationSeatTimeoutNotice.objects.get_or_create(event=event, defaults=expected)
-    if not created and any(getattr(intent, key) != value for key, value in expected.items()):
-        raise ValueError('预约席位超时通知来源不一致')
-    transaction.on_commit(lambda: deliver(intent.pk), robust=True)
+    record_intent(
+        ReservationSeatTimeoutNotice,
+        lookup={'event': event},
+        defaults={'invitation_event_id': invited.pk if invited else None, 'account_id': event.provider_account_id,
+                  'business_cycle': cycle, 'legacy_user_id': legacy_user_id},
+        mismatch_error='预约席位超时通知来源不一致',
+        schedule=lambda pk: deliver(pk),
+    )
 
 
 def deliver(intent_id):
     from club_accounts.models import ClubAccount, LegacyAccountMap
     from orders.models import Reservation, ReservationSeatEvent
-    from .models import Message, ReservationSeatTimeoutNotice
-    from .notifier import notify_messages_after_commit
+    from .models import ReservationSeatTimeoutNotice
 
-    initial = ReservationSeatTimeoutNotice.objects.filter(pk=intent_id).values('account_id', 'event_id').first()
-    if not initial:
-        return
-    with transaction.atomic():
+    def lock_targets(initial):
         account = ClubAccount.objects.select_for_update().filter(pk=initial['account_id']).first()
-        reservation_id = ReservationSeatEvent.objects.filter(pk=initial['event_id']).values_list('reservation_id', flat=True).first()
+        reservation_id = ReservationSeatEvent.objects.filter(pk=initial['event_id']).values_list(
+            'reservation_id', flat=True).first()
         booking = Reservation.objects.select_for_update().filter(pk=reservation_id).first()
-        event = (ReservationSeatEvent.objects.select_for_update().filter(pk=initial['event_id'], reservation=booking).first()
-                 if booking else None)
-        intent = ReservationSeatTimeoutNotice.objects.select_for_update().filter(pk=intent_id,
-            account_id=initial['account_id'], event_id=initial['event_id']).first()
-        if not intent or intent.completed_at:
-            return
-        prior = (ReservationSeatEvent.objects.filter(reservation=booking, seat_number=event.seat_number,
-            pk__lt=event.pk).order_by('-pk').first() if event else None)
-        later = bool(event and ReservationSeatEvent.objects.filter(reservation=booking,
-            seat_number=event.seat_number, pk__gt=event.pk).exists())
+        event = (ReservationSeatEvent.objects.select_for_update().filter(
+            pk=initial['event_id'], reservation=booking).first() if booking else None)
+        intent = ReservationSeatTimeoutNotice.objects.select_for_update().filter(
+            pk=intent_id, account_id=initial['account_id'], event_id=initial['event_id']).first()
+        return intent, (account, booking, event)
+
+    def evaluate(intent, ctx):
+        account, booking, event = ctx
+        prior = (ReservationSeatEvent.objects.filter(
+            reservation=booking, seat_number=event.seat_number, pk__lt=event.pk).order_by('-pk').first()
+            if event else None)
+        later = bool(event and ReservationSeatEvent.objects.filter(
+            reservation=booking, seat_number=event.seat_number, pk__gt=event.pk).exists())
         cycle = intent.business_cycle
         previous_intent = prior.invitation_notice_intent if prior else None
         matching_invitation = (previous_intent is None or (isinstance(previous_intent, dict)
@@ -54,20 +56,29 @@ def deliver(intent_id):
             and previous_intent.get('user_id') == intent.legacy_user_id))
         mapping_valid = (intent.legacy_user_id is None or LegacyAccountMap.objects.filter(
             account_id=intent.account_id, legacy_user_id=intent.legacy_user_id).exists())
-        valid = bool(booking and booking.required_provider_count == 2 and event and event.action == 'TIMEOUT'
+        valid = bool(
+            booking and booking.required_provider_count == 2 and event and event.action == 'TIMEOUT'
             and event.seat_number in (1, 2) and event.provider_account_id == intent.account_id
             and prior and prior.pk == intent.invitation_event_id and prior.action == 'INVITED'
             and prior.provider_account_id == intent.account_id and matching_invitation and not later
-            and mapping_valid and type(cycle) is int and cycle > 0 and account
-            and account.account_type == 'PROVIDER' and account.license_membership_active
-            and account.business_cycle == cycle)
+            and mapping_valid and account_matches_cycle(account, cycle, account_type='PROVIDER')
+        )
         if not valid:
-            intent.skipped_reason = '席位来源不可核验、已重选或收件账号周期已变化'
-        else:
-            intent.message = Message.objects.create(recipient_account=account, recipient_id=intent.legacy_user_id,
-                recipient_business_cycle=cycle, type='ORDER', title='预约确认已超时',
-                preview='该预约席位已释放，如需了解详情请联系门店客服',
-                action_url=f'/pages/reservations/index?id={booking.pk}')
-            notify_messages_after_commit(account.pk, business_cycle=cycle)
-        intent.completed_at = timezone.now()
-        intent.save(update_fields=['message', 'skipped_reason', 'completed_at'])
+            return DeliveryDecision.skip('席位来源不可核验、已重选或收件账号周期已变化')
+        return DeliveryDecision.send(
+            account=account,
+            business_cycle=cycle,
+            msg_type='ORDER',
+            recipient_id=intent.legacy_user_id,
+            title='预约确认已超时',
+            preview='该预约席位已释放，如需了解详情请联系门店客服',
+            action_url=f'/pages/reservations/index?id={booking.pk}',
+        )
+
+    deliver_intent(
+        intent_id,
+        model=ReservationSeatTimeoutNotice,
+        initial_fields=('account_id', 'event_id'),
+        lock_targets=lock_targets,
+        evaluate=evaluate,
+    )

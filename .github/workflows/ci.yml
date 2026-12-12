@@ -5,6 +5,15 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      full_mysql:
+        description: 仅运行全量 MySQL 诊断（包含需要其他专用环境的历史用例）
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
 
 jobs:
   # 分支口径：feature/* → develop → main。main 只接受来自 develop 的合并，
@@ -16,15 +25,17 @@ jobs:
     steps:
       - name: 只允许 develop 合并进 main
         env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_REF: ${{ github.head_ref }}
         run: |
-          if [ "$HEAD_REF" != "develop" ]; then
+          if [ "$HEAD_REF" != "develop" ] || [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
             echo "::error::main 只接受来自 develop 的合并；请先把 ${HEAD_REF} 合进 develop，等 CI 通过后再合 main。"
             exit 1
           fi
           echo "来源分支是 develop，检查通过。"
 
   frontend:
+    if: ${{ !inputs.full_mysql }}
     name: Frontend build (fronted/*)
     runs-on: ubuntu-latest
     steps:
@@ -40,7 +51,6 @@ jobs:
       - run: npm --prefix fronted ci
       - run: pnpm run typecheck
       # 冻结存量、拦住新增：每条 lint 规则的命中数不得超过 fronted/eslint-baseline.json。
-      # 存量还有 588 条没清完，所以不把规则开成 error，改由这个基线把关。
       - name: Lint baseline (no new violations)
         run: pnpm run lint:frontend
       - name: Client regression tests
@@ -49,6 +59,7 @@ jobs:
       - run: pnpm run build:all
 
   backend:
+    if: ${{ !inputs.full_mysql }}
     name: Backend check (services/backend)
     runs-on: ubuntu-latest
     defaults:
@@ -83,19 +94,17 @@ jobs:
         run: python3 scripts/check_platform_gate.py
         working-directory: .
       - run: python manage.py check
-      # 空库跑完整迁移链。这一步目前是红的：用例要先有种好的门店会员规则
-      # （ClubOperationConfig pk=1），干净库里没有，报「门店会员规则尚未配置」。
-      # 与本轮改动无关，属既有的测试数据缺口，修好前只报数、不阻断。
-      - name: 'Migration chain (known red: store config not seeded)'
-        continue-on-error: true
+      # 架构基线守卫：旧错误体、局部布尔表、测试隔离配置、私有媒体登记、门面拆分与函数内 import
+      # 只许收敛不许回退（services/backend/config/test_architecture_baseline.py）。
+      - name: Architecture baseline guard
+        run: python manage.py test config.test_architecture_baseline --settings=config.test_settings --noinput
+      - name: Migration chain and release flows
         run: python manage.py test support orders.tests.test_release_flow orders.tests.test_release_websocket console.test_bootstrap --settings=config.migration_test_settings --noinput
       - run: python manage.py makemigrations --check --dry-run --settings=config.migration_test_settings
 
-  # 全量用例集，按「已知失败基线」判门禁：仓库里有一批依赖真实门店配置和外部渠道的
-  # 用例本来就红（基线 7388 个用例里 778 失败 + 331 错误），拿退出码当门禁永远红。
-  # 所以比对失败名单：出现名单外的新失败才阻断，存量修好了再收紧基线。
-  # 口径见 docs/development/topics/architecture/decisions/0012-known-failing-tests-baseline.md
+  # ADR 0012 允许已登记的 SQLite 失败。中断、日志不完整和新增失败都阻断。
   backend-suite:
+    if: ${{ !inputs.full_mysql }}
     name: Backend full suite (no new failures)
     runs-on: ubuntu-latest
     defaults:
@@ -107,11 +116,23 @@ jobs:
         with:
           python-version: '3.13'
       - run: pip install -r requirements.txt
-      - name: Full suite (log, never abort on red)
-        run: python manage.py test --settings=config.test_settings --noinput 2>&1 | tee /tmp/suite.log || true
-      - name: Compare against known-failing baseline
-        run: python3 scripts/check_test_baseline.py --log /tmp/suite.log
+      # Django 的跨端用例会直接加载 fronted/shared 中的 React 模块。
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: fronted/package-lock.json
+      - run: npm --prefix fronted ci
         working-directory: .
+      - name: Test baseline guard
+        working-directory: .
+        run: python -m unittest discover -s scripts -p test_check_test_baseline.py
+      - name: Full SQLite suite and regression check
+        run: |
+          status=0
+          python -u manage.py test --settings=config.test_settings --noinput > /tmp/suite.log 2>&1 || status=$?
+          tail -n 12 /tmp/suite.log
+          python ../../scripts/check_test_baseline.py --log /tmp/suite.log --exit-code "$status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -120,11 +141,7 @@ jobs:
           if-no-files-found: warn
 
   backend-mysql:
-    name: MySQL migrations and concurrent business flows
-    # 现状：这套用例集在单库 MySQL 配置下会撞到门店 B 的线程局部连接
-    # （AttributeError: '_thread._local' object has no attribute 'store_b'），
-    # 与业务改动无关，属于既有的 CI 配置缺陷。修好之前只报数、不阻断合并。
-    continue-on-error: true
+    name: ${{ inputs.full_mysql && 'MySQL full suite (diagnostic)' || 'MySQL migrations and concurrent business flows' }}
     runs-on: ubuntu-latest
     services:
       mysql:
@@ -132,16 +149,19 @@ jobs:
         env:
           MYSQL_ROOT_PASSWORD: xa-ci-ephemeral-only
           MYSQL_DATABASE: xa_test_release
+          MYSQL_USER: xa_test_ci
+          MYSQL_PASSWORD: ci-only
         ports:
           - 13306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h localhost"
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=10s
           --health-timeout=5s
           --health-retries=12
     env:
-      XA_TEST_MYSQL_USER: root
-      XA_TEST_MYSQL_PASSWORD: xa-ci-ephemeral-only
+      XA_TEST_MYSQL_DATABASE: xa_test_release
+      XA_TEST_MYSQL_USER: xa_test_ci
+      XA_TEST_MYSQL_PASSWORD: ci-only
     defaults:
       run:
         working-directory: services/backend
@@ -151,5 +171,42 @@ jobs:
         with:
           python-version: '3.13'
       - run: pip install -r requirements.txt
+      - name: Grant access to the four disposable Django test databases
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          docker exec -i "$MYSQL_CONTAINER" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot' <<'SQL'
+          GRANT ALL ON `test\_xa\_test\_release`.* TO 'xa_test_ci'@'%';
+          GRANT ALL ON `test\_xa\_test\_release\_store\_a`.* TO 'xa_test_ci'@'%';
+          GRANT ALL ON `test\_xa\_test\_release\_store\_b`.* TO 'xa_test_ci'@'%';
+          GRANT ALL ON `test\_xa\_test\_release\_store\_new`.* TO 'xa_test_ci'@'%';
+          SQL
       - run: python manage.py check_mysql_readiness --settings=config.mysql_test_settings
-      - run: python manage.py test --settings=config.mysql_test_settings --noinput
+      - name: Empty database migrations, row locks and concurrent requests
+        if: ${{ !inputs.full_mysql }}
+        run: >-
+          python manage.py test --settings=config.mysql_test_settings --noinput
+          orders.tests.test_reservation_clock_mysql
+          orders.tests.test_reservation_transfer_schedule_mysql
+          orders.tests.test_reservation_mysql_concurrency
+          orders.tests.test_unsegmented_team_completion_mysql
+          chat.test_chat_idempotency_mysql
+          wallet.test_recharge_receipt_mysql
+      - uses: actions/setup-node@v6
+        if: inputs.full_mysql
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: fronted/package-lock.json
+      - run: npm --prefix fronted ci
+        if: inputs.full_mysql
+        working-directory: .
+      - name: Full MySQL diagnostics
+        if: inputs.full_mysql
+        shell: bash
+        run: python -u manage.py test --settings=config.mysql_test_settings --noinput 2>&1 | tee /tmp/mysql-suite.log
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.full_mysql
+        with:
+          name: mysql-suite-log
+          path: /tmp/mysql-suite.log

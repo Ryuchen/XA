@@ -3,7 +3,7 @@ import { toast } from "sonner"
 import { request } from "@/api/request"
 import { Feedback, MutationDialog, RefreshButton, useLoad } from "@/components/business"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@xa/shared/ui"
 import { Switch } from "@/components/ui/switch"
 import { useAdminAuth } from "@/lib/auth"
 import { DataRegion, ReadErrorNotice } from "@/components/page-data-state"
@@ -11,13 +11,19 @@ import { DataRegion, ReadErrorNotice } from "@/components/page-data-state"
 const fields = [["issuance_enabled", "积分发放"], ["redemption_enabled", "积分抵扣"], ["shop_enabled", "积分商城"], ["lottery_enabled", "积分抽奖"]] as const
 type Field = typeof fields[number][0]
 type Draft = Record<Field, boolean>
+type PointsUsageData = Draft & {
+  version: number
+  enforcement_available: boolean
+  issuance_configured: boolean
+  usage_enabled: boolean
+}
 
 const toDraft = (data: { [field in Field]: boolean }): Draft => ({ issuance_enabled: data.issuance_enabled, redemption_enabled: data.redemption_enabled,
   shop_enabled: data.shop_enabled, lottery_enabled: data.lottery_enabled })
 
 export default function PointsUsageConfig() {
   const auth = useAdminAuth()
-  const result = useLoad(async () => (await request({ url: "/config/points-usage/" })).data)
+  const result = useLoad(async () => (await request<PointsUsageData>({ url: "/config/points-usage/" })).data)
   // 草稿跟着读取到的配置版本走：版本没变就保留用户改过的开关，换了版本自动回落到服务端值。
   const [edit, setEdit] = useState<{ version: number; draft: Draft } | null>(null)
   const [blocked, setBlocked] = useState("")
@@ -53,7 +59,7 @@ export default function PointsUsageConfig() {
         description={fields.map(([field, label]) => `${label}${draft[field] ? "启用" : "停用"}`).join("，") + "。任一项停用时所有积分使用暂停。"}
         onClose={() => setConfirm(false)} onSubmit={async () => {
           try {
-            const response = await request({ url: "/config/points-usage/", method: "PUT", data: { ...draft, version: result.data.version, expected_issuance_enabled: result.data.issuance_enabled } })
+            const response = await request<PointsUsageData>({ url: "/config/points-usage/", method: "PUT", data: { ...draft, version: result.data?.version, expected_issuance_enabled: result.data?.issuance_enabled } })
             result.setData(response.data); toast.success("积分使用开关已保存")
           } catch (cause: any) {
             setBlocked(cause.status === 409 ? "配置已变化，请重新读取后核对。" : "保存结果未确认，请先刷新并核对当前配置。")

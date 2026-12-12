@@ -28,6 +28,8 @@ from wallet.services import get_wallet
 @override_settings(WECHAT_DIRECT_DOMAIN_TESTING=True)
 class DirectPaymentDomainTest(TestCase):
     def setUp(self):
+        from engagement.services import config as membership_config
+        membership_config()
         self.user = make_user()
         self.account = get_or_create_account_for_legacy_user(self.user)
         self.account.openid = 'test-openid'

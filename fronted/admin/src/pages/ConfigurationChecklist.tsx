@@ -39,7 +39,7 @@ export default function ConfigurationChecklist({ catalog, openEditor }: {
             const editor = editorFor(item.key)
             if (kind === "confirm") setConfirmingSetup(item)
             else if (editor) openEditor(editor)
-            else if (item.path === "deposit-rules") navigate("/deposit-rules")
+            else if (item.path === "deposit-rules") void navigate("/deposit-rules")
           }}>
             {setupAction.kind === "confirm" ? "下一步：核对" : "下一步：配置"}{setupAction.item.name}
           </Button>}

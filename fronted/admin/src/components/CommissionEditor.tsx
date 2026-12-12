@@ -2,9 +2,9 @@ import { Link } from "react-router"
 import { Calculator, Percent, ShieldCheck, LockKeyhole, FileClock, RefreshCw } from "@/components/ui/icons"
 import { Button } from "@/components/ui/button"
 import { Status } from "@/components/Status"
-import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card"
+import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@xa/shared/ui"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import { Label } from "@xa/shared/ui"
 import { useAdminAuth } from "@/lib/auth"
 import { coinText } from "@xa/shared"
 import { AdminPageSkeleton } from "@/components/AdminPageSkeleton"
@@ -26,7 +26,7 @@ export default function DefaultCommission({
   onClose: () => void
 }) {
   const result = useLoad(
-    async () => (await request({ url: "/config/commission" })).data
+    async () => (await request<Row>({ url: "/config/commission" })).data
   )
   const [form, setForm] = useState<Row | null>(null)
   const [blocked, setBlocked] = useState(false)

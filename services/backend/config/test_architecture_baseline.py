@@ -157,7 +157,7 @@ class BooleanParsingTest(unittest.TestCase):
 
 
 class TestIsolationSettingsTest(unittest.TestCase):
-    """测试 settings 的 Channel/缓存口径只在 `config/test_isolation.py` 定义。
+    """测试 settings 的 Channel/缓存口径只在 `config/test_isolation.py` 定义，并禁止新建零散 settings 模块。
 
     迁移前四五个 `*_test_settings.py` 各抄一份「内存 Channel + 门店 cache key」字典，
     漏抄一个键就会让某套测试偷偷连 Redis；`config/test_settings.py` 更是只覆盖了
@@ -165,27 +165,87 @@ class TestIsolationSettingsTest(unittest.TestCase):
     """
 
     ALLOWED_ISOLATION = 'config/test_isolation.py'
-    #: 真实 Redis 传输验证故意使用带前缀的 Redis 后端，不是「隔离配置抄漏」。
-    ALLOWED_REAL_TRANSPORT = {'config/transport_test_settings.py'}
     BANNED_LITERALS = (
         'channels.layers.InMemoryChannelLayer',
         'stores.cache.make_key',
         'stores.channels.StoreChannelLayer',
     )
+    #: 既有 `*settings*.py` 棘轮清单（35 个 `config/` 文件 + 4 个 app 级文件），只许减不许增。
+    #: 新测试请复用现有 settings + `@override_settings(...)` / `config.test_isolation` 构建器。
+    ALLOWED_SETTINGS_FILES = frozenset({
+        'config/asgi_network_test_settings.py',
+        'config/asgi_redis_network_test_settings.py',
+        'config/certificate_celery_test_settings.py',
+        'config/certificate_mysql_test_settings.py',
+        'config/container_test_settings.py',
+        'config/docker_dev_settings.py',
+        'config/fronted_acceptance_settings.py',
+        'config/fronted_business_test_settings.py',
+        'config/fronted_mysql_test_settings.py',
+        'config/isolated_control_fast_test_settings.py',
+        'config/isolated_control_test_settings.py',
+        'config/license_quota_fast_test_settings.py',
+        'config/migration_test_settings.py',
+        'config/multitenant_mysql_test_settings.py',
+        'config/multitenant_test_settings.py',
+        'config/mysql_test_settings.py',
+        'config/native_recharge_realtime_test_settings.py',
+        'config/negotiated_refund_test_settings.py',
+        'config/order_test_settings.py',
+        'config/order_timeout_worker_test_settings.py',
+        'config/ordinary_followup_mysql_test_settings.py',
+        'config/platform_cutover_browser_settings.py',
+        'config/platform_store_browser_settings.py',
+        'config/provisioning_isolated_settings.py',
+        'config/recharge_browser_settings.py',
+        'config/reservation_beat_test_settings.py',
+        'config/room_beat_test_settings.py',
+        'config/settings.py',
+        'config/settlement_beat_test_settings.py',
+        'config/subsidy_beat_test_settings.py',
+        'config/team_progress_realtime_test_settings.py',
+        'config/test_mysql_test_settings_aliases.py',
+        'config/test_settings.py',
+        'config/timeout_worker_realtime_test_settings.py',
+        'config/transport_test_settings.py',
+        'chat/two_store_test_settings.py',
+        'console/test_platform_payroll_mysql_settings.py',
+        'engagement/broadcast_worker_redis_test_settings.py',
+        'engagement/test_vip_coupon_settings.py',
+    })
+    MAX_CONFIG_SETTINGS_FILES = 35
+    MAX_APP_SETTINGS_FILES = 4
+
+    def _all_settings_files(self):
+        for path in sorted(BASE_DIR.rglob('*settings*.py')):
+            rel = path.relative_to(BASE_DIR)
+            if any(part in ('__pycache__', 'migrations') for part in rel.parts):
+                continue
+            yield rel, path
 
     def _isolation_settings_files(self):
-        for path in sorted(BASE_DIR.rglob('*.py')):
+        for rel, path in self._all_settings_files():
             name = path.name
-            if 'test' not in name or 'settings' not in name:
+            if 'test' not in name or name == 'test_isolation.py':
                 continue
-            if name == 'test_isolation.py':
-                continue  # 由 ALLOWED_ISOLATION 统一跳过
-            yield path.relative_to(BASE_DIR), path
+            yield rel, path
+
+    def test_no_new_ad_hoc_settings_files(self):
+        discovered = {str(rel) for rel, _ in self._all_settings_files()}
+        unexpected = sorted(discovered - self.ALLOWED_SETTINGS_FILES)
+        self.assertEqual(
+            unexpected, [],
+            '禁止新增零散 *settings*.py 模块；请复用现有入口与 @override_settings / config.test_isolation。',
+        )
+        config_files = [rel for rel in discovered if rel.startswith('config/')]
+        app_files = [rel for rel in discovered if not rel.startswith('config/')]
+        self.assertLessEqual(len(config_files), self.MAX_CONFIG_SETTINGS_FILES)
+        self.assertLessEqual(len(app_files), self.MAX_APP_SETTINGS_FILES)
 
     def test_isolation_literals_only_in_test_isolation(self):
         offenders = []
-        for rel, path in self._isolation_settings_files():
-            if str(rel) in self.ALLOWED_REAL_TRANSPORT or str(rel) == self.ALLOWED_ISOLATION:
+        for rel, path in self._all_settings_files():
+            if str(rel) in (self.ALLOWED_ISOLATION, 'config/settings.py'):
                 continue
             source = path.read_text(encoding='utf-8')
             for lineno, line in enumerate(source.splitlines(), 1):
@@ -201,14 +261,116 @@ class TestIsolationSettingsTest(unittest.TestCase):
         会把生产 Redis 后端固化进门店层；测试 settings 必须显式给内存后端。"""
         offenders = []
         for rel, path in self._isolation_settings_files():
-            if str(rel) == self.ALLOWED_ISOLATION:
-                continue
             for lineno, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
                 if 'STORE_CHANNEL_LAYER' in line and "CHANNEL_LAYERS['default']" in line.replace(' ', ''):
                     offenders.append(f'{rel}:{lineno}')
                 elif 'STORE_CHANNEL_LAYER' in line and 'CHANNEL_LAYERS["default"]' in line:
                     offenders.append(f'{rel}:{lineno}')
         self.assertEqual(offenders, [], '门店层后端请显式指定（内存），不要从 CHANNEL_LAYERS 派生。')
+
+    def test_shared_isolation_invariants_across_importable_test_settings(self):
+        """所有无需外部服务的测试 settings 必须使用内存 Celery/Channel，且多店模式必须启用门店层包装。"""
+        import importlib
+        import os
+
+        from config import settings as prod_settings
+
+        single_or_four_alias = (
+            'config.test_settings',
+            'config.migration_test_settings',
+            'config.mysql_test_settings',
+            'config.container_test_settings',
+            'config.order_test_settings',
+        )
+        multi_store_routed = (
+            'config.multitenant_test_settings',
+            'config.license_quota_fast_test_settings',
+            'config.isolated_control_test_settings',
+            'config.isolated_control_fast_test_settings',
+            'chat.two_store_test_settings',
+        )
+        if os.environ.get('DJANGO_SETTINGS_MODULE') != 'console.test_platform_payroll_mysql_settings':
+            multi_store_routed = (*multi_store_routed, 'console.test_platform_payroll_mysql_settings')
+
+        for mod_name in single_or_four_alias:
+            with self.subTest(module=mod_name):
+                mod = importlib.import_module(mod_name)
+                self.assertEqual(mod.CELERY_BROKER_URL, 'memory://')
+                self.assertEqual(mod.CELERY_RESULT_BACKEND, 'cache+memory://')
+                self.assertEqual(mod.STORE_CHANNEL_LAYER, {'BACKEND': 'channels.layers.InMemoryChannelLayer'})
+                self.assertEqual(
+                    mod.CHANNEL_LAYERS,
+                    {'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}},
+                )
+                if mod_name in ('config.container_test_settings', 'config.order_test_settings'):
+                    self.assertEqual(
+                        mod.CACHES['default']['BACKEND'],
+                        'django.core.cache.backends.locmem.LocMemCache',
+                    )
+                    self.assertNotEqual(mod.MEDIA_ROOT, prod_settings.MEDIA_ROOT)
+
+        for mod_name in multi_store_routed:
+            with self.subTest(module=mod_name):
+                mod = importlib.import_module(mod_name)
+                self.assertEqual(mod.CELERY_BROKER_URL, 'memory://')
+                self.assertEqual(mod.CELERY_RESULT_BACKEND, 'cache+memory://')
+                self.assertEqual(mod.STORE_CHANNEL_LAYER, {'BACKEND': 'channels.layers.InMemoryChannelLayer'})
+                self.assertEqual(
+                    mod.CHANNEL_LAYERS,
+                    {'default': {'BACKEND': 'stores.channels.StoreChannelLayer'}},
+                )
+                self.assertIn('stores.router.StoreRouter', mod.DATABASE_ROUTERS)
+                self.assertTrue(mod.STORE_DATABASE_ALIASES)
+                self.assertEqual(
+                    mod.CACHES['default']['BACKEND'],
+                    'django.core.cache.backends.locmem.LocMemCache',
+                )
+                self.assertEqual(mod.CACHES['default'].get('KEY_FUNCTION'), 'stores.cache.make_key')
+
+    def test_test_isolation_builders_enforce_contracts(self):
+        import os
+        from unittest.mock import patch
+
+        from config import settings as prod_settings
+        from config import test_isolation
+
+        plain = test_isolation.plain_in_memory_isolation(cache_location='guard-check')
+        self.assertEqual(plain['CELERY_BROKER_URL'], 'memory://')
+        self.assertEqual(plain['CELERY_RESULT_BACKEND'], 'cache+memory://')
+        self.assertEqual(plain['STORE_CHANNEL_LAYER'], {'BACKEND': 'channels.layers.InMemoryChannelLayer'})
+        self.assertEqual(
+            plain['CHANNEL_LAYERS'],
+            {'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}},
+        )
+        self.assertEqual(plain['CACHES']['default']['LOCATION'], 'guard-check')
+        self.assertNotIn('KEY_FUNCTION', plain['CACHES']['default'])
+
+        multi = test_isolation.store_isolation_settings(('store_a', 'store_b'))
+        self.assertEqual(multi['STORE_DATABASE_ALIASES'], ('store_a', 'store_b'))
+        self.assertEqual(multi['CHANNEL_LAYERS'], {'default': {'BACKEND': 'stores.channels.StoreChannelLayer'}})
+        self.assertEqual(multi['CACHES']['default']['KEY_FUNCTION'], 'stores.cache.make_key')
+        self.assertFalse(multi['LEGACY_FORCE_AUTH_COMPAT'])
+        self.assertFalse(multi['KOOK_ENABLED'])
+        self.assertFalse(multi['WECOM_DISPATCH_ENABLED'])
+
+        for bad_url in ('', 'http://127.0.0.1:6379/0', 'redis://:pw@10.0.0.1:6379/0', 'redis://127.0.0.1:6379/0'):
+            with patch.dict(os.environ, {'XA_GUARD_REDIS_URL': bad_url}, clear=False):
+                with self.assertRaises(RuntimeError):
+                    test_isolation.require_loopback_redis_url('XA_GUARD_REDIS_URL', 'loopback required')
+        good_url = 'redis://:secret@127.0.0.1:16379/0'
+        with patch.dict(os.environ, {'XA_GUARD_REDIS_URL': good_url}, clear=False):
+            self.assertEqual(
+                test_isolation.require_loopback_redis_url('XA_GUARD_REDIS_URL', 'loopback required'),
+                good_url,
+            )
+
+        selected = test_isolation.select_celery_beat_schedule('expire-reservations')
+        self.assertEqual(list(selected), ['expire-reservations'])
+        self.assertEqual(
+            selected['expire-reservations'],
+            prod_settings.CELERY_BEAT_SCHEDULE['expire-reservations'],
+        )
+        self.assertTrue(all(v is None for v in test_isolation.fast_migration_modules().values()))
 
 
 class TestPrivateMediaRegistry(unittest.TestCase):
@@ -422,3 +584,41 @@ class TestViewModuleImports(unittest.TestCase):
             if count > ceiling:
                 grown.append(f'{relative}: {ceiling} → {count}')
         self.assertEqual(grown, [], '这些视图模块新增了函数内 import；依赖请写到文件顶部（见 ADR 0008）。')
+
+
+class TestSiteMessagesNoticeDelivery(unittest.TestCase):
+    """`site_messages/*_notice.py` 统一经由 `site_messages.delivery` 投递，不得回退到各自手写样板。"""
+
+    def _notice_modules(self):
+        notice_dir = BASE_DIR / 'site_messages'
+        return sorted(notice_dir.glob('*_notice.py'))
+
+    def test_notice_modules_exist_and_delegate_to_delivery(self):
+        modules = self._notice_modules()
+        self.assertGreaterEqual(len(modules), 39)
+        missing_delivery_import = []
+        raw_notifier_users = []
+        direct_message_creators = []
+        for path in modules:
+            rel = path.relative_to(BASE_DIR)
+            source = path.read_text(encoding='utf-8')
+            tree = ast.parse(source)
+            imports_delivery = False
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module in ('delivery', 'site_messages.delivery'):
+                    imports_delivery = True
+                if isinstance(node, ast.ImportFrom) and node.module in ('notifier', 'site_messages.notifier'):
+                    raw_notifier_users.append(f'{rel}:{node.lineno}')
+                if isinstance(node, ast.Name) and node.id == 'notify_messages_after_commit':
+                    raw_notifier_users.append(f'{rel}:{node.lineno}')
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    if (isinstance(func, ast.Attribute) and func.attr == 'create'
+                            and isinstance(func.value, ast.Attribute) and func.value.attr == 'objects'
+                            and isinstance(func.value.value, ast.Name) and func.value.value.id == 'Message'):
+                        direct_message_creators.append(f'{rel}:{node.lineno}')
+            if not imports_delivery:
+                missing_delivery_import.append(str(rel))
+        self.assertEqual(missing_delivery_import, [], '所有 *_notice.py 必须委托给 site_messages.delivery。')
+        self.assertEqual(raw_notifier_users, [], '*_notice.py 不得直接导入或调用 notify_messages_after_commit。')
+        self.assertEqual(direct_message_creators, [], '*_notice.py 不得直接调用 Message.objects.create，请走 delivery。')

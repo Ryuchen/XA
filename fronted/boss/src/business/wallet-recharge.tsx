@@ -3,7 +3,7 @@ import { Link } from "react-router"
 import { Headphones, Wallet } from "lucide-react"
 import {
   apiErrorMessage, formatRmbFen, getSession, getStoreSlug, isWechatBrowser, readFundMarker,
-  requestId, updateFundMarker, useSession,
+  requestId, TRIAL_WALLET_PATHS, updateFundMarker, useSession,
 } from "@xa/shared"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
@@ -15,7 +15,7 @@ import {
   type RechargeAttempt, type RechargeReply, type RechargeStatus, type WeChatPayment,
 } from "./wallet-recharge-state"
 
-const path = "/wallet/wechat-recharges/"
+const path = TRIAL_WALLET_PATHS.wechatRecharge
 const support = "/support?scene=recharge"
 const invocationKey = (scope: string, id: number) => `${scope}cashier:${id}`
 

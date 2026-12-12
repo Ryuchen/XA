@@ -3,8 +3,9 @@ import os
 import re
 
 from django.core.exceptions import ImproperlyConfigured
+
 from .migration_test_settings import *  # noqa: F403
-from config.test_isolation import in_memory_channel_backend, store_channel_layers, store_isolated_cache
+from .test_isolation import mysql_test_databases, store_isolation_settings
 
 _run_id = os.environ.get('XA_FOLLOWUP_MYSQL_RUN_ID', '')
 _hostname = f'xa-followup-mysql-{_run_id}'
@@ -12,18 +13,11 @@ if (os.environ.get('XA_FOLLOWUP_MYSQL_ISOLATED') != '1' or not re.fullmatch(r'[0
         or os.environ.get('XA_FOLLOWUP_MYSQL_HOST') != _hostname):
     raise ImproperlyConfigured('追加售后 MySQL 验证只允许随机命名的隔离测试容器')
 
-DATABASES = {}
-for _alias, _suffix in (('default', 'a'), ('store_b', 'b')):
-    _name = f'xa_test_followup_{_run_id}_{_suffix}'
-    DATABASES[_alias] = {'ENGINE': 'django.db.backends.mysql', 'NAME': _name, 'USER': 'root', 'PASSWORD': '',
-        'HOST': _hostname, 'PORT': '3306', 'OPTIONS': {'charset': 'utf8mb4', 'isolation_level': 'read committed'},
-        'TEST': {'NAME': f'test_{_name}', 'CHARSET': 'utf8mb4'}}
-DATABASE_ROUTERS = ['stores.router.StoreRouter']
-STORE_DATABASE_ALIASES = ('store_b',)
-STORE_CHANNEL_LAYER = in_memory_channel_backend()
-CHANNEL_LAYERS = store_channel_layers()
-CACHES = store_isolated_cache()
-LEGACY_FORCE_AUTH_COMPAT = False
-CELERY_TASK_ALWAYS_EAGER = False
-KOOK_ENABLED = False
-WECOM_DISPATCH_ENABLED = False
+DATABASES = mysql_test_databases(
+    {'default': f'xa_test_followup_{_run_id}_a', 'store_b': f'xa_test_followup_{_run_id}_b'},
+    user='root',
+    password='',
+    host=_hostname,
+    port='3306',
+)
+globals().update(store_isolation_settings(('store_b',)))

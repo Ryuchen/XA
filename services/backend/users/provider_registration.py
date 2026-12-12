@@ -23,6 +23,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from club_accounts.models import ClubAccount
+from common.canonical_json import canonical_json
 from engagement.db_conflict import api_lock_conflict
 from stores.closure import closure_refusal_response
 from stores.context import current_store
@@ -237,7 +238,7 @@ def _recruitment_request_fingerprints(data):
             digest.update(chunk)
         upload.seek(0)
         content[field] = digest.hexdigest()
-    payload = 'xa.recruitment.initial.v1:' + json.dumps(content, sort_keys=True, ensure_ascii=False)
+    payload = 'xa.recruitment.initial.v1:' + canonical_json(content, ascii_safe=False, compact=False)
     return tuple(hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
                  for key in (settings.SECRET_KEY, *settings.SECRET_KEY_FALLBACKS))
 

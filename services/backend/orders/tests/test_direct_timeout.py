@@ -12,7 +12,7 @@ from django.utils import timezone
 
 from club_accounts.services import get_or_create_account_for_legacy_user
 from engagement.models import PointFundingLot
-from engagement.services import allocate_order_points
+from engagement.services import allocate_order_points, config as membership_config
 from orders.direct_payment import VerifiedPayment, confirm_verified_payment, prepare_direct_order
 from orders.direct_refund_models import DirectPaymentRefund
 from orders.models import Order
@@ -25,6 +25,7 @@ from wallet.models import Transaction, Wallet
 
 class DirectTimeoutFixture:
     def make_paid_direct_order(self):
+        membership_config()
         user = make_user()
         account = get_or_create_account_for_legacy_user(user)
         account.openid, account.wechat_appid, account.is_openid_bound = 'test-openid', 'wx-test', True

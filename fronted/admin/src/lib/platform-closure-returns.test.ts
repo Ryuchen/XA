@@ -66,7 +66,7 @@ function row(status: ClosureReturnRow["status"] = "READY_TO_PREPARE", overrides:
 }
 const ready = row(), frozen = row("FROZEN"), paid = row("PAID"), review = row("REVIEW_REQUIRED"), releasedHistory = row("RELEASED")
 
-test("exact principal preserves the original stored unit and enables only verified zero-cash settlement", async () => {
+void test("exact principal preserves the original stored unit and enables only verified zero-cash settlement", async () => {
   const precise = row("READY_TO_PREPARE", {
     wallet_units: 9, principal_units: 9, refund_fen: 0, coin_units_per_coin: 100, tail_hundredths: 9,
   })
@@ -160,7 +160,7 @@ function profile(grants: PlatformProfile["grants"]): PlatformProfile {
 const unusedFind = async () => { throw new Error("不应按清单查找 prepare case") }
 const unusedRead = async () => { throw new Error("不应读取其他 case") }
 
-test("分页清单保留五态、账号周期和 summary.complete，null 金额永远不补零", () => {
+void test("分页清单保留五态、账号周期和 summary.complete，null 金额永远不补零", () => {
   const result = parseClosureReturnList(list([
     ready, { ...review, account_id: 8 }, { ...frozen, account_id: 9 }, { ...paid, account_id: 10 },
     { ...releasedHistory, account_id: 11 },
@@ -183,7 +183,7 @@ test("分页清单保留五态、账号周期和 summary.complete，null 金额�
   assert.throws(() => parseClosureReturnList(list([ready, { ...ready }])), /重复账号周期/)
 })
 
-test("仅允许各状态规定的动作，拒绝分类不平、部分实付和已结清写入", () => {
+void test("仅允许各状态规定的动作，拒绝分类不平、部分实付和已结清写入", () => {
   assert.deepEqual(closureReturnAllowedActions(ready, true), ["prepare"])
   assert.deepEqual(closureReturnAllowedActions(review, true), [])
   assert.deepEqual(closureReturnAllowedActions(frozen, true), ["record-payment", "release"])
@@ -207,7 +207,7 @@ test("仅允许各状态规定的动作，拒绝分类不平、部分实付和�
   assert.throws(() => createClosureReturnReleaseIntent(context, paid, "试图解除已付", "paid-release"), /仅未实付冻结单/)
 })
 
-test("混合余额只按已核本金冻结，百分位和旧十分位请求均按原号恢复", async () => {
+void test("混合余额只按已核本金冻结，百分位和旧十分位请求均按原号恢复", async () => {
   const mixed = row("READY_TO_PREPARE", {
     wallet_units: 10809, principal_units: 10009, gift_units: 500, compensation_units: 300,
     refund_fen: 1000, coin_units_per_coin: 100, tail_hundredths: 9,
@@ -249,7 +249,7 @@ test("混合余额只按已核本金冻结，百分位和旧十分位请求均�
   assert.deepEqual(parseClosureReturnIntent(JSON.stringify(legacy), context), legacy)
 })
 
-test("prepare 请求严格包含账号周期、预期钱包和本金及原请求号", () => {
+void test("prepare 请求严格包含账号周期、预期钱包和本金及原请求号", () => {
   const intent = prepareIntent()
   assert.deepEqual(intent.payload, {
     account_id: 7, business_cycle: 3, expected_wallet_units: 12500,
@@ -264,7 +264,7 @@ test("prepare 请求严格包含账号周期、预期钱包和本金及原请求
   assert.throws(() => parseClosureReturnPrepareResult({ ...prepareReceipt(), account_id: 8 }, intent), /回执/)
 })
 
-test("实付请求只发全额、脱敏编号、SHA256、发生时间和请求号，NOT_REQUESTED 不是渠道成功", () => {
+void test("实付请求只发全额、脱敏编号、SHA256、发生时间和请求号，NOT_REQUESTED 不是渠道成功", () => {
   const intent = paymentIntent()
   assert.deepEqual(intent.payload, {
     amount_fen: 12500, external_reference: "OFFLINE-RETURN-0001", proof_sha256: sha,
@@ -286,7 +286,7 @@ test("实付请求只发全额、脱敏编号、SHA256、发生时间和请求�
   assert.throws(() => parseClosureReturnPaymentResult({ ...paymentReceipt(), channel_status: "SUCCESS" }, intent), /不得表示银行/)
 })
 
-test("解除请求严格为原因和请求号，回执不得保留冻结或变成已实付", () => {
+void test("解除请求严格为原因和请求号，回执不得保留冻结或变成已实付", () => {
   const intent = releaseIntent()
   assert.deepEqual(intent.payload, { reason: "原冻结登记有误，核对后解除", client_request_id: "release-request-1" })
   assert.deepEqual(parseClosureReturnIntent(JSON.stringify(intent), context), intent)
@@ -299,7 +299,7 @@ test("解除请求严格为原因和请求号，回执不得保留冻结或变�
   assert.throws(() => parseClosureReturnReleaseResult({ ...paid, replayed: false, wallet_balance: 0, wallet_frozen_units: 0 }, intent), /解除回执/)
 })
 
-test("所有写操作先保存完整请求；存储不可用、网络和 5xx 不发送或保留原号", async () => {
+void test("所有写操作先保存完整请求；存储不可用、网络和 5xx 不发送或保留原号", async () => {
   for (const intent of [prepareIntent(), paymentIntent(), releaseIntent()]) {
     const storage = memoryStorage(), key = closureReturnStorageKey(context), calls: string[] = []
     await submitClosureReturnWrite(intent, {
@@ -325,7 +325,7 @@ test("所有写操作先保存完整请求；存储不可用、网络和 5xx 不
   assert.equal(readStoredClosureReturnIntent(storage, key, context)?.client_request_id, "payment-request-1")
 })
 
-test("网络未知后只读按原号和完整内容恢复，不再次 POST；同号异内容明确冲突", async () => {
+void test("网络未知后只读按原号和完整内容恢复，不再次 POST；同号异内容明确冲突", async () => {
   let writes = 0
   const storage = memoryStorage(), key = closureReturnStorageKey(context), intent = paymentIntent()
   await assert.rejects(submitClosureReturnWrite(intent, {
@@ -355,7 +355,7 @@ test("网络未知后只读按原号和完整内容恢复，不再次 POST；同
   assert.equal(wrongKind.status, "CONFLICT")
 })
 
-test("查不到时才允许原号原内容重试；缺少事件内容证据必须人工核对", async () => {
+void test("查不到时才允许原号原内容重试；缺少事件内容证据必须人工核对", async () => {
   const intent = releaseIntent()
   const missing = await recoverClosureReturnWrite(intent, {
     findCase: unusedFind, readCase: async () => detail(frozen, []),
@@ -385,7 +385,7 @@ test("查不到时才允许原号原内容重试；缺少事件内容证据必�
   assert.equal(storage.values.has(key), false)
 })
 
-test("实付与解除恢复互斥：其他请求已付不重复登记，已付禁止解除，其他冻结不重复准备", async () => {
+void test("实付与解除恢复互斥：其他请求已付不重复登记，已付禁止解除，其他冻结不重复准备", async () => {
   const paidByOther = await recoverClosureReturnWrite(paymentIntent(), {
     findCase: unusedFind, readCase: async () => detail(paid, []),
   })
@@ -411,7 +411,7 @@ test("实付与解除恢复互斥：其他请求已付不重复登记，已付�
   assert.equal(foundRelease.status, "FOUND")
 })
 
-test("409 保留服务端状态语义并允许刷新，403 清除写权限和本地待核，网络错误仍保留", async () => {
+void test("409 保留服务端状态语义并允许刷新，403 清除写权限和本地待核，网络错误仍保留", async () => {
   for (const failure of [new PlatformRequestError("状态变化", 409, "RETURN_CASE_STATE_CONFLICT"), new PlatformRequestError("denied", 403)]) {
     const storage = memoryStorage(), key = closureReturnStorageKey(context)
     storeClosureReturnIntent(storage, key, paymentIntent())
@@ -429,7 +429,7 @@ test("409 保留服务端状态语义并允许刷新，403 清除写权限和本
   assert.deepEqual(closureReturnWriteFailure(new PlatformNetworkError("offline")), { kind: "unknown", clear: false })
 })
 
-test("迟到回包不能清除新请求，门店、会话、scope 和账号周期均隔离", () => {
+void test("迟到回包不能清除新请求，门店、会话、scope 和账号周期均隔离", () => {
   const storage = memoryStorage(), key = closureReturnStorageKey(context), original = paymentIntent()
   storeClosureReturnIntent(storage, key, original)
   const newer = releaseIntent("new-release-request")
@@ -451,7 +451,7 @@ test("迟到回包不能清除新请求，门店、会话、scope 和账号周�
   assert.throws(() => parseClosureReturnIntent(raw, { ...context, scopeSignature: "[]" }), /已阻止新写入/)
 })
 
-test("closure:view/manage 分离且门店 scope 不串权", () => {
+void test("closure:view/manage 分离且门店 scope 不串权", () => {
   const finance = closureReturnsAccess(profile([{ role: "FINANCE", scope_slug: "shenglang" }]), "shenglang")
   assert.deepEqual([finance.view, finance.manage], [true, false])
   const admin = closureReturnsAccess(profile([{ role: "SUPER_ADMIN", scope_slug: "shenglang" }]), "shenglang")
@@ -461,7 +461,7 @@ test("closure:view/manage 分离且门店 scope 不串权", () => {
   assert.notEqual(finance.scopeSignature, wrongStore.scopeSignature)
 })
 
-test("组件读取模型覆盖加载、空、首次错误、旧快照、就绪和权限清理", () => {
+void test("组件读取模型覆盖加载、空、首次错误、旧快照、就绪和权限清理", () => {
   assert.equal(closureReturnsViewMode({ denied: false, hasSnapshot: false, loading: true, error: "", rowCount: 0 }), "loading")
   assert.equal(closureReturnsViewMode({ denied: false, hasSnapshot: true, loading: false, error: "", rowCount: 0 }), "empty")
   assert.equal(closureReturnsViewMode({ denied: false, hasSnapshot: false, loading: false, error: "读取失败", rowCount: 0 }), "error")
@@ -470,7 +470,7 @@ test("组件读取模型覆盖加载、空、首次错误、旧快照、就绪�
   assert.equal(closureReturnsViewMode({ denied: true, hasSnapshot: false, loading: false, error: "权限拒绝", rowCount: 0 }), "denied")
 })
 
-test("详情拒绝完整银行资料、凭证正文、未脱敏外部编号和伪造渠道成功", () => {
+void test("详情拒绝完整银行资料、凭证正文、未脱敏外部编号和伪造渠道成功", () => {
   assert.throws(() => parseClosureReturnDetail({ ...paid, events: [{ bank_account: "6222020200112233445" }], channel_status: "NOT_REQUESTED" }), /不得公开/)
   assert.throws(() => parseClosureReturnDetail({ ...paid, events: [{ proof_content: "完整凭证" }], channel_status: "NOT_REQUESTED" }), /不得公开/)
   assert.throws(() => parseClosureReturnDetail({ ...paid, events: [{ external_reference: "6222020200112233445" }], channel_status: "NOT_REQUESTED" }), /未脱敏/)
@@ -479,7 +479,7 @@ test("详情拒绝完整银行资料、凭证正文、未脱敏外部编号和�
 })
 
 
-test("RELEASED 历史详情严格只读，不能补实付或重复解除，原解除事件仍可恢复", async () => {
+void test("RELEASED 历史详情严格只读，不能补实付或重复解除，原解除事件仍可恢复", async () => {
   assert.deepEqual(closureReturnStatusPresentation("RELEASED"), {
     label: "历史已解除", tone: "muted", readOnly: "历史已解除，只读",
   })
@@ -506,7 +506,7 @@ test("RELEASED 历史详情严格只读，不能补实付或重复解除，原�
   assert.deepEqual(closureReturnAllowedActions(receipt.row, true), [])
 })
 
-test("PAID／FROZEN 保留后来新增钱包余额和待核原因，部分汇总继续锁写", () => {
+void test("PAID／FROZEN 保留后来新增钱包余额和待核原因，部分汇总继续锁写", () => {
   const paidWithNewBalance = row("PAID", {
     wallet_units: 8800, blocking_reasons: ["NEW_AVAILABLE_BALANCE"],
   })
@@ -534,7 +534,7 @@ test("PAID／FROZEN 保留后来新增钱包余额和待核原因，部分汇总
   assert.deepEqual(receipt.row.blocking_reasons, ["NEW_AVAILABLE_BALANCE"])
 })
 
-test("旧 RELEASED 详情不被最新 READY 或新 FROZEN 覆盖，新一轮准备不携带旧 case", async () => {
+void test("旧 RELEASED 详情不被最新 READY 或新 FROZEN 覆盖，新一轮准备不携带旧 case", async () => {
   const originalRelease = releaseIntent()
   const history = detail(releasedHistory, [recoveryEvent(originalRelease)])
   const latestReady = row("READY_TO_PREPARE", {
@@ -643,7 +643,7 @@ const reviewedPaidHistoryApiResponse = {
   channel_status: "NOT_REQUESTED",
 }
 
-test("真实新本金 100 的无案 READY 原始清单可准备新案，旧案实付不混入当前行", () => {
+void test("真实新本金 100 的无案 READY 原始清单可准备新案，旧案实付不混入当前行", () => {
   const parsed = parseClosureReturnList(reviewedCurrentReadyApiResponse, { page: 1, pageSize: 20 })
   const current = parsed.list[0]
   assert.ok(current, "清单应返回一条记录")
@@ -695,7 +695,7 @@ test("真实新本金 100 的无案 READY 原始清单可准备新案，旧案�
   assert.throws(() => parseClosureReturnPrepareResult({ ...receipt, principal_units: 12500 }, intent), /准备冻结回执/)
 })
 
-test("真实旧 PAID 详情保留 12500 历史实付和当前 100 新余额，只读且与最新 READY 独立", () => {
+void test("真实旧 PAID 详情保留 12500 历史实付和当前 100 新余额，只读且与最新 READY 独立", () => {
   const history = parseClosureReturnDetail(reviewedPaidHistoryApiResponse, {
     caseId: reviewedPaidHistoryCaseId,
     accountId: 807101,

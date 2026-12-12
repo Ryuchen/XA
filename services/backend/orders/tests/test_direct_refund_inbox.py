@@ -40,6 +40,8 @@ class RefundInboxFixture:
                                    platform_keys={'PUB_KEY_ID_test': public})
 
     def setUp(self):
+        from engagement.services import config as membership_config
+        membership_config()
         super().setUp()
         user = make_user()
         account = get_or_create_account_for_legacy_user(user)

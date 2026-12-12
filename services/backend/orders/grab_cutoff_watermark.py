@@ -5,11 +5,11 @@ OPEN receipt identities are frozen; acknowledgement state may still change.
 The test clock assumption is deliberately not a production authorization.
 """
 from datetime import timedelta
-import hashlib
-import json
 
 from django.conf import settings
 from stores.db import connection, transaction
+
+from common.canonical_json import digest
 
 from .models import Order, OrderGrabCutoffWatermark, OrderGrabReceiptProbe
 
@@ -41,8 +41,7 @@ def _facts(rows):
         facts.append([row.pk, row.actor_id, row.kind, row.request_key, row.payload, row.fingerprint,
             row.actor_business_cycle, row.actor_cycle_guarded, row.lower_at.isoformat(),
             row.cutoff_at.isoformat() if row.cutoff_at else None, row.precision_us])
-    encoded = json.dumps(facts, ensure_ascii=True, sort_keys=True, separators=(',', ':')).encode('ascii')
-    return len(facts), hashlib.sha256(encoded).hexdigest()
+    return len(facts), digest(facts)
 
 
 def matches_seal(mark, rows, *, cutoff, observed_at, precision_us, identity=None):

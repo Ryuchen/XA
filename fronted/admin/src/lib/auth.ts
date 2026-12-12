@@ -1,7 +1,10 @@
-import { useSession } from "@xa/shared"
+import { useSession, type SessionUser } from "@xa/shared"
+
+export type AdminProfile = SessionUser
+
 export function useAdminAuth() {
   const session = useSession("admin")
-  const profile: any = session.user
+  const profile: AdminProfile | null = session.user
   const hasPerm = (permission?: string | string[]) =>
     !permission ||
     !!profile?.is_superuser ||

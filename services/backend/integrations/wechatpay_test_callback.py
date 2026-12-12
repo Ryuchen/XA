@@ -8,7 +8,6 @@ enforce and test that boundary independently.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import secrets
 from dataclasses import dataclass, field
@@ -21,6 +20,7 @@ from stores.db import transaction
 from django.http import HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 
+from common.canonical_json import canonical_json, digest as canonical_digest
 from integrations.wechatpay_callback_headers import MAX_BODY_BYTES, raw_signed_headers as _raw_headers
 from integrations.wechatpay_v3 import WeChatPayProtocolError, WeChatPayV3, _strict_json
 from orders.direct_callback_models import (DirectCallbackEnvelope, DirectCallbackEnvelopeBody,
@@ -90,7 +90,7 @@ def _quarantine(config, headers, body, *, reason):
         defaults={'platform_serial': headers['wechatpay-serial'], 'encryption_key_id': config.encryption_key_id,
                   'body_nonce': nonce, 'encrypted_body': encrypted_body},
     )
-    header_bytes = json.dumps(headers, sort_keys=True, separators=(',', ':')).encode('ascii')
+    header_bytes = canonical_json(headers).encode('ascii')
     receipt_hash = hashlib.sha256(body_hash.encode('ascii') + b'\n' + fingerprint.encode('ascii') + b'\n' + header_bytes).hexdigest()
     header_aad = f'headers\n{row.pk}\n{receipt_hash}\n{config.encryption_key_id}'.encode('utf-8')
     header_nonce = secrets.token_bytes(12)
@@ -132,9 +132,7 @@ def _lock_known_inboxes(merchant_id, notification_id):
 
 def _content_valid(payload, expected_hash):
     try:
-        value = json.dumps(payload, sort_keys=True, separators=(',', ':'),
-                           ensure_ascii=False, allow_nan=False).encode('utf-8')
-        return hashlib.sha256(value).hexdigest() == expected_hash
+        return canonical_digest(payload, ascii_safe=False, allow_nan=False) == expected_hash
     except (TypeError, ValueError, UnicodeError, RecursionError):
         return False
 

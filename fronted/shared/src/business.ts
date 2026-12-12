@@ -4,6 +4,7 @@ import { randomUuid } from "./ids.ts";
 import { getSession, sessionChangedError, type Role } from "./session.ts";
 import { getStoreSlug } from "./store.ts";
 import { COIN_UNIT, HUNDREDTH_COIN_UNIT, formatXaCoin, formatRmbFen } from "@xa/money";
+import { orderStatusText } from "./order-lifecycle.ts";
 
 export type BusinessRecord = Record<string, any>;
 export function couponPresentation(coupon: BusinessRecord) {
@@ -256,7 +257,7 @@ export function bossOrderStatusText(
     order.payment_status === "PAID"
   )
     return "等待客服安排";
-  if (order.status === "PENDING") return "待接单";
+  if (order.status === "PENDING") return orderStatusText("PENDING", "boss");
   return fallback;
 }
 

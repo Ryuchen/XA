@@ -57,10 +57,10 @@ export async function reviewedMixedRefund(intent: MixedRefund, resume: boolean) 
           ...(explicitAmount !== null ? {refund_amount: explicitAmount,
             coin_units_per_coin: HUNDREDTH_COIN_UNIT} : {}),
         }})
-        const order = isCase ? (await request({url: readOrder})).data : result.data
+        const order = isCase ? (await request<{ id?: number; refund_summary?: { records?: { client_request_id: string; wallet_credit: { coin_units_per_coin: number; amount: number; transaction_id: number } | null; points_return_hundredths?: number | null }[] } }>({url: readOrder})).data : (result.data as { id?: number; refund_summary?: { records?: { client_request_id: string; wallet_credit: { coin_units_per_coin: number; amount: number; transaction_id: number } | null; points_return_hundredths?: number | null }[] } })
         const records: {client_request_id: string; wallet_credit: {
           coin_units_per_coin: number; amount: number; transaction_id: number
-        } | null; points_return_hundredths?: number | null}[] = order?.refund_summary?.records
+        } | null; points_return_hundredths?: number | null}[] = order?.refund_summary?.records || []
         const record = records?.find(row => row.client_request_id === intent.client_request_id)
         const credit = record?.wallet_credit
         if (order?.id !== intent.order_id || credit?.coin_units_per_coin !== HUNDREDTH_COIN_UNIT ||

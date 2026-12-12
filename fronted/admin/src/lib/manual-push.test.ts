@@ -82,7 +82,7 @@ function pageContext(status: "" | ManualPushCampaignFilter = "") {
   return { page: 1, pageSize: 10, status, creatorId: context.creatorId, clientRequestId: intent().payload.client_request_id }
 }
 
-test("首次发送前保存完整请求，五种接收范围与后端 selector 一致", async () => {
+void test("首次发送前保存完整请求，五种接收范围与后端 selector 一致", async () => {
   const value = intent()
   assert.equal(value.payload.title, "恢复核对")
   assert.equal(value.payload.preview, "摘要")
@@ -115,7 +115,7 @@ test("首次发送前保存完整请求，五种接收范围与后端 selector �
   assert.deepEqual(events, ["save", "send", "clear"])
 })
 
-test("请求恢复记录严格绑定门店、操作人和规范字段，存储失败时不发送", async () => {
+void test("请求恢复记录严格绑定门店、操作人和规范字段，存储失败时不发送", async () => {
   const value = intent()
   const raw = JSON.stringify(value)
   assert.deepEqual(parseManualPushIntent(raw, context), value)
@@ -135,7 +135,7 @@ test("请求恢复记录严格绑定门店、操作人和规范字段，存储�
   assert.equal(sent, false)
 })
 
-test("批次统计、筛选和分页严格解析，失败是 pending 子集且不能重复累加", () => {
+void test("批次统计、筛选和分页严格解析，失败是 pending 子集且不能重复累加", () => {
   const parsed = parseManualPushCampaignPage(campaignPage(), pageContext("FAILED"))
   const [campaignRow] = parsed.list
   assert.ok(campaignRow, "批次列表应返回一条记录")
@@ -158,7 +158,7 @@ test("批次统计、筛选和分页严格解析，失败是 pending 子集且�
   assert.throws(() => parseManualPushCampaignPage(campaignPage(), pageContext("COMPLETED")), /待处理/)
 })
 
-test("成功空批次保留真实零统计，缺失统计仍视为未知而非补零", () => {
+void test("成功空批次保留真实零统计，缺失统计仍视为未知而非补零", () => {
   const empty = parseManualPushCampaignPage({ list: [], total: 0, page: 1, page_size: 10 }, pageContext())
   assert.deepEqual(empty, { list: [], total: 0, page: 1, page_size: 10 })
   const emptyCampaign = campaign({ campaign_id: 78, total: 0, count: 0, pending_count: 0, failed_count: 0, skipped_count: 0 })
@@ -171,7 +171,7 @@ test("成功空批次保留真实零统计，缺失统计仍视为未知而非�
   assert.throws(() => parseManualPushCampaignPage(campaignPage({ list: [{ ...campaign(), skipped_count: undefined }] }), pageContext()), /统计/)
 })
 
-test("逐人状态、全局批次统计、失败筛选和版本身份一致", () => {
+void test("逐人状态、全局批次统计、失败筛选和版本身份一致", () => {
   const parsed = parseManualPushStatusPage(statusPage(), { campaignId: 77, page: 1, pageSize: 10, status: "" })
   assert.equal(parsed.campaign.total, 5)
   assert.equal(parsed.total, 5)
@@ -190,7 +190,7 @@ test("逐人状态、全局批次统计、失败筛选和版本身份一致", ()
   ] as const) assert.throws(() => parseManualPushStatusPage(value, { campaignId: 77, page: 1, pageSize: 10, status: filter }), /逐人|状态|分页|失败/)
 })
 
-test("发送回执必须匹配原请求号、操作人、标题、类型和完整 selector", () => {
+void test("发送回执必须匹配原请求号、操作人、标题、类型和完整 selector", () => {
   const value = intent()
   const result = parseManualPushResult({ ...campaign(), request_replayed: true }, value)
   assert.equal(result.request_replayed, true)
@@ -205,7 +205,7 @@ test("发送回执必须匹配原请求号、操作人、标题、类型和完�
   ]) assert.throws(() => parseManualPushResult(changed, value), /回执/)
 })
 
-test("网络与 5xx 保留原请求；首次 403 解除本地锁，恢复中 403 不解锁", async () => {
+void test("网络与 5xx 保留原请求；首次 403 解除本地锁，恢复中 403 不解锁", async () => {
   for (const failure of [new ApiError("网络中断", 0), new ApiError("Worker unavailable", 503)]) {
     let saved: string | null = null
     await assert.rejects(submitManualPushIntent(intent(), {
@@ -231,7 +231,7 @@ test("网络与 5xx 保留原请求；首次 403 解除本地锁，恢复中 403
   assert.deepEqual(parseManualPushIntent(recoveredSaved, context), intent())
 })
 
-test("未知结果先按原号查批次，找到完整匹配后不再次 POST", async () => {
+void test("未知结果先按原号查批次，找到完整匹配后不再次 POST", async () => {
   const sent: ManualPushIntent[] = []
   let saved: string | null = null
   const storage = { save(value: ManualPushIntent) { saved = JSON.stringify(value) }, clear() { saved = null } }
@@ -256,7 +256,7 @@ test("未知结果先按原号查批次，找到完整匹配后不再次 POST", 
   assert.deepEqual(parseManualPushIntent(saved, context), intent())
 })
 
-test("查不到原批次后才允许同号同内容重试，不能换号或改变正文", async () => {
+void test("查不到原批次后才允许同号同内容重试，不能换号或改变正文", async () => {
   const value = intent()
   const missing = await findManualPushRecovery(value, {
     async lookup() { return parseManualPushCampaignPage({ list: [], total: 0, page: 1, page_size: 10 }, pageContext()) },
@@ -279,7 +279,7 @@ test("查不到原批次后才允许同号同内容重试，不能换号或改�
   assert.equal(sent[0].payload.client_request_id, "manual-push-fixed")
 })
 
-test("409 同号异内容明确拒绝覆盖，且不自动生成替代请求", async () => {
+void test("409 同号异内容明确拒绝覆盖，且不自动生成替代请求", async () => {
   const conflict = new ApiError("请求编号已用于其他消息，请使用新的请求编号", 409, {
     code: 409,
     msg: "请求编号已用于其他消息，请使用新的请求编号",
@@ -303,7 +303,7 @@ test("409 同号异内容明确拒绝覆盖，且不自动生成替代请求", a
   }), /内容或接收范围不同/)
 })
 
-test("失败重试沿用原 campaign，选择最多 200 条并验证回执身份", () => {
+void test("失败重试沿用原 campaign，选择最多 200 条并验证回执身份", () => {
   const first = Array.from({ length: 100 }, (_, index) => index + 1)
   const second = Array.from({ length: 100 }, (_, index) => index + 101)
   const selected = updateManualRetrySelection(updateManualRetrySelection([], first, true), second, true)
@@ -316,7 +316,7 @@ test("失败重试沿用原 campaign，选择最多 200 条并验证回执身份
   assert.throws(() => parseManualPushRetryResult(campaign({ campaign_id: 78 }), { campaignId: 77, clientRequestId: "manual-push-fixed" }), /原群发批次/)
 })
 
-test("页面读取状态覆盖加载、首次失败、成功空、刷新过期和有数据", () => {
+void test("页面读取状态覆盖加载、首次失败、成功空、刷新过期和有数据", () => {
   assert.equal(manualPushReadMode({ hasSnapshot: false, loading: true, error: "" }), "loading")
   assert.equal(manualPushReadMode({ hasSnapshot: false, loading: false, error: "读取失败" }), "error")
   assert.equal(manualPushReadMode({ hasSnapshot: true, loading: false, error: "", itemCount: 0 }), "empty")

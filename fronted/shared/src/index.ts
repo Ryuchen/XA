@@ -15,6 +15,7 @@ export * from "./otp-setup";
 export * from "./theme";
 export * from "./skip-link";
 export * from "./negotiation-proposal";
+export * from "./addon-refund-scope";
 export * from "./addon-refund-proposals";
 export * from "./order-lifecycle";
 export * from "./dual-hourly-completion";
@@ -22,7 +23,9 @@ export * from "./order-journey";
 export * from "./reservation-requests";
 export * from "./service-funding";
 export { readFundMarker, updateFundMarker } from "./fund-marker-storage";
+export * from "./trial-contract";
 export * from "./saas";
+export * from "./ui";
 export * from "@xa/money";
 export { formatXaCoin as formatMoney } from "@xa/money";
 

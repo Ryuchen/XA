@@ -29,20 +29,20 @@ afterEach(() => {
   globalThis.fetch = originalFetch
 })
 
-test("导出只携带已提交筛选，数组可重复并排除分页", () => {
+void test("导出只携带已提交筛选，数组可重复并排除分页", () => {
   assert.equal(orderExportQuery({ keyword: "A B", status: "PAID", page: 2, page_size: 20 }), "/api/admin/orders/export/?keyword=A+B&status=PAID")
   assert.equal(orderExportQuery({ tag: ["A", "B"], empty: "", missing: undefined }), "/api/admin/orders/export/?tag=A&tag=B")
   assert.equal(orderExportQuery({}), "/api/admin/orders/export/")
 })
 
-test("附件名只接受安全的 ASCII CSV 文件名", () => {
+void test("附件名只接受安全的 ASCII CSV 文件名", () => {
   assert.equal(orderExportFilename('attachment; filename="XA-orders-1.csv"'), "XA-orders-1.csv")
   for (const value of [null, "inline", 'attachment; filename="../../x.csv"', 'attachment; filename="订单.csv"', 'attachment; filename="x.csv"; filename="y.csv"']) {
     assert.throws(() => orderExportFilename(value), (error: any) => error.status === 502)
   }
 })
 
-test("下载携带本店凭证并校验 CSV、BOM、附件名和导出凭证", async () => {
+void test("下载携带本店凭证并校验 CSV、BOM、附件名和导出凭证", async () => {
   let sent: { url: string; init?: RequestInit } | undefined
   globalThis.fetch = (async (url, init) => { sent = { url: String(url), init }; return csv() }) as typeof fetch
   const result = await requestOrderExport({ status: "PAID", page: 3 }, session())
@@ -57,7 +57,7 @@ test("下载携带本店凭证并校验 CSV、BOM、附件名和导出凭证", a
   assert.match(new TextDecoder("utf-8", { ignoreBOM: true }).decode(await result.blob.arrayBuffer()), /^\ufeff文件/)
 })
 
-test("401 只刷新一次本店会话并重试原下载地址", async () => {
+void test("401 只刷新一次本店会话并重试原下载地址", async () => {
   const calls: string[] = [], authorizations: string[] = []
   let refreshes = 0
   globalThis.fetch = (async (url, init) => {
@@ -72,14 +72,14 @@ test("401 只刷新一次本店会话并重试原下载地址", async () => {
   assert.deepEqual(authorizations, ["Bearer access", "Bearer renewed"])
 })
 
-test("403、413、500 保留服务端信息且不生成文件", async () => {
+void test("403、413、500 保留服务端信息且不生成文件", async () => {
   for (const [status, message] of [[403, "无订单导出权限"], [413, "超过 5000 条"], [500, "审计写入失败"]] as const) {
     globalThis.fetch = (async () => json({ code: status, msg: message }, status)) as typeof fetch
     await assert.rejects(requestOrderExport({}, session()), (error: any) => error instanceof Error && error.message === message && (error as any).status === status)
   }
 })
 
-test("成功状态缺少附件、凭证、正确类型或 BOM 均拒绝下载", async () => {
+void test("成功状态缺少附件、凭证、正确类型或 BOM 均拒绝下载", async () => {
   const invalid = [
     csv({ "Content-Disposition": "inline" }),
     csv({ "X-Export-Id": "" }),
@@ -93,12 +93,12 @@ test("成功状态缺少附件、凭证、正确类型或 BOM 均拒绝下载", 
   }
 })
 
-test("下载期间门店或登录变化时丢弃响应", async () => {
+void test("下载期间门店或登录变化时丢弃响应", async () => {
   globalThis.fetch = (async () => csv()) as typeof fetch
   await assert.rejects(requestOrderExport({}, session({ assertActive: () => { throw Object.assign(new Error("changed"), { code: "SESSION_CHANGED" }) } })), (error: any) => error.code === "SESSION_CHANGED")
 })
 
-test("后台超管资料也须具有独立导出权限", async () => {
+void test("后台超管资料也须具有独立导出权限", async () => {
   persistSession("admin", { token: "access", user: { id: 7, is_superuser: true, permissions: ["order:view"] } })
   let requests = 0
   globalThis.fetch = async () => { requests++; return csv() }
@@ -107,7 +107,7 @@ test("后台超管资料也须具有独立导出权限", async () => {
   assert.equal(requests, 0)
 })
 
-test("同一登录撤销导出权限后丢弃尚未读完的附件", async () => {
+void test("同一登录撤销导出权限后丢弃尚未读完的附件", async () => {
   persistSession("admin", { token: "access", user: { id: 7, permissions: ["order:view", "order:export"] } })
   const { revision } = getSession("admin")
   const response = csv()
@@ -131,7 +131,7 @@ test("同一登录撤销导出权限后丢弃尚未读完的附件", async () =>
   await assert.rejects(pending, { status: 403, message: "无订单导出权限" })
 })
 
-test("网络失败明确提示且不把 GET 说成结果未知", async () => {
+void test("网络失败明确提示且不把 GET 说成结果未知", async () => {
   globalThis.fetch = (async () => { throw new TypeError("offline") }) as typeof fetch
   await assert.rejects(requestOrderExport({}, session()), (error: any) => error.status === 0 && error.message.includes("网络连接失败"))
 })

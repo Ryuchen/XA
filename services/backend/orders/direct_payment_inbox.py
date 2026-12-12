@@ -10,6 +10,7 @@ import re
 
 from stores.db import transaction
 
+from common.canonical_json import canonical_json
 from integrations.wechatpay_gateway import WeChatPayOutcomeUnknown
 from integrations.wechatpay_payment_evidence import parse_payment_notification
 from integrations.wechatpay_v3 import VerifiedNotification
@@ -27,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 def _canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode('utf-8')
+    return canonical_json(value, ascii_safe=False, allow_nan=False).encode('utf-8')
 
 
 def _controlled(payload):

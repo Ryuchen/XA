@@ -5,10 +5,10 @@ import { checkedRefundProgress, matchingRefundDraft, refundReason, type RefundPr
 import { formatDateTime } from "@/lib/format"
 import { DataTable, Feedback, Pagination, RefreshButton, Status, useLoad } from "@/components/business"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardHeader, CardTitle } from "@xa/shared/ui"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
+import { Label } from "@xa/shared/ui"
 import { Textarea } from "@/components/ui/textarea"
 
 type Receipt = Omit<RefundProgress, "status" | "amount_fen"> & {
