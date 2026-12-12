@@ -1,0 +1,55 @@
+name: PR checks
+
+on:
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xa-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# 保留仓库保护规则绑定的检查名。完整构建和回归在 develop → main 的 PR 上执行。
+jobs:
+  frontend:
+    name: Frontend build (fronted/*)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Parse tracked JS, TS and JSX without installing the application
+        shell: bash
+        run: |
+          git ls-files -z -- 'fronted/*.ts' 'fronted/*.tsx' 'fronted/*.js' 'fronted/*.jsx' 'fronted/*.mjs' 'fronted/*.cjs' |
+            xargs -0 npm exec --yes --package=typescript@5.9.3 -- tsc --noEmit --noCheck --allowJs --jsx preserve --target esnext
+      - name: Validate managed Compose configuration
+        run: python3 scripts/test-managed-compose.py
+
+  backend:
+    name: Backend check (services/backend)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Syntax, lint and architecture checks
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: "$(grep -Ex 'ruff==[0-9.]+' services/backend/requirements.txt)"
+          python -m compileall -q services/backend scripts
+          (cd services/backend && ruff check .)
+          python scripts/check_backend_layering.py
+          python scripts/check_canonical_digests.py
+          python scripts/check_canonical_envelope.py
+          python scripts/check_platform_gate.py
+      - name: Test baseline guard
+        run: python -m unittest discover -s scripts -p test_check_test_baseline.py
