@@ -1,11 +1,11 @@
 ---
 name: esports-club-posters
-description: 为任意电竞俱乐部制作和修改玩法海报、价目表、优惠活动图、封面与社交宣发图（朋友圈、小红书、公众号）。俱乐部名称、单位与业务数据来自项目 content.json，按目标拆分指令并明确端游/手游与绝密/机密，自带可替换手绘示例素材与风格库集成，交付 WebP 位图、可改文字 SVG 与转曲 SVG。当用户要求做俱乐部海报、改价、换文案、调版式、换平台或档位、沿用既有系列时使用。
+description: 按俱乐部提供的数据制作或修改电竞玩法封面、价目表和社交宣传图，支持分平台、模式改价，导出 WebP 或 PNG、可编辑与转曲 SVG 及 ZIP。适用于海报与宣传素材制作。
 ---
 
 # 电竞俱乐部海报制作
 
-用俱乐部自己的视觉和可复用排版完成海报。品牌名、单位符号和业务数据全部来自项目 `content.json`，技能不绑定任何特定俱乐部。优先延续当前项目，降低图像生成次数、重复识图和全量导出开销。默认交付高清 PNG、可改文字 SVG、转曲 SVG。
+用俱乐部自己的视觉和可复用排版完成海报。品牌名、单位符号和业务数据全部来自项目 `content.json`，技能不绑定任何特定俱乐部。优先延续当前项目，降低图像生成次数、重复识图和全量导出开销。默认交付 WebP、可改文字 SVG、转曲 SVG。
 
 ## 适配新俱乐部
 
@@ -94,7 +94,7 @@ description: 为任意电竞俱乐部制作和修改玩法海报、价目表、�
 
 ## 可复用程序
 
-使用 Node.js + Sharp 和系统字体转路径。先通过 workspace dependency loader 获取运行时；不硬编码用户名或绝对盘符路径。
+使用 Node.js + Sharp 和系统字体转路径。从[本机环境说明](../../README.md)选择带 Sharp 的 Node。技能目录为本文件所在目录。
 
 每个目标独立走完 init → layout → render → package。`--target` 用于 `init` 与 `layout`；`render` 与 `package` 跟随 `layout.json`，无需重复指定：
 
@@ -114,11 +114,11 @@ node <技能目录>/scripts/workflow.mjs init    --project <项目路径> --targ
 node <技能目录>/scripts/workflow.mjs layout  --project <项目路径> --target ad
 ```
 
-`layout` 只构建目标页及其字串，`render` 与 `package` 跟随 `layout.json`，不会顺带生成其他页；`init` 只复制该目标需要的底图。`--only` 可在多页布局内再收窄，内容未变的页面按指纹跳过。使用依赖加载工具给出的 Node；Sharp 不能自动找到时加 `--modules <Node包目录>`。
+`layout` 只构建目标页及其字串，`render` 与 `package` 跟随 `layout.json`，不会顺带生成其他页；`init` 只复制该目标需要的底图。`--only` 可在多页布局内再收窄，内容未变的页面按指纹跳过。找不到 Sharp 时，渲染和打包都要传 `--modules <包含 sharp 的 node_modules 绝对路径>`。
 
-导出默认 WebP + `--size hd`；社媒投放可用 `--size web`，印刷才用 `--format png --size print`。参数与实测体积见下文「输出格式与尺寸」。
+默认导出 WebP，预览建议显式传 `--size hd`；社媒投放可用 `--size web`，印刷用 `--format png --size print`。参数与实测体积见下文「输出格式与尺寸」。
 
-非 Windows 环境：`init` 与 `layout` 正常可用；`render` 需要已有转曲缓存或改用本机字体轮廓工具，`package` 改用本机 ZIP 工具。脚本会输出明确的中文错误并退出，不打印堆栈，也不静默产出半成品。
+macOS 使用 Swift 和系统 `zip`，Windows 使用 PowerShell。`package` 和 `render` 应传相同的尺寸和格式。未指定尺寸时默认宽 3200 像素。
 
 - `init` 只创建新项目，不覆盖已有目录；按目标复制底图、历史样例和可编辑的 `layout-adapter.mjs`，并把目标与平台/模式记入 `campaign-state.json` 的 `targets`。
 - 内置适配器仅针对示例“四张价目、每张六档、六组规则、封面、2×2 广告”结构。它会拒绝不兼容结构，不偷偷裁切数据。做封面时不校验价目数据，做单张价目时只校验该页。
@@ -159,7 +159,7 @@ node <技能目录>/scripts/workflow.mjs layout  --project <项目路径> --targ
 
 1. 对照来源检查改变的数字、比较符及适用范围。查看受影响页面与最长数字行的渲染效果，确认单位清楚、图标不拥挤、正文无溢出。
 2. 封面/底图已有确认时，不因文字修改重新请求视觉确认。绘制底图发生变化时，要依据实际边界重新定位文字，不能套用旧坐标。
-3. 含模型绘制文字的图（封面/广告页）交付前**必须逐字校验**：Read 图片与原始文案比对，错字用相同 prompt 重试最多 2 次；仍错则报告具体哪个字，并给接受瑕疵 / 换风格重试 / 缩短标题三个选项。结果记入 `textVerification`，未校验不得称为成品。
+3. 含模型绘制文字的图（封面/广告页）交付前**必须逐字校验**：查看图片，与原始文案比对，错字用相同 prompt 重试最多 2 次；仍错则报告具体哪个字，并给接受瑕疵 / 换风格重试 / 缩短标题三个选项。结果记入 `textVerification`，未校验不得称为成品。
 4. 位图文字从矢量直接按目标尺寸渲染。转曲 SVG 不依赖字体；可改文字 SVG 保留正文文字对象。插画为内嵌位图，不能称整张海报全矢量。
 5. 保留生成原图与实际分辨率。放大底图不能描述成原生高清绘制；最终成图尺寸、格式与插画原生尺寸分别记录。
 6. 提供成品包、查看页及一张相关预览；修改轮次优先展示用户刚调整的部分。简述改动，不要求重复确认。将最终版本和确认依据写入项目状态。
@@ -199,6 +199,7 @@ esports-club-posters/
 │   ├── workflow.mjs               CLI：init / layout / render / package
 │   ├── render.mjs                 矢量合成、尺寸解析、WebP/PNG 导出
 │   ├── layout-material.mjs        示例适配器，init 时复制到项目后可改
+│   ├── outline-text.swift         macOS 字体转曲
 │   ├── outline-text.ps1           Windows 字体转曲
 │   └── pack.ps1                   Windows 成品打包
 └── assets/sample-club/            可替换示例包，不属于任何真实俱乐部
