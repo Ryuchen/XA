@@ -29,9 +29,9 @@ Node.js 使用 22.12+。根工具使用 `package.json` 指定的 pnpm；三端�
 | `develop` | 集成分支。所有改动的第一落点 | 通过 PR 合入 |
 | `feature/<主题>` | 单个功能或修复，从 `develop` 拉出 | 负责人自己推送 |
 
-流程固定为 `feature/<主题>` → PR 到 `develop` → `develop` 上的 CI 全绿 → PR `develop` → `main`。
+流程固定为 `feature/<主题>` → PR 快速检查通过后合入 `develop` → 等待该提交的完整 CI 全绿 → PR `develop` → `main`。见[各阶段检查范围](docs/development/10-测试发布与回滚.md#github-actions)。
 
-- `main` 的合并只走 PR，`branch-policy` 作业会检查来源分支是不是 `develop`，不是就失败。
+- `main` 的合并只走 PR，`branch-policy` 作业只接受本仓库的 `develop`，并核对该提交的完整回归结果和合并后的文件树。
 - `develop` 必须是绿的才能合 `main`；红着合进去等于绕过门禁，宁可等。
 - 分支保护由仓库设置把关（required status checks），本地 `git push` 推不进 `main` 属正常现象，不是权限坏了。
 - 一人小改也走这套流程。分支多不等于流程重，好处是「谁在什么时候把什么合进了可发布分支」永远查得到。
