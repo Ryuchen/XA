@@ -1,5 +1,7 @@
 # Batch 2+ 推进台账与双谱系分支谱图
 
+> 历史专项记录。工位、分支、在途标记和清理计划仅对应当时版本，不作为新任务或操作授权。查看[合入情况](README.md)和[当前开发安排](../16-开发进度.md)。
+
 > **台账元数据**
 > - **父项 / 任务**：XA #52（父项 #29），承接 [01-baseline-inventory-and-task-pool.md](01-baseline-inventory-and-task-pool.md)
 > - **公共分叉基线**：`Ryuchen/xa-52-inventory @ 4265b51d70071344ae4feedaca34358d5f1d9bbe`

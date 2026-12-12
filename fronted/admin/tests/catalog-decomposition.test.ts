@@ -336,9 +336,9 @@ async function triggerChange(node: DomElement, target: Record<string, unknown>) 
   await flush(6)
 }
 
-async function submitDialogForm(dialogRoot: DomNode) {
+async function submitForm(dialogRoot: DomNode) {
   const form = allElements(dialogRoot).find((node) => node.tagName === "FORM")
-  assert.ok(form, "missing dialog form")
+  assert.ok(form, "missing form")
   await act(async () => {
     form.dispatchEvent(new DomEvent("submit", { bubbles: true, cancelable: true }))
     await settle()
@@ -608,7 +608,7 @@ test("PromotionsPage enforces read-only permission gating and preserves transfor
   await triggerChange(titleInput, { value: "跨年特惠" })
   await triggerChange(startInput, { value: "2026-12-30T10:00" })
   await triggerChange(endInput, { value: "2026-12-29T10:00" })
-  await submitDialogForm(dialog)
+  await submitForm(dialog)
   assert.equal(postAttempted, false)
   assert.ok(nodeText(dialog).includes("结束时间须晚于开始时间。"))
 })
@@ -863,6 +863,44 @@ test("BannersPage preserves read-only permission boundaries", async () => {
   assert.ok(nodeText(doc.body).includes("周年庆主图"))
   assert.equal(allElements(doc.body).some((node) => node.tagName === "BUTTON" && nodeText(node).includes("新增 Banner")), false)
 })
+
+for (const resource of ["banners", "lotteries"]) {
+  test(`${resource} submits the draft filters together and clears them`, async () => {
+    const banners = resource === "banners"
+    const page = banners
+      ? catalogMod.BannersPage
+      : (await server.ssrLoadModule("/src/pages/operations/LotteriesPage.tsx")).LotteriesPage
+    loginAdmin([banners ? "banner:view" : "engagement:view"])
+    const requests: URLSearchParams[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost")
+      if (url.pathname.endsWith(`/admin/${resource}/`)) requests.push(url.searchParams)
+      else assert.ok(url.pathname.endsWith("/admin/club-rewards/"))
+      return jsonResponse({ list: [], total: 0, page: 1, page_size: 10 })
+    }) as typeof fetch
+    await fixture.mount(
+      createElement(MemoryRouter, { initialEntries: [`/${resource}`] }, createElement(page)),
+      8,
+    )
+    const initial = requests.length
+    assert.ok(initial > 0)
+    const input = allElements(doc.body).find(node => node.tagName === "INPUT")
+    assert.ok(input)
+    await triggerChange(input, { value: "  周年庆  " })
+    if (banners) await click(findButton("外部链接"))
+    await click(findButton(banners ? "停用" : "已暂停"))
+    assert.equal(requests.length, initial)
+    await submitForm(doc.body)
+    const status = banners ? "is_active" : "enabled"
+    const filters = requests.at(-1)!
+    assert.equal(filters.get("keyword"), "周年庆")
+    assert.equal(filters.get(status), "false")
+    assert.equal(filters.get("link_type"), banners ? "URL" : null)
+    assert.equal(filters.get("page"), "1")
+    await click(findButton("清除筛选"))
+    for (const key of ["keyword", "link_type", status]) assert.equal(requests.at(-1)!.has(key), false)
+  })
+}
 
 test("ServicesPage gameplay filter handles unfiltered selection, prefilled switch/clear, config return, URL change, and back navigation", async () => {
   const requests: string[] = []

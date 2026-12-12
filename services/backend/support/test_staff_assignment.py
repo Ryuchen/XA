@@ -50,9 +50,7 @@ class CardAssignmentTest(APITestCase):
                        GRAB_DB_CLOCK_TRUSTED_FOR_TESTS_ONLY=True, ORDER_SETTLEMENT_MODE='COMPLETION')
     def test_staff_dispatch_snapshots_selected_staff(self):
         from console.grab_config import save_grab_window
-        from engagement.models import ClubOperationConfig
         save_grab_window(1, 0, lambda *_: None)
-        ClubOperationConfig.objects.get_or_create(pk=1)
         self.card.staff_account = self.accounts[self.admin.pk]
         self.card.save(update_fields=['staff_account'])
         self.ok(self.recharge())
@@ -105,9 +103,7 @@ class ReservationCardTest(reservation_api.ReservationApiTestBase):
         def login(account):
             self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + issue_account_tokens(account)[0])
         login(self.boss_account)
-        from engagement.models import PointFundingLot
-        PointFundingLot.objects.create(account=self.boss_account, source_key='reservation-card-funding',
-                                       kind='PREPAID', remaining=100000)
+        reservation_api.prepare_reservation_payment(self.boss_account)
         card = SupportContactCard.objects.create(name='预约负责人', staff_account=self.staff_account)
         reservation = self.create_reservation_via_api()
         login(self.provider_account)

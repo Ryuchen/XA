@@ -67,6 +67,8 @@ class DirectPaymentIsolatedAcceptance(TransactionTestCase):
         cls.config = TestCallbackConfig(protocol, 'temporary-quarantine', secrets.token_bytes(32))
 
     def setUp(self):
+        from engagement.services import config as membership_config
+        membership_config()
         media = TemporaryDirectory()
         self.addCleanup(media.cleanup)
         config = override_settings(MEDIA_ROOT=media.name, WECHAT_DIRECT_CALLBACK_TEST_CONFIG=self.config)

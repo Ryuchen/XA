@@ -106,6 +106,8 @@ class InviteRewardDirectPaymentTest(InviteRewardDirectPaymentFixture, Transactio
     def setUp(self):
         if connection.vendor != 'sqlite' or not test_domain_available():
             self.skipTest('Requires the SQLite in-memory direct-payment simulator')
+        from engagement.services import config
+        config()
         self.configure_test_callback()
 
     def test_late_confirmation_keeps_first_payment_position_after_fulfillment(self):

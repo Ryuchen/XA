@@ -17,6 +17,7 @@ from console.permissions import HasConsolePerm, get_account_permissions
 from club_accounts.models import ClubAccount
 from wallet.config_amounts import config_coin_units
 from common.api_envelope import error_response, error_from_status
+from common.params import parse_flag
 from .models import (Broadcast, BroadcastRule, ClubContent, LotteryCampaign, LotteryPrize,
     RechargePackage, RewardClaim, RewardItem, VipTier, GiftBenefitRule)
 from .serializers import (AdminRewardSerializer, BroadcastSerializer, BroadcastRuleSerializer, CampaignSerializer,
@@ -913,6 +914,23 @@ class CampaignViewSet(EnvelopeViewSetMixin, ModelViewSet):
     serializer_class = CampaignSerializer
     default_perm = 'engagement:view'
     required_perms = {key: 'engagement:edit' for key in ['create', 'update', 'partial_update', 'destroy', 'configure']}
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.action != 'list':
+            return qs
+        params = self.request.query_params
+        keyword = params.get('keyword', '').strip()
+        if keyword:
+            qs = qs.filter(name__icontains=keyword)
+        enabled = params.get('enabled', '').strip()
+        if enabled:
+            value = parse_flag(enabled)
+            if value is None:
+                raise serializers.ValidationError({'enabled': '无效的启用状态'})
+            qs = qs.filter(enabled=value)
+        return qs
+
     def perform_create(self, serializer):
         if serializer.validated_data.get('enabled'):
             raise serializers.ValidationError('请先创建活动并配置完整奖池，再启用')

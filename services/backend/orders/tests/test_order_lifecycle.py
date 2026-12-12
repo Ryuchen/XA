@@ -21,6 +21,8 @@ from wallet.models import ProviderReport, Transaction
 @override_settings(CELERY_TASK_ALWAYS_EAGER=False, LEGACY_FORCE_AUTH_COMPAT=False)
 class CrossEndOrderLifecycleTest(APITestCase):
     def setUp(self):
+        from engagement.services import config as membership_config
+        membership_config()
         self.customer = make_user()
         self.provider = make_provider(deposit_paid=40000, status=EscortProfile.Status.AVAILABLE)
         self.provider.escort_profile.account = get_or_create_account_for_legacy_user(self.provider)

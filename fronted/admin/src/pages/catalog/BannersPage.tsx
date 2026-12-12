@@ -3,20 +3,13 @@ import { toast } from "sonner"
 import { Images, Plus, Search } from "@/components/ui/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Label } from "@xa/shared/ui"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+import { bannerLinkTypes } from "./catalog-shared"
 import { AdminFilters } from "@/components/AdminFilters"
 import CatalogImage from "@/components/CatalogImage"
 import {
   DataPageState,
   Feedback,
+  Field,
   MutationDialog,
   Pagination,
   ReadOnlyNotice,
@@ -36,8 +29,12 @@ import {
 } from "./SourcePrimitives"
 import { BannerEditor } from "./BannerEditor"
 
+const emptyFilters = { keyword: "", link_type: "", is_active: "" }
+
 export function BannersPage() {
-  const list = useList("banners")
+  const [draft, setDraft] = useState(emptyFilters)
+  const [query, setQuery] = useState(emptyFilters)
+  const list = useList("banners", query)
   const auth = useAdminAuth()
   const review = useSourceReviewState("/admin/banners/")
   const locked = list.loading || !!list.error || review.locked
@@ -96,42 +93,44 @@ export function BannersPage() {
           description={`本页 ${list.rows.length} 项 · 图片标准 750 × 320`}
           minWidth={1040}
           filters={
-            <AdminFilters title="轮播筛选" primary={<>
-              <div className="space-y-2">
-              <Label htmlFor="banner-keyword">标题 / 跳转目标</Label>
-              <Input
-                id="banner-keyword"
-                aria-label="标题或目标筛选待开放"
-                placeholder="待开放：标题或目标…"
-                disabled
+            <form onSubmit={event => {
+              event.preventDefault()
+              setQuery({ ...draft, keyword: draft.keyword.trim() })
+            }}>
+              <AdminFilters
+                title="轮播筛选"
+                primary={<>
+                  <Field
+                    field={{ key: "banner-keyword", label: "标题 / 跳转目标" }}
+                    value={draft.keyword}
+                    onChange={keyword => setDraft({ ...draft, keyword })}
+                  />
+                  <Field
+                    field={{
+                      key: "banner-target-type", label: "跳转类型", type: "select",
+                      options: [["", "全部类型"], ...bannerLinkTypes],
+                    }}
+                    value={draft.link_type}
+                    onChange={link_type => setDraft({ ...draft, link_type })}
+                  />
+                  <Field
+                    field={{
+                      key: "banner-status", label: "启用状态", type: "select",
+                      options: [["", "全部状态"], ["true", "启用"], ["false", "停用"]],
+                    }}
+                    value={draft.is_active}
+                    onChange={is_active => setDraft({ ...draft, is_active })}
+                  />
+                </>}
+                actions={<>
+                  <Button type="submit"><Search className="size-4" />查询</Button>
+                  <Button type="button" variant="ghost" onClick={() => {
+                    setDraft(emptyFilters)
+                    setQuery(emptyFilters)
+                  }}>清除筛选</Button>
+                </>}
               />
-              </div>
-              <div className="space-y-2">
-              <Label htmlFor="banner-target-type">跳转类型</Label>
-              <Select name="banner_target_type" autoComplete="off" disabled>
-                <SelectTrigger id="banner-target-type" aria-label="跳转类型筛选待开放">
-                  <SelectValue placeholder="全部类型 · 待开放" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="ALL">全部类型</SelectItem>
-                </SelectContent>
-              </Select>
-              </div>
-              <div className="space-y-2">
-              <Label htmlFor="banner-status">状态</Label>
-              <Select name="banner_status" autoComplete="off" disabled>
-                <SelectTrigger id="banner-status" aria-label="状态筛选待开放">
-                  <SelectValue placeholder="全部状态 · 待开放" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="ALL">全部状态</SelectItem>
-                </SelectContent>
-              </Select>
-              </div>
-            </>} actions={<Button disabled>
-                <Search className="size-4" />
-                查询
-              </Button>} />
+            </form>
           }
           rows={list.rows}
           loading={list.loading}

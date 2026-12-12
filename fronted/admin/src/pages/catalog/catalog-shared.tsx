@@ -35,6 +35,16 @@ export interface ResourceSpec {
   extra?: ReactNode
 }
 
+export const bannerLinkTypes: Array<[string, string]> = [
+  ["NONE", "无跳转"],
+  ["PRODUCT", "商品详情"],
+  ["ANNOUNCEMENT", "公告详情"],
+  ["GAMEPLAY", "玩法服务"],
+  ["CONTENT", "活动与权益"],
+  ["PAGE", "业务入口"],
+  ["URL", "外部链接"],
+]
+
 export const activeField: ResourceField = {
   key: "is_active",
   label: "启用",

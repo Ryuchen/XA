@@ -15,7 +15,7 @@ import {
 } from "@/components/business"
 import { request } from "@/api/request"
 import { enumLabel } from "@/lib/labels"
-import { activeField, sortField } from "./catalog-shared"
+import { activeField, bannerLinkTypes, sortField } from "./catalog-shared"
 
 export function BannerEditor({
   row,
@@ -138,15 +138,7 @@ export function BannerEditor({
                 key: "link_type",
                 label: "跳转类型",
                 type: "select",
-                options: [
-                  ["NONE", "无跳转"],
-                  ["PRODUCT", "商品详情"],
-                  ["ANNOUNCEMENT", "公告详情"],
-                  ["GAMEPLAY", "玩法服务"],
-                  ["CONTENT", "活动与权益"],
-                  ["PAGE", "业务入口"],
-                  ["URL", "外部链接"],
-                ],
+                options: bannerLinkTypes,
               }}
               value={form.link_type}
               onChange={(value) =>

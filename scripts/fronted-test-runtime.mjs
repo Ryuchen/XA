@@ -129,6 +129,7 @@ export async function contractRealtime(role, wsBase, onMessage) {
 }
 
 export async function adminControllers() {
+  await import('../fronted/test-loader.mjs');
   globalThis.window ||= new EventTarget();
   registerHooks({ resolve(specifier, context, nextResolve) {
     if (specifier === '@xa/shared') return { url: new URL('./fronted-shared-node.mjs', import.meta.url).href, shortCircuit: true };

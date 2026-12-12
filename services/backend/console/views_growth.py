@@ -6,7 +6,7 @@
 from announcements.models import Announcement
 from banners.models import Banner
 from club_accounts.models import ClubAccount
-from common.params import truthy
+from common.params import parse_flag, truthy
 from coupons.models import Coupon, UserCoupon
 from coupons.notifier import notify_coupon_catalog_changed, notify_coupon_claim_changed
 from django.conf import settings
@@ -255,7 +255,25 @@ class BannerViewSet(EnvelopeViewSetMixin, ModelViewSet):
     }
 
     def get_queryset(self):
-        return self.queryset.all()
+        qs = super().get_queryset()
+        if self.action != "list":
+            return qs
+        params = self.request.query_params
+        keyword = params.get("keyword", "").strip()
+        if keyword:
+            qs = qs.filter(Q(title__icontains=keyword) | Q(link_value__icontains=keyword))
+        link_type = params.get("link_type", "").strip()
+        if link_type:
+            if link_type not in Banner.LinkType.values:
+                raise ValidationError({"link_type": "无效的跳转类型"})
+            qs = qs.filter(link_type=link_type)
+        active = params.get("is_active", "").strip()
+        if active:
+            value = parse_flag(active)
+            if value is None:
+                raise ValidationError({"is_active": "无效的启用状态"})
+            qs = qs.filter(is_active=value)
+        return qs
 
     def _content_admission(self):
         outcome, _ = check_new_benefits("CONTENT_OPERATIONS")

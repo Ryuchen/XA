@@ -2,6 +2,11 @@
 
 更新：2026-11-05（续验始于11月4日）。前半部分保留逐页 **R/W/E/F验收定义**，后半部分记录最新执行结果与证据索引。定义中的动作清单不是通过清单；浏览器读取、浏览器实际提交、真实HTTP/数据库、共享控制器测试分层记录。三份 `MIGRATION.md` 仅作迁移追溯。登录、权限、状态、资金写使用隔离数据库中的真实业务代码；微信/SMS外部证明的替代范围另行标明。
 
+## 2026-12-12 后台轮播与抽奖筛选
+
+- **后台 R / E**　A36 轮播按标题或跳转目标搜索，组合跳转类型和启用状态。A29 抽奖按活动名、启用开关筛选，已启用的未来活动仍显示未开始。清除筛选恢复全部记录。非法状态和未知跳转类型在接口层返回 400。
+- 隔离 Chromium 1366×1024 挂载实际页面组件，用 Django 测试店的后台账号访问真实列表接口。两个页面均验证组合查询、排除不匹配记录、清除后恢复。另有[组件测试](admin/tests/catalog-decomposition.test.ts)与[接口测试](../services/backend/console/test_menu_operations.py)。本轮未验正式网关、登录过程或写入操作。
+
 ## 2026-12-04 后台订单导出及老板试听
 
 - **后台 R / W / E / F** 现有订单页实际提交筛选后下载本店 CSV，核文件内容、脱敏、公式防护、审计和两店账。撤销权限及切错店时没有下载。隔离 Chrome 及真实 Django 通过，正式网关和审计页面继续联调。
@@ -500,7 +505,16 @@ root手机最终复验南岸陪玩6的已取消/全额退款订单8：顶部为�
 
 ### 当前React与真实HTTP分组证据
 
-[导航/评价/报单](../.tools/repair-vue-navigation.log)、[写结果恢复](../.tools/repair-vue-mutations.log)、[退款与来源展示](../.tools/repair-vue-presentation.log)、[账号/押金/组队](../.tools/repair-vue-account-teams.log)、[后台提现](../.tools/repair-vue-admin-withdraw.log)、[权益/分页](../.tools/repair-vue-collections.log)、[工作流/聊天草稿](../.tools/repair-vue-final-workflows.log)是分组原始日志入口；[迁移全套日志](../.tools/repair-vue-suite-final.log)保留最终执行过程。按日志实际完成与[U1]最终收尾判断结果，不把存在日志文件当作全部通过，也不将这些Node+真实HTTP分组称为浏览器驱动。
+以下是当时保存在本机 `.tools/` 下的日志，当前仓库不含这些文件。分组验证使用 Node 和真实 HTTP，浏览器覆盖范围见 [U1]。
+
+- 导航/评价/报单　`repair-vue-navigation.log`
+- 写结果恢复　`repair-vue-mutations.log`
+- 退款与来源展示　`repair-vue-presentation.log`
+- 账号/押金/组队　`repair-vue-account-teams.log`
+- 后台提现　`repair-vue-admin-withdraw.log`
+- 权益/分页　`repair-vue-collections.log`
+- 工作流/聊天草稿　`repair-vue-final-workflows.log`
+- 迁移全套日志　`repair-vue-suite-final.log`
 
 ### 仍然明确保留的边界
 

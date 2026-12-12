@@ -6,6 +6,7 @@ from rest_framework.test import APITestCase
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from console.serializers import AdminServiceItemSerializer
+from engagement.services import config as membership_config
 from orders.commission import FIXED_KEY, TYPE_KEY, fixed_specs, global_config, quote, resolve
 from orders.models import GameCategory, Order
 from orders.pricing import club_provider_specs
@@ -18,6 +19,7 @@ from wallet.models import COMMISSION_RATE_KEY, SystemConfig, Transaction
 
 class OrderCommissionModeTest(APITestCase):
     def setUp(self):
+        membership_config()
         self.admin = make_superuser()
         self.boss = make_user()
         self.providers = [make_provider(deposit_mode='EARNINGS') for _ in range(3)]
@@ -225,6 +227,7 @@ from orders.tests import test_reservation_api as reservations
 
 class CommissionReservationTest(reservations.ReservationApiTestBase):
     def test_official_reservation_conversion_keeps_fixed_split_and_snapshot(self):
+        reservations.prepare_reservation_payment(self.boss_account)
         self.service.commission_override=True
         self.service.commission_type='FIXED'
         self.service.commission_fixed=321

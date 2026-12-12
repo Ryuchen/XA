@@ -789,7 +789,7 @@ async function withdrawalLost(input) {
   const path = `/admin/withdrawals/${input.id}/approve/`;
   const trap = intercept(url => url.pathname === '/api' + path, { lose: true });
   await assert.rejects(api.request({ url: `/withdrawals/${input.id}/approve/`, method: 'POST',
-    data: { expected_claimed_at: current.claimed_at, payout_reference: 'ISOLATED-LOST-RESPONSE' } }));
+    data: { expected_claimed_at: current.claimed_at } }));
   assert.equal((await trap.received).body.code, 0);
   assert.equal(reviews.reviewActive(path), false);
   const pending = reviews.pendingReviews(); assert.equal(pending.length, 1);
@@ -798,7 +798,7 @@ async function withdrawalLost(input) {
   assert.equal(reloaded.pendingReviews().length, 1, 'real production persistence survives module reload');
   await assert.rejects(api.request({ url: `/withdrawals/${input.id}/approve/`, method: 'POST', data: {} }), /待核对/);
   const reconciled = await api.request({ url: `/withdrawals/${input.id}/` });
-  assert.equal(reconciled.data.status, 'APPROVED'); assert.equal(reconciled.data.payout_reference, 'ISOLATED-LOST-RESPONSE');
+  assert.equal(reconciled.data.status, 'STORE_APPROVED'); assert.equal(reconciled.data.payout_reference, '');
   reloaded.clearReview(path);
   assert.equal(reviews.pendingReviews().length, 0);
 }

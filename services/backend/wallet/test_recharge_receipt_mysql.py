@@ -15,6 +15,7 @@ from engagement.recharge_pricing import lock_recharge_packages
 from orders.tests.factories import make_console_user, make_user
 from stores.db import transaction
 from wallet.models import RechargeRecord, Transaction, Wallet
+from wallet.services import get_wallet
 
 
 @skipUnless(connection.vendor == 'mysql', 'Requires disposable MySQL row locks')
@@ -34,7 +35,7 @@ class RechargeReceiptMySQLTest(TransactionTestCase):
         self.enterContext(store_context(resolve_store()))
         buyer = make_user()
         boss = get_or_create_account_for_legacy_user(buyer)
-        Wallet.objects.filter(user=buyer).update(account=boss)
+        get_wallet(user=buyer, account=boss)
         employee = make_console_user(['wallet:recharge'])
         staff = get_or_create_account_for_legacy_user(employee)
         employee.admin_membership.account = staff

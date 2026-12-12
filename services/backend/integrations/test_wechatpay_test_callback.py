@@ -53,6 +53,8 @@ class IsolatedCallbackTest(TransactionTestCase):
                 serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)})
 
     def setUp(self):
+        from engagement.services import config as membership_config
+        membership_config()
         self.config_override = override_settings(WECHAT_DIRECT_CALLBACK_TEST_CONFIG=TestCallbackConfig(
             self.protocol, 'test-quarantine-v1', self.quarantine_key))
         self.config_override.enable()

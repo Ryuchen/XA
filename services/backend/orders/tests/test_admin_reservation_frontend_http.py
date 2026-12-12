@@ -12,8 +12,10 @@ from django.utils import timezone
 
 from club_accounts.services import get_or_create_account_for_legacy_user, link_legacy_relations
 from club_accounts.tokens import issue_account_tokens
+from console.reservation_deadlines import save_deadlines
 from orders.models import Order
 from orders.tests.factories import make_console_user, make_provider, make_service, make_user, make_wallet
+from orders.tests.test_reservation_api import prepare_reservation_payment
 from wallet.models import Wallet
 
 
@@ -24,7 +26,8 @@ class AdminReservationFrontendHTTPTest(LiveServerTestCase):
         node = shutil.which('node')
         if not node:
             self.skipTest('Node runtime required')
-        boss, provider = make_user(), make_provider()
+        save_deadlines(30, 60, 0, lambda *_: None)
+        boss, provider = make_user(), make_provider(deposit_mode='EARNINGS')
         staff = make_console_user(['order:view', 'order:dispatch'])
         viewer = make_console_user(['order:view'])
         canceller = make_console_user(['order:view', 'order:cancel'])
@@ -44,6 +47,7 @@ class AdminReservationFrontendHTTPTest(LiveServerTestCase):
         wallet = make_wallet(boss, balance=50000)
         wallet.account = boss_account
         wallet.save(update_fields=['account'])
+        prepare_reservation_payment(boss_account)
         service = make_service(price=10000)
         start = (timezone.now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
         repo = Path(settings.BASE_DIR).parent.parent

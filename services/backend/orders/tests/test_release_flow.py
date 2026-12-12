@@ -19,6 +19,7 @@ from orders.tests.factories import make_console_user, make_provider, make_servic
 from stores.db import connection
 from support.models import SupportContactCard
 from wallet.models import ProviderReport, RechargeRecord, Transaction, Wallet
+from wallet.services import get_wallet
 
 
 def screenshot():
@@ -60,7 +61,8 @@ class ReleaseFlowTest(APITestCase):
         self.service = make_service(price=10000, commission_rate=20)
         self.card = SupportContactCard.objects.create(name='负责客服', staff_account=self.accounts[self.admin.pk],
             wecom_corp_id='wwtest', wecom_service_url='https://work.weixin.qq.com/kfid/kf-test')
-        from engagement.models import RechargePackage
+        from engagement.models import ClubOperationConfig, RechargePackage
+        ClubOperationConfig.objects.get_or_create(pk=1)
         RechargePackage.objects.create(amount=20000, gift_amount=1000, active=True)
 
     def login(self, user):
@@ -81,6 +83,7 @@ class ReleaseFlowTest(APITestCase):
         }, format='multipart')
 
     def new_order(self):
+        get_wallet(account=self.accounts[self.provider.pk], user=self.provider)
         self.ok(self.recharge())
         self.login(self.boss)
         data = self.ok(self.client.post('/api/orders/create/', {
@@ -150,6 +153,7 @@ class ReleaseFlowTest(APITestCase):
         self.assertEqual(Wallet.objects.get(user=self.boss).balance, 21000)
 
     def test_no_direct_topup_and_no_unverified_receipt(self):
+        get_wallet(account=self.accounts[self.boss.pk], user=self.boss)
         self.login(self.boss)
         self.assertNotEqual(self.client.post('/api/wallet/topup/', {'amount': 10000}).data['code'], 0)
         self.login(self.admin)
@@ -267,6 +271,8 @@ class ReleaseFlowTest(APITestCase):
             self.assertIsNotNone(resolved['consumption_confirmed_at'])
 
     def test_invalid_start_and_completion_images_do_not_advance_order(self):
+        get_wallet(account=self.accounts[self.boss.pk], user=self.boss)
+
         def fake_image():
             return SimpleUploadedFile('evidence.png', b'not an image', content_type='image/png')
 
@@ -421,6 +427,7 @@ class ReleaseFlowTest(APITestCase):
         profile = second.escort_profile
         profile.account = account
         profile.save(update_fields=['account'])
+        get_wallet(account=account, user=second)
         self.service.price = 1
         self.service.save(update_fields=['price'])
         self.ok(self.recharge())
@@ -467,6 +474,7 @@ class ReleaseFlowTest(APITestCase):
         self.assertEqual(sum(Transaction.objects.filter(order=order).values_list('amount', flat=True)), 0)
 
     def test_recharge_rollback_allows_same_request_after_database_failure(self):
+        get_wallet(account=self.accounts[self.boss.pk], user=self.boss)
         with patch('console.views_orders.Transaction.objects.create', side_effect=RuntimeError('simulated ledger failure')):
             with self.assertRaises(RuntimeError):
                 self.recharge()

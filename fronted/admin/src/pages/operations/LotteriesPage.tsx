@@ -157,8 +157,12 @@ function CampaignRuleCards({ campaign }: { campaign: Row }) {
   )
 }
 
+const emptyFilters = { keyword: "", enabled: "" }
+
 export function LotteriesPage() {
-  const list = useList("lotteries")
+  const [draft, setDraft] = useState(emptyFilters)
+  const [query, setQuery] = useState(emptyFilters)
+  const list = useList("lotteries", query)
   const auth = useAdminAuth()
   const metadata = useLoad(
     async () =>
@@ -236,33 +240,36 @@ export function LotteriesPage() {
           error={list.error}
           loading={list.loading}
           filters={
-            <AdminFilters
-              primary={
-                <>
+            <form onSubmit={event => {
+              event.preventDefault()
+              setQuery({ ...draft, keyword: draft.keyword.trim() })
+            }}>
+              <AdminFilters
+                title="抽奖活动筛选"
+                primary={<>
                   <Field
-                    field={{
-                      key: "lottery-keyword",
-                      label: "活动名称（待开放）",
-                      disabled: true,
-                    }}
-                    value=""
-                    onChange={() => {}}
+                    field={{ key: "lottery-keyword", label: "活动名称" }}
+                    value={draft.keyword}
+                    onChange={keyword => setDraft({ ...draft, keyword })}
                   />
                   <Field
                     field={{
-                      key: "lottery-status",
-                      label: "开放状态（待开放）",
-                      type: "select",
-                      disabled: true,
-                      options: [["", "全部状态"]],
+                      key: "lottery-status", label: "启用状态", type: "select",
+                      options: [["", "全部状态"], ["true", "已启用"], ["false", "已暂停"]],
                     }}
-                    value=""
-                    onChange={() => {}}
+                    value={draft.enabled}
+                    onChange={enabled => setDraft({ ...draft, enabled })}
                   />
-                </>
-              }
-              actions={<Button disabled>查询</Button>}
-            />
+                </>}
+                actions={<>
+                  <Button type="submit">查询</Button>
+                  <Button type="button" variant="ghost" onClick={() => {
+                    setDraft(emptyFilters)
+                    setQuery(emptyFilters)
+                  }}>清除筛选</Button>
+                </>}
+              />
+            </form>
           }
           columns={[
             {
