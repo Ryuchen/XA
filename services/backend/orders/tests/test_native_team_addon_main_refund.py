@@ -84,6 +84,8 @@ class NativeTeamAddonMainRefundTest(APITransactionTestCase):
 
     def purchase(self, store, host):
         with store_context(store):
+            from engagement.services import config
+            config()
             self.store = store
             with flow.settlement_time(self.start):
                 self.authorize_store()

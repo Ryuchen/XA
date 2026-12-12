@@ -30,6 +30,8 @@ POLICY = {'policy_id': 'contract-v1', 'rate_numerator': 6, 'rate_denominator': 1
 
 class FeeFixture:
     def setUp(self):
+        from engagement.services import config as membership_config
+        membership_config()
         self.user = make_user()
         self.account = get_or_create_account_for_legacy_user(self.user)
         self.account.openid, self.account.wechat_appid, self.account.is_openid_bound = 'test-openid', 'wx-test', True

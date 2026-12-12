@@ -419,6 +419,8 @@ class H5AnnualContractTests(TestCase):
         self.data(self.platform.post(url, self.payment('qa-term-payment', 10_000), format='json'), 201)
         self.assertTrue(self.entitlement(self.second)['can_create_order'])
         with store_context(self.second):
+            from engagement.services import config
+            config()
             buyer = make_user(username='qa-contract-order-boss')
             account = get_or_create_account_for_legacy_user(buyer)
             wallet = get_wallet(account=account, user=buyer)

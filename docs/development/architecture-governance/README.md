@@ -1,10 +1,20 @@
 # 架构治理基线与任务池
 
-本目录存放 **XA #52（父项 #29）** 的仓库级只读架构盘点、任务池排序及后续按切片（Slice）收敛的治理台账。
-
-> 口径说明：本目录仅用于工程结构治理与去重收敛规划，**不重定义业务规则，不另立产品或项目总进度口径**。业务与验收口径以 [PRD 总纲](../../prd/README.md)、[16-开发进度](../16-开发进度.md) 与 [32-业务开发与验收清单](../32-业务开发与验收清单.md) 为准；前期第 1–21 轮后端结构收口记录见 [topics/architecture/README.md](../topics/architecture/README.md) 与 [rounds-log.md](../topics/architecture/rounds-log.md)。
+2026-12-12 按 `develop@e752f9e8` 核对。旧任务 #52 记录工程治理。首版业务与下一轮安排见[开发 16](../16-开发进度.md)和[开发 18](../18-后端剩余任务盘点.md)。
 
 ## 文档索引
+
+| 查什么 | 入口与边界 |
+| --- | --- |
+| 最初发现的问题 | [01 结构盘点](01-baseline-inventory-and-task-pool.md)记录当时的文件规模和依赖。安排新工作前需重测。 |
+| 哪些改动已合入 | [02 版本与分支](02-progress-and-lineage.md)。后端 `a1f288b8`、前端 `185db504` 均已进入 develop。无需按旧分支图再次合并。 |
+| 哪个版本做过验证 | [03 组合验证](03-remaining-scope-and-combined-validation-plan.md)。按版本对查原始结果，早期回执不能替代后续版本的 CI 或 M7 签认。 |
+| 哪些决定仍需遵守 | [治理边界](adr/0001-governance-guardrails-and-dual-lineage.md) · [前端加载状态](adr/0002-frontend-loading-lifecycle-ownership.md) · [后台派单类型与循环依赖](adr/0003-admin-dispatch-narrowing-and-runtime-cycles.md) |
+
+已合入的代表性改动包括架构检查 `81a171cf`、消息投递 `50747124`、测试配置 `ba8a2961`、后台订单 `7abe1201`、陪玩订单 `5bd8b7ab` 和老板社区 `5027cf43`。后续以现有检查结果和具体失败为依据，避免重发旧清单中的拆分任务。
+
+<details>
+<summary>原专项索引与工位回执（历史追溯）</summary>
 
 | 文档 | 内容 | 基线 / 状态 |
 | --- | --- | --- |
@@ -14,6 +24,8 @@
 | [adr/0001-governance-guardrails-and-dual-lineage.md](adr/0001-governance-guardrails-and-dual-lineage.md) | **ADR 0001: architecture governance quick guards, byte-compatibility ratchet, zero-migration deep modules, and dual-lineage isolation strategy** | 2026-12-11 · adopted (local candidate lineage constraint) |
 | [adr/0002-frontend-loading-lifecycle-ownership.md](adr/0002-frontend-loading-lifecycle-ownership.md) | **ADR 0002: front-end async loading lifecycle ownership downshift (`useLoad` self-stable design)** | 2026-12-11 · adopted (`f13bd87c` independent QA PASS) |
 | [adr/0003-admin-dispatch-narrowing-and-runtime-cycles.md](adr/0003-admin-dispatch-narrowing-and-runtime-cycles.md) | **ADR 0003: admin dispatch notification lifecycle narrowing strategy and runtime cycle dependency boundary** | 2026-12-11 · adopted (`d2d13c81` and `4309c3b8` both independently QA PASS) |
+
+</details>
 
 ## Related references
 

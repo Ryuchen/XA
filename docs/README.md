@@ -1,8 +1,8 @@
 # XA 项目文档中心
 
-版本：2026-12-11；状态：**文档体系基线**。本目录是产品、研发、架构、运维与设计资料的权威事实源；Repo Wiki 是由代码生成的知识视图，两者冲突时以本目录较新文档与用户最新决定为准。
+2026-12-12 更新。产品规则查最新批复，开发进度按已合入版本和实测范围记录。Repo Wiki 供检索，实施前核对源码和用户最新决定。
 
-**日常只看 3 个研发入口**：[32 业务开发与验收清单](development/32-业务开发与验收清单.md)（做什么/怎么验） · [16 开发进度顶部状态板](development/16-开发进度.md)（当前真实进度） · [18 后端剩余任务盘点](development/18-后端剩余任务盘点.md)（还差什么）。
+**安排一轮开发**　先读[开发 16 的当前基线与下一轮建议](development/16-开发进度.md)，按[开发 18 的 55 项清单](development/18-后端剩余任务盘点.md)定位缺口，再用[开发 32 的 16 条流程](development/32-业务开发与验收清单.md)确定验收条件。
 
 企业级 SaaS 化规划入口：[企业级总体规划](development/26-企业级总体规划.md) · [SaaS 平台产品设计](prd/35-企业级SaaS平台产品设计.md) · [目标架构与重构设计](architecture/SAAS_TARGET_ARCHITECTURE.md) · [AI 驱动 SDLC 开发流程](development/27-AI驱动SDLC开发流程.md)。
 
@@ -11,7 +11,7 @@
 | 目录 | 定位 | 内容 | 维护规则 |
 | --- | --- | --- | --- |
 | [prd/](prd/README.md) | 需求基线 | 截至 PRD 40：业务规则、产品决策、差距与验收、源码复核 | 业务规则以用户最新决定为准；决策编号 D 不复用 |
-| [development/](development/README.md) | 研发方案与进度 | 截至开发 33 / 40 的编号主文档、[SPEC](development/SPEC.md)＋[specs/](development/specs/)（25 份）＋[topics/](development/topics/README.md)（含架构治理）＋追踪生成脚本 | 进度单一口径：16（顶部状态板）/18/19；2026-11 及更早进度流水账归档至 `history/dev-logs/` |
+| [development/](development/README.md) | 研发方案与进度 | 编号主文档、[SPEC](development/SPEC.md)、[任务规格](development/specs/)、[专题](development/topics/README.md)和追踪脚本 | 开发 19 按产品决策查证据。旧工位与各批实录见[历史归档](history/dev-logs/) |
 | [architecture/](architecture/README.md) | 架构设计 | 当前设计基线（SaaS 目标架构、重构计划）＋历史参考（早期架构/ER/时序） | 历史资料不代表已实现；新设计入当前基线区 |
 | [ops/](ops/README.md) | 运维与执行记录 | deployment/ 部署方案、integrations/ 外部接入、records/  dated 执行记录、场景夹具目录 | 记录命名带日期；可执行配置在仓库 `deploy/`，本目录只放文档 |
 | [history/](history/README.md) | 历史归档 | 被取代的旧 PRD、旧审计、旧 UI 评审、设计资料归档及按月切分的旧开发进度流水账（`dev-logs/`）；只读追溯 | 只归档不删除；不得作为当前实现或验收依据 |

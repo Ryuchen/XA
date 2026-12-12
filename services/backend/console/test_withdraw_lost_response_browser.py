@@ -1,5 +1,5 @@
 from common.fronted_test_support import fronted_root
-"""Real payout registration when only its HTTP response is lost."""
+"""Recover a lost store approval response before platform finance records a payout."""
 import json
 import subprocess
 from pathlib import Path
@@ -12,7 +12,8 @@ from wallet.models import WithdrawRequest
 from wallet import test_withdraw_feedback_real as fixtures
 
 
-@override_settings(LEGACY_FORCE_AUTH_COMPAT=False, KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
+@override_settings(LEGACY_FORCE_AUTH_COMPAT=False, PLATFORM_IDENTITY_ENABLED=True,
+                   KOOK_ENABLED=False, WECOM_DISPATCH_ENABLED=False)
 class WithdrawalLostResponseBrowserTest(LiveServerTestCase):
     setUp = fixtures.WithdrawalFeedbackRealTest.setUp
     client_for = staticmethod(fixtures.WithdrawalFeedbackRealTest.client_for)
@@ -36,9 +37,16 @@ class WithdrawalLostResponseBrowserTest(LiveServerTestCase):
             cwd=repo, text=True, encoding='utf-8', capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         record = WithdrawRequest.objects.get(pk=withdraw_id)
-        self.assertEqual((record.status, record.payout_reference), ('APPROVED', 'ISOLATED-LOST-RESPONSE'))
+        self.assertEqual((record.status, record.payout_reference), ('STORE_APPROVED', ''))
+        self.wallet.refresh_from_db()
+        self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (40000, 20000))
+        fixtures.WithdrawalFeedbackRealTest.record_platform_payment(
+            self, withdraw_id, 'ISOLATED-LOST-RESPONSE', response['data']['request']['actual_amount'],
+        )
+        record.refresh_from_db()
+        self.assertEqual((record.status, record.payout_reference), ('PAID', 'ISOLATED-LOST-RESPONSE'))
         rows = self.ok(self.provider_client.get('/api/wallet/withdraw/'))['data']['requests']
         receipt = next(row for row in rows if row['id'] == withdraw_id)
-        self.assertEqual((receipt['status'], receipt['payout_reference']), ('APPROVED', 'ISOLATED-LOST-RESPONSE'))
+        self.assertEqual((receipt['status'], receipt['payout_reference']), ('PAID', 'ISOLATED-LOST-RESPONSE'))
         self.wallet.refresh_from_db()
         self.assertEqual((self.wallet.balance, self.wallet.frozen_amount), (40000, 0))

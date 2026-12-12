@@ -244,6 +244,35 @@ class MenuOperationsTest(APITestCase):
         promotion = self.ok(self.client.post('/api/admin/promotions/', {**payload, 'scope': 'ITEMS', 'items': [service.pk]}, format='json'))
         self.assertEqual(self.client.patch(f"/api/admin/promotions/{promotion['id']}/", {'items': []}, format='json').status_code, 400)
 
+    def test_banner_filters_match_title_or_target_before_pagination(self):
+        url = '/api/admin/banners/'
+        target = Banner.objects.create(title='首页', link_type='URL', link_value='https://example.org/summer',
+                                       is_active=False, image='banners/example.png')
+        Banner.objects.create(title='Summer', link_type='URL', link_value='https://example.org/',
+                              image='banners/active.png')
+        Banner.objects.create(title='SUMMER', is_active=False, image='banners/none.png')
+        page = self.ok(self.client.get(url, {'keyword': '  summer ', 'page_size': 1}))
+        self.assertEqual((page['total'], len(page['list'])), (3, 1))
+        page = self.ok(self.client.get(url, {'keyword': 'Summer', 'link_type': 'URL', 'is_active': 'false'}))
+        self.assertEqual([row['id'] for row in page['list']], [target.pk])
+        self.assertEqual(self.ok(self.client.get(url, {'is_active': 'true'}))['total'], 1)
+        for query in ({'link_type': 'INVALID'}, {'is_active': 'invalid'}):
+            self.assertEqual(self.client.get(url, query).status_code, 400)
+
+    def test_lottery_filters_match_name_and_enable_switch_independent_of_dates(self):
+        from engagement.models import LotteryCampaign
+
+        url = '/api/admin/lotteries/'
+        future = LotteryCampaign.objects.create(name='Summer 第一场', enabled=True,
+                                                starts_at=timezone.now() + timedelta(days=1))
+        paused = LotteryCampaign.objects.create(name='Summer 第二场', enabled=False)
+        LotteryCampaign.objects.create(name='冬季场', enabled=True)
+        for enabled, expected in [('true', future), ('false', paused)]:
+            page = self.ok(self.client.get(url, {'keyword': ' summer ', 'enabled': enabled}))
+            self.assertEqual([row['id'] for row in page['list']], [expected.pk])
+        self.assertEqual(self.ok(self.client.get(url, {'enabled': '', 'keyword': ' '}))['total'], 3)
+        self.assertEqual(self.client.get(url, {'enabled': 'invalid'}).status_code, 400)
+
     def test_banner_upload_link_and_public_visibility(self):
         def image_file(size=(750, 320)):
             output = BytesIO()
