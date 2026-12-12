@@ -1,43 +1,19 @@
-# Skills 用法手册
+# XA 海报技能
 
-本目录存放项目级技能，当前只有 `esports-club-posters`（电竞俱乐部海报制作）。
-
-本文面向**使用者**，给可直接复制的命令与自然语言指令示例。技能自身的 agent 指令在 [esports-club-posters/SKILL.md](esports-club-posters/SKILL.md)，本文件不被技能加载，也不参与出图流程。
-
----
+在 XA 仓库中用 `$esports-club-posters` 指定[电竞俱乐部海报技能](skills/esports-club-posters/SKILL.md)。例如“用 $esports-club-posters 按附件价格表做一张端游绝密价目页”。脚本只在本机生成文件，分享和发布另行决定。
 
 ## 0. 环境准备
 
-### Node 运行时
-
-shell 里可能没有 `node`。用 Qoder 内置运行时：
+在仓库根目录运行。`init` 和 `layout` 只需 Node.js，渲染和打包还需要 Sharp。优先使用带 Sharp 的 Codex 本机运行时，也可用 Node.js 22.14 以上版本并为 `render` 和 `package` 指定 `--modules <包含 sharp 的 node_modules 绝对路径>`。
 
 ```bash
-# macOS / Linux
-export ELECTRON_RUN_AS_NODE=1
-NODE="/Applications/Qoder CN.app/Contents/MacOS/Qoder CN"
-SKILL=".qoder/skills/esports-club-posters"
+SKILL="$PWD/.agents/skills/esports-club-posters"
+NODE="$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node"
+if [ ! -x "$NODE" ]; then NODE="$(command -v node)"; fi
+"$NODE" "$SKILL/scripts/workflow.mjs" help
 ```
 
-```powershell
-# Windows（登记的 WSL/本机环境）
-$NODE  = "<workspace dependency loader 给出的 Node 绝对路径>"
-$SKILL = ".qoder/skills/esports-club-posters"
-```
-
-下文统一用 `"$NODE" "$SKILL/scripts/workflow.mjs"`。Windows 下写成 `& $NODE "$SKILL/scripts/workflow.mjs"`。
-
-### 依赖与平台限制
-
-| 能力 | 依赖 | 非 Windows |
-| --- | --- | --- |
-| `init` / `layout` | 仅 Node | 可用 |
-| `render` | Sharp + 字体轮廓 | Sharp 可用；转曲需已有 `.cache/font-outlines.json` 或替换本机轮廓工具 |
-| `package` | PowerShell 打包 | 写完查看页后提示改用本机 `zip` |
-
-Sharp 找不到时加 `--modules <含 sharp 的 node_modules 目录>`。
-
----
+macOS 用 Swift、CoreText 和系统 `zip`。检查 `~/Library/Fonts/MiSans/` 下的 `MiSans-Regular.ttf` 与 `MiSans-Bold.ttf`。Windows 需安装 MiSans，用 PowerShell 执行转曲和打包。Linux 只可复用已有字形缓存，缺少字形时在 macOS 或 Windows 上渲染。
 
 ## 1. 三十秒上手：只做一张封面
 
@@ -46,8 +22,8 @@ Sharp 找不到时加 `--modules <含 sharp 的 node_modules 目录>`。
 # 编辑 /tmp/poster-cover/content.json：brand、title、offer、coverVersions
 "$NODE" "$SKILL/scripts/workflow.mjs" layout --project /tmp/poster-cover --target cover
 # 核对数据后，把 campaign-state.json 的 contentVerified 设为 true 并写明依据
-"$NODE" "$SKILL/scripts/workflow.mjs" render  --project /tmp/poster-cover --modules <node_modules>
-"$NODE" "$SKILL/scripts/workflow.mjs" package --project /tmp/poster-cover --revision r1
+"$NODE" "$SKILL/scripts/workflow.mjs" render  --project /tmp/poster-cover --size hd
+"$NODE" "$SKILL/scripts/workflow.mjs" package --project /tmp/poster-cover --size hd --revision r1
 ```
 
 实际输出：
@@ -86,7 +62,7 @@ Exported cover 1600×900 webp        # 约 145 KB
 P=/tmp/poster-price
 "$NODE" "$SKILL/scripts/workflow.mjs" init   --project $P --target price --platform desktop --mode absolute
 "$NODE" "$SKILL/scripts/workflow.mjs" layout --project $P --target price --platform desktop --mode absolute
-"$NODE" "$SKILL/scripts/workflow.mjs" render --project $P --modules <node_modules>
+"$NODE" "$SKILL/scripts/workflow.mjs" render --project $P
 ```
 
 ```text
@@ -129,7 +105,7 @@ Prepared 1 pages (ad); 56 distinct strings.
 # 1. 改 content.json 里对应档位的价格
 # 2. 只重排该页
 "$NODE" "$SKILL/scripts/workflow.mjs" layout --project $P --target price --platform mobile --mode secret
-"$NODE" "$SKILL/scripts/workflow.mjs" render --project $P --modules <node_modules>
+"$NODE" "$SKILL/scripts/workflow.mjs" render --project $P
 "$NODE" "$SKILL/scripts/workflow.mjs" package --project $P --revision r2
 ```
 
@@ -184,7 +160,7 @@ const ink='#213F53', secondary='#567486', gold='#A96620', teal='#187C78', white=
 ### 3.8 尺寸与格式
 
 ```bash
-R() { "$NODE" "$SKILL/scripts/workflow.mjs" render --project $P --modules <node_modules> "$@"; }
+R() { "$NODE" "$SKILL/scripts/workflow.mjs" render --project $P "$@"; }
 
 R --size web          # 1080 宽 → 1080×2593
 R --size hd           # 1600 宽 → 1600×3841
@@ -219,14 +195,14 @@ R --quality 80        # WebP 质量，默认 88
 | 广告页 | `SC-*` | 中 | SC-010 双格标题列表、SC-014 留白驱动主视觉、SC-020 一大一组非对称 |
 | 价目海报 | `IG-*` | 高 | IG-003 多行左文右图、IG-004 双列多行对比、IG-033 讲义式高密分析 |
 
-风格库来自 [yang0/handraw-style](https://github.com/yang0/handraw-style)，本机安装根 `~/.qoder-cn/skills/handdraw-style-prompter/`。未安装时用技能自带示例画风，不编造编号。
+风格库来自 [yang0/handraw-style](https://github.com/yang0/handraw-style)，本机安装根 `~/.agents/skills/handdraw-style-prompter/`。未安装时用技能自带示例画风，不编造编号。
 
 **提示词正文严禁出现编号**（`#018`、`C-01`、`SC-016`），一律用自然语言名称，避免模型把编号当文字画进画面。
 
 ### 3.10 文字校验（含模型绘制文字时必做）
 
 ```text
-1. Read 选定图片
+1. 查看选定图片
 2. 与原始文案逐字比对标题与副标题
 3. 全对 → 交付，textVerification.status = pass
    有错字 → 用相同 prompt 重试，最多 2 次
@@ -294,13 +270,7 @@ R --quality 80        # WebP 质量，默认 88
 └── campaign-<revision>.zip   成品包（Windows 打包或本机 zip）
 ```
 
-macOS/Linux 手动打包：
-
-```bash
-cd <项目目录> && zip -r campaign-r2.zip \
-  content.json campaign-state.json layout.json layout-adapter.mjs \
-  assets source output review
-```
+打包请用 `package` 命令。沿用 `render` 的尺寸与格式，防止按默认尺寸重新导出。
 
 ---
 
@@ -314,8 +284,8 @@ cd <项目目录> && zip -r campaign-r2.zip \
 | `目标 W×H 与底图比例不一致` | 想靠拉伸换比例 | 先生成该比例底图，见 3.7 |
 | `先依据本轮资料核对 content.json…` | `contentVerified` 未置 true | 核对数据后写入 true 与依据 |
 | `找不到 Sharp` | 运行时无 sharp | 加 `--modules <node_modules>` |
-| `当前转曲器使用 Windows System.Drawing` | 非 Windows 且无字形缓存 | 复用已有转曲 SVG 或替换本机轮廓工具 |
-| `当前打包器使用 Windows PowerShell` | 非 Windows | 查看页已生成，用本机 zip |
+| `Missing official MiSans font` | macOS 缺少字体 | 核对上述两份字体文件 |
+| `spawnSync zip ENOENT` | 找不到压缩工具 | 检查 `command -v zip`，再重试 `package` |
 | `警告：导出宽 … 超过底图原生 …` | 底图偏小被放大 | 在生成阶段要求足够尺寸，别靠放大 |
 | `项目已存在` | `init` 不覆盖旧目录 | 续用原项目，或换新目录 |
 | `未知尺寸 xxx` / `未知格式 xxx` / `--quality 需要 1–100` | 参数非法 | 用 `web/hd/print`、`webp/png`、合法质量值 |
@@ -326,12 +296,12 @@ cd <项目目录> && zip -r campaign-r2.zip \
 
 | 文件 | 用途 |
 | --- | --- |
-| [SKILL.md](esports-club-posters/SKILL.md) | agent 入口：目标路由、输入字段、文字分工、交付门禁、架构与资源 |
-| [references/tooling.md](esports-club-posters/references/tooling.md) | 命令、项目结构、尺寸与格式参数 |
-| [references/layout-and-data.md](esports-club-posters/references/layout-and-data.md) | 数据契约、示例坐标、`layout.json` 模型 |
-| [references/art-direction.md](esports-club-posters/references/art-direction.md) | 生成流程、生成时尺寸锁定、三类提示词骨架 |
-| [references/handdraw-style-library.md](esports-club-posters/references/handdraw-style-library.md) | 风格/色彩/版式族集成与激活决策 |
-| [references/text-accuracy.md](esports-club-posters/references/text-accuracy.md) | 字数上限、数字风险、强制二次校验 |
-| [references/sample-visuals.md](esports-club-posters/references/sample-visuals.md) | 示例角色与封面构图规范 |
+| [SKILL.md](skills/esports-club-posters/SKILL.md) | agent 入口：目标路由、输入字段、文字分工、交付门禁、架构与资源 |
+| [references/tooling.md](skills/esports-club-posters/references/tooling.md) | 命令、项目结构、尺寸与格式参数 |
+| [references/layout-and-data.md](skills/esports-club-posters/references/layout-and-data.md) | 数据契约、示例坐标、`layout.json` 模型 |
+| [references/art-direction.md](skills/esports-club-posters/references/art-direction.md) | 生成流程、生成时尺寸锁定、三类提示词骨架 |
+| [references/handdraw-style-library.md](skills/esports-club-posters/references/handdraw-style-library.md) | 风格/色彩/版式族集成与激活决策 |
+| [references/text-accuracy.md](skills/esports-club-posters/references/text-accuracy.md) | 字数上限、数字风险、强制二次校验 |
+| [references/sample-visuals.md](skills/esports-club-posters/references/sample-visuals.md) | 示例角色与封面构图规范 |
 
-示例素材位于 `esports-club-posters/assets/sample-club/`，可整套替换为俱乐部自有已确认稿。
+示例素材位于 `skills/esports-club-posters/assets/sample-club/`，可整套替换为俱乐部自有已确认稿。

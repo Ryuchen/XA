@@ -5,8 +5,8 @@
 ## 来源与署名
 
 - 上游仓库：<https://github.com/yang0/handraw-style>，作者 yang0。许可为 MIT 附加署名要求：二次开发须保留作者名与原仓库地址。
-- 本机安装根目录：`~/.qoder-cn/skills/handdraw-style-prompter/`（已核对 `version.json` = 1.9.0）。
-- 该版本提供 **331 种手绘风格**（FA-001–FH-044）、**36 种经典主题色**（C-01–C-36）与 **167 种排版图型**。上游 master 已扩展风格数；以本机实际安装内容为准，不引用未安装的编号。
+- 本机安装根目录：`~/.agents/skills/handdraw-style-prompter/`（可选，以本机 `version.json` 为准）。
+- 参考版本 1.9.0 提供 **331 种手绘风格**（FA-001–FH-044）、**36 种经典主题色**（C-01–C-36）与 **167 种排版图型**。上游 master 已扩展风格数；以本机实际安装内容为准，不引用未安装的编号。
 - 权威内容：`STYLES.md`、`COLORS.md`、`LAYOUTS.md`；操作契约见 `skills/handdraw-style-prompter/SKILL.md`，海报字段见 `skills/poster-prompt-generator/SKILL.md`。
 
 ## 版式族与信息密度
