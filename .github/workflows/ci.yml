@@ -1,10 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: [main, develop]
   pull_request:
-    branches: [main, develop]
+    branches: [main]
   workflow_dispatch:
     inputs:
       full_mysql:
@@ -15,26 +13,28 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: xa-full-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  # 分支口径：feature/* → develop → main。main 只接受来自 develop 的合并，
-  # 且合并前 develop 上的 CI 必须是绿的；不允许 feature 分支直连 main。
-  branch-policy:
-    name: Branch policy (feature → develop → main)
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+  source:
+    name: Validate release source
     runs-on: ubuntu-latest
     steps:
-      - name: 只允许 develop 合并进 main
+      - name: Only accept develop from this repository
         env:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_REF: ${{ github.head_ref }}
         run: |
-          if [ "$HEAD_REF" != "develop" ] || [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
-            echo "::error::main 只接受来自 develop 的合并；请先把 ${HEAD_REF} 合进 develop，等 CI 通过后再合 main。"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
+             { [ "$HEAD_REF" != develop ] || [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; }; then
+            echo "::error::main 只接受本仓库 develop 的合并。"
             exit 1
           fi
-          echo "来源分支是 develop，检查通过。"
 
   frontend:
+    needs: source
     if: ${{ !inputs.full_mysql }}
     name: Frontend build (fronted/*)
     runs-on: ubuntu-latest
@@ -59,6 +59,7 @@ jobs:
       - run: pnpm run build:all
 
   backend:
+    needs: source
     if: ${{ !inputs.full_mysql }}
     name: Backend check (services/backend)
     runs-on: ubuntu-latest
@@ -70,6 +71,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
+          cache: pip
+          cache-dependency-path: services/backend/requirements.txt
       - run: pip install -r requirements.txt
       # 后端静态检查：规则集见 services/backend/ruff.toml（未使用导入/变量、重复定义、
       # 未定义名、取反比较、无意义表达式等零误报的规则）。
@@ -104,6 +107,7 @@ jobs:
 
   # ADR 0012 允许已登记的 SQLite 失败。中断、日志不完整和新增失败都阻断。
   backend-suite:
+    needs: source
     if: ${{ !inputs.full_mysql }}
     name: Backend full suite (no new failures)
     runs-on: ubuntu-latest
@@ -115,6 +119,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
+          cache: pip
+          cache-dependency-path: services/backend/requirements.txt
       - run: pip install -r requirements.txt
       # Django 的跨端用例会直接加载 fronted/shared 中的 React 模块。
       - uses: actions/setup-node@v6
@@ -130,8 +136,8 @@ jobs:
       - name: Full SQLite suite and regression check
         run: |
           status=0
-          python -u manage.py test --settings=config.test_settings --noinput > /tmp/suite.log 2>&1 || status=$?
-          tail -n 12 /tmp/suite.log
+          python -u manage.py test --settings=config.test_settings --noinput --durations 50 > /tmp/suite.log 2>&1 || status=$?
+          tail -n 62 /tmp/suite.log
           python ../../scripts/check_test_baseline.py --log /tmp/suite.log --exit-code "$status"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -141,6 +147,7 @@ jobs:
           if-no-files-found: warn
 
   backend-mysql:
+    needs: source
     name: ${{ inputs.full_mysql && 'MySQL full suite (diagnostic)' || 'MySQL migrations and concurrent business flows' }}
     runs-on: ubuntu-latest
     services:
@@ -170,6 +177,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
+          cache: pip
+          cache-dependency-path: services/backend/requirements.txt
       - run: pip install -r requirements.txt
       - name: Grant access to the four disposable Django test databases
         env:
@@ -210,3 +219,19 @@ jobs:
         with:
           name: mysql-suite-log
           path: /tmp/mysql-suite.log
+
+  # main 的必需检查。上游失败或跳过时也必须给出明确结论。
+  branch-policy:
+    name: ${{ github.event_name == 'pull_request' && 'Branch policy (feature → develop → main)' || 'Manual run (no promotion)' }}
+    needs: [source, frontend, backend, backend-suite, backend-mysql]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all release checks on this merge
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          printf '%s\n' "$RESULTS" | jq -e 'length == 5 and all(.[]; .result == "success")' || {
+            echo "::error::来源校验、三端构建、后端检查、SQLite 全量和 MySQL 专项必须全部成功。"
+            exit 1
+          }
