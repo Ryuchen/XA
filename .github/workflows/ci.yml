@@ -1,8 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: [develop]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       full_mysql:
@@ -13,10 +13,30 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: xa-full-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  source:
+    name: Validate release source
+    runs-on: ubuntu-latest
+    steps:
+      - name: Only accept develop from this repository
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
+             { [ "$HEAD_REF" != develop ] || [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; }; then
+            echo "::error::main 只接受本仓库 develop 的合并。"
+            exit 1
+          fi
+
   frontend:
+    needs: source
     if: ${{ !inputs.full_mysql }}
-    name: Full frontend build and tests
+    name: Frontend build (fronted/*)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -39,8 +59,9 @@ jobs:
       - run: pnpm run build:all
 
   backend:
+    needs: source
     if: ${{ !inputs.full_mysql }}
-    name: Full backend checks and migrations
+    name: Backend check (services/backend)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -86,6 +107,7 @@ jobs:
 
   # ADR 0012 允许已登记的 SQLite 失败。中断、日志不完整和新增失败都阻断。
   backend-suite:
+    needs: source
     if: ${{ !inputs.full_mysql }}
     name: Backend full suite (no new failures)
     runs-on: ubuntu-latest
@@ -108,11 +130,9 @@ jobs:
           cache-dependency-path: fronted/package-lock.json
       - run: npm --prefix fronted ci
         working-directory: .
-      - name: CI guard tests
+      - name: Test baseline guard
         working-directory: .
-        run: |
-          python -m unittest discover -s scripts -p test_check_test_baseline.py
-          python -m unittest discover -s scripts -p test_check_develop_ci.py
+        run: python -m unittest discover -s scripts -p test_check_test_baseline.py
       - name: Full SQLite suite and regression check
         run: |
           status=0
@@ -127,6 +147,7 @@ jobs:
           if-no-files-found: warn
 
   backend-mysql:
+    needs: source
     name: ${{ inputs.full_mysql && 'MySQL full suite (diagnostic)' || 'MySQL migrations and concurrent business flows' }}
     runs-on: ubuntu-latest
     services:
@@ -198,3 +219,19 @@ jobs:
         with:
           name: mysql-suite-log
           path: /tmp/mysql-suite.log
+
+  # main 的必需检查。上游失败或跳过时也必须给出明确结论。
+  branch-policy:
+    name: ${{ github.event_name == 'pull_request' && 'Branch policy (feature → develop → main)' || 'Manual run (no promotion)' }}
+    needs: [source, frontend, backend, backend-suite, backend-mysql]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all release checks on this merge
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          printf '%s\n' "$RESULTS" | jq -e 'length == 5 and all(.[]; .result == "success")' || {
+            echo "::error::来源校验、三端构建、后端检查、SQLite 全量和 MySQL 专项必须全部成功。"
+            exit 1
+          }

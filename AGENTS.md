@@ -50,4 +50,4 @@ XA 是多租户电竞陪玩 SaaS。“老板”指购买陪玩服务的客户。
 
 ## 分支与合并
 
-从 `develop` 建 `feature/<主题>`，PR 回 `develop`。Actions 全绿后才可从 `develop` 提 PR 到 `main`，禁止直接推送 `main`。遵循 [Conventional Commits 和分支约定](CONTRIBUTING.md#分支与合并)。业务规则变更同步对应 PRD，协作约定变更须用户确认。
+从 `develop` 建 `feature/<主题>`，PR 回 `develop`，通过快速检查后合入。仅从 `develop` 向 `main` 提交或更新 PR 时强制完整回归，通过后才可合并，禁止直接推送 `main`。遵循 [Conventional Commits 和分支约定](CONTRIBUTING.md#分支与合并)。业务规则变更同步对应 PRD，协作约定变更须用户确认。
