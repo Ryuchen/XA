@@ -17,7 +17,7 @@ export function loadSharp(modules){
   for(const base of [path.resolve(path.dirname(process.execPath),'..','runtime.cjs'),path.join(here,'runtime.cjs')]){
     try{return createRequire(base)('sharp');}catch{}
   }
-  throw new Error('找不到 Sharp。使用 workspace dependency loader 提供的 Node，或传 --modules <Node包目录>。');
+  throw new Error('找不到 Sharp。使用带 Sharp 的 Node，或传 --modules <包含 sharp 的 node_modules 目录>。');
 }
 
 const SIZE_PRESETS={web:1080,hd:1600,print:3200};

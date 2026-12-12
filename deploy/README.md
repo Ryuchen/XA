@@ -27,6 +27,15 @@ CapabilityBoundingSet=~CAP_SYS_TIME
 
 更新虚拟机或重建配置后，用 `colima --profile xa-local ssh -- sudo systemctl cat lima-guestagent.service` 核对覆盖文件，用 `colima --profile xa-local ssh -- timedatectl show -p NTP -p NTPSynchronized` 核对同步状态。需要恢复 Lima 校时时，先把该文件改为 `.conf.disabled`，再在虚拟机内执行 `sudo systemctl daemon-reload` 和 `sudo systemctl restart lima-guestagent.service`。
 
+## 移动仓库目录
+
+仓库移动后，Colima 挂载和 Compose 容器可能还指向旧目录。先运行 `./deploy/dev.sh Status`。若提示项目属于另一工作目录，保留归属检查，按以下顺序核对。
+
+1. 运行 `git rev-parse --show-toplevel`，用 `colima ssh --profile xa-local -- mount` 核对宿主机目录。用 `docker --context colima-xa-local ps -a --filter label=com.docker.compose.project=xa-docker-local --format '{{.Names}} {{.Label "com.docker.compose.project.working_dir"}}'` 查旧容器。
+2. 核对原 `.env`、控制库、两家店库、测试库和数据卷。确认没有其他使用者后，先备份配置、数据库、媒体和 Redis，验证可读性。无法确认归属时停止迁移。
+3. 限定 `xa-local` 实例，将仓库的可写挂载改到新根目录。保留原 Compose 项目名和卷，仅重建已核实的本项目容器，包含 `test` 配置里的 `db`。核对新容器的目录、原卷创建时间和各库表清单，禁止清库、删卷或重置 Colima。
+4. 从新根目录运行 `./deploy/dev.sh Status`、`./deploy/dev.sh Up`、`./deploy/dev.sh Manage check` 和 `./deploy/dev.sh Verify --hmr`。确认三库独立、五个入口能访问且支持热更新。
+
 ## 五个本机入口
 
 | 门店 | 老板端 | 陪玩端 |

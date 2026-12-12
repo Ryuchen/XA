@@ -2,9 +2,9 @@
 
 ## 依赖
 
-通过 `load_workspace_dependencies` 获得 Node、Node 包目录。优先用该 Node。`render.mjs` 从当前 Node 运行时旁的 `node_modules` 解析 Sharp；也支持 `--modules <绝对包目录>`。不安装额外图像生成 API。
+参照[环境准备](../../../README.md)选择 Node。渲染和打包都需要 Sharp。脚本从 Node 安装目录或脚本目录解析依赖，也接受 `--modules`。
 
-字体转路径使用 Windows PowerShell 的 System.Drawing，不需要安装 Python/fontTools/Cairo。正文 Microsoft YaHei UI，数字 Bahnschrift，艺术字 Noto Sans SC Black。缺少字体应选择已安装替代并重新排版，不能声称字体完全一致。非 Windows 环境需改用当地可用的字体轮廓工具；现成 SVG 可直接复用。
+macOS 使用 Swift 与 CoreText 读取 `~/Library/Fonts/MiSans/MiSans-{Regular,Bold}.ttf`，Windows 通过 PowerShell 和 System.Drawing 使用已安装的 MiSans。缺字体时先核对安装，避免无提示地改变版面。已有转曲 SVG 可跨平台使用。
 
 ## 命令
 
@@ -27,20 +27,9 @@
 
 `--force` 仅用于确实需要重导出，例如本机字体发生变化；普通改价无需强制。新增字串只转曲一次。输出缓存指纹覆盖版面、底图和渲染器版本；已写入的文字边界用于检查长数字/单位是否挤占图标。
 
-## 非 Windows 环境
+## 打包与续作
 
-转曲（`outline-text.ps1`）与打包（`pack.ps1`）依赖 Windows 的 System.Drawing 与 System.IO.Compression。macOS/Linux 下：
-
-```bash
-node <技能目录>/scripts/workflow.mjs init --project <新项目目录> --target cover
-node <技能目录>/scripts/workflow.mjs layout --project <项目目录> --target cover
-# render 需要 .cache/font-outlines.json 已有缓存，或先替换为本机字体轮廓工具
-node <技能目录>/scripts/workflow.mjs render --project <项目目录> --modules <Node包目录>
-# package 会在写完查看页后提示改用本机 ZIP；可直接打包项目目录
-cd <项目目录> && zip -r campaign-r2.zip content.json campaign-state.json layout.json layout-adapter.mjs assets source output review
-```
-
-字体缺失时选择本机已安装的替代字体并重新排版，不得声称与原字体完全一致。已有转曲 SVG 可直接复用，不必重跑轮廓工具。
+macOS 使用系统 `zip`，Windows 使用 `pack.ps1`。压缩包包含当前清单中的页面、查看页、源数据、背景与源脚本。缓存不进入压缩包。Linux 没有本机转曲脚本，缺字形时改在 macOS 或 Windows 渲染。
 
 `package` 会按指纹补齐遗漏的改变页面，未变页面直接复用，以免只改完整版却漏掉广告。若本机需要 `--modules`，打包命令也传入该参数。
 

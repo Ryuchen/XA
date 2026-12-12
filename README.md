@@ -127,7 +127,7 @@ graph TB
 │   ├── architecture/         架构与数据资料
 │   ├── ops/                  运维与发布记录
 │   └── history/              历史归档（只供追溯）
-├── .qoder/skills/            项目级 Agent 技能与用法手册
+├── .agents/                  Codex 项目技能与用法手册
 ├── .github/workflows/        CI 与手动发布工作流
 ├── AGENTS.md                 项目协作与开发约定
 └── LICENSE                   项目许可声明
@@ -173,7 +173,7 @@ graph TB
 | [架构与数据资料](docs/architecture/README.md) | 目录边界、数据模型、目标架构与重构计划 |
 | [开发与部署](deploy/README.md) | 本机资源、启动命令和运行边界 |
 | [工程脚本](scripts/README.md) | 场景入口、工程检查和脚本使用范围 |
-| [技能用法手册](.qoder/skills/README.md) | 海报技能的命令示例与安装说明 |
+| [技能用法手册](.agents/README.md) | 海报技能的命令示例与安装说明 |
 | [贡献指南](CONTRIBUTING.md) | 项目协作和提交规范 |
 | [第三方许可](THIRD_PARTY_NOTICES.md) | 组件、字体和图标的许可及署名 |
 

@@ -10,6 +10,38 @@ process.on('unhandledRejection',fail);
 const readJSON=async file=>JSON.parse((await fs.readFile(file,'utf8')).replace(/^\uFEFF/,''));
 const exists=async file=>fs.access(file).then(()=>true,()=>false);
 const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+async function packZip(project, revision, manifest) {
+  const files = new Set(['content.json', 'campaign-state.json', 'layout.json', 'layout-adapter.mjs',
+    'output/manifest.json', 'output/DELIVERY.md', 'review/index.html']);
+  for (const page of manifest) {
+    for (const name of [page.raster, page.outlinedSVG, page.editableSVG, page.preview]) files.add(name);
+  }
+  for (const dir of ['assets/backgrounds', 'source']) {
+    for (const entry of await fs.readdir(path.join(project, dir), {recursive:true, withFileTypes:true})) {
+      if (entry.isFile()) files.add(path.relative(project, path.join(entry.parentPath, entry.name)));
+    }
+  }
+  const root = await fs.realpath(project);
+  for (const name of files) {
+    const file = path.join(root, name);
+    if (path.relative(root, file) !== name || name.startsWith('../') ||
+        await fs.realpath(file) !== file || !(await fs.stat(file)).isFile()) {
+      throw new Error('打包仅接受项目内的普通文件');
+    }
+  }
+  // Start fresh even when exporting the same revision with a smaller selection.
+  const temp = await fs.mkdtemp(path.join(project, '.pack-'));
+  const archive = path.join(temp, 'campaign.zip');
+  const target = path.join(project, 'campaign-'+revision+'.zip');
+  try {
+    execFileSync('zip', ['-q', '-X', '-MM', archive, '--', ...files], {cwd:project});
+    await fs.rename(archive, target);
+    console.log(target);
+  } finally {
+    await fs.rm(temp, {recursive:true, force:true});
+  }
+}
+
 const [command,...rest]=process.argv.slice(2),args={};
 for(let i=0;i<rest.length;i++){
   const key=rest[i];if(!key.startsWith('--'))throw new Error('未知参数 '+key);
@@ -38,7 +70,7 @@ if(command==='init'){
   await fs.copyFile(path.join(preset,'content.example.json'),path.join(project,'content.json'));
   await fs.copyFile(path.join(here,'layout-material.mjs'),path.join(project,'layout-adapter.mjs'));
   await fs.mkdir(path.join(project,'source'),{recursive:true});
-  for(const name of ['workflow.mjs','render.mjs','outline-text.ps1','pack.ps1'])await fs.copyFile(path.join(here,name),path.join(project,'source',name));
+  for(const name of ['workflow.mjs','render.mjs','outline-text.swift','outline-text.ps1','pack.ps1'])await fs.copyFile(path.join(here,name),path.join(project,'source',name));
   await fs.writeFile(path.join(project,'campaign-state.json'),JSON.stringify({skill:'esports-club-posters',preset:'sample-club',stage:'content-intake',contentVerified:false,contentVerificationBasis:'',approvals:{illustration:{status:'sample-reference',basis:'技能自带示例素材；使用本俱乐部已确认稿或新美术时记录本轮确认'},background:{status:'sample-reference',basis:'仅复用同一底图和结构时有效；更换底图后更新状态'}},visualStyle:{source:'sample-anime',styleId:null,styleName:'',colors:[],editorial:'',activation:'',referenceImage:null,basis:''},targets:{target:selection.target,platform:selection.platform,mode:selection.mode},textVerification:{status:'pending',checkedText:'',basis:''},revision:'draft'},null,2));
   console.log(JSON.stringify({project,target:selection.target,backgrounds,next:'核对本轮内容并记录来源；复用历史样例需有用户依据。随后运行 layout，再 render。'}));
 }else if(command==='layout'){
@@ -62,9 +94,18 @@ if(command==='init'){
   const cards=manifest.map(p=>`<section><h2>${esc(p.label)}</h2><a href="../${esc(p.raster)}"><img src="${esc(p.id)}.webp" alt="${esc(p.label)}"></a><p><a download href="../${esc(p.raster)}">${esc((p.format||'webp').toUpperCase())} ${p.width}×${p.height}</a> · <a download href="../${esc(p.outlinedSVG)}">转曲 SVG</a> · <a download href="../${esc(p.editableSVG)}">可改文字 SVG</a></p></section>`).join('');
   const html=`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(brand)}海报 ${esc(revision)}</title><style>body{margin:0;background:#f8f7f0;color:#213f53;font:16px/1.7 "Microsoft YaHei UI",sans-serif}main{max-width:1500px;padding:30px;margin:auto}.grid{display:grid;grid-template-columns:1fr 1fr;gap:28px}img{width:100%;height:auto;display:block}a{color:#187c78}h2{font-size:22px}@media(max-width:700px){.grid{grid-template-columns:1fr}}</style><main><h1>${esc(brand)} · ${esc(revision)}</h1><p><a href="../campaign-${esc(revision)}.zip">全部成品</a></p><div class="grid">${cards}</div><p>标题、正文、价格有矢量源文件；背景为嵌入位图。放大导出的背景不代表原生绘制分辨率。可改文字版本依赖所用字体，跨设备保持版式请用转曲版本。</p></main></html>`;
   await fs.writeFile(path.join(project,'review/index.html'),html);
-  const state=await readJSON(path.join(project,'campaign-state.json'));state.revision=revision;state.stage='delivered';
-  await fs.writeFile(path.join(project,'campaign-state.json'),JSON.stringify(state,null,2));
-  await fs.writeFile(path.join(project,'output/DELIVERY.md'),`# ${brand}海报 ${revision}\n\n位图（默认 WebP，可用 --format png）/ 转曲 SVG / 可改文字 SVG 已保留。\n\n${manifest.map(p=>`- ${p.label}：${p.width}×${p.height} ${(p.format||'webp').toUpperCase()}；底图原生 ${p.nativeWidth}×${p.nativeHeight}。`).join('\n')}\n\n文字在目标尺寸由矢量渲染；插画为位图。可改文字版本使用 Microsoft YaHei UI / Bahnschrift 等本机字体，标题保留路径。\n`);
-  if(process.platform!=='win32')throw new Error('当前打包器使用 Windows PowerShell；文件与查看页已保留，可使用本机 ZIP 工具打包。');
-  console.log(execFileSync('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(here,'pack.ps1'),'-Project',project,'-Revision',revision],{encoding:'utf8'}).trim());
+  await fs.writeFile(path.join(project,'output/DELIVERY.md'),`# ${brand}海报 ${revision}\n\n位图（默认 WebP，可用 --format png）/ 转曲 SVG / 可改文字 SVG 已保留。\n\n${manifest.map(p=>`- ${p.label}：${p.width}×${p.height} ${(p.format||'webp').toUpperCase()}；底图原生 ${p.nativeWidth}×${p.nativeHeight}。`).join('\n')}\n\n文字在目标尺寸由矢量渲染；插画为位图。可改文字版本使用 本机 MiSans 字体，标题保留路径。\n`);
+  const statePath=path.join(project,'campaign-state.json');
+  const state=await readJSON(statePath);
+  await fs.writeFile(statePath,JSON.stringify({...state,revision,stage:'delivered'},null,2));
+  try {
+    if(process.platform==='win32'){
+      console.log(execFileSync('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(here,'pack.ps1'),'-Project',project,'-Revision',revision],{encoding:'utf8'}).trim());
+    }else{
+      await packZip(project,revision,manifest);
+    }
+  } catch(error) {
+    await fs.writeFile(statePath,JSON.stringify(state,null,2));
+    throw error;
+  }
 }else throw new Error('未知命令 '+command);
